@@ -7,6 +7,7 @@
 
 use std::collections::hash_map::{self, HashMap};
 use std::ops::Deref;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,7 +15,7 @@ use bitcoin::secp256k1::PublicKey;
 use lightning::ln::msgs::SocketAddress;
 
 use crate::config::TorConfig;
-use crate::logger::{log_debug, log_error, log_info, LdkLogger};
+use crate::logger::{log_debug, log_error, log_info, log_warn, LdkLogger};
 use crate::types::{KeysManager, PeerManager};
 use crate::Error;
 
@@ -57,6 +58,7 @@ where
 {
 	pending_connections: PendingConnections,
 	peer_manager: Arc<PeerManager>,
+	connections_disabled: AtomicBool,
 	tor_proxy_config: Option<TorConfig>,
 	keys_manager: Arc<KeysManager>,
 	logger: L,
@@ -72,7 +74,14 @@ where
 	) -> Self {
 		let pending_connections = Mutex::new(HashMap::new());
 
-		Self { pending_connections, peer_manager, tor_proxy_config, keys_manager, logger }
+		Self {
+			pending_connections,
+			peer_manager,
+			connections_disabled: AtomicBool::new(false),
+			tor_proxy_config,
+			keys_manager,
+			logger,
+		}
 	}
 
 	pub(crate) async fn connect_peer_if_necessary(
@@ -83,6 +92,16 @@ where
 		}
 
 		self.do_connect_peer(node_id, addr).await
+	}
+
+	/// Refuses any further peer connections and disconnects all connected peers.
+	pub(crate) fn disable_connections(&self) {
+		self.connections_disabled.store(true, Ordering::Release);
+		self.peer_manager.disconnect_all_peers();
+	}
+
+	pub(crate) fn connections_disabled(&self) -> bool {
+		self.connections_disabled.load(Ordering::Acquire)
 	}
 
 	pub(crate) fn disconnect_peer(&self, node_id: PublicKey) {
@@ -115,6 +134,11 @@ where
 	async fn do_connect_peer_internal(
 		&self, node_id: PublicKey, addr: SocketAddress,
 	) -> Result<(), Error> {
+		if self.connections_disabled() {
+			log_warn!(self.logger, "Lightning peer connections are disabled.");
+			return Err(Error::ConnectionFailed);
+		}
+
 		log_info!(self.logger, "Connecting to peer: {}@{}", node_id, addr);
 
 		match addr {
