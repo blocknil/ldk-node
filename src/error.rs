@@ -154,10 +154,10 @@ pub enum Error {
 	InvalidPayerProof,
 	/// Blocknil patch: an app message over 65533 bytes or with a zero byte.
 	InvalidAppMessage,
-	/// Blocknil patch: quiescence can't be proposed on this channel: the peer doesn't support it, or
+	/// Blocknil patch (ldk3-quiescence-276): quiescence can't be proposed on this channel: the peer doesn't support it, or
 	/// the channel isn't usable (not ready yet, or closing).
 	QuiescenceUnsupported,
-	/// Blocknil patch: quiescence could not be proposed for another reason (the channel is unknown,
+	/// Blocknil patch (ldk3-quiescence-276): quiescence could not be proposed for another reason (the channel is unknown,
 	/// or one of our splices is waiting for quiescence).
 	QuiescenceFailed,
 }
