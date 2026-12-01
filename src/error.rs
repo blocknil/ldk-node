@@ -154,6 +154,12 @@ pub enum Error {
 	InvalidPayerProof,
 	/// Blocknil patch: an app message over 65533 bytes or with a zero byte.
 	InvalidAppMessage,
+	/// Blocknil patch: quiescence can't be proposed on this channel: the peer doesn't support it, or
+	/// the channel isn't usable (not ready yet, or closing).
+	QuiescenceUnsupported,
+	/// Blocknil patch: quiescence could not be proposed for another reason (the channel is unknown,
+	/// or one of our splices is waiting for quiescence).
+	QuiescenceFailed,
 }
 
 impl fmt::Display for Error {
@@ -256,6 +262,13 @@ impl fmt::Display for Error {
 			Self::InvalidAppMessage => {
 				write!(f, "The app message is over 65533 bytes or has a zero byte.")
 			},
+			Self::QuiescenceUnsupported => {
+				write!(
+					f,
+					"Quiescence is not supported by the peer or not possible on this channel."
+				)
+			},
+			Self::QuiescenceFailed => write!(f, "Failed to propose quiescence."),
 		}
 	}
 }
