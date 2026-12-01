@@ -490,6 +490,31 @@ impl Bolt12Payment {
 		Ok(payment_id)
 	}
 
+	/// Blocknil patch: sends a payment to an offer that was found by resolving a [BIP 353]
+	/// human-readable name, so the invoice request carries the name as `invreq_bip_353_name`.
+	///
+	/// [BOLT 12] says a payer that got the offer by BIP 353 resolution MUST include that field;
+	/// a recipient serving many users behind one wildcard DNS record needs it to know who is
+	/// being paid. `UnifiedPayment::send` already does this, but it resolves the name itself
+	/// and falls back to other payment methods; this lets a caller that resolved and checked
+	/// the name on its own pay the very offer it showed. It is [`Self::send_using_amount`] with
+	/// the name passed through to LDK's `pay_for_offer_from_hrn`, nothing else.
+	///
+	/// `amount_msat` must be at least the offer's own amount, if it names one.
+	///
+	/// [BIP 353]: https://github.com/bitcoin/bips/blob/master/bip-0353.mediawiki
+	/// [BOLT 12]: https://github.com/lightning/bolts/blob/master/12-offer-encoding.md
+	pub fn send_from_hrn(
+		&self, offer: &Offer, hrn: HumanReadableName, amount_msat: u64,
+		route_parameters: Option<RouteParametersConfig>,
+	) -> Result<PaymentId, Error> {
+		if !*self.is_running.read().expect("lock") {
+			return Err(Error::NotRunning);
+		}
+
+		self.send_using_amount_inner(offer, amount_msat, None, None, route_parameters, Some(hrn))
+	}
+
 	/// Creates a [BOLT 12] payer proof for a payment this node made.
 	///
 	/// A payer proof lets the payer demonstrate to a third party that they paid a particular
