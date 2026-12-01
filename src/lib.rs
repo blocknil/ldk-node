@@ -2765,12 +2765,12 @@ impl Node {
 
 	/// Blocknil patch (ldk3-quiescence-276): proposes quiescence (BOLT #2 "Channel Quiescence") on
 	/// the channel, with nothing to do once quiescent. [`Node::channel_quiescence`] then reads
-	/// [`ChannelQuiescence::QuiescentForOurProposal`] once the peer has sent `stfu` after ours.
+	/// [`ChannelQuiescence::QuiescentForOurProposal`] once the peer's `stfu` has answered ours
+	/// (`initiator = 0`).
 	///
-	/// Only against an LDK peer does that prove every update we sent before our `stfu`, our last
-	/// `revoke_and_ack` included, has been irrevocably committed by the peer: LDK sends `stfu` only
-	/// once nothing is pending on either side, while BOLT #2 only stops a sender with pending updates
-	/// of its own (see [`ChannelQuiescence::QuiescentForOurProposal`]).
+	/// By BOLT #2 alone, that answer was sent after our `stfu` reached the peer, so after every
+	/// message we sent before it, our last `revoke_and_ack` included. Crossed `stfu`s never read as
+	/// that (see [`ChannelQuiescence::QuiescentForOurProposal`]).
 	///
 	/// Until our `stfu` goes out, a splice on this channel is refused: call this only when about to
 	/// leave the channel alone (stop the node or disconnect) anyway.
