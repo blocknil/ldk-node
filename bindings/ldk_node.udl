@@ -221,6 +221,8 @@ enum NodeError {
 	"ChainSourceNotSupported",
 	"InvalidPayerProof",
 	"InvalidAppMessage",
+	"QuiescenceUnsupported",
+	"QuiescenceFailed",
 };
 
 typedef dictionary NodeStatus;

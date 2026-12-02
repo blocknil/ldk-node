@@ -12280,3 +12280,102 @@ async fn wallet_birthday_survives_restart_before_first_sync() {
 		}
 	}
 }
+
+/// Blocknil patch (ldk3-quiescence-276): `propose_quiescence` and `channel_quiescence`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn channel_quiescence_proposed_and_answered() {
+	use ldk_node::{ChannelQuiescence, NodeError, UserChannelId};
+
+	async fn wait_quiescence(
+		node: &TestNode, channel: &UserChannelId, peer: &TestNode, want: ChannelQuiescence,
+	) {
+		let deadline = std::time::Instant::now() + Duration::from_secs(20);
+		loop {
+			let now = node.channel_quiescence(channel, peer.node_id()).unwrap();
+			if now == want {
+				return;
+			}
+			assert!(
+				std::time::Instant::now() < deadline,
+				"{} still {:?}, want {:?}",
+				node.node_id(),
+				now,
+				want
+			);
+			tokio::time::sleep(Duration::from_millis(50)).await;
+		}
+	}
+
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+	let (node_a, node_b) = setup_two_nodes(&chain_source, false, false);
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![node_a.onchain_payment().new_address().unwrap()],
+		Amount::from_sat(1_000_000),
+	)
+	.await;
+	node_a.sync_wallets().unwrap();
+	open_channel(&node_a, &node_b, 500_000, false, &electrsd).await;
+
+	// Not ready yet: not usable, so the proposal is refused as unsupported (the caller's fallback).
+	let channel_b = node_b.list_channels().remove(0).user_channel_id;
+	let channel_a = node_a.list_channels().remove(0).user_channel_id;
+	assert_eq!(
+		node_b.propose_quiescence(&channel_b, node_a.node_id()),
+		Err(NodeError::QuiescenceUnsupported)
+	);
+
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
+
+	// An unknown channel is a failure, not "unsupported": the caller doesn't fall back on it.
+	assert_eq!(
+		node_b.propose_quiescence(&UserChannelId(42), node_a.node_id()),
+		Err(NodeError::QuiescenceFailed)
+	);
+
+	assert_eq!(
+		node_b.channel_quiescence(&channel_b, node_a.node_id()).unwrap(),
+		ChannelQuiescence::NotQuiescent
+	);
+	node_b.propose_quiescence(&channel_b, node_a.node_id()).unwrap();
+	wait_quiescence(&node_b, &channel_b, &node_a, ChannelQuiescence::QuiescentForOurProposal).await;
+	// The side that answered is quiescent, but not for a proposal of its own.
+	wait_quiescence(&node_a, &channel_a, &node_b, ChannelQuiescence::Quiescent).await;
+	// Proposing again is harmless.
+	node_b.propose_quiescence(&channel_b, node_a.node_id()).unwrap();
+	assert_eq!(
+		node_b.channel_quiescence(&channel_b, node_a.node_id()).unwrap(),
+		ChannelQuiescence::QuiescentForOurProposal
+	);
+
+	// It ends only on disconnect; after reconnecting the channel works again.
+	node_b.disconnect(node_a.node_id()).unwrap();
+	wait_quiescence(&node_b, &channel_b, &node_a, ChannelQuiescence::NotQuiescent).await;
+	wait_quiescence(&node_a, &channel_a, &node_b, ChannelQuiescence::NotQuiescent).await;
+	let node_addr_a = node_a.listening_addresses().unwrap().first().unwrap().clone();
+	node_b.connect(node_a.node_id(), node_addr_a, true).unwrap();
+	wait_for_channel_ready_to_send(&node_a, &node_b, 10_000_000).await;
+	let invoice = node_b
+		.bolt11_payment()
+		.receive(
+			10_000_000,
+			&Bolt11InvoiceDescription::Direct(Description::new("after".to_owned()).unwrap()).into(),
+			3600,
+		)
+		.unwrap();
+	let payment_id = node_a.bolt11_payment().send(&invoice, None).unwrap();
+	expect_payment_successful_event!(node_a, payment_id, None);
+	assert_eq!(
+		node_b.channel_quiescence(&channel_b, node_a.node_id()).unwrap(),
+		ChannelQuiescence::NotQuiescent
+	);
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}

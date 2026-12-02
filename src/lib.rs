@@ -167,7 +167,9 @@ pub use lightning::ln::channel_state::{
 	ChannelShutdownState, InboundHTLCDetails, InboundHTLCStateDetails, OutboundHTLCDetails,
 	OutboundHTLCStateDetails,
 };
-use lightning::ln::channelmanager::{InterceptId, PaymentId};
+/// Blocknil patch (ldk3-quiescence-276): see [`Node::channel_quiescence`].
+pub use lightning::ln::channelmanager::ChannelQuiescence;
+use lightning::ln::channelmanager::{InterceptId, PaymentId, QuiescenceRefusal};
 use lightning::ln::funding::{
 	FundingBuilder, FundingContribution, FundingContributionError, FundingTemplate,
 };
@@ -2763,6 +2765,72 @@ impl Node {
 			})
 	}
 
+	/// Blocknil patch (ldk3-quiescence-276): proposes quiescence (BOLT #2 "Channel Quiescence") on
+	/// the channel, with nothing to do once quiescent. [`Node::channel_quiescence`] then reads
+	/// [`ChannelQuiescence::QuiescentForOurProposal`] once the peer has sent `stfu` after ours.
+	///
+	/// Only against an LDK peer does that prove every update we sent before our `stfu`, our last
+	/// `revoke_and_ack` included, has been irrevocably committed by the peer: LDK sends `stfu` only
+	/// once nothing is pending on either side, while BOLT #2 only stops a sender with pending updates
+	/// of its own (see [`ChannelQuiescence::QuiescentForOurProposal`]).
+	///
+	/// Until our `stfu` goes out, a splice on this channel is refused: call this only when about to
+	/// leave the channel alone (stop the node or disconnect) anyway.
+	///
+	/// Such a quiescence ends only when the peer disconnects (stopping the node, or
+	/// [`Node::disconnect`]). Either side also disconnects on its own after one to two minutes.
+	/// Calling this again while our proposal is pending or answered is harmless.
+	///
+	/// Fails with [`Error::QuiescenceUnsupported`] when the peer doesn't support quiescence or the
+	/// channel isn't usable, and with [`Error::QuiescenceFailed`] otherwise.
+	pub fn propose_quiescence(
+		&self, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey,
+	) -> Result<(), Error> {
+		if !*self.is_running.read().expect("lock") {
+			return Err(Error::NotRunning);
+		}
+		let channel_id = self.quiescence_channel_id(user_channel_id, counterparty_node_id)?;
+		self.channel_manager.maybe_propose_quiescence(&counterparty_node_id, &channel_id).map_err(
+			|refusal| {
+				log_info!(
+					self.logger,
+					"Quiescence not proposed on channel {} with {}: {:?}",
+					channel_id,
+					counterparty_node_id,
+					refusal
+				);
+				quiescence_refusal_error(&refusal)
+			},
+		)
+	}
+
+	/// Blocknil patch (ldk3-quiescence-276): the channel's quiescence. See [`ChannelQuiescence`] and
+	/// [`Node::propose_quiescence`].
+	pub fn channel_quiescence(
+		&self, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey,
+	) -> Result<ChannelQuiescence, Error> {
+		if !*self.is_running.read().expect("lock") {
+			return Err(Error::NotRunning);
+		}
+		let channel_id = self.quiescence_channel_id(user_channel_id, counterparty_node_id)?;
+		self.channel_manager
+			.channel_quiescence(&counterparty_node_id, &channel_id)
+			.map_err(|_| Error::QuiescenceFailed)
+	}
+
+	/// Blocknil patch (ldk3-quiescence-276): the channel id for [`Node::propose_quiescence`] and
+	/// [`Node::channel_quiescence`].
+	fn quiescence_channel_id(
+		&self, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey,
+	) -> Result<lightning::ln::types::ChannelId, Error> {
+		self.channel_manager
+			.list_channels_with_counterparty(&counterparty_node_id)
+			.iter()
+			.find(|c| c.user_channel_id == user_channel_id.0)
+			.map(|c| c.channel_id)
+			.ok_or(Error::QuiescenceFailed)
+	}
+
 	/// Remove funds from an existing channel, sending them to an on-chain address.
 	///
 	/// `splice_amount_sats` is the value to be sent to the destination address.
@@ -4132,11 +4200,47 @@ async fn connect_and_discover_lsp(
 	}
 }
 
+/// Blocknil patch (ldk3-quiescence-276): the error [`Node::propose_quiescence`] gives for a
+/// refusal. `QuiescenceUnsupported` for what won't change by retrying on this channel and peer.
+fn quiescence_refusal_error(refusal: &QuiescenceRefusal) -> Error {
+	match refusal {
+		QuiescenceRefusal::PeerUnsupported | QuiescenceRefusal::ChannelNotUsable => {
+			Error::QuiescenceUnsupported
+		},
+		QuiescenceRefusal::OtherActionQueued | QuiescenceRefusal::Api(_) => Error::QuiescenceFailed,
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use lightning::util::ser::{Readable, Writeable};
 
 	use super::*;
+
+	#[test]
+	fn quiescence_refusals_map_to_their_errors() {
+		// Blocknil patch (ldk3-quiescence-276). Each refusal, one by one: a peer without
+		// `option_quiesce` can't be reached by the integration test, which runs LDK on both sides.
+		use lightning::util::errors::APIError;
+		assert_eq!(
+			quiescence_refusal_error(&QuiescenceRefusal::PeerUnsupported),
+			Error::QuiescenceUnsupported
+		);
+		assert_eq!(
+			quiescence_refusal_error(&QuiescenceRefusal::ChannelNotUsable),
+			Error::QuiescenceUnsupported
+		);
+		assert_eq!(
+			quiescence_refusal_error(&QuiescenceRefusal::OtherActionQueued),
+			Error::QuiescenceFailed
+		);
+		assert_eq!(
+			quiescence_refusal_error(&QuiescenceRefusal::Api(APIError::APIMisuseError {
+				err: String::new()
+			})),
+			Error::QuiescenceFailed
+		);
+	}
 
 	#[test]
 	fn node_metrics_reads_legacy_rgs_snapshot_timestamp() {
