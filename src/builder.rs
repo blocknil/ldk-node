@@ -2621,6 +2621,8 @@ fn build_with_store_internal(
 	));
 	// Blocknil patch: hold SCIDs of invoices handed out before (see `held_payments`).
 	runtime.block_on(held_payments.load_hold_scids()).map_err(|_| BuildError::ReadFailed)?;
+	// Blocknil patch (ldk3-held-fee-gate): fee gates of parts held at the last stop.
+	runtime.block_on(held_payments.load_fee_gates()).map_err(|_| BuildError::ReadFailed)?;
 	// Blocknil patch: fee allowances given to our provider (see `provider_fee`).
 	let provider_fees = Arc::new(
 		runtime
