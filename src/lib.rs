@@ -2150,7 +2150,18 @@ impl Node {
 						contribution,
 						None,
 						confirmed_unlocked_sats,
-					)?
+					)
+					.map_err(|e| {
+						// Blocknil patch: `splice_in_with_change` reports a lack of funds as
+						// `InsufficientFunds`, as it does when no coins leave change, so a caller can
+						// tell it from a splice that can't start (`ChannelSplicingFailed`). This
+						// check only fails for funds; upstream's `splice_in` keeps its error.
+						if keep_change {
+							Error::InsufficientFunds
+						} else {
+							e
+						}
+					})?
 				},
 				FundingAmount::Max => self.splice_in_with_all_contribution(
 					funding_template,
