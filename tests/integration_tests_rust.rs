@@ -10424,17 +10424,19 @@ enum MidOpenDrop {
 /// `temporary_channel_failure`, then return to the previous step (waiting for payment)."
 ///
 /// A JIT client reaches the service through [`stalling_proxy`] and drops at `drop` of the open of
-/// its first payment, and stays gone. The service then:
+/// its first payment, and stays gone. With a 60 s hold, the service then:
 /// - has no channel to it left (in the case before `accept_channel`, it closed the unfunded
 ///   channel itself, so a reconnect can't complete an open whose fee was failed back);
-/// - failed the parts at once with `temporary_channel_failure`: the payer (an ldk-node, which
-///   retries a temporary failure for ten seconds) retries, and the retry is a new payment,
-///   waiting for the client, which is woken for it. Before #305, the parts were held for the
-///   client instead (before `funding_signed`, with no wake) or never failed until the HTLC's
-///   expiry (before `accept_channel`): no wake came.
+/// - failed the payment back at once: the payer's payment fails within seconds. (It doesn't
+///   retry: LDK marks the failed hop's channel in the payment's failed channels, and the JIT route
+///   hint is the only way.) Before #305 the parts were held for the client until the hold ran out
+///   (before `funding_signed`), or until the HTLC's expiry (before `accept_channel`).
 ///
-/// The hold (5 s) then runs out and the payment fails. The client comes back: no channel opens
-/// unasked. The payer pays again, and the channel opens and the payment arrives.
+/// The failure code (`temporary_channel_failure`) isn't visible to an ldk-node payer: the
+/// rust-lightning patch's own tests check it on the wire.
+///
+/// The client comes back: no channel opens unasked. The payer pays again, and the channel opens
+/// and the payment arrives.
 async fn do_lsps2_client_dropping_mid_open(drop: MidOpenDrop) {
 	use std::sync::atomic::Ordering;
 
@@ -10442,12 +10444,7 @@ async fn do_lsps2_client_dropping_mid_open(drop: MidOpenDrop) {
 	let service_store = TestSyncStore::new(random_config().node_config.storage_dir_path.into());
 	let (service_node, _direct_client, payer_node) =
 		setup_lsps2_nodes(&bitcoind, &electrsd, service_store, 10_000_000, true).await;
-	service_node.set_hold_duration(Duration::from_secs(5));
-	let woken = Arc::new(std::sync::Mutex::new(Vec::new()));
-	let woken_by_handler = Arc::clone(&woken);
-	service_node.set_payment_held_handler(Arc::new(move |client| {
-		woken_by_handler.lock().unwrap().push(client)
-	}));
+	service_node.set_hold_duration(Duration::from_secs(60));
 
 	// The client knows the service only by the proxy's address.
 	let service_addr = service_node.listening_addresses().unwrap().first().unwrap().to_string();
@@ -10498,21 +10495,25 @@ async fn do_lsps2_client_dropping_mid_open(drop: MidOpenDrop) {
 		})
 	})
 	.await;
-	assert!(woken.lock().unwrap().is_empty(), "the client was connected as the payment came");
+	assert!(service_node.waiting_first_payments().is_empty(), "the client was connected");
 	mode.store(PROXY_CUT, Ordering::SeqCst);
+	let cut = std::time::Instant::now();
 
 	wait_until_true("the service has no channel to the client", Duration::from_secs(10), || {
 		to_client().is_empty()
 	})
 	.await;
-	wait_until_true(
-		"the payer's retry waits for the client (the parts were failed back, temporarily)",
-		Duration::from_secs(10),
-		|| !woken.lock().unwrap().is_empty(),
-	)
-	.await;
-	assert_eq!(woken.lock().unwrap()[0], client_id);
-	expect_event!(payer_node, PaymentFailed);
+	let failed = tokio::time::timeout(Duration::from_secs(10), payer_node.next_event_async())
+		.await
+		.unwrap_or_else(|_| {
+			panic!(
+				"the payment wasn't failed back within 10 s of the drop (held for the client: {:?})",
+				service_node.waiting_first_payments()
+			)
+		});
+	assert!(matches!(failed, Event::PaymentFailed { .. }), "{:?}", failed);
+	payer_node.event_handled().unwrap();
+	println!("#305 {:?}: the payment failed {:?} after the drop", drop, cut.elapsed());
 	assert!(service_node.waiting_first_payments().is_empty());
 	assert!(to_client().is_empty());
 
