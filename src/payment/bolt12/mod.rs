@@ -500,19 +500,29 @@ impl Bolt12Payment {
 	/// the name on its own pay the very offer it showed. It is [`Self::send_using_amount`] with
 	/// the name passed through to LDK's `pay_for_offer_from_hrn`, nothing else.
 	///
-	/// `amount_msat` must be at least the offer's own amount, if it names one.
+	/// `amount_msat` must be at least the offer's own amount, if it names one. If `payer_note` is
+	/// `Some` it will be seen by the recipient and reflected back in the invoice response. There is
+	/// no `quantity`: LDK's `pay_for_offer_from_hrn` asks for one item of an offer that expects a
+	/// quantity, and none otherwise.
 	///
 	/// [BIP 353]: https://github.com/bitcoin/bips/blob/master/bip-0353.mediawiki
 	/// [BOLT 12]: https://github.com/lightning/bolts/blob/master/12-offer-encoding.md
 	pub fn send_from_hrn(
-		&self, offer: &Offer, hrn: HumanReadableName, amount_msat: u64,
+		&self, offer: &Offer, hrn: HumanReadableName, amount_msat: u64, payer_note: Option<String>,
 		route_parameters: Option<RouteParametersConfig>,
 	) -> Result<PaymentId, Error> {
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
 		}
 
-		self.send_using_amount_inner(offer, amount_msat, None, None, route_parameters, Some(hrn))
+		self.send_using_amount_inner(
+			offer,
+			amount_msat,
+			None,
+			payer_note,
+			route_parameters,
+			Some(hrn),
+		)
 	}
 
 	/// Creates a [BOLT 12] payer proof for a payment this node made.

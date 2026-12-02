@@ -7893,7 +7893,7 @@ async fn paid_bolt12_invoice(
 
 /// Blocknil patch (blocknil/bitcoin-wallet#290): `Bolt12Payment::send_from_hrn` sends the BIP 353
 /// name the offer came from in the invoice request (`invreq_bip_353_name`, BOLT 12), for a fixed
-/// and a variable-amount offer, and the plain sends still send none.
+/// and a variable-amount offer (with the payer note it is given), and the plain sends still send none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn bolt12_send_from_hrn_carries_the_name() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
@@ -7935,15 +7935,21 @@ async fn bolt12_send_from_hrn_carries_the_name() {
 	// A fixed-amount offer, paid from the name: the invoice request carries it.
 	let amount_msat = 10_000_000;
 	let fixed = node_b.bolt12_payment().receive(amount_msat, "fixed", None, None).unwrap();
-	let id = node_a.bolt12_payment().send_from_hrn(&fixed, hrn.clone(), amount_msat, None).unwrap();
+	let id = node_a
+		.bolt12_payment()
+		.send_from_hrn(&fixed, hrn.clone(), amount_msat, Some("for alice".to_string()), None)
+		.unwrap();
 	let invoice = paid_bolt12_invoice(&node_a, id).await;
 	expect_payment_received_event!(node_b, amount_msat);
 	assert_eq!(invoice_bip_353_name(&invoice), Some(hrn.clone()));
+	assert_eq!(invoice.payer_note().map(|note| note.to_string()), Some("for alice".to_string()));
 
 	// A variable-amount offer, paid from the name: the same.
 	let variable = node_b.bolt12_payment().receive_variable_amount("variable", None).unwrap();
-	let id =
-		node_a.bolt12_payment().send_from_hrn(&variable, hrn.clone(), amount_msat, None).unwrap();
+	let id = node_a
+		.bolt12_payment()
+		.send_from_hrn(&variable, hrn.clone(), amount_msat, None, None)
+		.unwrap();
 	let invoice = paid_bolt12_invoice(&node_a, id).await;
 	expect_payment_received_event!(node_b, amount_msat);
 	assert_eq!(invoice_bip_353_name(&invoice), Some(hrn.clone()));
@@ -7963,13 +7969,13 @@ async fn bolt12_send_from_hrn_carries_the_name() {
 
 	// Below the offer's own amount is refused, as `send_using_amount` refuses it.
 	assert_eq!(
-		node_a.bolt12_payment().send_from_hrn(&fixed, hrn.clone(), amount_msat - 1, None),
+		node_a.bolt12_payment().send_from_hrn(&fixed, hrn.clone(), amount_msat - 1, None, None),
 		Err(NodeError::InvalidAmount)
 	);
 
 	node_a.stop().unwrap();
 	assert_eq!(
-		node_a.bolt12_payment().send_from_hrn(&fixed, hrn, amount_msat, None),
+		node_a.bolt12_payment().send_from_hrn(&fixed, hrn, amount_msat, None, None),
 		Err(NodeError::NotRunning)
 	);
 	node_b.stop().unwrap();
