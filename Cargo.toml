@@ -246,11 +246,8 @@ harness = false
 #lightning-dns-resolver = { path = "../rust-lightning/lightning-dns-resolver" }
 
 # Blocknil: every rust-lightning crate (ours and bitcoin-payment-instructions') comes from our fork,
-# branch blocknil-0.3-r7, plus ldk3-quiescence-276 (bitcoin-wallet#276): upstream's 0.3 branch plus
-# the patches carried for Blocknil (patch-notes/ldk-0.3-patch-inventory.md).
-# Until merge, the rev below lives only on the fork's `claude/quiesce-276` branch (r7 plus that
-# patch). Before this merges, the patch goes onto the next carried branch (`blocknil-0.3-r8`) and
-# this rev, and this comment, move to that branch's head.
+# branch blocknil-0.3-r8: upstream's 0.3 branch plus the patches carried for Blocknil
+# (patch-notes/ldk-0.3-patch-inventory.md). r8 is r7 plus ldk3-quiescence-276 (bitcoin-wallet#276).
 [patch."https://github.com/lightningdevkit/rust-lightning"]
 lightning = { git = "https://github.com/blocknil/rust-lightning", rev = "d51834fb08333439c281276ef00bb9c6b75c2e6b" }
 lightning-types = { git = "https://github.com/blocknil/rust-lightning", rev = "d51834fb08333439c281276ef00bb9c6b75c2e6b" }
