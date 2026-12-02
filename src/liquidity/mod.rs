@@ -487,6 +487,7 @@ where
 				config: self.config.clone(),
 				logger: self.logger.clone(),
 				jit_waits: JitWaits::new(),
+				jit_waits_due: tokio::sync::Notify::new(),
 				stuck_channel_opens_failed: Mutex::new(None),
 			}),
 			lsps5_service: Arc::new(LSPS5ServiceLiquiditySource {

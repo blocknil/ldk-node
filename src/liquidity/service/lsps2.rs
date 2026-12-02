@@ -14,6 +14,7 @@ use bitcoin::{FeeRate, Transaction};
 use chrono::Utc;
 use lightning::events::{HTLCHandlingFailureType, InboundHTLCLocator};
 use lightning::ln::channelmanager::InterceptId;
+use lightning::ln::onion_utils::LocalHTLCFailureReason;
 use lightning::ln::types::ChannelId;
 use lightning::sign::EntropySource;
 use lightning_liquidity::lsps0::ser::LSPSDateTime;
@@ -22,7 +23,7 @@ use lightning_liquidity::lsps2::msgs::LSPS2RawOpeningFeeParams;
 use lightning_liquidity::lsps2::service::LSPS2ServiceConfig as LdkLSPS2ServiceConfig;
 use lightning_types::payment::PaymentHash;
 
-use super::jit_wait::JitWaits;
+use super::jit_wait::{ChannelClosed, JitWaits};
 use crate::fee_estimator::{ConfirmationTarget, FeeEstimator, OnchainFeeEstimator};
 use crate::logger::{log_error, log_info, log_trace, log_warn, LdkLogger};
 use crate::types::{ChannelManager, KeysManager, LiquidityManager, PeerManager, Wallet};
@@ -56,6 +57,9 @@ where
 	pub(crate) logger: L,
 	/// First payments waiting for their offline client. Blocknil patch: see `jit_wait`.
 	pub(crate) jit_waits: JitWaits,
+	/// Blocknil patch: wakes `process_jit_waits` before its next tick, when a client left an open
+	/// under way (see [`Self::client_disconnected`]).
+	pub(crate) jit_waits_due: tokio::sync::Notify,
 	/// How many HTLCs the sweep at the first start failed back; `None` before it ran. Blocknil
 	/// patch.
 	pub(crate) stuck_channel_opens_failed: std::sync::Mutex<Option<usize>>,
@@ -387,42 +391,29 @@ where
 
 	pub(crate) async fn handle_channel_closed(
 		&self, user_channel_id: u128, channel_id: ChannelId, counterparty_node_id: &PublicKey,
-		disconnected: bool, funding_generated: bool,
+		disconnected: bool,
 	) {
-		// Blocknil patch: a client that dropped mid-open (a phone whose app went to the
-		// background) is waited for again rather than its payment failed back; see `jit_wait`.
-		let rewait = self.jit_waits.channel_closed(
-			user_channel_id,
-			channel_id,
-			disconnected,
-			funding_generated,
-			Instant::now(),
-		);
-		if rewait {
-			log_info!(
-				self.logger,
-				"LSPS2 channel to {} closed mid-open as the client disconnected; its first payment waits for the client again.",
-				counterparty_node_id,
-			);
-		}
+		let reason = open_failure_reason(!disconnected);
+		// Blocknil patch: only the open's own channel fails it (see `jit_wait`).
+		let fail_open = match self.jit_waits.channel_closed(user_channel_id, channel_id) {
+			ChannelClosed::OpenFailed | ChannelClosed::Untracked => true,
+			ChannelClosed::Abandoned | ChannelClosed::Stale => false,
+		};
 		if let Some(lsps2_service_handler) = self.liquidity_manager.lsps2_service_handler() {
 			// A JIT channel closing before it became ready is a failed channel open. This errors
 			// for any channel that isn't such a JIT channel, which is the common case.
-			// Blocknil patch: unless its payment waits for the client again.
-			let failed = if rewait {
-				Ok(())
-			} else {
-				lsps2_service_handler
-					.channel_open_failed(counterparty_node_id, user_channel_id)
+			if fail_open {
+				if let Err(e) = lsps2_service_handler
+					.channel_open_failed_with_reason(counterparty_node_id, user_channel_id, reason)
 					.await
-			};
-			if let Err(e) = failed {
-				log_trace!(
-					self.logger,
-					"LSPS2 service did not treat the closure of channel {} as a failed channel open: {:?}",
-					channel_id,
-					e
-				);
+				{
+					log_trace!(
+						self.logger,
+						"LSPS2 service did not treat the closure of channel {} as a failed channel open: {:?}",
+						channel_id,
+						e
+					);
+				}
 			}
 
 			if let Err(e) = lsps2_service_handler.channel_closed(channel_id).await {
@@ -435,13 +426,26 @@ where
 		}
 	}
 
-	/// Fails the HTLCs held for the given JIT channel back, allowing the payer to retry.
-	async fn fail_channel_open(&self, counterparty_node_id: &PublicKey, user_channel_id: u128) {
+	/// Fails the HTLCs held for the given JIT channel back with `reason`, allowing the payer to
+	/// retry.
+	async fn fail_channel_open(
+		&self, counterparty_node_id: &PublicKey, user_channel_id: u128,
+		reason: LocalHTLCFailureReason,
+	) {
 		// Blocknil patch: the payment no longer waits.
 		self.jit_waits.remove(user_channel_id);
+		self.fail_channel_open_parts(counterparty_node_id, user_channel_id, reason).await;
+	}
+
+	/// Fails the HTLCs held for the given JIT channel back with `reason`, without touching the
+	/// open's bookkeeping.
+	async fn fail_channel_open_parts(
+		&self, counterparty_node_id: &PublicKey, user_channel_id: u128,
+		reason: LocalHTLCFailureReason,
+	) {
 		if let Some(lsps2_service_handler) = self.liquidity_manager.lsps2_service_handler() {
 			if let Err(e) = lsps2_service_handler
-				.channel_open_failed(counterparty_node_id, user_channel_id)
+				.channel_open_failed_with_reason(counterparty_node_id, user_channel_id, reason)
 				.await
 			{
 				log_error!(
@@ -453,26 +457,120 @@ where
 		}
 	}
 
-	/// Blocknil patch: retries the opens whose client is now connected and fails back the first
-	/// payments whose client didn't come in time. Called every second while the node runs.
+	/// Blocknil patch: retries the opens whose client is now connected, fails back the first
+	/// payments whose client didn't come in time, and abandons the opens whose client left before
+	/// answering them. Called every second while the node runs.
 	pub(crate) async fn process_jit_waits(&self) {
 		let peer_manager =
 			self.peer_manager.read().expect("lock").as_ref().and_then(|weak| weak.upgrade());
 		let Some(peer_manager) = peer_manager else { return };
-		let (retry, expired) = self
-			.jit_waits
-			.take_due(Instant::now(), |client| peer_manager.peer_by_node_id(client).is_some());
+		let is_connected = |client: &PublicKey| peer_manager.peer_by_node_id(client).is_some();
+		let (retry, expired) = self.jit_waits.take_due(Instant::now(), is_connected);
 		for (client, user_channel_id) in expired {
 			log_info!(
 				self.logger,
 				"Gave up on the first payment for {}: the client didn't connect in time.",
 				client,
 			);
-			self.fail_channel_open(&client, user_channel_id).await;
+			// bLIP-52 §4: the LSP's hold timed out.
+			self.fail_channel_open(
+				&client,
+				user_channel_id,
+				LocalHTLCFailureReason::TemporaryChannelFailure,
+			)
+			.await;
+		}
+		for (client, user_channel_id, channel_id) in
+			self.jit_waits.opens_without_client(is_connected)
+		{
+			self.abandon_open(&client, user_channel_id, channel_id).await;
 		}
 		for open_channel in retry {
 			self.handle_event(open_channel).await;
 		}
+	}
+
+	/// Blocknil patch: the client of an open left before answering it (before `accept_channel`).
+	/// LDK keeps such an open to send `open_channel` again on reconnect, and reports nothing;
+	/// bLIP-52 §5 fails the payment instead. The unfunded channel is closed first, so a reconnect
+	/// can't complete an open whose payment, and so whose opening fee, is failed back; then the
+	/// parts are failed with `temporary_channel_failure`.
+	async fn abandon_open(&self, client: &PublicKey, user_channel_id: u128, channel_id: ChannelId) {
+		// Re-checked right before the close: only a channel LDK still has, unfunded and not ready.
+		let unfunded =
+			self.channel_manager.list_channels_with_counterparty(client).iter().any(|c| {
+				c.channel_id == channel_id && c.funding_txo.is_none() && !c.is_channel_ready
+			});
+		if !unfunded || !self.jit_waits.abandon(user_channel_id, channel_id) {
+			return;
+		}
+		if let Err(e) = self.channel_manager.force_close_broadcasting_latest_txn(
+			&channel_id,
+			client,
+			"The client left before answering the channel open".to_string(),
+		) {
+			// LDK may have closed the channel itself between the check above and the close (the
+			// client's own error, say). Its close, reported meanwhile or still to come, was or
+			// will be taken for the abandoned open's (`ChannelClosed::Abandoned`), which fails
+			// nothing: so the parts are failed here, or they'd be held until the HTLC's expiry.
+			// Divergence from bLIP-52 §5, approved by Esra on 2026-12-02: if that close was the
+			// client's own `error`, §5 asks for `unknown_next_peer`, but this sends
+			// `temporary_channel_failure` (the cause isn't known here). It takes a rare race (the
+			// client's `error` landing between the check above and our close), both codes fail
+			// the payment back, and the payer may retry, which is all the difference makes.
+			let still_open = self
+				.channel_manager
+				.list_channels_with_counterparty(client)
+				.iter()
+				.any(|c| c.channel_id == channel_id);
+			if still_open {
+				log_error!(
+					self.logger,
+					"Failed to close the unfunded LSPS2 channel {} to {}: {:?}",
+					channel_id,
+					client,
+					e,
+				);
+				self.jit_waits.unabandon(user_channel_id);
+				return;
+			}
+			log_info!(
+				self.logger,
+				"The unfunded LSPS2 channel {} to {} closed before the provider closed it: {:?}",
+				channel_id,
+				client,
+				e,
+			);
+		}
+		log_info!(
+			self.logger,
+			"LSPS2 channel to {} abandoned: the client left before answering the open; its first payment is failed back.",
+			client,
+		);
+		self.fail_channel_open_parts(
+			client,
+			user_channel_id,
+			LocalHTLCFailureReason::TemporaryChannelFailure,
+		)
+		.await;
+	}
+
+	/// Blocknil patch: `client` disconnected. An open under way to it, its `open_channel` sent, is
+	/// abandoned right away, and even if the client reconnects first: LDK would resume an
+	/// unanswered open on the reconnect, where bLIP-52 §5 fails it. Called from the peer manager's
+	/// disconnect handling: it only marks the opens and wakes `process_jit_waits`.
+	pub(crate) fn client_disconnected(&self, client: &PublicKey) {
+		if self.lsps2_service.is_some() && self.jit_waits.client_disconnected(client) {
+			self.jit_waits_due.notify_one();
+		}
+	}
+
+	/// Blocknil patch: LDK has the funding transaction of the channel opened as
+	/// `temporary_channel_id`, which is `channel_id` from now on.
+	pub(crate) fn handle_funding_generated(
+		&self, user_channel_id: u128, temporary_channel_id: ChannelId, channel_id: ChannelId,
+	) {
+		self.jit_waits.funding_generated(user_channel_id, temporary_channel_id, channel_id);
 	}
 
 	/// Blocknil patch: once per node, at its first start: fails back the payments of JIT flows
@@ -504,12 +602,6 @@ where
 	/// Blocknil patch: how many HTLCs `fail_stuck_channel_opens_at_first_start` failed back.
 	pub(crate) fn stuck_channel_opens_failed(&self) -> usize {
 		self.stuck_channel_opens_failed.lock().expect("lock").unwrap_or(0)
-	}
-
-	/// Blocknil patch: LDK released the coins of a discarded channel funding; an open that waited
-	/// on it may restart.
-	pub(crate) fn handle_funding_discarded(&self, channel_id: ChannelId) {
-		self.jit_waits.funding_discarded(channel_id);
 	}
 
 	pub(crate) async fn handle_event(&self, event: LSPS2ServiceEvent) {
@@ -750,7 +842,13 @@ where
 					// TODO: We fail the payment back here. Eventually we will need to remember
 					// the pending requests and regularly retry opening the channel until we
 					// succeed.
-					self.fail_channel_open(&their_network_key, user_channel_id).await;
+					// bLIP-52 §4: the hold for the client timed out (or is zero).
+					self.fail_channel_open(
+						&their_network_key,
+						user_channel_id,
+						LocalHTLCFailureReason::TemporaryChannelFailure,
+					)
+					.await;
 					return;
 				};
 				let init_features = peer.init_features;
@@ -784,7 +882,12 @@ where
 					// TODO: We fail the payment back here. Eventually we will need to remember
 					// the pending requests and regularly retry opening the channel until we
 					// succeed.
-					self.fail_channel_open(&their_network_key, user_channel_id).await;
+					self.fail_channel_open(
+						&their_network_key,
+						user_channel_id,
+						LocalHTLCFailureReason::UnknownNextPeer,
+					)
+					.await;
 					return;
 				}
 
@@ -805,7 +908,12 @@ where
 							"Unable to create channel as the maximum funding amount couldn't be determined: {:?}",
 							e,
 						);
-						self.fail_channel_open(&their_network_key, user_channel_id).await;
+						self.fail_channel_open(
+							&their_network_key,
+							user_channel_id,
+							LocalHTLCFailureReason::UnknownNextPeer,
+						)
+						.await;
 						return;
 					},
 				};
@@ -814,7 +922,12 @@ where
 						"Unable to create channel due to insufficient funds. Requested: {}sats, Maximum: {}sats (fee rate: {} sat/kw, anchor reserve: {}sats)",
 						channel_amount_sats, max_amount, funding_fee_rate.to_sat_per_kwu(), total_anchor_reserve_sats,
 					);
-					self.fail_channel_open(&their_network_key, user_channel_id).await;
+					self.fail_channel_open(
+						&their_network_key,
+						user_channel_id,
+						LocalHTLCFailureReason::UnknownNextPeer,
+					)
+					.await;
 					return;
 				}
 
@@ -867,7 +980,10 @@ where
 				};
 
 				match result {
-					Ok(_) => {},
+					// Blocknil patch: the open's channel, to match its close to it (`jit_wait`).
+					Ok(temporary_channel_id) => {
+						self.jit_waits.channel_created(user_channel_id, temporary_channel_id)
+					},
 					Err(e) => {
 						let zero_reserve_string =
 							if service_config.disable_client_reserve { "0reserve " } else { "" };
@@ -881,12 +997,52 @@ where
 						// TODO: We fail the payment back here. Eventually we will need to remember
 						// the pending requests and regularly retry opening the channel until we
 						// succeed.
-						self.fail_channel_open(&their_network_key, user_channel_id).await;
+						// Blocknil patch: a client that disconnected since the check above is
+						// bLIP-52 §5's, not a failed open's.
+						let client_connected =
+							peer_manager.peer_by_node_id(&their_network_key).is_some();
+						self.fail_channel_open(
+							&their_network_key,
+							user_channel_id,
+							open_failure_reason(client_connected),
+						)
+						.await;
 						return;
 					},
 				}
 			},
 		}
+	}
+}
+
+/// Blocknil patch: the BOLT 4 failure a JIT open that failed sends its payment parts back with.
+/// bLIP-52 §5: if the client disconnected (before the provider has its `funding_signed`, which is
+/// as far as an open can fail here), `temporary_channel_failure`; if it rejected the channel (an
+/// `error`), `unknown_next_peer`, as does any other failed open, upstream's code.
+fn open_failure_reason(client_connected: bool) -> LocalHTLCFailureReason {
+	if client_connected {
+		LocalHTLCFailureReason::UnknownNextPeer
+	} else {
+		LocalHTLCFailureReason::TemporaryChannelFailure
+	}
+}
+
+#[cfg(test)]
+mod open_failure_reason_tests {
+	use lightning::ln::onion_utils::LocalHTLCFailureReason;
+
+	use super::open_failure_reason;
+
+	#[test]
+	fn a_client_that_left_mid_open_gets_temporary_channel_failure() {
+		// bLIP-52 §5 (F2, F5b of the #305 review).
+		assert_eq!(open_failure_reason(false), LocalHTLCFailureReason::TemporaryChannelFailure);
+	}
+
+	#[test]
+	fn an_open_failed_with_the_client_connected_gets_unknown_next_peer() {
+		// bLIP-52 §5: the client's `error`; and upstream's code for any other failed open.
+		assert_eq!(open_failure_reason(true), LocalHTLCFailureReason::UnknownNextPeer);
 	}
 }
 

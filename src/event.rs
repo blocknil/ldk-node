@@ -1349,6 +1349,37 @@ where
 
 						if result.is_err() {
 							release_unused_funding(unused_tx).await;
+						} else {
+							// Blocknil patch: the channel's id from now on, to match a JIT open's
+							// close to it (`jit_wait`). LDK locates the funding output as above,
+							// and refuses a transaction where it can't, so `funding_vout` is
+							// known here; were it not, the id is LDK's own, else a close under
+							// it wouldn't be matched to the open and its payment would be held
+							// until the HTLC's expiry.
+							let channel_id = match funding_vout {
+								Some(vout) => {
+									Some(ChannelId::v1_from_funding_outpoint(LdkOutPoint {
+										txid,
+										index: vout,
+									}))
+								},
+								None => self
+									.channel_manager
+									.list_channels_with_counterparty(&counterparty_node_id)
+									.into_iter()
+									.find(|c| {
+										c.user_channel_id == user_channel_id
+											&& c.funding_txo.map(|o| o.txid) == Some(txid)
+									})
+									.map(|c| c.channel_id),
+							};
+							if let Some(channel_id) = channel_id {
+								self.liquidity_source.lsps2_service().handle_funding_generated(
+									user_channel_id,
+									temporary_channel_id,
+									channel_id,
+								);
+							}
 						}
 						match result {
 							Ok(()) => {},
@@ -2778,9 +2809,8 @@ where
 				};
 
 				// Blocknil patch: what the LSPS2 service needs to tell a JIT client that dropped
-				// mid-open (waited for again) from any other failed open.
+				// mid-open (bLIP-52 §5: `temporary_channel_failure`) from any other failed open.
 				let disconnected = matches!(reason, ClosureReason::DisconnectedPeer);
-				let funding_generated = channel_funding_txo.is_some();
 
 				let event = Event::ChannelClosed {
 					channel_id,
@@ -2806,7 +2836,6 @@ where
 						channel_id,
 						&counterparty_node_id,
 						disconnected,
-						funding_generated,
 					)
 					.await;
 
@@ -2899,8 +2928,6 @@ where
 						return Err(ReplayEvent());
 					}
 				}
-				// Blocknil patch: the coins are back; a JIT open that waited for them may restart.
-				self.liquidity_source.lsps2_service().handle_funding_discarded(channel_id);
 			},
 			LdkEvent::HTLCIntercepted {
 				requested_next_hop_scid,

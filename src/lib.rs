@@ -732,6 +732,11 @@ impl Node {
 					tokio::select! {
 						_ = stop_jit_waits.changed() => return,
 						_ = interval.tick() => lsps2_service.process_jit_waits().await,
+						// A client left an open under way (#305): abandon it before it can
+						// reconnect.
+						_ = lsps2_service.jit_waits_due.notified() => {
+							lsps2_service.process_jit_waits().await
+						},
 					}
 				}
 			});
