@@ -22,6 +22,13 @@
 //! - is reported once through `on_short_of_room` when the client is online but their channel is
 //!   too small for it; the LSP answers with [`crate::Node::set_held_payment_fee`] once it is
 //!   adding room (a splice of its own coins), or [`crate::Node::refuse_held_payment`];
+//! - is held gated, with its fee set, when the LSP answers with
+//!   [`crate::Node::hold_held_payment_with_fee`]: it is never forwarded, whatever room there is,
+//!   until [`crate::Node::set_held_payment_fee`] releases it (once the LSP's splice for it is
+//!   negotiated) or [`crate::Node::refuse_held_payment`] fails it back. The gate is saved
+//!   (`blocknil/held_fee_gates`), so a part rust-lightning hands back after a restart is gated
+//!   again with its fee; so is its release, with the fee it was released with, so a part handed
+//!   back after its release goes out with that fee, never at none;
 //! - is failed back after `hold_for`.
 //!
 //! r8 (`held_forwards.rs`) did the same on hold SCIDs only: an intercept SCID per client, which
@@ -53,6 +60,20 @@ use crate::Error;
 /// SCID (hex, hex, decimal seconds since the Unix epoch). r8 wrote `scid customer` only.
 const HOLD_SCIDS_NAMESPACE: &str = "blocknil";
 const HOLD_SCIDS_KEY: &str = "hold_scids";
+
+/// Blocknil patch (ldk3-held-fee-gate): where the fee gates are kept, one
+/// `intercept_id fee_msat gated_at state` line per part (hex, decimal, decimal seconds since the
+/// Unix epoch, `gated` or `released`).
+const FEE_GATES_KEY: &str = "held_fee_gates";
+
+/// Blocknil patch (ldk3-held-fee-gate): how long a saved gate is kept. A gate is dropped from
+/// memory when its part is refused or failed back, and saved again only on the next gate or
+/// release. One whose part went out is kept: until rust-lightning has saved the forward, a
+/// restart hands the part back, and it must come back with its fee. A gate whose part is gone
+/// names an HTLC that won't come back, and intercept ids are never reused, so it can't gate
+/// anything. It is dropped once it is older than this, far past any hold: at load, and at each
+/// save, so the set doesn't grow while the node runs (#316 checkpoint review, F6).
+const FEE_GATE_LIFETIME: Duration = Duration::from_secs(24 * 3600);
 
 /// How long a hold SCID is honoured after this code first saw it: invoices handed out before the
 /// upgrade, and by phones still on r8, keep working that long.
@@ -149,6 +170,39 @@ struct Held {
 	fee_msat: u64,
 	/// It couldn't go out at once (it is recorded in `recent` when it ends).
 	was_held: bool,
+	/// Blocknil patch (ldk3-held-fee-gate): the LSP set its fee before its splice was negotiated
+	/// ([`HeldPayments::gate`]): it is not forwarded, whatever room there is, until the LSP
+	/// releases it ([`HeldPayments::set_fee`]) or refuses it. It still fails back at its deadline.
+	gated: bool,
+}
+
+/// Blocknil patch (ldk3-held-fee-gate): a gated part's fee, as saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FeeGate {
+	fee_msat: u64,
+	/// Seconds since the Unix epoch.
+	gated_at: u64,
+	/// The LSP released it with `fee_msat` ([`HeldPayments::set_fee`]); kept until the part is
+	/// gone, so a part rust-lightning hands back after a restart (it hadn't gone out yet, waiting
+	/// for its room) is held again with the fee it was released with, not gated and not at none
+	/// (PR #325 review, F3).
+	released: bool,
+}
+
+/// Blocknil patch (ldk3-held-fee-gate): a held part the LSP gated with its fee, waiting for its
+/// release ([`crate::Node::held_payment_gates`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GatedPayment {
+	/// Names the part.
+	pub intercept_id: InterceptId,
+	/// The payment it belongs to.
+	pub payment_hash: PaymentHash,
+	/// The client the payment is for.
+	pub customer: PublicKey,
+	/// What the part carries for the client.
+	pub amount_msat: u64,
+	/// What will be kept out of it when it is released.
+	pub fee_msat: u64,
 }
 
 /// Blocknil patch (decision 4): an HTLC handed to rust-lightning with `forward_intercepted_htlc`,
@@ -183,12 +237,78 @@ pub(crate) struct HeldPayments {
 	/// Clients that reconnected with something held for them, for the release task.
 	reconnected: Mutex<HashSet<PublicKey>>,
 	reconnect_notify: tokio::sync::Notify,
+	/// Blocknil patch (ldk3-held-fee-gate): the gates, by part, as saved.
+	fee_gates: Mutex<HashMap<InterceptId, FeeGate>>,
+	/// Blocknil patch (ldk3-held-fee-gate): held across taking a snapshot of `fee_gates` and
+	/// writing it, so an older snapshot never overwrites a newer one.
+	fee_gates_saving: tokio::sync::Mutex<()>,
 	channel_manager: Arc<ChannelManager>,
 	logger: Arc<Logger>,
 }
 
 pub(crate) fn now_secs() -> u64 {
 	SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default()
+}
+
+fn encode_fee_gates(gates: &HashMap<InterceptId, FeeGate>) -> Vec<u8> {
+	let mut lines: Vec<_> = gates
+		.iter()
+		.map(|(id, g)| {
+			let hex: String = id.0.iter().map(|b| format!("{b:02x}")).collect();
+			let state = if g.released { "released" } else { "gated" };
+			format!("{hex} {} {} {state}\n", g.fee_msat, g.gated_at)
+		})
+		.collect();
+	lines.sort();
+	lines.concat().into_bytes()
+}
+
+/// Blocknil patch (ldk3-held-fee-gate): drops the gates older than [`FEE_GATE_LIFETIME`] at
+/// `now` (seconds since the Unix epoch).
+fn drop_old_fee_gates(gates: &mut HashMap<InterceptId, FeeGate>, now: u64) {
+	gates.retain(|_, g| now.saturating_sub(g.gated_at) < FEE_GATE_LIFETIME.as_secs());
+}
+
+/// Blocknil patch (ldk3-held-fee-gate): what [`HeldPayments::save_fee_gates`] writes at `now`:
+/// the gates less those older than [`FEE_GATE_LIFETIME`], which are dropped from `gates` too.
+fn fee_gates_to_save(gates: &mut HashMap<InterceptId, FeeGate>, now: u64) -> Vec<u8> {
+	drop_old_fee_gates(gates, now);
+	encode_fee_gates(gates)
+}
+
+/// Blocknil patch (ldk3-held-fee-gate): what [`HeldPayments::save_fee_gates`] does under its
+/// lock: writes `gates` to `kv_store` at `now`, less those older than [`FEE_GATE_LIFETIME`], which
+/// are dropped from `gates` too.
+async fn write_fee_gates(
+	kv_store: &DynStore, gates: &Mutex<HashMap<InterceptId, FeeGate>>, now: u64,
+) -> lightning::io::Result<()> {
+	let bytes = fee_gates_to_save(&mut gates.lock().expect("lock"), now);
+	KVStore::write(kv_store, HOLD_SCIDS_NAMESPACE, "", FEE_GATES_KEY, bytes).await
+}
+
+fn decode_fee_gates(bytes: &[u8]) -> HashMap<InterceptId, FeeGate> {
+	String::from_utf8_lossy(bytes)
+		.lines()
+		.filter_map(|line| {
+			let mut fields = line.split(' ');
+			let hex = fields.next()?;
+			let fee_msat = fields.next()?.parse().ok()?;
+			let gated_at = fields.next()?.parse().ok()?;
+			let released = match fields.next()? {
+				"gated" => false,
+				"released" => true,
+				_ => return None,
+			};
+			if hex.len() != 64 || fields.next().is_some() {
+				return None;
+			}
+			let mut id = [0u8; 32];
+			for (i, byte) in id.iter_mut().enumerate() {
+				*byte = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
+			}
+			Some((InterceptId(id), FeeGate { fee_msat, gated_at, released }))
+		})
+		.collect()
 }
 
 fn encode_hold_scids(scids: &HashMap<u64, (PublicKey, u64)>) -> Vec<u8> {
@@ -418,6 +538,8 @@ impl HeldPayments {
 			on_short_of_room: RwLock::new(None),
 			reconnected: Mutex::new(HashSet::new()),
 			reconnect_notify: tokio::sync::Notify::new(),
+			fee_gates: Mutex::new(HashMap::new()),
+			fee_gates_saving: tokio::sync::Mutex::new(()),
 			channel_manager,
 			logger,
 		}
@@ -535,6 +657,22 @@ impl HeldPayments {
 	) {
 		let since = Instant::now();
 		let deadline = since + *self.hold_for.read().expect("lock");
+		// Blocknil patch (ldk3-held-fee-gate): rust-lightning hands a part back after a restart
+		// (`HTLCIntercepted` again, same intercept id); one the LSP had gated is gated again with
+		// its fee, so it can't go out at no fee before its splice is negotiated. One it had
+		// released goes out with the fee it was released with, once it fits. Either way the LSP
+		// has answered for it already: it isn't reported short of room again.
+		let gate = self.fee_gates.lock().expect("lock").get(&intercept_id).copied();
+		if let Some(gate) = gate {
+			log_info!(
+				self.logger,
+				"A payment of {} msat for customer {} is back after a restart, {} with its fee of {} msat",
+				amount_msat,
+				customer,
+				if gate.released { "released" } else { "gated" },
+				gate.fee_msat
+			);
+		}
 		self.held.lock().expect("lock").push(Held {
 			intercept_id,
 			payment_hash,
@@ -543,20 +681,126 @@ impl HeldPayments {
 			since,
 			deadline,
 			announced: false,
-			room_asked: false,
-			fee_msat: 0,
+			room_asked: gate.is_some(),
+			fee_msat: gate.map_or(0, |g| g.fee_msat.min(amount_msat)),
 			was_held: false,
+			gated: matches!(gate, Some(g) if !g.released),
 		});
 		self.release_for(customer);
 	}
 
+	/// Blocknil patch (ldk3-held-fee-gate): reads the gates saved by an earlier run, at build,
+	/// dropping those older than [`FEE_GATE_LIFETIME`].
+	pub(crate) async fn load_fee_gates(&self) -> Result<(), Error> {
+		let bytes =
+			match KVStore::read(&*self.kv_store, HOLD_SCIDS_NAMESPACE, "", FEE_GATES_KEY).await {
+				Ok(bytes) => bytes,
+				Err(e) if e.kind() == lightning::io::ErrorKind::NotFound => return Ok(()),
+				Err(e) => {
+					log_error!(self.logger, "Failed to read held payment fee gates: {}", e);
+					return Err(Error::PersistenceFailed);
+				},
+			};
+		let mut gates = decode_fee_gates(&bytes);
+		drop_old_fee_gates(&mut gates, now_secs());
+		log_info!(self.logger, "Read {} held payment fee gate(s)", gates.len());
+		*self.fee_gates.lock().expect("lock") = gates;
+		Ok(())
+	}
+
+	/// Blocknil patch (ldk3-held-fee-gate): writes the gates as they are now, less those older
+	/// than [`FEE_GATE_LIFETIME`], which are dropped from memory too.
+	async fn save_fee_gates(&self) -> Result<(), Error> {
+		let _saving = self.fee_gates_saving.lock().await;
+		write_fee_gates(&*self.kv_store, &self.fee_gates, now_secs()).await.map_err(|e| {
+			log_error!(self.logger, "Failed to save held payment fee gates: {}", e);
+			Error::PersistenceFailed
+		})
+	}
+
+	/// Blocknil patch (ldk3-held-fee-gate): the LSP is about to splice room in for this held
+	/// payment, and the fee is `fee_msat`: hold it gated, with its fee set, until
+	/// [`Self::set_fee`] releases it or [`Self::refuse`] fails it back. Gating a gated part again
+	/// sets its new fee. The gate is saved before this returns.
+	///
+	/// `Ok(None)` when the payment is no longer held (it went out, failed back or was refused),
+	/// otherwise its client. An error when the gate couldn't be saved; the part stays gated in
+	/// memory then, so it still can't go out at no fee before a restart.
+	pub(crate) async fn gate(
+		&self, intercept_id: InterceptId, fee_msat: u64,
+	) -> Result<Option<PublicKey>, Error> {
+		let (customer, fee_msat) = {
+			let mut held = self.held.lock().expect("lock");
+			let Some(h) = held.iter_mut().find(|h| h.intercept_id == intercept_id) else {
+				return Ok(None);
+			};
+			h.fee_msat = fee_msat.min(h.amount_msat);
+			h.gated = true;
+			// Under the `held` lock, so a release can't come between the two.
+			self.fee_gates.lock().expect("lock").insert(
+				intercept_id,
+				FeeGate { fee_msat: h.fee_msat, gated_at: now_secs(), released: false },
+			);
+			(h.customer, h.fee_msat)
+		};
+		self.save_fee_gates().await?;
+		log_info!(
+			self.logger,
+			"Holding a payment for customer {} gated, with a fee of {} msat, until its room is added",
+			customer,
+			fee_msat
+		);
+		Ok(Some(customer))
+	}
+
 	/// The LSP is adding room for this held payment: forward it less `fee_msat` as soon as it
 	/// fits. Returns the client, or `None` when the payment is no longer held.
-	pub(crate) fn set_fee(&self, intercept_id: InterceptId, fee_msat: u64) -> Option<PublicKey> {
-		let mut held = self.held.lock().expect("lock");
-		let h = held.iter_mut().find(|h| h.intercept_id == intercept_id)?;
-		h.fee_msat = fee_msat.min(h.amount_msat);
-		Some(h.customer)
+	///
+	/// Blocknil patch (ldk3-held-fee-gate): this is also the release of a gated part, with the
+	/// fee given here: the LSP may have split its fee again over the parts still held. A part
+	/// released, or given a fee, is saved as released with that fee until it is gone, so after a
+	/// restart it goes out with it (PR #325 review, F3).
+	pub(crate) async fn set_fee(
+		&self, intercept_id: InterceptId, fee_msat: u64,
+	) -> Option<PublicKey> {
+		let (customer, changed) = {
+			let mut held = self.held.lock().expect("lock");
+			let h = held.iter_mut().find(|h| h.intercept_id == intercept_id)?;
+			h.fee_msat = fee_msat.min(h.amount_msat);
+			let was_gated = std::mem::take(&mut h.gated);
+			let mut gates = self.fee_gates.lock().expect("lock");
+			let changed = if was_gated || h.fee_msat > 0 || gates.contains_key(&intercept_id) {
+				let gated_at = gates.get(&intercept_id).map_or_else(now_secs, |g| g.gated_at);
+				let gate = FeeGate { fee_msat: h.fee_msat, gated_at, released: true };
+				gates.insert(intercept_id, gate) != Some(gate)
+			} else {
+				false
+			};
+			(h.customer, changed)
+		};
+		if changed {
+			// A failed save leaves the gate in the store: after a restart the part is gated again,
+			// for the LSP to release again. It is released now all the same.
+			let _ = self.save_fee_gates().await;
+		}
+		Some(customer)
+	}
+
+	/// Blocknil patch (ldk3-held-fee-gate): the parts held gated right now.
+	pub(crate) fn gated(&self) -> Vec<GatedPayment> {
+		self.held
+			.lock()
+			.expect("lock")
+			.iter()
+			.filter(|h| h.gated)
+			.map(|h| GatedPayment {
+				intercept_id: h.intercept_id,
+				payment_hash: h.payment_hash,
+				customer: h.customer,
+				amount_msat: h.amount_msat,
+				fee_msat: h.fee_msat,
+			})
+			.collect()
 	}
 
 	/// The LSP won't make room for this held payment: fail it back now rather than at its
@@ -569,6 +813,8 @@ impl HeldPayments {
 			};
 			held.remove(index)
 		};
+		// Blocknil patch (ldk3-held-fee-gate): its gate goes with it (saved with the next change).
+		self.fee_gates.lock().expect("lock").remove(&intercept_id);
 		if let Err(e) = self.channel_manager.fail_intercepted_htlc(h.intercept_id) {
 			log_error!(self.logger, "Failed to fail back a refused payment: {:?}", e);
 		}
@@ -704,8 +950,13 @@ impl HeldPayments {
 				// What goes to the client: all of it, or all but the fee for room added for it.
 				let forward_msat = h.amount_msat - h.fee_msat;
 				let channels = self.channel_manager.list_channels_with_counterparty(&h.customer);
+				// Blocknil patch (ldk3-held-fee-gate): a gated part never goes out here, however
+				// much room there is (on `ChannelReady`, a splice's promotion, a reconnect or the
+				// timer): only its release (`set_fee`) lifts the gate. It still fails back at its
+				// deadline below.
 				let channel = channels
 					.iter()
+					.filter(|_| !h.gated)
 					.filter(|c| c.is_usable && c.next_outbound_htlc_limit_msat >= forward_msat)
 					.max_by_key(|c| c.next_outbound_htlc_limit_msat);
 				if let Some(channel) = channel {
@@ -752,6 +1003,8 @@ impl HeldPayments {
 						h.amount_msat,
 						h.customer
 					);
+					// Blocknil patch (ldk3-held-fee-gate): its gate goes with it.
+					self.fee_gates.lock().expect("lock").remove(&h.intercept_id);
 					self.record_ended(&h, false, None);
 					continue;
 				}
@@ -766,7 +1019,13 @@ impl HeldPayments {
 				// Announced only to a handler: one set later still gets it (`set_on_held`).
 				let waking = self.on_held.read().expect("lock").is_some();
 				if let (Some(room_msat), true) = (room_msat, deciding) {
-					if !h.room_asked {
+					// Blocknil patch (ldk3-held-fee-gate): a gated part is never reported short of
+					// room: the LSP has already answered for it, and after a restart it finds its
+					// gated parts in `gated()`. Defensive: our LSP gates only parts it was told of
+					// here (`room_asked` already set), and a part held again after a restart with
+					// its gate starts with `room_asked` set (`intercepted`), so no test reaches it. It
+					// stays because `Node::hold_held_payment_with_fee` takes any held part.
+					if !h.room_asked && !h.gated {
 						h.room_asked = true;
 						log_info!(
 							self.logger,
@@ -910,6 +1169,7 @@ mod tests {
 			room_asked: true,
 			fee_msat: 110_000_000,
 			was_held: true,
+			gated: false,
 		};
 		let ledger = Arc::new(ForwardLedger::new());
 		let failure_type = HTLCHandlingFailureType::Forward { node_id: Some(customer), channel_id };
@@ -968,6 +1228,7 @@ mod tests {
 			room_asked: true,
 			fee_msat,
 			was_held,
+			gated: false,
 		}
 	}
 
@@ -1099,6 +1360,69 @@ mod tests {
 		assert!(!record(&first).forwarded, "{:?}", record(&first));
 		assert!(record(&second).forwarded, "{:?}", record(&second));
 		assert_eq!(record(&second).fee_msat, 1_000_000);
+	}
+
+	/// Blocknil patch (ldk3-held-fee-gate): the saved gates read back as written; a malformed
+	/// line is skipped, not taken for a gate.
+	#[test]
+	fn fee_gates_read_back_as_saved() {
+		let mut gates = HashMap::new();
+		gates.insert(
+			InterceptId([0xab; 32]),
+			FeeGate { fee_msat: 1_183_095, gated_at: 1_790_000_000, released: false },
+		);
+		gates.insert(InterceptId([1; 32]), FeeGate { fee_msat: 0, gated_at: 7, released: false });
+		gates.insert(InterceptId([2; 32]), FeeGate { fee_msat: 900, gated_at: 8, released: true });
+		assert_eq!(decode_fee_gates(&encode_fee_gates(&gates)), gates);
+		let short_id = format!("{} 1 2 gated\n", "ab".repeat(31));
+		let extra = format!("{} 1 2 gated 3\n", "ab".repeat(32));
+		let not_hex = format!("{} 1 2 gated\n", "zz".repeat(32));
+		let no_state = format!("{} 1 2\n", "ab".repeat(32));
+		let bad_state = format!("{} 1 2 open\n", "ab".repeat(32));
+		for line in [short_id, extra, not_hex, no_state, bad_state, "garbage\n".to_string()] {
+			assert!(decode_fee_gates(line.as_bytes()).is_empty(), "{line}");
+		}
+	}
+
+	/// #316 re-check, finding 3: what a save writes to the store leaves out the gates past their
+	/// lifetime (the save's own path, not only its helper).
+	#[test]
+	fn a_save_writes_no_fee_gate_past_its_lifetime() {
+		use crate::io::test_utils::InMemoryStore;
+		use crate::types::DynStoreWrapper;
+		let now = 1_790_000_000;
+		let lifetime = FEE_GATE_LIFETIME.as_secs();
+		let young = FeeGate { fee_msat: 900, gated_at: now - lifetime + 1, released: true };
+		let old = FeeGate { fee_msat: 700, gated_at: now - lifetime, released: false };
+		let gates = Mutex::new(
+			[(InterceptId([1; 32]), young), (InterceptId([2; 32]), old)].into_iter().collect(),
+		);
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+		runtime.block_on(write_fee_gates(&*store, &gates, now)).unwrap();
+		let written = runtime
+			.block_on(KVStore::read(&*store, HOLD_SCIDS_NAMESPACE, "", FEE_GATES_KEY))
+			.unwrap();
+		let expected: HashMap<_, _> = [(InterceptId([1; 32]), young)].into_iter().collect();
+		assert_eq!(decode_fee_gates(&written), expected);
+		assert_eq!(*gates.lock().unwrap(), expected);
+	}
+
+	/// #316 checkpoint review, F6: a save drops the gates past their lifetime, from what it writes
+	/// and from memory, so the set doesn't grow while the node runs.
+	#[test]
+	fn a_save_drops_fee_gates_past_their_lifetime() {
+		let now = 1_790_000_000;
+		let lifetime = FEE_GATE_LIFETIME.as_secs();
+		let young = FeeGate { fee_msat: 900, gated_at: now - lifetime + 1, released: true };
+		let old = FeeGate { fee_msat: 700, gated_at: now - lifetime, released: false };
+		let mut gates = HashMap::new();
+		gates.insert(InterceptId([1; 32]), young);
+		gates.insert(InterceptId([2; 32]), old);
+		let saved = decode_fee_gates(&fee_gates_to_save(&mut gates, now));
+		let expected: HashMap<_, _> = [(InterceptId([1; 32]), young)].into_iter().collect();
+		assert_eq!(saved, expected);
+		assert_eq!(gates, expected);
 	}
 
 	#[test]
