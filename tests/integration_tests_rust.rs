@@ -7851,6 +7851,130 @@ async fn bolt12_send_with_quantity_records_total_amount() {
 	));
 }
 
+/// Blocknil: the `invreq_bip_353_name` (TLV 91) a paid BOLT 12 invoice carries. BOLT 12 has the
+/// payee copy every invoice request field into its invoice, so the payer's own copy of the paid
+/// invoice shows what its invoice request said.
+fn invoice_bip_353_name(
+	invoice: &lightning::offers::invoice::Bolt12Invoice,
+) -> Option<lightning::onion_message::dns_resolution::HumanReadableName> {
+	use lightning::util::ser::{BigSize, Readable, Writeable};
+	let bytes = invoice.encode();
+	let mut cursor = std::io::Cursor::new(&bytes[..]);
+	while (cursor.position() as usize) < bytes.len() {
+		let tlv_type = BigSize::read(&mut cursor).unwrap().0;
+		let len = BigSize::read(&mut cursor).unwrap().0 as usize;
+		let start = cursor.position() as usize;
+		let value = &bytes[start..start + len];
+		if tlv_type == 91 {
+			return Some(Readable::read(&mut &value[..]).unwrap());
+		}
+		cursor.set_position((start + len) as u64);
+	}
+	None
+}
+
+/// Blocknil: waits for the payer's `PaymentSuccessful` for `payment_id` and returns the invoice it
+/// paid.
+async fn paid_bolt12_invoice(
+	node: &TestNode, payment_id: PaymentId,
+) -> lightning::offers::invoice::Bolt12Invoice {
+	let event = tokio::time::timeout(Duration::from_secs(60), node.next_event_async())
+		.await
+		.expect("timed out waiting for PaymentSuccessful");
+	match event {
+		Event::PaymentSuccessful { payment_id: id, ref bolt12_invoice, .. } if id == payment_id => {
+			let invoice = bolt12_invoice.as_ref().unwrap().bolt12_invoice().unwrap().clone();
+			node.event_handled().unwrap();
+			invoice
+		},
+		e => panic!("unexpected event: {:?}", e),
+	}
+}
+
+/// Blocknil patch (blocknil/bitcoin-wallet#290): `Bolt12Payment::send_from_hrn` sends the BIP 353
+/// name the offer came from in the invoice request (`invreq_bip_353_name`, BOLT 12), for a fixed
+/// and a variable-amount offer, and the plain sends still send none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn bolt12_send_from_hrn_carries_the_name() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+	let (node_a, node_b) = setup_two_nodes(&chain_source, false, false);
+
+	let address_a = node_a.onchain_payment().new_address().unwrap();
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![address_a],
+		Amount::from_sat(5_000_000),
+	)
+	.await;
+	node_a.sync_wallets().unwrap();
+	open_channel(&node_a, &node_b, 4_000_000, true, &electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
+
+	let has_node_announcement = |node: &ldk_node::Node, node_id: bitcoin::secp256k1::PublicKey| {
+		node.network_graph()
+			.node(&NodeId::from_pubkey(&node_id))
+			.map_or(false, |info| info.announcement_info.is_some())
+	};
+	while node_b.status().latest_node_announcement_broadcast_timestamp.is_none()
+		|| !has_node_announcement(&node_a, node_b.node_id())
+	{
+		tokio::time::sleep(Duration::from_millis(10)).await;
+	}
+
+	let hrn = lightning::onion_message::dns_resolution::HumanReadableName::from_encoded(
+		"alice@example.com",
+	)
+	.unwrap();
+
+	// A fixed-amount offer, paid from the name: the invoice request carries it.
+	let amount_msat = 10_000_000;
+	let fixed = node_b.bolt12_payment().receive(amount_msat, "fixed", None, None).unwrap();
+	let id = node_a.bolt12_payment().send_from_hrn(&fixed, hrn.clone(), amount_msat, None).unwrap();
+	let invoice = paid_bolt12_invoice(&node_a, id).await;
+	expect_payment_received_event!(node_b, amount_msat);
+	assert_eq!(invoice_bip_353_name(&invoice), Some(hrn.clone()));
+
+	// A variable-amount offer, paid from the name: the same.
+	let variable = node_b.bolt12_payment().receive_variable_amount("variable", None).unwrap();
+	let id =
+		node_a.bolt12_payment().send_from_hrn(&variable, hrn.clone(), amount_msat, None).unwrap();
+	let invoice = paid_bolt12_invoice(&node_a, id).await;
+	expect_payment_received_event!(node_b, amount_msat);
+	assert_eq!(invoice_bip_353_name(&invoice), Some(hrn.clone()));
+
+	// The plain sends of the same offers carry no name.
+	let id = node_a.bolt12_payment().send(&fixed, None, None, None).unwrap();
+	let invoice = paid_bolt12_invoice(&node_a, id).await;
+	expect_payment_received_event!(node_b, amount_msat);
+	assert_eq!(invoice_bip_353_name(&invoice), None);
+	let id = node_a
+		.bolt12_payment()
+		.send_using_amount(&variable, amount_msat, None, None, None)
+		.unwrap();
+	let invoice = paid_bolt12_invoice(&node_a, id).await;
+	expect_payment_received_event!(node_b, amount_msat);
+	assert_eq!(invoice_bip_353_name(&invoice), None);
+
+	// Below the offer's own amount is refused, as `send_using_amount` refuses it.
+	assert_eq!(
+		node_a.bolt12_payment().send_from_hrn(&fixed, hrn.clone(), amount_msat - 1, None),
+		Err(NodeError::InvalidAmount)
+	);
+
+	node_a.stop().unwrap();
+	assert_eq!(
+		node_a.bolt12_payment().send_from_hrn(&fixed, hrn, amount_msat, None),
+		Err(NodeError::NotRunning)
+	);
+	node_b.stop().unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn async_payment() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
