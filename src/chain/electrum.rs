@@ -870,9 +870,13 @@ pub(crate) async fn get_electrum_fee_rate_cache_update(
 /// first, as `mempool_fee` takes them), `None` if the server gives none.
 ///
 /// One round trip: the histogram goes first in the estimates' batch. A server without the method
-/// fails the whole batch (the client fails a batch on any error), so then the histogram is asked
-/// alone, allowed to fail, and the estimates as before. A missing histogram never costs the
-/// estimates: it only means they aren't capped.
+/// fails the whole batch with its JSON-RPC error (the client fails a batch on any error), so then
+/// the histogram is asked alone, allowed to fail, and the estimates as before. A missing histogram
+/// never costs the estimates: it only means they aren't capped. Any other failure of the batch
+/// fails the answers at once, with no fallback calls. So a server that leaves the histogram
+/// unanswered, or drops the connection, now gets no estimates where the fallback gave uncapped
+/// ones; with ldk-node's default 10 s request and update limits the update had already timed out
+/// by then, and every server we know of refuses an unknown method with -32601.
 fn electrum_fee_answers(
 	client: &ElectrumClient, num_blocks: &[usize],
 ) -> Result<(Vec<serde_json::Value>, Option<Vec<(f64, u64)>>), electrum_client::Error> {
@@ -905,11 +909,12 @@ fn electrum_fee_answers(
 	for &blocks in num_blocks {
 		batch.estimate_fee(blocks, None);
 	}
-	if let Ok(mut answers) = client.batch_call(&batch) {
-		if answers.len() == num_blocks.len() + 1 {
-			let histogram = answers.remove(0);
-			return Ok((answers, histogram_of(&histogram)));
-		}
+	match fee_batch_outcome(client.batch_call(&batch), num_blocks.len()) {
+		FeeBatchOutcome::Answers { histogram, estimates } => {
+			return Ok((estimates, histogram_of(&histogram)));
+		},
+		FeeBatchOutcome::Fallback => {},
+		FeeBatchOutcome::Fail(e) => return Err(e),
 	}
 
 	let histogram = client
@@ -918,6 +923,39 @@ fn electrum_fee_answers(
 		.and_then(|value| histogram_of(&value));
 	let estimates = client.batch_call(&estimates_batch())?;
 	Ok((estimates, histogram))
+}
+
+/// Blocknil patch (#309): what `electrum_fee_answers` does with its combined batch's result.
+#[derive(Debug)]
+enum FeeBatchOutcome {
+	/// The batch answered: the histogram's answer, then one estimate per target.
+	Answers { histogram: serde_json::Value, estimates: Vec<serde_json::Value> },
+	/// Ask the histogram and the estimates apart.
+	Fallback,
+	/// Fail the answers now, with no more calls.
+	Fail(electrum_client::Error),
+}
+
+/// Blocknil patch (#309): the combined batch's result, for `num_estimates` estimates after the
+/// histogram. A pure function, so that each arm is tested without a server.
+fn fee_batch_outcome(
+	result: Result<Vec<serde_json::Value>, electrum_client::Error>, num_estimates: usize,
+) -> FeeBatchOutcome {
+	// Only a server that refuses a method (a JSON-RPC error, which the client returns without
+	// retrying) gets the fallback. Any other failure (a timeout, a dropped connection) has
+	// already used the client's whole retry budget, and two more calls would only spend it twice
+	// more against the same server (#309): it fails the update now.
+	match result {
+		Ok(mut answers) if answers.len() == num_estimates + 1 => {
+			let histogram = answers.remove(0);
+			FeeBatchOutcome::Answers { histogram, estimates: answers }
+		},
+		// A wrong count can't be reached with electrum-client 0.25.2: `batch_call`
+		// (raw_client.rs:985-1001) collects one answer per request id or fails. It is kept as a
+		// guard in case the client changes, and takes the fallback, as before.
+		Ok(_) | Err(electrum_client::Error::Protocol(_)) => FeeBatchOutcome::Fallback,
+		Err(e) => FeeBatchOutcome::Fail(e),
+	}
 }
 
 struct ConfirmGate {
@@ -1392,7 +1430,15 @@ mod tests {
 	#[tokio::test(flavor = "multi_thread")]
 	async fn electrum_estimates_stand_when_the_server_has_no_fee_histogram() {
 		let (cache, methods) = fee_rate_cache_from_fake_server(SPIKED_BTC_PER_KVB, None).await;
-		assert!(methods.iter().any(|m| m == "mempool.get_fee_histogram"), "{methods:?}");
+		// The refused method is the one failure that gets the fallback: the histogram asked again
+		// alone, and the estimates in a batch of their own.
+		let count = |method: &str| methods.iter().filter(|m| *m == method).count();
+		assert_eq!(count("mempool.get_fee_histogram"), 2, "{methods:?}");
+		assert_eq!(
+			count("blockchain.estimatefee"),
+			2 * get_all_conf_targets().len(),
+			"{methods:?}"
+		);
 
 		let spiked = FeeRate::from_sat_per_kwu(12_500);
 		for target in get_all_conf_targets() {
@@ -1402,5 +1448,91 @@ mod tests {
 				"{target:?}"
 			);
 		}
+	}
+
+	/// #309: the combined fee batch's result, judged without a server. A wrong answer count can't
+	/// be reached with electrum-client 0.25.2, so `fee_batch_outcome` is tested directly: a wrong
+	/// count or a refused method takes the fallback, any other error fails at once.
+	#[test]
+	fn a_fee_batch_with_the_wrong_number_of_answers_takes_the_fallback() {
+		use serde_json::json;
+		// One estimate wanted: a right answer is the histogram and one estimate.
+		match fee_batch_outcome(Ok(vec![json!([[1.0, 10]]), json!(0.0001)]), 1) {
+			FeeBatchOutcome::Answers { histogram, estimates } => {
+				assert_eq!(histogram, json!([[1.0, 10]]));
+				assert_eq!(estimates, vec![json!(0.0001)]);
+			},
+			other => panic!("expected the answers, got {other:?}"),
+		}
+		// Too few, too many and none: the fallback, never the answers or a failure.
+		for answers in [
+			vec![json!([[1.0, 10]])],
+			vec![json!([[1.0, 10]]), json!(0.0001), json!(0.0002)],
+			vec![],
+		] {
+			let count = answers.len();
+			assert!(
+				matches!(fee_batch_outcome(Ok(answers), 1), FeeBatchOutcome::Fallback),
+				"{count} answers for 1 estimate"
+			);
+		}
+		// A refused method takes the fallback; any other error fails at once.
+		let refused = electrum_client::Error::Protocol(json!({"code": -32601}));
+		assert!(matches!(fee_batch_outcome(Err(refused), 1), FeeBatchOutcome::Fallback));
+		let timeout = electrum_client::Error::IOError(std::io::ErrorKind::TimedOut.into());
+		assert!(matches!(fee_batch_outcome(Err(timeout), 1), FeeBatchOutcome::Fail(_)));
+	}
+
+	/// #309: a server that goes silent fails the fee answers once its request times out. The
+	/// fallback calls are for a server that refuses the histogram; against a silent one each would
+	/// wait out the client's whole timeout and retries again, holding the blocking thread (and the
+	/// drop of a runtime that waits for it) for three times as long. Counted at the server: one
+	/// batch, and no lone histogram or second estimates batch after it.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_silent_server_fails_the_fee_answers_without_the_fallback_calls() {
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let server_url = format!("tcp://{}", listener.local_addr().unwrap());
+		let server = thread::spawn(move || {
+			let (stream, _) = listener.accept().unwrap();
+			let mut reader = BufReader::new(stream);
+			let mut methods = Vec::new();
+			let mut line = String::new();
+			// Answers the handshake, then nothing, until the client hangs up.
+			while matches!(reader.read_line(&mut line), Ok(n) if n > 0) {
+				let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+				line.clear();
+				let method = request["method"].as_str().unwrap().to_string();
+				if method == "server.version" {
+					let answer = serde_json::json!({
+						"jsonrpc": "2.0",
+						"id": request["id"],
+						"result": ["test-server", "1.4"],
+					});
+					writeln!(reader.get_mut(), "{answer}").unwrap();
+					reader.get_mut().flush().unwrap();
+				}
+				methods.push(method);
+			}
+			methods
+		});
+
+		let logger = Arc::new(Logger::new_log_facade());
+		let runtime = Arc::new(Runtime::new(Arc::clone(&logger)).unwrap());
+		let config =
+			ElectrumConfigBuilder::new().retry(0).timeout(Some(Duration::from_secs(1))).build();
+		let client = Arc::new(ElectrumClient::from_config(&server_url, config).unwrap());
+		let started = Instant::now();
+		// The update's own limit is well above the request's, so the blocking call's own end
+		// (and the client's hang-up with it) is what returns here.
+		let result =
+			get_electrum_fee_rate_cache_update(runtime, client, Network::Bitcoin, 30, logger).await;
+		assert!(matches!(result, Err(Error::FeerateEstimationUpdateFailed)), "{result:?}");
+		let methods = server.join().unwrap();
+
+		let count = |method: &str| methods.iter().filter(|m| *m == method).count();
+		assert_eq!(count("mempool.get_fee_histogram"), 1, "{methods:?}");
+		assert_eq!(count("blockchain.estimatefee"), get_all_conf_targets().len(), "{methods:?}");
+		// A loose backstop only: one 1 s request timeout, not three.
+		assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
 	}
 }
