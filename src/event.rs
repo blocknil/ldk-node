@@ -1349,6 +1349,15 @@ where
 
 						if result.is_err() {
 							release_unused_funding(unused_tx).await;
+						} else if let Some(vout) = funding_vout {
+							// Blocknil patch: the channel's id from now on, to match a JIT open's
+							// close to it (`jit_wait`).
+							let funding_txo = LdkOutPoint { txid, index: vout };
+							self.liquidity_source.lsps2_service().handle_funding_generated(
+								user_channel_id,
+								temporary_channel_id,
+								ChannelId::v1_from_funding_outpoint(funding_txo),
+							);
 						}
 						match result {
 							Ok(()) => {},
@@ -2777,9 +2786,8 @@ where
 				};
 
 				// Blocknil patch: what the LSPS2 service needs to tell a JIT client that dropped
-				// mid-open (waited for again) from any other failed open.
+				// mid-open (bLIP-52 §5: `temporary_channel_failure`) from any other failed open.
 				let disconnected = matches!(reason, ClosureReason::DisconnectedPeer);
-				let funding_generated = channel_funding_txo.is_some();
 
 				let event = Event::ChannelClosed {
 					channel_id,
@@ -2805,7 +2813,6 @@ where
 						channel_id,
 						&counterparty_node_id,
 						disconnected,
-						funding_generated,
 					)
 					.await;
 
@@ -2898,8 +2905,6 @@ where
 						return Err(ReplayEvent());
 					}
 				}
-				// Blocknil patch: the coins are back; a JIT open that waited for them may restart.
-				self.liquidity_source.lsps2_service().handle_funding_discarded(channel_id);
 			},
 			LdkEvent::HTLCIntercepted {
 				requested_next_hop_scid,

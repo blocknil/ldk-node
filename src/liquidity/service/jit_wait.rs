@@ -11,10 +11,25 @@
 //! arrives (the TODO in `LSPS2ServiceEvent::OpenChannel`). A phone is disconnected whenever its
 //! app isn't on screen, so that is most first payments. Here the payment waits instead, at most
 //! the wait set with [`crate::Node::set_hold_duration`]: the client is woken (the handler set with
-//! [`crate::Node::set_payment_held_handler`]), and the channel opens once it connects. If the
-//! client drops before the open completes, LDK discards the unfunded channel; the payment then
-//! waits again, and the open restarts once LDK has released the funding's coins
-//! (`DiscardFunding`) and the client is back.
+//! [`crate::Node::set_payment_held_handler`]), and the channel opens once it connects. This is
+//! bLIP-52 (LSPS2) §4, which opens only once "the client is connected"; a wait that runs out fails
+//! the payment with `temporary_channel_failure`, as §4 asks of an LSP that implements such a
+//! timeout.
+//!
+//! Once the open is under way, bLIP-52 §5 holds: if the client disconnects before the provider has
+//! its `funding_signed`, the payment is failed back at once with `temporary_channel_failure`, and
+//! the flow goes back to waiting for a payment; the payer may retry, and the client is woken again
+//! then. LDK reports such a drop in one of two ways:
+//!
+//! - after the client's `accept_channel`, LDK closes the channel (`ClosureReason::DisconnectedPeer`);
+//! - before it, LDK keeps the open, to send `open_channel` again when the client reconnects, and
+//!   says nothing. The provider then closes the unfunded channel itself
+//!   (`LSPS2ServiceLiquiditySource::process_jit_waits`), so a reconnect can't complete an open
+//!   whose payment, and so whose opening fee, was failed back.
+//!
+//! A close is matched to the open by its channel id, not by its `user_channel_id` alone: a flow
+//! keeps its `user_channel_id` across payments, and a late close of an earlier attempt's channel
+//! must not fail a newer one.
 //!
 //! This module only keeps the bookkeeping; `LSPS2ServiceLiquiditySource` does the opening and
 //! failing. Nothing here is persisted: after a restart the payment is failed back by
@@ -44,9 +59,10 @@ enum State {
 	Opening,
 	/// The client isn't connected: the open waits for it.
 	Waiting,
-	/// The client dropped mid-open: the open waits for LDK to release the coins of the discarded
-	/// channel's funding (`DiscardFunding` for this channel), then for the client.
-	AwaitingDiscard(ChannelId),
+	/// The client dropped before answering the open: its payment was failed back and its unfunded
+	/// channel closed by the provider. Kept until that close is reported, so the report is known
+	/// for what it is.
+	Abandoned,
 }
 
 #[derive(Clone, Debug)]
@@ -57,6 +73,22 @@ struct JitOpen {
 	amt_to_forward_msat: u64,
 	deadline: Instant,
 	state: State,
+	/// The ids of the channel this attempt opened: the temporary one, then the funded one once LDK
+	/// has the funding transaction.
+	channel_ids: Vec<ChannelId>,
+}
+
+/// What a closed channel means for the open of its `user_channel_id`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChannelClosed {
+	/// The open's channel: the open failed, and its payment is to be failed back.
+	OpenFailed,
+	/// The channel of an open the provider abandoned: its payment was failed back already.
+	Abandoned,
+	/// A channel of an earlier attempt of the same flow: nothing to do for the current one.
+	Stale,
+	/// No open is tracked for it (after a restart, say): handled as upstream does.
+	Untracked,
 }
 
 /// First payments whose JIT channel isn't open yet, by `user_channel_id`.
@@ -84,7 +116,8 @@ impl JitWaits {
 	}
 
 	/// An `OpenChannel` event is being handled (first time, or retried): the open is under way.
-	/// Returns whether it is the first time, i.e. whether a wait would be a new one.
+	/// Returns whether it is the first time, i.e. whether a wait would be a new one. A payment
+	/// after an abandoned open is a new one.
 	pub(crate) fn opening(&self, open_channel: LSPS2ServiceEvent, now: Instant) -> bool {
 		let LSPS2ServiceEvent::OpenChannel {
 			their_network_key: client,
@@ -99,13 +132,22 @@ impl JitWaits {
 		let deadline = now + *self.wait.read().expect("lock");
 		let mut opens = self.opens.lock().expect("lock");
 		match opens.get_mut(&user_channel_id) {
-			Some(open) => {
+			Some(open) if open.state != State::Abandoned => {
 				open.state = State::Opening;
+				open.channel_ids.clear();
 				false
 			},
-			None => {
+			_ => {
 				let state = State::Opening;
-				let open = JitOpen { open_channel, client, amt_to_forward_msat, deadline, state };
+				let channel_ids = Vec::new();
+				let open = JitOpen {
+					open_channel,
+					client,
+					amt_to_forward_msat,
+					deadline,
+					state,
+					channel_ids,
+				};
 				opens.insert(user_channel_id, open);
 				true
 			},
@@ -113,7 +155,7 @@ impl JitWaits {
 	}
 
 	/// The client isn't connected. Returns whether the payment waits for it: false once the
-	/// deadline passed (or the wait is zero), when the caller fails it back as upstream does.
+	/// deadline passed (or the wait is zero), when the caller fails it back.
 	pub(crate) fn wait_for_client(&self, user_channel_id: u128, now: Instant) -> bool {
 		let mut opens = self.opens.lock().expect("lock");
 		match opens.get_mut(&user_channel_id) {
@@ -137,38 +179,83 @@ impl JitWaits {
 		}
 	}
 
-	/// The channel of an open closed before it was ready. Returns whether the payment waits for
-	/// the client again, which it does when the client disconnected mid-open and time is left. If
-	/// a funding transaction had been made (`funding_generated`), the open restarts only after
-	/// [`Self::funding_discarded`]. Otherwise the open is forgotten and the caller fails the
-	/// payment back as upstream does.
-	pub(crate) fn channel_closed(
-		&self, user_channel_id: u128, channel_id: ChannelId, disconnected: bool,
-		funding_generated: bool, now: Instant,
-	) -> bool {
-		let mut opens = self.opens.lock().expect("lock");
-		match opens.get_mut(&user_channel_id) {
-			Some(open) if open.state == State::Opening && disconnected && now < open.deadline => {
-				open.state = if funding_generated {
-					State::AwaitingDiscard(channel_id)
-				} else {
-					State::Waiting
-				};
-				true
-			},
-			Some(_) => {
-				opens.remove(&user_channel_id);
-				false
-			},
-			None => false,
+	/// LDK took the open: `temporary_channel_id` is its channel.
+	pub(crate) fn channel_created(&self, user_channel_id: u128, temporary_channel_id: ChannelId) {
+		if let Some(open) = self.opens.lock().expect("lock").get_mut(&user_channel_id) {
+			if open.state == State::Opening {
+				open.channel_ids = vec![temporary_channel_id];
+			}
 		}
 	}
 
-	/// LDK released the funding of `channel_id`: an open waiting on it now waits for the client.
-	pub(crate) fn funding_discarded(&self, channel_id: ChannelId) {
-		for open in self.opens.lock().expect("lock").values_mut() {
-			if open.state == State::AwaitingDiscard(channel_id) {
-				open.state = State::Waiting;
+	/// LDK has the funding transaction of the channel `temporary_channel_id`, which is
+	/// `channel_id` from now on.
+	pub(crate) fn funding_generated(
+		&self, user_channel_id: u128, temporary_channel_id: ChannelId, channel_id: ChannelId,
+	) {
+		if let Some(open) = self.opens.lock().expect("lock").get_mut(&user_channel_id) {
+			if open.channel_ids.contains(&temporary_channel_id) {
+				open.channel_ids.push(channel_id);
+			}
+		}
+	}
+
+	/// The channel `channel_id` closed before it was ready. Says what that means for the open of
+	/// `user_channel_id` (see [`ChannelClosed`]); the open is forgotten unless the channel was an
+	/// earlier attempt's.
+	pub(crate) fn channel_closed(
+		&self, user_channel_id: u128, channel_id: ChannelId,
+	) -> ChannelClosed {
+		let mut opens = self.opens.lock().expect("lock");
+		let Some(open) = opens.get(&user_channel_id) else { return ChannelClosed::Untracked };
+		if !open.channel_ids.contains(&channel_id) {
+			return ChannelClosed::Stale;
+		}
+		let abandoned = open.state == State::Abandoned;
+		opens.remove(&user_channel_id);
+		if abandoned {
+			ChannelClosed::Abandoned
+		} else {
+			ChannelClosed::OpenFailed
+		}
+	}
+
+	/// The opens under way whose client isn't connected, as `(client, user_channel_id, the
+	/// channel's current id)`: the candidates for [`Self::abandon`] once the caller has checked
+	/// LDK still has their channel unfunded.
+	pub(crate) fn opens_without_client(
+		&self, is_connected: impl Fn(&PublicKey) -> bool,
+	) -> Vec<(PublicKey, u128, ChannelId)> {
+		self.opens
+			.lock()
+			.expect("lock")
+			.iter()
+			.filter(|(_, open)| open.state == State::Opening && !is_connected(&open.client))
+			.filter_map(|(id, open)| open.channel_ids.last().map(|c| (open.client, *id, *c)))
+			.collect()
+	}
+
+	/// The open of `user_channel_id` is being given up while its channel `channel_id` is closed
+	/// by the provider. Returns false, changing nothing, unless it is still that channel's open
+	/// under way.
+	pub(crate) fn abandon(&self, user_channel_id: u128, channel_id: ChannelId) -> bool {
+		match self.opens.lock().expect("lock").get_mut(&user_channel_id) {
+			Some(open)
+				if open.state == State::Opening && open.channel_ids.last() == Some(&channel_id) =>
+			{
+				open.state = State::Abandoned;
+				true
+			},
+			_ => false,
+		}
+	}
+
+	/// The provider couldn't close the channel [`Self::abandon`] was for: the open is under way
+	/// again, as far as this bookkeeping goes.
+	pub(crate) fn unabandon(&self, user_channel_id: u128) {
+		if let Some(open) = self.opens.lock().expect("lock").get_mut(&user_channel_id) {
+			if open.state == State::Abandoned {
+				open.state = State::Opening;
 			}
 		}
 	}
@@ -180,15 +267,16 @@ impl JitWaits {
 
 	/// Takes what is due: the waiting opens whose client is connected, as the `OpenChannel` events
 	/// to handle again (marked opening), and the waits past their deadline, as
-	/// `(client, user_channel_id)` to fail back (forgotten). An open under way is never expired: it
-	/// ends in a ready channel or a close.
+	/// `(client, user_channel_id)` to fail back (forgotten). Only a wait expires: an open under
+	/// way ends in a ready channel or a close, and one whose client left is abandoned
+	/// ([`Self::opens_without_client`]).
 	pub(crate) fn take_due(
 		&self, now: Instant, is_connected: impl Fn(&PublicKey) -> bool,
 	) -> (Vec<LSPS2ServiceEvent>, Vec<(PublicKey, u128)>) {
 		let mut opens = self.opens.lock().expect("lock");
 		let expired: Vec<u128> = opens
 			.iter()
-			.filter(|(_, open)| open.state != State::Opening && now >= open.deadline)
+			.filter(|(_, open)| open.state == State::Waiting && now >= open.deadline)
 			.map(|(user_channel_id, _)| *user_channel_id)
 			.collect();
 		let expired = expired
@@ -199,6 +287,7 @@ impl JitWaits {
 		for open in opens.values_mut() {
 			if open.state == State::Waiting && is_connected(&open.client) {
 				open.state = State::Opening;
+				open.channel_ids.clear();
 				retry.push(open.open_channel.clone());
 			}
 		}
@@ -211,7 +300,7 @@ impl JitWaits {
 			.lock()
 			.expect("lock")
 			.values()
-			.filter(|open| open.state != State::Opening)
+			.filter(|open| open.state == State::Waiting)
 			.map(|open| (open.client, open.amt_to_forward_msat))
 			.collect()
 	}
@@ -248,6 +337,9 @@ mod tests {
 		waits.opening(open_channel(id), now)
 	}
 
+	const TEMP: ChannelId = ChannelId([3; 32]);
+	const FUNDED: ChannelId = ChannelId([4; 32]);
+
 	#[test]
 	fn an_offline_client_is_waited_for_and_the_open_retried_once_connected() {
 		let now = Instant::now();
@@ -265,6 +357,7 @@ mod tests {
 		assert!(expired.is_empty());
 		assert_eq!(retry, vec![open_channel(1)]);
 		assert!(waits.take_due(now, |_| true).0.is_empty());
+
 		// Handling it again is not a new wait (no second wake), and keeps the deadline.
 		assert!(!open(&waits, 1, now + Duration::from_secs(10)));
 		assert!(waits.wait_for_client(1, now + Duration::from_secs(49)));
@@ -296,40 +389,88 @@ mod tests {
 	}
 
 	#[test]
-	fn a_client_dropping_mid_open_is_waited_for_again_after_the_funding_is_discarded() {
+	fn a_close_of_the_opens_channel_fails_it_by_either_id() {
+		// bLIP-52 §5: a client that drops before `funding_signed` has its payment failed back at
+		// once, not waited for again. LDK reports the close under the temporary id before the
+		// funding is generated, and under the funded id after.
 		let now = Instant::now();
 		let waits = waits(Duration::from_secs(50));
-		let channel_id = ChannelId([3; 32]);
 		open(&waits, 1, now);
-		// The client disconnected after the funding transaction was made.
-		assert!(waits.channel_closed(1, channel_id, true, true, now));
-		assert_eq!(waits.waiting(), vec![(client(), 5_000_000)]);
-		// Its coins aren't released yet: no retry, even with the client back.
-		assert!(waits.take_due(now, |_| true).0.is_empty());
-		waits.funding_discarded(ChannelId([4; 32]));
-		assert!(waits.take_due(now, |_| true).0.is_empty());
-		waits.funding_discarded(channel_id);
-		assert_eq!(waits.take_due(now, |_| true).0.len(), 1);
+		waits.channel_created(1, TEMP);
+		assert_eq!(waits.channel_closed(1, TEMP), ChannelClosed::OpenFailed);
+		assert!(waits.waiting().is_empty());
+		assert!(waits.take_due(now, |_| true).0.is_empty(), "no retry");
 
-		// Dropped before any funding transaction: waits for the client straight away.
 		open(&waits, 2, now);
-		assert!(waits.channel_closed(2, ChannelId([5; 32]), true, false, now));
-		assert_eq!(waits.take_due(now, |_| true).0.len(), 1);
+		waits.channel_created(2, TEMP);
+		waits.funding_generated(2, TEMP, FUNDED);
+		assert_eq!(waits.channel_closed(2, FUNDED), ChannelClosed::OpenFailed);
+		assert_eq!(waits.channel_closed(2, FUNDED), ChannelClosed::Untracked, "forgotten");
 	}
 
 	#[test]
-	fn other_closes_fail_the_payment_back() {
+	fn a_late_close_of_an_earlier_attempts_channel_leaves_the_current_open_alone() {
+		// F4: the flow keeps its `user_channel_id`; a close of an earlier attempt's channel is no
+		// reason to fail the payment of the current one.
 		let now = Instant::now();
 		let waits = waits(Duration::from_secs(50));
-		let channel_id = ChannelId([3; 32]);
-		// The client refused the channel (not a disconnect).
 		open(&waits, 1, now);
-		assert!(!waits.channel_closed(1, channel_id, false, true, now));
-		// Disconnected, but out of time.
+		waits.channel_created(1, TEMP);
+		waits.wait_for_client(1, now);
+		waits.take_due(now, |_| true);
+		open(&waits, 1, now);
+		waits.channel_created(1, FUNDED);
+		assert_eq!(waits.channel_closed(1, TEMP), ChannelClosed::Stale);
+		assert_eq!(waits.channel_closed(1, FUNDED), ChannelClosed::OpenFailed);
+		// Funding of another channel is not this open's.
 		open(&waits, 2, now);
-		assert!(!waits.channel_closed(2, channel_id, true, true, now + Duration::from_secs(50)));
-		// Not an open we track.
-		assert!(!waits.channel_closed(3, channel_id, true, true, now));
+		waits.channel_created(2, TEMP);
+		waits.funding_generated(2, ChannelId([9; 32]), FUNDED);
+		assert_eq!(waits.channel_closed(2, FUNDED), ChannelClosed::Stale);
+	}
+
+	#[test]
+	fn an_open_whose_client_left_before_answering_is_abandoned_then_its_close_is_known() {
+		// Case A: LDK keeps an open the client never answered. The provider abandons it (fails the
+		// payment, closes the channel); the close it then gets fails nothing more.
+		let now = Instant::now();
+		let waits = waits(Duration::from_secs(50));
+		open(&waits, 1, now);
+		assert!(waits.opens_without_client(|_| false).is_empty(), "no channel yet");
+		waits.channel_created(1, TEMP);
+		assert!(waits.opens_without_client(|_| true).is_empty(), "client connected");
+		assert_eq!(waits.opens_without_client(|_| false), vec![(client(), 1, TEMP)]);
+
+		assert!(!waits.abandon(1, FUNDED), "not that open's channel");
+		assert!(waits.abandon(1, TEMP));
+		assert!(!waits.abandon(1, TEMP), "once");
+		assert!(waits.opens_without_client(|_| false).is_empty());
 		assert!(waits.waiting().is_empty());
+		// Never expired nor retried while its close is pending.
+		let later = now + Duration::from_secs(60);
+		assert_eq!(waits.take_due(later, |_| true), (vec![], vec![]));
+		assert_eq!(waits.channel_closed(1, TEMP), ChannelClosed::Abandoned);
+		assert_eq!(waits.channel_closed(1, TEMP), ChannelClosed::Untracked);
+
+		// The close couldn't be made: the open is under way again.
+		open(&waits, 2, now);
+		waits.channel_created(2, TEMP);
+		assert!(waits.abandon(2, TEMP));
+		waits.unabandon(2);
+		assert_eq!(waits.opens_without_client(|_| false), vec![(client(), 2, TEMP)]);
+	}
+
+	#[test]
+	fn a_new_payment_after_an_abandoned_open_is_a_new_wait() {
+		let now = Instant::now();
+		let waits = waits(Duration::from_secs(50));
+		open(&waits, 1, now);
+		waits.channel_created(1, TEMP);
+		assert!(waits.abandon(1, TEMP));
+		// The payer retries before the abandoned channel's close is reported.
+		let later = now + Duration::from_secs(40);
+		assert!(open(&waits, 1, later), "a new wait, woken again");
+		assert!(waits.wait_for_client(1, later + Duration::from_secs(49)), "with a new deadline");
+		assert_eq!(waits.channel_closed(1, TEMP), ChannelClosed::Stale);
 	}
 }
