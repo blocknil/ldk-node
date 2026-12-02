@@ -12507,3 +12507,31 @@ async fn failed_background_processing_keeps_chain_sync_and_refuses_peers() {
 	node_b.stop().unwrap();
 }
 
+// rust-lightning 0.3 refuses an invoice for another network before sending anything; ldk-node maps
+// that to `InvalidNetwork`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn an_invoice_for_another_network_is_refused() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let node = setup_node(&random_chain_source(&bitcoind, &electrsd), random_config());
+
+	let secp = bitcoin::secp256k1::Secp256k1::new();
+	let payee_key = bitcoin::secp256k1::SecretKey::from_slice(&[42; 32]).unwrap();
+	let invoice = lightning_invoice::InvoiceBuilder::new(lightning_invoice::Currency::Bitcoin)
+		.description("mainnet".to_owned())
+		.payment_hash(PaymentHash([7; 32]))
+		.payment_secret(lightning_types::payment::PaymentSecret([8; 32]))
+		.amount_milli_satoshis(10_000)
+		.current_timestamp()
+		.min_final_cltv_expiry_delta(144)
+		.build_signed(|hash| secp.sign_ecdsa_recoverable(hash, &payee_key))
+		.unwrap();
+	#[cfg(feature = "uniffi")]
+	let invoice = Arc::new(invoice.into());
+
+	assert_eq!(Err(NodeError::InvalidNetwork), node.bolt11_payment().send(&invoice, None));
+	assert!(
+		node.list_payments(None).unwrap().payments.is_empty(),
+		"nothing is recorded for a refused invoice"
+	);
+	node.stop().unwrap();
+}
