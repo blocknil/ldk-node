@@ -6520,11 +6520,13 @@ async fn confirmed_spendable_balance_leaves_out_unconfirmed_change() {
 	node_a.sync_wallets().unwrap();
 	assert_eq!(node_a.list_balances().spendable_onchain_balance_sats, 0);
 	assert_eq!(node_a.confirmed_spendable_onchain_balance_sats(), 0);
+	assert!(node_a.confirmed_spendable_utxo_values().is_empty());
 	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
 	node_a.sync_wallets().unwrap();
 	node_b.sync_wallets().unwrap();
 	assert_eq!(node_a.list_balances().spendable_onchain_balance_sats, 2_000_000);
 	assert_eq!(node_a.confirmed_spendable_onchain_balance_sats(), 2_000_000);
+	assert_eq!(node_a.confirmed_spendable_utxo_values(), vec![2_000_000]);
 
 	// The open spends the only coin: its change is spendable by the trusted figure only.
 	open_channel(&node_a, &node_b, 500_000, false, &electrsd).await;
@@ -6532,15 +6534,23 @@ async fn confirmed_spendable_balance_leaves_out_unconfirmed_change() {
 	let spendable = node_a.list_balances().spendable_onchain_balance_sats;
 	assert!(spendable > 1_400_000 && spendable < 1_500_000, "the change: {spendable}");
 	assert_eq!(node_a.confirmed_spendable_onchain_balance_sats(), 0);
+	assert!(node_a.confirmed_spendable_utxo_values().is_empty(), "the change is not listed");
 
 	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
 	// Confirmed on chain but not yet synced: still none for coin selection.
 	assert_eq!(node_a.confirmed_spendable_onchain_balance_sats(), 0);
+	assert!(node_a.confirmed_spendable_utxo_values().is_empty());
 	node_a.sync_wallets().unwrap();
 	node_b.sync_wallets().unwrap();
 	let user_channel_id = expect_channel_ready_event!(node_a, node_b.node_id());
 	expect_channel_ready_event!(node_b, node_a.node_id());
 	assert_eq!(node_a.confirmed_spendable_onchain_balance_sats(), spendable);
+	let reserve = node_a.list_balances().total_anchor_channels_reserve_sats;
+	assert_eq!(
+		node_a.confirmed_spendable_utxo_values(),
+		vec![spendable + reserve],
+		"the change, now confirmed"
+	);
 	assert_eq!(node_a.list_balances().spendable_onchain_balance_sats, spendable);
 
 	// What the confirmed figure says is there, a splice can use.
