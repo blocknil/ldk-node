@@ -254,15 +254,18 @@ impl JitWaits {
 	pub(crate) fn opens_without_client(
 		&self, is_connected: impl Fn(&PublicKey) -> bool,
 	) -> Vec<(PublicKey, u128, ChannelId)> {
-		let connected = self.connected_clients(State::Opening, is_connected);
+		let looked_at = self.looked_at(State::Opening, is_connected);
 		self.opens
 			.lock()
 			.expect("lock")
 			.iter()
-			.filter(|(_, open)| {
-				// A client not looked at (its open came in since) isn't taken for gone.
+			.filter(|(id, open)| {
+				// Only an open looked at, and unchanged since, is judged by its client's answer:
+				// one that came in or was retried meanwhile (even to the same client, who may
+				// have reconnected for it) waits for the next tick.
 				open.state == State::Opening
-					&& (open.client_left || connected.get(&open.client) == Some(&false))
+					&& (open.client_left
+						|| looked_at.get(*id) == Some(&(open.channel_ids.last().copied(), false)))
 			})
 			.filter_map(|(id, open)| open.channel_ids.last().map(|c| (open.client, *id, *c)))
 			.collect()
@@ -308,7 +311,7 @@ impl JitWaits {
 	pub(crate) fn take_due(
 		&self, now: Instant, is_connected: impl Fn(&PublicKey) -> bool,
 	) -> (Vec<LSPS2ServiceEvent>, Vec<(PublicKey, u128)>) {
-		let connected = self.connected_clients(State::Waiting, is_connected);
+		let looked_at = self.looked_at(State::Waiting, is_connected);
 		let mut opens = self.opens.lock().expect("lock");
 		let expired: Vec<u128> = opens
 			.iter()
@@ -320,8 +323,11 @@ impl JitWaits {
 			.filter_map(|id| opens.remove(&id).map(|open| (open.client, id)))
 			.collect();
 		let mut retry = Vec::new();
-		for open in opens.values_mut() {
-			if open.state == State::Waiting && connected.get(&open.client) == Some(&true) {
+		for (id, open) in opens.iter_mut() {
+			// As in `opens_without_client`, only a wait looked at, and unchanged since.
+			if open.state == State::Waiting
+				&& looked_at.get(id) == Some(&(open.channel_ids.last().copied(), true))
+			{
 				open.state = State::Opening;
 				open.channel_ids.clear();
 				open.client_left = false;
@@ -331,23 +337,35 @@ impl JitWaits {
 		(retry, expired)
 	}
 
-	/// Whether each client with an open in `state` is connected, asked of `is_connected` once the
-	/// opens are unlocked again. `is_connected` asks the peer manager, which holds its peer locks
-	/// while it reports a disconnect to [`Self::client_disconnected`], which takes the opens: asked
-	/// with the opens locked, the two would deadlock, and with them every peer (#305 re-check).
-	/// An open that comes in after this has no answer; the callers leave it to the next tick.
-	fn connected_clients(
+	/// The opens in `state`, by `user_channel_id`, as `(their channel's current id, whether their
+	/// client is connected)`, the client asked of `is_connected` once the opens are unlocked
+	/// again. `is_connected` asks the peer manager, which holds its peer locks while it reports a
+	/// disconnect to [`Self::client_disconnected`], which takes the opens: asked with the opens
+	/// locked, the two would deadlock, and with them every peer (#305 re-check).
+	///
+	/// The answer holds only for the opens as they were looked at: keyed by open, not by client,
+	/// so a client that reconnects for a new open (another `user_channel_id`) or a retry (another
+	/// channel id) before the callers lock again doesn't have that open judged by the old answer
+	/// (#305 re-check 3). The callers leave such an open to the next tick.
+	fn looked_at(
 		&self, state: State, is_connected: impl Fn(&PublicKey) -> bool,
-	) -> HashMap<PublicKey, bool> {
-		let clients: Vec<PublicKey> = self
+	) -> HashMap<u128, (Option<ChannelId>, bool)> {
+		let opens: Vec<(u128, Option<ChannelId>, PublicKey)> = self
 			.opens
 			.lock()
 			.expect("lock")
-			.values()
-			.filter(|open| open.state == state)
-			.map(|open| open.client)
+			.iter()
+			.filter(|(_, open)| open.state == state)
+			.map(|(id, open)| (*id, open.channel_ids.last().copied(), open.client))
 			.collect();
-		clients.into_iter().map(|client| (client, is_connected(&client))).collect()
+		let mut clients = HashMap::new();
+		opens
+			.into_iter()
+			.map(|(id, channel_id, client)| {
+				let connected = *clients.entry(client).or_insert_with(|| is_connected(&client));
+				(id, (channel_id, connected))
+			})
+			.collect()
 	}
 
 	/// The first payments waiting for their client: `(client, amount to forward in msat)`.
@@ -556,6 +574,19 @@ mod tests {
 		finished.recv_timeout(Duration::from_secs(5)).is_ok()
 	}
 
+	/// Runs `look` (a call whose `is_connected` changes the opens) on another thread, failing
+	/// within 5 s if it doesn't finish: asked with the opens locked, `is_connected` would wait on
+	/// them forever, so the tests below fail rather than hang on that lock order (#305 re-check 3).
+	fn unlocked<T: Send + 'static>(look: impl FnOnce() -> T + Send + 'static) -> T {
+		let (done, finished) = std::sync::mpsc::channel();
+		std::thread::spawn(move || {
+			let _ = done.send(look());
+		});
+		finished
+			.recv_timeout(Duration::from_secs(5))
+			.expect("is_connected was asked with the opens locked (or the look panicked)")
+	}
+
 	#[test]
 	fn is_connected_is_asked_with_the_opens_unlocked() {
 		// #305 re-check: the peer manager holds its peer locks while it reports a disconnect
@@ -609,13 +640,75 @@ mod tests {
 		if let LSPS2ServiceEvent::OpenChannel { their_network_key, .. } = &mut late {
 			*their_network_key = other;
 		}
-		let abandoned = waits.opens_without_client(|_| {
-			waits.opening(late.clone(), now);
-			waits.channel_created(2, TEMP);
-			true
+		let w = Arc::clone(&waits);
+		let abandoned = unlocked(move || {
+			w.opens_without_client(|_| {
+				w.opening(late.clone(), now);
+				w.channel_created(2, TEMP);
+				true
+			})
 		});
 		assert!(abandoned.is_empty(), "the late open's client was never looked at");
 		assert_eq!(waits.opens_without_client(|c| *c != other), vec![(other, 2, TEMP)]);
+	}
+
+	#[test]
+	fn a_new_open_to_a_client_that_reconnects_while_it_is_looked_at_is_left_to_the_next_tick() {
+		// The client of open 1 is gone when looked at; it reconnects and a second payment opens
+		// another channel to it before the opens are locked again. Only open 1 was looked at:
+		// open 2 isn't judged by its client's old answer (#305 re-check 3).
+		let now = Instant::now();
+		let waits = Arc::new(waits(Duration::from_secs(50)));
+		open(&waits, 1, now);
+		waits.channel_created(1, TEMP);
+		let funded = ChannelId::from_bytes([4; 32]);
+		let w = Arc::clone(&waits);
+		let abandoned = unlocked(move || {
+			w.opens_without_client(|_| {
+				open(&w, 2, now);
+				w.channel_created(2, funded);
+				false
+			})
+		});
+		assert_eq!(abandoned, vec![(client(), 1, TEMP)]);
+		assert_eq!(waits.opens_without_client(|_| true), vec![], "the client is back for open 2");
+	}
+
+	#[test]
+	fn an_open_retried_while_it_is_looked_at_is_left_to_the_next_tick() {
+		// Open 1 is looked at with no channel yet; LDK takes it before the opens are locked
+		// again. Its channel is a new one, so the old answer isn't used for it.
+		let now = Instant::now();
+		let waits = Arc::new(waits(Duration::from_secs(50)));
+		open(&waits, 1, now);
+		let w = Arc::clone(&waits);
+		let abandoned = unlocked(move || {
+			w.opens_without_client(|_| {
+				w.channel_created(1, TEMP);
+				false
+			})
+		});
+		assert!(abandoned.is_empty(), "open 1 changed since it was looked at");
+		assert_eq!(waits.opens_without_client(|_| false), vec![(client(), 1, TEMP)]);
+	}
+
+	#[test]
+	fn a_wait_that_comes_in_while_clients_are_looked_at_is_not_retried_on_the_old_answer() {
+		let now = Instant::now();
+		let waits = Arc::new(waits(Duration::from_secs(50)));
+		open(&waits, 1, now);
+		assert!(waits.wait_for_client(1, now));
+		let w = Arc::clone(&waits);
+		let (retry, _) = unlocked(move || {
+			w.take_due(now, |_| {
+				open(&w, 2, now);
+				assert!(w.wait_for_client(2, now));
+				true
+			})
+		});
+		assert_eq!(retry.len(), 1, "only wait 1 was looked at");
+		let (retry, _) = waits.take_due(now, |_| true);
+		assert_eq!(retry.len(), 1, "wait 2, on the next tick");
 	}
 
 	#[test]

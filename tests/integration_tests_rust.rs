@@ -10562,10 +10562,12 @@ async fn do_lsps2_client_dropping_mid_open(drop: MidOpenDrop) {
 	.await;
 	assert!(service_node.waiting_first_payments().is_empty(), "the client was connected");
 	// The open stays under way a few of the service's one-second ticks, which look at its client
-	// (the peer manager) while the client is connected; the cut then reports the disconnect as a
-	// tick may be looking. With more than one worker the two run at once: when a tick asked the
-	// peer manager with the opens locked, this deadlocked every peer (#305 re-check). Before
-	// `funding_signed` the proxy's delay of the client's `accept_channel` did that already.
+	// (the peer manager) while it is connected, before the cut reports the disconnect; with more
+	// than one worker a tick and the disconnect can run at once. That only gives the lock order a
+	// chance to show: these tests pass with the opens locked around `is_connected` too (the
+	// deadlock needs the two to meet within a tick), so they don't guard it. The guard is the unit
+	// test `is_connected_is_asked_with_the_opens_unlocked` (#305 re-check 3). Before
+	// `funding_signed` the proxy's delay of the client's `accept_channel` holds the open already.
 	if drop != MidOpenDrop::BeforeFundingSigned {
 		tokio::time::sleep(Duration::from_secs(3)).await;
 	}
