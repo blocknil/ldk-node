@@ -24,8 +24,9 @@
 //! - after the client's `accept_channel`, LDK closes the channel (`ClosureReason::DisconnectedPeer`);
 //! - before it, LDK keeps the open, to send `open_channel` again when the client reconnects, and
 //!   says nothing. The provider then closes the unfunded channel itself
-//!   (`LSPS2ServiceLiquiditySource::process_jit_waits`), so a reconnect can't complete an open
-//!   whose payment, and so whose opening fee, was failed back.
+//!   (`LSPS2ServiceLiquiditySource::process_jit_waits`, woken by the disconnect itself, and
+//!   abandoning the open even if the client is back by then), so a reconnect can't complete an
+//!   open whose payment, and so whose opening fee, was failed back.
 //!
 //! A close is matched to the open by its channel id, not by its `user_channel_id` alone: a flow
 //! keeps its `user_channel_id` across payments, and a late close of an earlier attempt's channel
@@ -76,6 +77,10 @@ struct JitOpen {
 	/// The ids of the channel this attempt opened: the temporary one, then the funded one once LDK
 	/// has the funding transaction.
 	channel_ids: Vec<ChannelId>,
+	/// The client disconnected after this attempt's `open_channel` was sent: the open is to be
+	/// abandoned even if the client is back by the time the provider looks (see
+	/// [`JitWaits::client_disconnected`]).
+	client_left: bool,
 }
 
 /// What a closed channel means for the open of its `user_channel_id`.
@@ -135,6 +140,7 @@ impl JitWaits {
 			Some(open) if open.state != State::Abandoned => {
 				open.state = State::Opening;
 				open.channel_ids.clear();
+				open.client_left = false;
 				false
 			},
 			_ => {
@@ -147,6 +153,7 @@ impl JitWaits {
 					deadline,
 					state,
 					channel_ids,
+					client_left: false,
 				};
 				opens.insert(user_channel_id, open);
 				true
@@ -184,6 +191,7 @@ impl JitWaits {
 		if let Some(open) = self.opens.lock().expect("lock").get_mut(&user_channel_id) {
 			if open.state == State::Opening {
 				open.channel_ids = vec![temporary_channel_id];
+				open.client_left = false;
 			}
 		}
 	}
@@ -220,9 +228,27 @@ impl JitWaits {
 		}
 	}
 
-	/// The opens under way whose client isn't connected, as `(client, user_channel_id, the
-	/// channel's current id)`: the candidates for [`Self::abandon`] once the caller has checked
-	/// LDK still has their channel unfunded.
+	/// `client` disconnected: every open under way to it whose channel LDK took (its
+	/// `open_channel` sent) is marked as left, so it is abandoned even if the client reconnects
+	/// before the provider looks; LDK would otherwise resume such an open on the reconnect, where
+	/// bLIP-52 §5 fails it. Returns whether any open was marked.
+	pub(crate) fn client_disconnected(&self, client: &PublicKey) -> bool {
+		let mut marked = false;
+		for open in self.opens.lock().expect("lock").values_mut() {
+			if open.state == State::Opening
+				&& open.client == *client
+				&& !open.channel_ids.is_empty()
+			{
+				open.client_left = true;
+				marked = true;
+			}
+		}
+		marked
+	}
+
+	/// The opens under way whose client left them (disconnected since their `open_channel`, or
+	/// isn't connected), as `(client, user_channel_id, the channel's current id)`: the candidates
+	/// for [`Self::abandon`] once the caller has checked LDK still has their channel unfunded.
 	pub(crate) fn opens_without_client(
 		&self, is_connected: impl Fn(&PublicKey) -> bool,
 	) -> Vec<(PublicKey, u128, ChannelId)> {
@@ -230,7 +256,9 @@ impl JitWaits {
 			.lock()
 			.expect("lock")
 			.iter()
-			.filter(|(_, open)| open.state == State::Opening && !is_connected(&open.client))
+			.filter(|(_, open)| {
+				open.state == State::Opening && (open.client_left || !is_connected(&open.client))
+			})
 			.filter_map(|(id, open)| open.channel_ids.last().map(|c| (open.client, *id, *c)))
 			.collect()
 	}
@@ -288,6 +316,7 @@ impl JitWaits {
 			if open.state == State::Waiting && is_connected(&open.client) {
 				open.state = State::Opening;
 				open.channel_ids.clear();
+				open.client_left = false;
 				retry.push(open.open_channel.clone());
 			}
 		}
@@ -458,6 +487,34 @@ mod tests {
 		assert!(waits.abandon(2, TEMP));
 		waits.unabandon(2);
 		assert_eq!(waits.opens_without_client(|_| false), vec![(client(), 2, TEMP)]);
+	}
+
+	#[test]
+	fn a_client_that_disconnects_mid_open_is_abandoned_even_once_back() {
+		// F5a: LDK resumes an unanswered open when its client reconnects; bLIP-52 §5 fails it. The
+		// disconnect is marked as it happens, so a client back before the provider looks still
+		// has its open abandoned.
+		let now = Instant::now();
+		let waits = waits(Duration::from_secs(50));
+		let other = PublicKey::from_secret_key(
+			&Secp256k1::new(),
+			&SecretKey::from_slice(&[8; 32]).unwrap(),
+		);
+		open(&waits, 1, now);
+		assert!(!waits.client_disconnected(&client()), "no open_channel sent yet");
+		waits.channel_created(1, TEMP);
+		assert!(!waits.client_disconnected(&other), "another peer");
+		assert!(waits.opens_without_client(|_| true).is_empty());
+		assert!(waits.client_disconnected(&client()));
+		assert_eq!(waits.opens_without_client(|_| true), vec![(client(), 1, TEMP)]);
+
+		// A new attempt's channel starts unmarked.
+		waits.channel_created(1, TEMP);
+		assert!(waits.opens_without_client(|_| true).is_empty());
+		// So does a retried open.
+		waits.client_disconnected(&client());
+		open(&waits, 1, now);
+		assert!(waits.opens_without_client(|_| true).is_empty());
 	}
 
 	#[test]

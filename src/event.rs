@@ -1349,15 +1349,37 @@ where
 
 						if result.is_err() {
 							release_unused_funding(unused_tx).await;
-						} else if let Some(vout) = funding_vout {
+						} else {
 							// Blocknil patch: the channel's id from now on, to match a JIT open's
-							// close to it (`jit_wait`).
-							let funding_txo = LdkOutPoint { txid, index: vout };
-							self.liquidity_source.lsps2_service().handle_funding_generated(
-								user_channel_id,
-								temporary_channel_id,
-								ChannelId::v1_from_funding_outpoint(funding_txo),
-							);
+							// close to it (`jit_wait`). LDK locates the funding output as above,
+							// and refuses a transaction where it can't, so `funding_vout` is
+							// known here; were it not, the id is LDK's own, else a close under
+							// it wouldn't be matched to the open and its payment would be held
+							// until the HTLC's expiry.
+							let channel_id = match funding_vout {
+								Some(vout) => {
+									Some(ChannelId::v1_from_funding_outpoint(LdkOutPoint {
+										txid,
+										index: vout,
+									}))
+								},
+								None => self
+									.channel_manager
+									.list_channels_with_counterparty(&counterparty_node_id)
+									.into_iter()
+									.find(|c| {
+										c.user_channel_id == user_channel_id
+											&& c.funding_txo.map(|o| o.txid) == Some(txid)
+									})
+									.map(|c| c.channel_id),
+							};
+							if let Some(channel_id) = channel_id {
+								self.liquidity_source.lsps2_service().handle_funding_generated(
+									user_channel_id,
+									temporary_channel_id,
+									channel_id,
+								);
+							}
 						}
 						match result {
 							Ok(()) => {},

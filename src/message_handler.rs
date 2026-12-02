@@ -398,6 +398,9 @@ where
 		// Blocknil patch (ldk3-lost-forward-match): ends the connection `held_payments` matches
 		// a lost forward against.
 		self.held_payments.peer_disconnected(&their_node_id);
+		// Blocknil patch (#305): a JIT client leaving an open under way has it abandoned at once,
+		// before it can reconnect (bLIP-52 §5).
+		self.liquidity_source.lsps2_service().client_disconnected(&their_node_id);
 		let lsps = self.liquidity_source.liquidity_manager();
 		self.app_messages.disconnected_beside(&*lsps, their_node_id)
 	}
