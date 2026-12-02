@@ -249,15 +249,20 @@ impl JitWaits {
 	/// The opens under way whose client left them (disconnected since their `open_channel`, or
 	/// isn't connected), as `(client, user_channel_id, the channel's current id)`: the candidates
 	/// for [`Self::abandon`] once the caller has checked LDK still has their channel unfunded.
+	///
+	/// `is_connected` is called with the opens unlocked (see [`Self::connected_clients`]).
 	pub(crate) fn opens_without_client(
 		&self, is_connected: impl Fn(&PublicKey) -> bool,
 	) -> Vec<(PublicKey, u128, ChannelId)> {
+		let connected = self.connected_clients(State::Opening, is_connected);
 		self.opens
 			.lock()
 			.expect("lock")
 			.iter()
 			.filter(|(_, open)| {
-				open.state == State::Opening && (open.client_left || !is_connected(&open.client))
+				// A client not looked at (its open came in since) isn't taken for gone.
+				open.state == State::Opening
+					&& (open.client_left || connected.get(&open.client) == Some(&false))
 			})
 			.filter_map(|(id, open)| open.channel_ids.last().map(|c| (open.client, *id, *c)))
 			.collect()
@@ -298,9 +303,12 @@ impl JitWaits {
 	/// `(client, user_channel_id)` to fail back (forgotten). Only a wait expires: an open under
 	/// way ends in a ready channel or a close, and one whose client left is abandoned
 	/// ([`Self::opens_without_client`]).
+	///
+	/// `is_connected` is called with the opens unlocked (see [`Self::connected_clients`]).
 	pub(crate) fn take_due(
 		&self, now: Instant, is_connected: impl Fn(&PublicKey) -> bool,
 	) -> (Vec<LSPS2ServiceEvent>, Vec<(PublicKey, u128)>) {
+		let connected = self.connected_clients(State::Waiting, is_connected);
 		let mut opens = self.opens.lock().expect("lock");
 		let expired: Vec<u128> = opens
 			.iter()
@@ -313,7 +321,7 @@ impl JitWaits {
 			.collect();
 		let mut retry = Vec::new();
 		for open in opens.values_mut() {
-			if open.state == State::Waiting && is_connected(&open.client) {
+			if open.state == State::Waiting && connected.get(&open.client) == Some(&true) {
 				open.state = State::Opening;
 				open.channel_ids.clear();
 				open.client_left = false;
@@ -321,6 +329,25 @@ impl JitWaits {
 			}
 		}
 		(retry, expired)
+	}
+
+	/// Whether each client with an open in `state` is connected, asked of `is_connected` once the
+	/// opens are unlocked again. `is_connected` asks the peer manager, which holds its peer locks
+	/// while it reports a disconnect to [`Self::client_disconnected`], which takes the opens: asked
+	/// with the opens locked, the two would deadlock, and with them every peer (#305 re-check).
+	/// An open that comes in after this has no answer; the callers leave it to the next tick.
+	fn connected_clients(
+		&self, state: State, is_connected: impl Fn(&PublicKey) -> bool,
+	) -> HashMap<PublicKey, bool> {
+		let clients: Vec<PublicKey> = self
+			.opens
+			.lock()
+			.expect("lock")
+			.values()
+			.filter(|open| open.state == state)
+			.map(|open| open.client)
+			.collect();
+		clients.into_iter().map(|client| (client, is_connected(&client))).collect()
 	}
 
 	/// The first payments waiting for their client: `(client, amount to forward in msat)`.
@@ -515,6 +542,80 @@ mod tests {
 		waits.client_disconnected(&client());
 		open(&waits, 1, now);
 		assert!(waits.opens_without_client(|_| true).is_empty());
+	}
+
+	/// Runs `report` on another thread, as the peer manager reports a disconnect while it holds
+	/// the peer locks `is_connected` needs; true if it finished within 5 s.
+	fn reported_from_another_thread(waits: &Arc<JitWaits>, report: fn(&JitWaits)) -> bool {
+		let (done, finished) = std::sync::mpsc::channel();
+		let waits = Arc::clone(waits);
+		std::thread::spawn(move || {
+			report(&waits);
+			let _ = done.send(());
+		});
+		finished.recv_timeout(Duration::from_secs(5)).is_ok()
+	}
+
+	#[test]
+	fn is_connected_is_asked_with_the_opens_unlocked() {
+		// #305 re-check: the peer manager holds its peer locks while it reports a disconnect
+		// (which takes the opens), and `is_connected` takes them; asked with the opens locked, a
+		// disconnect during a tick deadlocks every peer. Here `is_connected` waits on a disconnect
+		// reported from another thread, as it would wait on the peer manager's locks.
+		let now = Instant::now();
+		let waits = Arc::new(waits(Duration::from_secs(50)));
+		open(&waits, 1, now);
+		waits.channel_created(1, TEMP);
+		let abandoned = waits.opens_without_client(|_| {
+			assert!(
+				reported_from_another_thread(&waits, |w| {
+					w.client_disconnected(&client());
+				}),
+				"the disconnect waited on the opens: is_connected was asked with them locked"
+			);
+			true
+		});
+		// The disconnect marked the open while its client was looked at: it is abandoned.
+		assert_eq!(abandoned, vec![(client(), 1, TEMP)]);
+
+		open(&waits, 2, now);
+		assert!(waits.wait_for_client(2, now));
+		let (retry, expired) = waits.take_due(now, |_| {
+			assert!(
+				reported_from_another_thread(&waits, |w| {
+					w.client_disconnected(&client());
+				}),
+				"the disconnect waited on the opens: is_connected was asked with them locked"
+			);
+			true
+		});
+		assert_eq!(retry.len(), 1);
+		assert!(expired.is_empty());
+	}
+
+	#[test]
+	fn an_open_that_comes_in_while_clients_are_looked_at_is_left_to_the_next_tick() {
+		// Clients are looked at with the opens unlocked, so an open can come in meanwhile; with no
+		// answer for its client it is neither abandoned nor retried.
+		let now = Instant::now();
+		let waits = Arc::new(waits(Duration::from_secs(50)));
+		open(&waits, 1, now);
+		waits.channel_created(1, TEMP);
+		let other = PublicKey::from_secret_key(
+			&Secp256k1::new(),
+			&SecretKey::from_slice(&[8; 32]).unwrap(),
+		);
+		let mut late = open_channel(2);
+		if let LSPS2ServiceEvent::OpenChannel { their_network_key, .. } = &mut late {
+			*their_network_key = other;
+		}
+		let abandoned = waits.opens_without_client(|_| {
+			waits.opening(late.clone(), now);
+			waits.channel_created(2, TEMP);
+			true
+		});
+		assert!(abandoned.is_empty(), "the late open's client was never looked at");
+		assert_eq!(waits.opens_without_client(|c| *c != other), vec![(other, 2, TEMP)]);
 	}
 
 	#[test]

@@ -10561,6 +10561,19 @@ async fn do_lsps2_client_dropping_mid_open(drop: MidOpenDrop) {
 	})
 	.await;
 	assert!(service_node.waiting_first_payments().is_empty(), "the client was connected");
+	// The open stays under way a few of the service's one-second ticks, which look at its client
+	// (the peer manager) while the client is connected; the cut then reports the disconnect as a
+	// tick may be looking. With more than one worker the two run at once: when a tick asked the
+	// peer manager with the opens locked, this deadlocked every peer (#305 re-check). Before
+	// `funding_signed` the proxy's delay of the client's `accept_channel` did that already.
+	if drop != MidOpenDrop::BeforeFundingSigned {
+		tokio::time::sleep(Duration::from_secs(3)).await;
+	}
+	assert!(
+		to_client().iter().any(|c| !c.is_channel_ready),
+		"the open moved past the drop point while held: {:?}",
+		to_client()
+	);
 	mode.store(PROXY_CUT, Ordering::SeqCst);
 	let cut = std::time::Instant::now();
 	if drop == MidOpenDrop::BeforeAcceptChannelAndBackAtOnce {
@@ -10612,17 +10625,17 @@ async fn do_lsps2_client_dropping_mid_open(drop: MidOpenDrop) {
 	assert!(service_node.waiting_first_payments().is_empty());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lsps2_client_dropping_before_accept_channel_is_failed_back_at_once() {
 	do_lsps2_client_dropping_mid_open(MidOpenDrop::BeforeAcceptChannel).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lsps2_client_dropping_before_funding_signed_is_failed_back_at_once() {
 	do_lsps2_client_dropping_mid_open(MidOpenDrop::BeforeFundingSigned).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lsps2_client_dropping_before_accept_channel_and_back_at_once_is_failed_back() {
 	do_lsps2_client_dropping_mid_open(MidOpenDrop::BeforeAcceptChannelAndBackAtOnce).await;
 }
@@ -10633,7 +10646,7 @@ async fn lsps2_client_dropping_before_accept_channel_and_back_at_once_is_failed_
 /// and the funding confirms. The service's re-check before it abandons an open is what keeps it;
 /// without it, the service would close a funded channel and fail its payment. (From the #305
 /// checkpoint review.)
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lsps2_client_dropping_after_funding_signed_keeps_its_funded_channel() {
 	use std::sync::atomic::Ordering;
 
