@@ -12379,3 +12379,131 @@ async fn channel_quiescence_proposed_and_answered() {
 	node_a.stop().unwrap();
 	node_b.stop().unwrap();
 }
+
+/// A [`KVStore`] that fails every `ChannelManager` write once `fail_writes` is set, so the
+/// background processor fails the next time it persists the manager.
+struct ManagerFailingStore {
+	inner: Arc<InMemoryStore>,
+	fail_writes: Arc<AtomicBool>,
+}
+
+impl KVStore for ManagerFailingStore {
+	fn read(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
+	) -> impl Future<Output = Result<Vec<u8>, lightning::io::Error>> + 'static + Send {
+		KVStore::read(&*self.inner, primary_namespace, secondary_namespace, key)
+	}
+
+	fn write(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, buf: Vec<u8>,
+	) -> impl Future<Output = Result<(), lightning::io::Error>> + 'static + Send {
+		let fails = self.fail_writes.load(Ordering::Acquire)
+			&& primary_namespace.is_empty()
+			&& secondary_namespace.is_empty()
+			&& key == "manager";
+		let write = KVStore::write(&*self.inner, primary_namespace, secondary_namespace, key, buf);
+		async move {
+			if fails {
+				return Err(lightning::io::Error::new(
+					lightning::io::ErrorKind::Other,
+					"injected ChannelManager persistence failure",
+				));
+			}
+			write.await
+		}
+	}
+
+	fn remove(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, lazy: bool,
+	) -> impl Future<Output = Result<(), lightning::io::Error>> + 'static + Send {
+		KVStore::remove(&*self.inner, primary_namespace, secondary_namespace, key, lazy)
+	}
+
+	fn list(
+		&self, primary_namespace: &str, secondary_namespace: &str,
+	) -> impl Future<Output = Result<Vec<String>, lightning::io::Error>> + 'static + Send {
+		KVStore::list(&*self.inner, primary_namespace, secondary_namespace)
+	}
+}
+
+impl PaginatedKVStore for ManagerFailingStore {
+	fn list_paginated(
+		&self, primary_namespace: &str, secondary_namespace: &str, page_token: Option<PageToken>,
+	) -> impl Future<Output = Result<PaginatedListResponse, lightning::io::Error>> + 'static + Send
+	{
+		PaginatedKVStore::list_paginated(
+			&*self.inner,
+			primary_namespace,
+			secondary_namespace,
+			page_token,
+		)
+	}
+}
+
+// Upstream #1260 (14c6059): once the background processor fails, the node cuts off its peers and
+// refuses new connections, but keeps syncing the chain. Before it, a failed background processor
+// stopped every background task, chain sync included.
+#[cfg(feature = "chain-esplora")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn failed_background_processing_keeps_chain_sync_and_refuses_peers() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+
+	let config_a = random_config();
+	setup_builder!(builder_a, config_a.node_config);
+	let mut sync_config = EsploraSyncConfig::default();
+	sync_config.background_sync_config = Some(ldk_node::config::BackgroundSyncConfig {
+		onchain_wallet_sync_interval_secs: 10,
+		lightning_wallet_sync_interval_secs: 10,
+		fee_rate_cache_update_interval_secs: 10,
+	});
+	builder_a.set_chain_source_esplora(
+		format!("http://{}", electrsd.esplora_url.as_ref().unwrap()),
+		Some(sync_config),
+	);
+	let fail_writes = Arc::new(AtomicBool::new(false));
+	let store = ManagerFailingStore {
+		inner: Arc::new(InMemoryStore::new()),
+		fail_writes: Arc::clone(&fail_writes),
+	};
+	let node_a = builder_a.build_with_store(config_a.node_entropy.into(), store).unwrap();
+	node_a.start().unwrap();
+
+	let node_b = setup_node(&random_chain_source(&bitcoind, &electrsd), random_config());
+	let addr_b = node_b.listening_addresses().unwrap().first().unwrap().clone();
+	node_a.connect(node_b.node_id(), addr_b.clone(), false).unwrap();
+	assert!(node_a.list_peers().iter().any(|p| p.node_id == node_b.node_id() && p.is_connected));
+
+	// A new block makes the manager need persisting, and the background sync connects it.
+	fail_writes.store(true, Ordering::Release);
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	let disconnected = tokio::time::timeout(Duration::from_secs(60), async {
+		while node_a.list_peers().iter().any(|p| p.is_connected) {
+			tokio::time::sleep(Duration::from_millis(100)).await;
+		}
+	})
+	.await;
+	assert!(disconnected.is_ok(), "the failed background processor never cut off the peers");
+
+	// New connections are refused, outbound here and inbound at the listener.
+	assert_eq!(Err(NodeError::ConnectionFailed), node_a.connect(node_b.node_id(), addr_b, false));
+	let addr_a = node_a.listening_addresses().unwrap().first().unwrap().clone();
+	let _ = node_b.connect(node_a.node_id(), addr_a, false);
+	tokio::time::sleep(Duration::from_secs(1)).await;
+	assert!(!node_a.list_peers().iter().any(|p| p.is_connected));
+
+	// The chain is still followed.
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 3).await;
+	let tip = bitcoind.client.get_blockchain_info().unwrap().blocks as u32;
+	let synced = tokio::time::timeout(Duration::from_secs(60), async {
+		while node_a.status().current_best_block.height < tip {
+			tokio::time::sleep(Duration::from_millis(200)).await;
+		}
+	})
+	.await;
+	assert!(synced.is_ok(), "chain sync stopped with the background processor");
+
+	// The node reports the failed persistence when stopped.
+	assert_eq!(Err(NodeError::PersistenceFailed), node_a.stop());
+	node_b.stop().unwrap();
+}
+
