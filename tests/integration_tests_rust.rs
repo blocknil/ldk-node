@@ -59,6 +59,7 @@ use ldk_node::{
 };
 use lightning::chain::channelmonitor::ANTI_REORG_DELAY;
 use lightning::ln::channelmanager::{PaymentId, BREAKDOWN_TIMEOUT};
+use lightning::ln::msgs::SocketAddress;
 use lightning::routing::gossip::{NodeAlias, NodeId};
 use lightning::routing::router::RouteParametersConfig;
 use lightning::util::persist::{KVStore, PageToken, PaginatedKVStore, PaginatedListResponse};
@@ -9681,9 +9682,53 @@ async fn setup_lsps2_nodes_with_max_client_to_self_delay<
 		client_trusts_0conf,
 		max_client_to_self_delay,
 		false,
+		None,
 	)
 	.await;
 	(service_node, client_node, payer_node)
+}
+
+/// Like [`setup_lsps2_nodes`], with every line the service logs collected, to check what it
+/// failed a payment back with ([`assert_failed_back_with_temporary_channel_failure`]).
+async fn setup_lsps2_nodes_logged<S: PaginatedKVStore + Send + Sync + 'static>(
+	bitcoind: &BitcoinD, electrsd: &ElectrsD, service_store: S, service_funds_sat: u64,
+	client_trusts_0conf: bool,
+) -> (TestNode, TestNode, TestNode, Arc<CollectingLogWriter>) {
+	let service_log = Arc::new(CollectingLogWriter::new());
+	let (_, _, service_node, client_node, payer_node) = setup_lsps2_nodes_inner(
+		bitcoind,
+		electrsd,
+		service_store,
+		service_funds_sat,
+		client_trusts_0conf,
+		1024,
+		false,
+		Some(Arc::clone(&service_log)),
+	)
+	.await;
+	(service_node, client_node, payer_node, service_log)
+}
+
+/// The line LDK logs as it fails an HTLC back from the node with `reason` (a
+/// `LocalHTLCFailureReason`, as `Debug` prints it), in `fail_htlc_backwards_internal`.
+fn failed_back_with(reason: &str) -> String {
+	format!("HTLC backwards from us: HTLC failure {} error code", reason)
+}
+
+/// Blocknil (#305): the service failed the first payment back with `temporary_channel_failure`
+/// (bLIP-52 §4's hold timeout, §5's disconnect), and never with `unknown_next_peer`. What the
+/// payer gets isn't visible to an ldk-node payer, so it's read from the service's log.
+fn assert_failed_back_with_temporary_channel_failure(service_log: &CollectingLogWriter) {
+	assert!(
+		service_log.contains(&failed_back_with("TemporaryChannelFailure")),
+		"not failed back with temporary_channel_failure: {:?}",
+		service_log.lines().iter().filter(|l| l.contains("backwards from us")).collect::<Vec<_>>()
+	);
+	assert!(
+		!service_log.contains(&failed_back_with("UnknownNextPeer")),
+		"failed back with unknown_next_peer: {:?}",
+		service_log.lines().iter().filter(|l| l.contains("backwards from us")).collect::<Vec<_>>()
+	);
 }
 
 /// Also returns the service's test config and LSPS2 config, to build it again over its store.
@@ -9691,6 +9736,7 @@ async fn setup_lsps2_nodes_with_max_client_to_self_delay<
 async fn setup_lsps2_nodes_inner<S: PaginatedKVStore + Send + Sync + 'static>(
 	bitcoind: &BitcoinD, electrsd: &ElectrsD, service_store: S, service_funds_sat: u64,
 	client_trusts_0conf: bool, max_client_to_self_delay: u32, lsps5: bool,
+	service_log: Option<Arc<CollectingLogWriter>>,
 ) -> (TestConfig, LSPS2ServiceConfig, TestNode, TestNode, TestNode) {
 	let esplora_url = format!("http://{}", electrsd.esplora_url.as_ref().unwrap());
 
@@ -9717,6 +9763,9 @@ async fn setup_lsps2_nodes_inner<S: PaginatedKVStore + Send + Sync + 'static>(
 	setup_builder!(service_builder, service_config.node_config);
 	service_builder.set_chain_source_esplora(esplora_url.clone(), Some(sync_config));
 	service_builder.enable_liquidity_provider(lsps2_service_config.clone());
+	if let Some(service_log) = service_log {
+		service_builder.set_custom_logger(service_log);
+	}
 	if lsps5 {
 		service_builder.set_liquidity_provider_lsps5(Default::default());
 	}
@@ -10067,8 +10116,8 @@ async fn lsps2_service_holds_client_to_the_offered_max_to_self_delay() {
 async fn lsps2_service_fails_payment_if_client_is_disconnected() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let service_store = TestSyncStore::new(random_config().node_config.storage_dir_path.into());
-	let (service_node, client_node, payer_node) =
-		setup_lsps2_nodes(&bitcoind, &electrsd, service_store, 10_000_000, true).await;
+	let (service_node, client_node, payer_node, service_log) =
+		setup_lsps2_nodes_logged(&bitcoind, &electrsd, service_store, 10_000_000, true).await;
 	// Blocknil patch: a first payment waits for an offline client unless the wait is zero, which
 	// gives upstream's behaviour tested here (see
 	// `lsps2_first_payment_waits_for_its_offline_client`).
@@ -10097,6 +10146,8 @@ async fn lsps2_service_fails_payment_if_client_is_disconnected() {
 
 	payer_node.bolt11_payment().send(&jit_invoice, None).unwrap();
 	expect_event!(payer_node, PaymentFailed);
+	// Blocknil patch (#305): a zero hold timed out at once (bLIP-52 §4).
+	assert_failed_back_with_temporary_channel_failure(&service_log);
 
 	// Once the client is reachable again, a retry of the payment succeeds.
 	client_node.start().unwrap();
@@ -10147,8 +10198,8 @@ async fn lsps2_first_payment_waits_for_its_offline_client() {
 	// the payment failed back after the wait.
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let service_store = TestSyncStore::new(random_config().node_config.storage_dir_path.into());
-	let (service_node, client_node, payer_node) =
-		setup_lsps2_nodes(&bitcoind, &electrsd, service_store, 10_000_000, true).await;
+	let (service_node, client_node, payer_node, service_log) =
+		setup_lsps2_nodes_logged(&bitcoind, &electrsd, service_store, 10_000_000, true).await;
 	let woken = Arc::new(std::sync::Mutex::new(Vec::new()));
 	let woken_by_handler = Arc::clone(&woken);
 	service_node.set_payment_held_handler(Arc::new(move |client| {
@@ -10197,6 +10248,8 @@ async fn lsps2_first_payment_waits_for_its_offline_client() {
 	assert_eq!(*woken.lock().unwrap(), vec![client_node.node_id()]);
 	expect_event!(payer_node, PaymentFailed);
 	assert!(service_node.waiting_first_payments().is_empty());
+	// #305: the hold timed out (bLIP-52 §4).
+	assert_failed_back_with_temporary_channel_failure(&service_log);
 
 	// It comes back while the payment waits: the channel opens and the payment goes through.
 	service_node.set_hold_duration(Duration::from_secs(60));
@@ -10241,6 +10294,7 @@ async fn lsps2_payment_stuck_by_a_restart_mid_open_is_failed_back() {
 			true,
 			1024,
 			false,
+			None,
 		)
 		.await;
 	service_node.set_hold_duration(Duration::from_secs(120));
@@ -10302,6 +10356,372 @@ async fn lsps2_payment_stuck_by_a_restart_mid_open_is_failed_back() {
 	assert!(service_node.waiting_first_payments().is_empty());
 }
 
+/// How [`stalling_proxy`] treats a connection's bytes, set by the test as it goes (#305).
+const PROXY_PASS: u8 = 0;
+/// Nothing is read either way: nothing is lost, and both sides still see the connection open.
+const PROXY_STALL: u8 = 1;
+/// Every connection is shut both ways, bytes not yet passed on are dropped, and new connections
+/// are closed as they come: the client is gone and can't reconnect while it stays cut.
+const PROXY_CUT: u8 = 2;
+/// What the client sends goes on three seconds later; what the service sends comes at once.
+const PROXY_DELAY_CLIENT: u8 = 3;
+
+/// Blocknil (#305): a TCP proxy to `to` on a port of its own, returned, driven by `mode` (see
+/// [`PROXY_PASS`] and the others), to drop a JIT client at a chosen point of its channel's open.
+fn stalling_proxy(to: String, mode: Arc<std::sync::atomic::AtomicU8>) -> u16 {
+	use std::io::{Read, Write};
+	use std::sync::atomic::Ordering;
+	let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+	let port = listener.local_addr().unwrap().port();
+	let pipe = |mut from: std::net::TcpStream,
+	            mut into: std::net::TcpStream,
+	            from_client: bool,
+	            mode: Arc<std::sync::atomic::AtomicU8>| {
+		std::thread::spawn(move || {
+			from.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+			let mut buffer = vec![0u8; 64 * 1024];
+			'pipe: loop {
+				match mode.load(Ordering::SeqCst) {
+					PROXY_CUT => break,
+					PROXY_STALL => {
+						std::thread::sleep(Duration::from_millis(20));
+						continue;
+					},
+					_ => {},
+				}
+				let read = match from.read(&mut buffer) {
+					Ok(0) => break,
+					Ok(read) => read,
+					Err(e)
+						if matches!(
+							e.kind(),
+							std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+						) =>
+					{
+						continue
+					},
+					Err(_) => break,
+				};
+				if from_client && mode.load(Ordering::SeqCst) == PROXY_DELAY_CLIENT {
+					let due = std::time::Instant::now() + Duration::from_secs(3);
+					while std::time::Instant::now() < due {
+						if mode.load(Ordering::SeqCst) == PROXY_CUT {
+							break 'pipe;
+						}
+						std::thread::sleep(Duration::from_millis(10));
+					}
+				}
+				if mode.load(Ordering::SeqCst) == PROXY_CUT
+					|| into.write_all(&buffer[..read]).is_err()
+				{
+					break;
+				}
+			}
+			let _ = from.shutdown(std::net::Shutdown::Both);
+			let _ = into.shutdown(std::net::Shutdown::Both);
+		});
+	};
+	std::thread::spawn(move || {
+		for client in listener.incoming().flatten() {
+			if mode.load(Ordering::SeqCst) == PROXY_CUT {
+				let _ = client.shutdown(std::net::Shutdown::Both);
+				continue;
+			}
+			let Ok(upstream) = std::net::TcpStream::connect(&to) else { continue };
+			let _ = (client.set_nodelay(true), upstream.set_nodelay(true));
+			pipe(
+				client.try_clone().unwrap(),
+				upstream.try_clone().unwrap(),
+				true,
+				Arc::clone(&mode),
+			);
+			pipe(upstream, client, false, Arc::clone(&mode));
+		}
+	});
+	port
+}
+
+/// The next event of `node` that `wanted` accepts, skipping (and handling) any other.
+async fn next_event_where(node: &TestNode, what: &str, wanted: impl Fn(&Event) -> bool) -> Event {
+	tokio::time::timeout(Duration::from_secs(common::INTEROP_TIMEOUT_SECS), async {
+		loop {
+			let event = node.next_event_async().await;
+			node.event_handled().unwrap();
+			if wanted(&event) {
+				return event;
+			}
+			println!("{} skipped event {:?} waiting for {}", node.node_id(), event, what);
+		}
+	})
+	.await
+	.unwrap_or_else(|_| panic!("{} never got {}", node.node_id(), what))
+}
+
+async fn wait_until_true(what: &str, timeout: Duration, check: impl Fn() -> bool) {
+	tokio::time::timeout(timeout, async {
+		while !check() {
+			tokio::time::sleep(Duration::from_millis(100)).await;
+		}
+	})
+	.await
+	.unwrap_or_else(|_| panic!("timed out waiting until {}", what));
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MidOpenDrop {
+	/// After the service's `open_channel`, before the client's `accept_channel`: LDK keeps the
+	/// open to resend it on reconnect and says nothing, so the service abandons it.
+	BeforeAcceptChannel,
+	/// After the service made the funding (`funding_created` sent), before the client's
+	/// `funding_signed` reaches it: LDK closes the channel (`DisconnectedPeer`).
+	BeforeFundingSigned,
+	/// As [`Self::BeforeAcceptChannel`], but the client is back at once, before the service's
+	/// next look at its waits: LDK would resume the open on the reconnect, so the service
+	/// abandons it as the client disconnects.
+	BeforeAcceptChannelAndBackAtOnce,
+}
+
+/// Blocknil (#305), bLIP-52 (LSPS2) §5: "If the client disconnects before the LSP can receive
+/// `funding_signed` from the client, the LSP MUST fail the incoming payment parts with
+/// `temporary_channel_failure`, then return to the previous step (waiting for payment)."
+///
+/// A JIT client reaches the service through [`stalling_proxy`] and drops at `drop` of the open of
+/// its first payment, and stays gone. With a 60 s hold, the service then:
+/// - has no channel to it left (in the case before `accept_channel`, it closed the unfunded
+///   channel itself, so a reconnect can't complete an open whose fee was failed back);
+/// - failed the payment back at once: the payer's payment fails within seconds. (It doesn't
+///   retry: LDK marks the failed hop's channel in the payment's failed channels, and the JIT route
+///   hint is the only way.) Before #305 the parts were held for the client until the hold ran out
+///   (before `funding_signed`), or until the HTLC's expiry (before `accept_channel`).
+///
+/// The failure code (`temporary_channel_failure`) isn't visible to an ldk-node payer: it's read
+/// from the service's log here, and the rust-lightning patch's own tests check it on the wire.
+///
+/// The client comes back: no channel opens unasked. The payer pays again, and the channel opens
+/// and the payment arrives.
+async fn do_lsps2_client_dropping_mid_open(drop: MidOpenDrop) {
+	use std::sync::atomic::Ordering;
+
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let service_store = TestSyncStore::new(random_config().node_config.storage_dir_path.into());
+	let (service_node, _direct_client, payer_node, service_log) =
+		setup_lsps2_nodes_logged(&bitcoind, &electrsd, service_store, 10_000_000, true).await;
+	service_node.set_hold_duration(Duration::from_secs(60));
+
+	// The client knows the service only by the proxy's address.
+	let service_addr = service_node.listening_addresses().unwrap().first().unwrap().to_string();
+	let mode = Arc::new(std::sync::atomic::AtomicU8::new(PROXY_PASS));
+	let proxy_port = stalling_proxy(service_addr, Arc::clone(&mode));
+	let proxy_addr = SocketAddress::from_str(&format!("127.0.0.1:{}", proxy_port)).unwrap();
+	let esplora_url = format!("http://{}", electrsd.esplora_url.as_ref().unwrap());
+	let mut sync_config = EsploraSyncConfig::default();
+	sync_config.background_sync_config = None;
+	let client_config = random_config();
+	setup_builder!(client_builder, client_config.node_config);
+	client_builder.set_chain_source_esplora(esplora_url, Some(sync_config));
+	client_builder.add_liquidity_source(service_node.node_id(), proxy_addr.clone(), None, true);
+	let client_node = client_builder.build(client_config.node_entropy.into()).unwrap();
+	client_node.start().unwrap();
+	let client_id = client_node.node_id();
+	let to_client = || {
+		service_node
+			.list_channels()
+			.into_iter()
+			.filter(|c| c.counterparty.node_id == client_id)
+			.collect::<Vec<_>>()
+	};
+
+	let jit_amount_msat = 100_000_000;
+	let invoice_description =
+		Bolt11InvoiceDescription::Direct(Description::new(String::from("mid-open")).unwrap());
+	let jit_invoice = client_node
+		.bolt11_payment()
+		.receive_via_jit_channel(jit_amount_msat, &invoice_description.into(), 1024)
+		.unwrap();
+
+	mode.store(
+		match drop {
+			MidOpenDrop::BeforeAcceptChannel | MidOpenDrop::BeforeAcceptChannelAndBackAtOnce => {
+				PROXY_STALL
+			},
+			MidOpenDrop::BeforeFundingSigned => PROXY_DELAY_CLIENT,
+		},
+		Ordering::SeqCst,
+	);
+	payer_node.bolt11_payment().send(&jit_invoice, None).unwrap();
+	wait_until_true("the open reaches the drop point", Duration::from_secs(30), || {
+		to_client().iter().any(|c| {
+			!c.is_channel_ready
+				&& match drop {
+					MidOpenDrop::BeforeAcceptChannel
+					| MidOpenDrop::BeforeAcceptChannelAndBackAtOnce => c.funding_txo.is_none(),
+					MidOpenDrop::BeforeFundingSigned => c.funding_txo.is_some(),
+				}
+		})
+	})
+	.await;
+	assert!(service_node.waiting_first_payments().is_empty(), "the client was connected");
+	// The open stays under way a few of the service's one-second ticks, which look at its client
+	// (the peer manager) while it is connected, before the cut reports the disconnect; with more
+	// than one worker a tick and the disconnect can run at once. That only gives the lock order a
+	// chance to show: these tests pass with the opens locked around `is_connected` too (the
+	// deadlock needs the two to meet within a tick), so they don't guard it. The guard is the unit
+	// test `is_connected_is_asked_with_the_opens_unlocked` (#305 re-check 3). Before
+	// `funding_signed` the proxy's delay of the client's `accept_channel` holds the open already.
+	if drop != MidOpenDrop::BeforeFundingSigned {
+		tokio::time::sleep(Duration::from_secs(3)).await;
+	}
+	assert!(
+		to_client().iter().any(|c| !c.is_channel_ready),
+		"the open moved past the drop point while held: {:?}",
+		to_client()
+	);
+	mode.store(PROXY_CUT, Ordering::SeqCst);
+	let cut = std::time::Instant::now();
+	if drop == MidOpenDrop::BeforeAcceptChannelAndBackAtOnce {
+		// Back well within the service's one-second tick: the proxy's pipes see the cut within
+		// 20 ms, then the client connects again.
+		tokio::time::sleep(Duration::from_millis(60)).await;
+		mode.store(PROXY_PASS, Ordering::SeqCst);
+		client_node.connect(service_node.node_id(), proxy_addr.clone(), false).unwrap();
+		println!("#305 {:?}: the client was back {:?} after the drop", drop, cut.elapsed());
+	}
+
+	wait_until_true("the service has no channel to the client", Duration::from_secs(10), || {
+		to_client().is_empty()
+	})
+	.await;
+	let failed = tokio::time::timeout(Duration::from_secs(10), payer_node.next_event_async())
+		.await
+		.unwrap_or_else(|_| {
+			panic!(
+				"the payment wasn't failed back within 10 s of the drop (held for the client: {:?})",
+				service_node.waiting_first_payments()
+			)
+		});
+	assert!(matches!(failed, Event::PaymentFailed { .. }), "{:?}", failed);
+	payer_node.event_handled().unwrap();
+	println!("#305 {:?}: the payment failed {:?} after the drop", drop, cut.elapsed());
+	assert!(service_node.waiting_first_payments().is_empty());
+	assert!(to_client().is_empty());
+	assert_failed_back_with_temporary_channel_failure(&service_log);
+
+	// Back: no channel opens for the failed payment.
+	mode.store(PROXY_PASS, Ordering::SeqCst);
+	if drop != MidOpenDrop::BeforeAcceptChannelAndBackAtOnce {
+		client_node.connect(service_node.node_id(), proxy_addr, false).unwrap();
+	}
+	wait_until_true("the client is connected again", Duration::from_secs(10), || {
+		service_node.list_peers().iter().any(|p| p.node_id == client_id && p.is_connected)
+	})
+	.await;
+	tokio::time::sleep(Duration::from_secs(5)).await;
+	assert!(to_client().is_empty(), "a channel opened with no payment: {:?}", to_client());
+
+	// The payer pays again: the channel opens and the payment arrives.
+	let payer_payment_id = payer_node.bolt11_payment().send(&jit_invoice, None).unwrap();
+	next_event_where(&client_node, "the payment", |e| matches!(e, Event::PaymentReceived { .. }))
+		.await;
+	expect_payment_successful_event!(payer_node, payer_payment_id, None);
+	assert!(to_client().iter().any(|c| c.is_channel_ready));
+	assert!(service_node.waiting_first_payments().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lsps2_client_dropping_before_accept_channel_is_failed_back_at_once() {
+	do_lsps2_client_dropping_mid_open(MidOpenDrop::BeforeAcceptChannel).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lsps2_client_dropping_before_funding_signed_is_failed_back_at_once() {
+	do_lsps2_client_dropping_mid_open(MidOpenDrop::BeforeFundingSigned).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lsps2_client_dropping_before_accept_channel_and_back_at_once_is_failed_back() {
+	do_lsps2_client_dropping_mid_open(MidOpenDrop::BeforeAcceptChannelAndBackAtOnce).await;
+}
+
+/// Blocknil (#305): a client that drops after the service has its `funding_signed` (the funding
+/// broadcast) but before the channel is ready keeps its open: the channel is funded, so bLIP-52
+/// §5 doesn't apply, and the payment waits for the channel and arrives once the client is back
+/// and the funding confirms. The service's re-check before it abandons an open is what keeps it;
+/// without it, the service would close a funded channel and fail its payment. (From the #305
+/// checkpoint review.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lsps2_client_dropping_after_funding_signed_keeps_its_funded_channel() {
+	use std::sync::atomic::Ordering;
+
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let service_store = TestSyncStore::new(random_config().node_config.storage_dir_path.into());
+	let (service_node, _direct_client, payer_node, service_log) =
+		setup_lsps2_nodes_logged(&bitcoind, &electrsd, service_store, 10_000_000, true).await;
+	service_node.set_hold_duration(Duration::from_secs(60));
+
+	let service_addr = service_node.listening_addresses().unwrap().first().unwrap().to_string();
+	let mode = Arc::new(std::sync::atomic::AtomicU8::new(PROXY_PASS));
+	let proxy_port = stalling_proxy(service_addr, Arc::clone(&mode));
+	let proxy_addr = SocketAddress::from_str(&format!("127.0.0.1:{}", proxy_port)).unwrap();
+	let esplora_url = format!("http://{}", electrsd.esplora_url.as_ref().unwrap());
+	let mut sync_config = EsploraSyncConfig::default();
+	sync_config.background_sync_config = None;
+	let client_config = random_config();
+	setup_builder!(client_builder, client_config.node_config);
+	client_builder.set_chain_source_esplora(esplora_url, Some(sync_config));
+	// Not trusting 0-conf: the client sends `channel_ready` only once the funding confirms, so the
+	// service has `funding_signed` (and broadcast the funding) while the channel isn't ready.
+	client_builder.add_liquidity_source(service_node.node_id(), proxy_addr.clone(), None, false);
+	let client_node = client_builder.build(client_config.node_entropy.into()).unwrap();
+	client_node.start().unwrap();
+	let client_id = client_node.node_id();
+	let to_client = || {
+		service_node
+			.list_channels()
+			.into_iter()
+			.filter(|c| c.counterparty.node_id == client_id)
+			.collect::<Vec<_>>()
+	};
+
+	let jit_amount_msat = 100_000_000;
+	let invoice_description =
+		Bolt11InvoiceDescription::Direct(Description::new(String::from("after-signed")).unwrap());
+	let jit_invoice = client_node
+		.bolt11_payment()
+		.receive_via_jit_channel(jit_amount_msat, &invoice_description.into(), 1024)
+		.unwrap();
+	let payer_payment_id = payer_node.bolt11_payment().send(&jit_invoice, None).unwrap();
+	let in_mempool = || {
+		let mempool = bitcoind.client.get_raw_mempool().unwrap().into_model().unwrap();
+		!mempool.0.is_empty()
+	};
+	wait_until_true("funding_signed in, the funding broadcast", Duration::from_secs(30), || {
+		to_client().iter().any(|c| !c.is_channel_ready && c.funding_txo.is_some()) && in_mempool()
+	})
+	.await;
+	mode.store(PROXY_CUT, Ordering::SeqCst);
+	wait_until_true("the client is disconnected", Duration::from_secs(10), || {
+		!service_node.list_peers().iter().any(|p| p.node_id == client_id && p.is_connected)
+	})
+	.await;
+	// Several of the service's looks at its waits.
+	tokio::time::sleep(Duration::from_secs(5)).await;
+	assert_eq!(to_client().len(), 1, "a funded channel was closed: {:?}", to_client());
+	assert!(
+		!matches!(payer_node.next_event(), Some(Event::PaymentFailed { .. })),
+		"a payment into a funded channel was failed back"
+	);
+	assert!(!service_log.contains("HTLC backwards from us"), "a payment part was failed back");
+
+	mode.store(PROXY_PASS, Ordering::SeqCst);
+	client_node.connect(service_node.node_id(), proxy_addr, false).unwrap();
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	service_node.sync_wallets().unwrap();
+	client_node.sync_wallets().unwrap();
+	next_event_where(&client_node, "the payment", |e| matches!(e, Event::PaymentReceived { .. }))
+		.await;
+	expect_payment_successful_event!(payer_node, payer_payment_id, None);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn lsps2_jit_invoice_returns_the_fee_limits_of_the_offer_it_was_bought_with() {
 	// Blocknil patch (ldk3-jit-fee-limits, bitcoin-wallet#162): the offer a JIT invoice is bought
@@ -10321,6 +10741,7 @@ async fn lsps2_jit_invoice_returns_the_fee_limits_of_the_offer_it_was_bought_wit
 			true,
 			1024,
 			false,
+			None,
 		)
 		.await;
 	let service_id = service_node.node_id();
@@ -10431,6 +10852,7 @@ async fn lsps2_variable_amount_jit_invoice_returns_the_fee_limits_it_is_held_to(
 			true,
 			1024,
 			false,
+			None,
 		)
 		.await;
 	let service_id = service_node.node_id();
@@ -10612,7 +11034,16 @@ async fn lsps5_webhook_wakes_a_client_a_first_payment_waits_for_until_removed() 
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let service_store = TestSyncStore::new(random_config().node_config.storage_dir_path.into());
 	let (_, _, service_node, client_node, payer_node) =
-		setup_lsps2_nodes_inner(&bitcoind, &electrsd, service_store, 10_000_000, true, 1024, true)
+		setup_lsps2_nodes_inner(
+			&bitcoind,
+			&electrsd,
+			service_store,
+			10_000_000,
+			true,
+			1024,
+			true,
+			None,
+		)
 			.await;
 	let service_id = service_node.node_id();
 	let client_id = client_node.node_id();
