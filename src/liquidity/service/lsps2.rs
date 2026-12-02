@@ -511,9 +511,11 @@ where
 			// client's own error, say). Its close, reported meanwhile or still to come, was or
 			// will be taken for the abandoned open's (`ChannelClosed::Abandoned`), which fails
 			// nothing: so the parts are failed here, or they'd be held until the HTLC's expiry.
-			// Known limit: if that close was the client's own `error`, bLIP-52 §5 asks for
-			// `unknown_next_peer`, but this sends `temporary_channel_failure` (the cause isn't
-			// known here). Both fail the payment back; only the payer's retry hint differs.
+			// Divergence from bLIP-52 §5, approved by Esra on 2026-12-02: if that close was the
+			// client's own `error`, §5 asks for `unknown_next_peer`, but this sends
+			// `temporary_channel_failure` (the cause isn't known here). It takes a rare race (the
+			// client's `error` landing between the check above and our close), both codes fail
+			// the payment back, and the payer may retry, which is all the difference makes.
 			let still_open = self
 				.channel_manager
 				.list_channels_with_counterparty(client)
