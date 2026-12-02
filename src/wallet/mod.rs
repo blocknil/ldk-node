@@ -4741,8 +4741,9 @@ impl WalletKeysManager {
 		Self { inner, wallet, logger }
 	}
 
-	pub fn sign_message(&self, msg: &[u8]) -> String {
+	pub fn sign_message(&self, msg: &[u8]) -> Result<String, Error> {
 		message_signing::sign(msg, &self.inner.get_node_secret_key())
+			.map_err(|()| Error::InvalidMessage)
 	}
 
 	pub fn get_node_secret_key(&self) -> SecretKey {

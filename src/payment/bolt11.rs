@@ -225,6 +225,14 @@ impl Bolt11Payment {
 				log_error!(self.logger, "{}", invalid_amount_log);
 				return Err(Error::InvalidInvoice);
 			},
+			// rust-lightning 0.3 refuses an invoice for another network before sending anything.
+			Err(Bolt11PaymentError::UnsupportedChain) => {
+				log_error!(
+					self.logger,
+					"Failed to send payment: the invoice is for another network."
+				);
+				return Err(Error::InvalidNetwork);
+			},
 			Err(Bolt11PaymentError::SendingFailed(e)) => {
 				log_error!(self.logger, "Failed to send payment: {:?}", e);
 				match e {

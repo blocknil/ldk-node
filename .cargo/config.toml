@@ -1,0 +1,8 @@
+# Blocknil: rust-lightning 0.3 compiles its Electrum sync client (lightning-transaction-sync's
+# ElectrumSyncClient, which src/chain/electrum.rs uses) only with this cfg set (upstream
+# `e5af5480c`, "Gate electrum syncing behind the buggy_electrum_sync cfg flag"). Builds of this
+# crate on its own (its tests, CI) take it from here; a crate depending on ldk-node must set it in
+# its own config. A RUSTFLAGS environment variable replaces these flags entirely, so a build with
+# RUSTFLAGS set must add `--cfg buggy_electrum_sync` itself, or it fails to compile.
+[build]
+rustflags = ["--cfg", "buggy_electrum_sync"]

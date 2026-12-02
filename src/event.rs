@@ -2244,6 +2244,7 @@ where
 						.handle_payment_forwarded(
 							Some(next_htlc.channel_id),
 							skimmed_fee_msat.unwrap_or(0),
+							&prev_htlcs,
 						)
 						.await;
 				}

@@ -110,6 +110,8 @@ pub enum Error {
 	InvalidChannelId,
 	/// The given network is invalid.
 	InvalidNetwork,
+	/// The given message can't be signed, as it reads as a signed gossip message.
+	InvalidMessage,
 	/// The given URI is invalid.
 	InvalidUri,
 	/// The given quantity is invalid.
@@ -212,6 +214,12 @@ impl fmt::Display for Error {
 			Self::InvalidRefund => write!(f, "The given refund is invalid."),
 			Self::InvalidChannelId => write!(f, "The given channel ID is invalid."),
 			Self::InvalidNetwork => write!(f, "The given network is invalid."),
+			Self::InvalidMessage => {
+				write!(
+					f,
+					"The given message can't be signed, as it reads as a signed gossip message."
+				)
+			},
 			Self::InvalidUri => write!(f, "The given URI is invalid."),
 			Self::InvalidQuantity => write!(f, "The given quantity is invalid."),
 			Self::InvalidNodeAlias => write!(f, "The given node alias is invalid."),

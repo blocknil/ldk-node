@@ -12,7 +12,7 @@ use std::time::Duration;
 use bitcoin::secp256k1::PublicKey;
 use bitcoin::Transaction;
 use chrono::Utc;
-use lightning::events::HTLCHandlingFailureType;
+use lightning::events::{HTLCHandlingFailureType, InboundHTLCLocator};
 use lightning::ln::channelmanager::InterceptId;
 use lightning::ln::types::ChannelId;
 use lightning::sign::EntropySource;
@@ -246,11 +246,13 @@ where
 
 	pub(crate) async fn handle_payment_forwarded(
 		&self, next_channel_id: Option<ChannelId>, skimmed_fee_msat: u64,
+		prev_htlcs: &[InboundHTLCLocator],
 	) {
 		if let Some(next_channel_id) = next_channel_id {
 			if let Some(lsps2_service_handler) = self.liquidity_manager.lsps2_service_handler() {
-				if let Err(e) =
-					lsps2_service_handler.payment_forwarded(next_channel_id, skimmed_fee_msat).await
+				if let Err(e) = lsps2_service_handler
+					.payment_forwarded(next_channel_id, skimmed_fee_msat, prev_htlcs)
+					.await
 				{
 					log_error!(
 						self.logger,
@@ -452,6 +454,7 @@ where
 				opening_fee_msat: _,
 				user_channel_id,
 				intercept_scid: _,
+				max_client_to_self_delay: _,
 			} => {
 				if self.liquidity_manager.lsps2_service_handler().is_none() {
 					log_error!(self.logger, "Failed to handle LSPS2ServiceEvent as LSPS2 liquidity service was not configured.",);
