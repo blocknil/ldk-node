@@ -250,7 +250,7 @@ impl JitWaits {
 	/// isn't connected), as `(client, user_channel_id, the channel's current id)`: the candidates
 	/// for [`Self::abandon`] once the caller has checked LDK still has their channel unfunded.
 	///
-	/// `is_connected` is called with the opens unlocked (see [`Self::connected_clients`]).
+	/// `is_connected` is called with the opens unlocked (see [`Self::looked_at`]).
 	pub(crate) fn opens_without_client(
 		&self, is_connected: impl Fn(&PublicKey) -> bool,
 	) -> Vec<(PublicKey, u128, ChannelId)> {
@@ -307,7 +307,7 @@ impl JitWaits {
 	/// way ends in a ready channel or a close, and one whose client left is abandoned
 	/// ([`Self::opens_without_client`]).
 	///
-	/// `is_connected` is called with the opens unlocked (see [`Self::connected_clients`]).
+	/// `is_connected` is called with the opens unlocked (see [`Self::looked_at`]).
 	pub(crate) fn take_due(
 		&self, now: Instant, is_connected: impl Fn(&PublicKey) -> bool,
 	) -> (Vec<LSPS2ServiceEvent>, Vec<(PublicKey, u128)>) {
@@ -324,7 +324,11 @@ impl JitWaits {
 			.collect();
 		let mut retry = Vec::new();
 		for (id, open) in opens.iter_mut() {
-			// As in `opens_without_client`, only a wait looked at, and unchanged since.
+			// As in `opens_without_client`, only a wait looked at, and unchanged since. Here the
+			// channel-id half of the key is always `None`: a wait starts before `create_channel`,
+			// after `opening` cleared its channel ids, so a wait's key tells it only by its
+			// `user_channel_id`. The channel id matters for an `Opening` open, in
+			// `opens_without_client`.
 			if open.state == State::Waiting
 				&& looked_at.get(id) == Some(&(open.channel_ids.last().copied(), true))
 			{
