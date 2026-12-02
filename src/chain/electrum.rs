@@ -1450,11 +1450,9 @@ mod tests {
 		}
 	}
 
-	/// #309: a server that goes silent fails the fee answers once its request times out. The
-	/// fallback calls are for a server that refuses the histogram; against a silent one each would
-	/// wait out the client's whole timeout and retries again, holding the blocking thread (and the
-	/// drop of a runtime that waits for it) for three times as long. Counted at the server: one
-	/// batch, and no lone histogram or second estimates batch after it.
+	/// #309: the combined fee batch's result, judged without a server. A wrong answer count can't
+	/// be reached with electrum-client 0.25.2, so `fee_batch_outcome` is tested directly: a wrong
+	/// count or a refused method takes the fallback, any other error fails at once.
 	#[test]
 	fn a_fee_batch_with_the_wrong_number_of_answers_takes_the_fallback() {
 		use serde_json::json;
@@ -1485,6 +1483,11 @@ mod tests {
 		assert!(matches!(fee_batch_outcome(Err(timeout), 1), FeeBatchOutcome::Fail(_)));
 	}
 
+	/// #309: a server that goes silent fails the fee answers once its request times out. The
+	/// fallback calls are for a server that refuses the histogram; against a silent one each would
+	/// wait out the client's whole timeout and retries again, holding the blocking thread (and the
+	/// drop of a runtime that waits for it) for three times as long. Counted at the server: one
+	/// batch, and no lone histogram or second estimates batch after it.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn a_silent_server_fails_the_fee_answers_without_the_fallback_calls() {
 		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
