@@ -908,3 +908,240 @@ async fn forward_lost_to_a_customer_going_offline_is_counted() {
 	);
 	s.stop();
 }
+
+/// Blocknil patch (ldk3-held-fee-gate): the fee the customer's node recorded the provider kept out
+/// of the payment `invoice`.
+fn skimmed_fee_msat(customer: &TestNode, invoice: &Bolt11Invoice) -> Option<u64> {
+	let wanted = invoice.payment_hash().0;
+	let mut found = None;
+	let mut token = None;
+	while found.is_none() {
+		let page = customer.list_payments(token).unwrap();
+		found = page.payments.into_iter().find(|p| match &p.kind {
+			ldk_node::payment::PaymentKind::Bolt11 { hash, .. } => hash.0 == wanted,
+			_ => false,
+		});
+		token = match page.next_page_token {
+			Some(next) => Some(next),
+			None => break,
+		};
+	}
+	match &found.expect("the payment").kind {
+		ldk_node::payment::PaymentKind::Bolt11 { counterparty_skimmed_fee_msat, .. } => {
+			*counterparty_skimmed_fee_msat
+		},
+		other => panic!("not a BOLT 11 payment: {other:?}"),
+	}
+}
+
+/// Blocknil patch (ldk3-held-fee-gate): an invoice of the customer's, through the provider, for a
+/// payment the customer allowed the provider `fee_msat` of.
+fn invoice_with_fee(s: &Setup, amount_msat: u64, fee_msat: u64) -> Bolt11Invoice {
+	let description =
+		Bolt11InvoiceDescription::Direct(Description::new("gated".to_string()).unwrap());
+	let invoice = s
+		.customer
+		.bolt11_payment()
+		.receive_via_provider(Some(amount_msat), &description, 3600, s.provider.node_id())
+		.unwrap();
+	let hash = lightning_types::payment::PaymentHash(invoice.payment_hash().0);
+	s.customer.allow_provider_fee(hash, fee_msat).unwrap();
+	invoice
+}
+
+/// Blocknil patch (ldk3-held-fee-gate): `held` stays held for `wait`, not forwarded.
+async fn assert_still_held(s: &Setup, held: usize, wait: Duration) {
+	let from = Instant::now();
+	while from.elapsed() < wait {
+		assert_eq!(s.provider.held_payments().len(), held, "a gated part went out");
+		assert_eq!(s.provider.held_payment_gates().len(), held);
+		tokio::time::sleep(Duration::from_millis(50)).await;
+	}
+}
+
+/// Blocknil patch (ldk3-held-fee-gate): a part gated with its fee before the splice isn't
+/// forwarded when the splice locks (`ChannelReady`), although it fits then, nor on the timer;
+/// `set_held_payment_fee` releases it, and the customer records the fee kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gated_part_waits_for_its_release_past_the_splice_locking() {
+	let s = setup(&[1_500_000], 300_000).await;
+	s.customer.set_fee_provider(Some(s.provider.node_id()));
+	let reports = short_of_room_reports(&s.provider);
+	let (amount_msat, fee_msat) = (400_000_000, 1_000_000);
+	let invoice = invoice_with_fee(&s, amount_msat, fee_msat);
+	s.payer.bolt11_payment().send(&invoice, None).unwrap();
+	let short = next_report(&reports, Duration::from_secs(30)).await.expect("reported");
+
+	s.provider.hold_held_payment_with_fee(short.intercept_id, fee_msat).unwrap();
+	let gates = s.provider.held_payment_gates();
+	assert_eq!(gates.len(), 1);
+	assert_eq!((gates[0].intercept_id, gates[0].fee_msat), (short.intercept_id, fee_msat));
+	s.provider.splice_in(&s.customer_channel(), s.customer.node_id(), 600_000, None).unwrap();
+	wait_for(&s.provider, "the splice to lock", is_ready_with(s.customer.node_id())).await;
+	assert!(s.room_msat() >= amount_msat, "it fits now");
+	// Past the 5 s fallback timer.
+	assert_still_held(&s, 1, Duration::from_secs(7)).await;
+	assert!(next_report(&reports, Duration::from_millis(1)).await.is_none(), "reported once");
+
+	s.provider.set_held_payment_fee(short.intercept_id, fee_msat).unwrap();
+	wait_for(&s.customer, "the payment less the fee", is_received(amount_msat - fee_msat)).await;
+	wait_for(&s.payer, "its success", is_successful).await;
+	assert_eq!(skimmed_fee_msat(&s.customer, &invoice), Some(fee_msat));
+	assert!(s.provider.held_payment_gates().is_empty());
+	assert_eq!(s.provider.recent_held_payments()[0].fee_msat, fee_msat);
+	s.stop();
+}
+
+/// Blocknil patch (ldk3-held-fee-gate): a gated part that is never released fails back at the
+/// hold's deadline, and its gate goes with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gated_part_never_released_fails_back_at_its_deadline() {
+	let s = setup(&[1_000_000], 300_000).await;
+	s.provider.set_hold_duration(Duration::from_secs(8));
+	let reports = short_of_room_reports(&s.provider);
+	s.shrink_room_to(50_000_000).await;
+	s.payer.bolt11_payment().send(&invoice(&s.customer, 150_000_000), None).unwrap();
+	let short = next_report(&reports, Duration::from_secs(30)).await.expect("reported");
+	s.provider.hold_held_payment_with_fee(short.intercept_id, 500_000).unwrap();
+
+	wait_for(&s.payer, "the fail-back", is_failed).await;
+	assert!(s.provider.held_payments().is_empty());
+	assert!(s.provider.held_payment_gates().is_empty());
+	let record = &s.provider.recent_held_payments()[0];
+	assert!(!record.forwarded);
+	assert_eq!(record.refused, None, "failed at its deadline");
+	assert!(s.provider.hold_held_payment_with_fee(short.intercept_id, 500_000).is_err());
+	s.stop();
+}
+
+/// Blocknil patch (ldk3-held-fee-gate): releasing one part (with no fee, as a part riding on
+/// another payment's splice is) doesn't lift another part's gate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn releasing_one_part_leaves_another_parts_gate() {
+	let s = setup(&[1_500_000], 300_000).await;
+	s.customer.set_fee_provider(Some(s.provider.node_id()));
+	let reports = short_of_room_reports(&s.provider);
+	s.shrink_room_to(50_000_000).await;
+	let riding = invoice(&s.customer, 150_000_000);
+	let (amount_msat, fee_msat) = (300_000_000, 1_000_000);
+	let gated = invoice_with_fee(&s, amount_msat, fee_msat);
+	s.payer.bolt11_payment().send(&riding, None).unwrap();
+	let first = next_report(&reports, Duration::from_secs(30)).await.expect("reported");
+	s.payer.bolt11_payment().send(&gated, None).unwrap();
+	let second = next_report(&reports, Duration::from_secs(30)).await.expect("reported");
+	let (riding_part, gated_part) = if first.payment_hash.0 == riding.payment_hash().0 {
+		(first, second)
+	} else {
+		(second, first)
+	};
+
+	s.provider.hold_held_payment_with_fee(riding_part.intercept_id, 0).unwrap();
+	s.provider.hold_held_payment_with_fee(gated_part.intercept_id, fee_msat).unwrap();
+	s.provider.splice_in(&s.customer_channel(), s.customer.node_id(), 600_000, None).unwrap();
+	wait_for(&s.provider, "the splice to lock", is_ready_with(s.customer.node_id())).await;
+	s.provider.set_held_payment_fee(riding_part.intercept_id, 0).unwrap();
+	wait_for(&s.customer, "the riding payment", is_received(150_000_000)).await;
+	wait_for(&s.payer, "its success", is_successful).await;
+	assert_still_held(&s, 1, Duration::from_secs(7)).await;
+	let gates = s.provider.held_payment_gates();
+	assert_eq!(gates.len(), 1);
+	assert_eq!(gates[0].intercept_id, gated_part.intercept_id);
+
+	s.provider.set_held_payment_fee(gated_part.intercept_id, fee_msat).unwrap();
+	wait_for(&s.customer, "the gated payment", is_received(amount_msat - fee_msat)).await;
+	assert_eq!(skimmed_fee_msat(&s.customer, &gated), Some(fee_msat));
+	s.stop();
+}
+
+/// Blocknil patch (ldk3-held-fee-gate): a provider that restarts with a gated part, whose splice
+/// has locked meanwhile: rust-lightning hands the part back, and it is gated again with its fee,
+/// not forwarded at no fee although it fits. It goes out, less the fee, on its release.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gated_part_is_gated_again_with_its_fee_after_a_restart() {
+	let mut s = setup(&[1_500_000], 300_000).await;
+	s.customer.set_fee_provider(Some(s.provider.node_id()));
+	let reports = short_of_room_reports(&s.provider);
+	let (amount_msat, fee_msat) = (400_000_000, 1_000_000);
+	let invoice = invoice_with_fee(&s, amount_msat, fee_msat);
+	s.payer.bolt11_payment().send(&invoice, None).unwrap();
+	let short = next_report(&reports, Duration::from_secs(30)).await.expect("reported");
+	s.provider.hold_held_payment_with_fee(short.intercept_id, fee_msat).unwrap();
+	s.provider.splice_in(&s.customer_channel(), s.customer.node_id(), 600_000, None).unwrap();
+	wait_for(&s.provider, "the splice to lock", is_ready_with(s.customer.node_id())).await;
+
+	s.provider.stop().unwrap();
+	let chain_source = TestChainSource::Esplora(&s.electrsd);
+	s.provider = setup_node(&chain_source, s.provider_config.clone());
+	let address = s.provider.listening_addresses().unwrap()[0].clone();
+	// The provider may be dialling them at the same time: a failed connect is no matter.
+	let _ = s.payer.connect(s.provider.node_id(), address.clone(), true);
+	let _ = s.customer.connect(s.provider.node_id(), address, true);
+	let back = Instant::now();
+	while s.provider.held_payment_gates().is_empty() {
+		assert!(back.elapsed() < Duration::from_secs(30), "never gated again");
+		assert!(s.provider.recent_held_payments().is_empty(), "went out ungated");
+		tokio::time::sleep(Duration::from_millis(10)).await;
+	}
+	let gates = s.provider.held_payment_gates();
+	assert_eq!((gates[0].intercept_id, gates[0].fee_msat), (short.intercept_id, fee_msat));
+	common::wait_for_channel_ready_to_send(&s.provider, &s.customer, amount_msat).await;
+	assert_still_held(&s, 1, Duration::from_secs(7)).await;
+
+	s.provider.set_held_payment_fee(short.intercept_id, fee_msat).unwrap();
+	wait_for(&s.customer, "the payment less the fee", is_received(amount_msat - fee_msat)).await;
+	wait_for(&s.payer, "its success", is_successful).await;
+	assert_eq!(skimmed_fee_msat(&s.customer, &invoice), Some(fee_msat));
+	s.stop();
+}
+
+/// Blocknil patch (ldk3-held-fee-gate), PR #325 review F3: a provider that restarts after
+/// releasing a part, before the part went out (its room not there yet): rust-lightning hands the
+/// part back, and it is held again with the fee it was released with, not gated, and not reported
+/// short of room again. Once the splice locks it goes out less that fee, never at none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_released_part_keeps_its_fee_after_a_restart() {
+	let mut s = setup(&[1_500_000], 300_000).await;
+	s.customer.set_fee_provider(Some(s.provider.node_id()));
+	let reports = short_of_room_reports(&s.provider);
+	let (amount_msat, fee_msat) = (400_000_000, 1_000_000);
+	let invoice = invoice_with_fee(&s, amount_msat, fee_msat);
+	s.payer.bolt11_payment().send(&invoice, None).unwrap();
+	let short = next_report(&reports, Duration::from_secs(30)).await.expect("reported");
+	s.provider.hold_held_payment_with_fee(short.intercept_id, fee_msat).unwrap();
+	s.provider.set_held_payment_fee(short.intercept_id, fee_msat).unwrap();
+	assert!(s.provider.held_payment_gates().is_empty(), "released");
+	assert_eq!(s.provider.held_payments().len(), 1, "no room yet: still held");
+
+	s.provider.stop().unwrap();
+	let chain_source = TestChainSource::Esplora(&s.electrsd);
+	s.provider = setup_node(&chain_source, s.provider_config.clone());
+	let reports = short_of_room_reports(&s.provider);
+	let address = s.provider.listening_addresses().unwrap()[0].clone();
+	// The provider may be dialling them at the same time: a failed connect is no matter.
+	let _ = s.payer.connect(s.provider.node_id(), address.clone(), true);
+	let _ = s.customer.connect(s.provider.node_id(), address, true);
+	let back = Instant::now();
+	while s.provider.held_payments().is_empty() {
+		assert!(back.elapsed() < Duration::from_secs(30), "never held again");
+		tokio::time::sleep(Duration::from_millis(10)).await;
+	}
+	assert!(s.provider.held_payment_gates().is_empty(), "gated again after its release");
+	assert!(next_report(&reports, Duration::from_secs(5)).await.is_none(), "reported again");
+	let back = Instant::now();
+	while !s
+		.provider
+		.list_channels()
+		.iter()
+		.any(|c| c.counterparty.node_id == s.customer.node_id() && c.is_usable)
+	{
+		assert!(back.elapsed() < Duration::from_secs(30), "the customer never reconnected");
+		tokio::time::sleep(Duration::from_millis(50)).await;
+	}
+	assert_eq!(s.provider.held_payments().len(), 1, "went out before its room");
+
+	s.provider.splice_in(&s.customer_channel(), s.customer.node_id(), 600_000, None).unwrap();
+	wait_for(&s.customer, "the payment less the fee", is_received(amount_msat - fee_msat)).await;
+	wait_for(&s.payer, "its success", is_successful).await;
+	assert_eq!(skimmed_fee_msat(&s.customer, &invoice), Some(fee_msat));
+	s.stop();
+}

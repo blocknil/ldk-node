@@ -157,7 +157,7 @@ use ffi::*;
 pub use funding_signer::FundingInputSigner;
 use gossip::GossipSource;
 use graph::NetworkGraph;
-pub use held_payments::{HoldRecord, OnHeld, OnShortOfRoom, ShortOfRoom};
+pub use held_payments::{GatedPayment, HoldRecord, OnHeld, OnShortOfRoom, ShortOfRoom};
 use io::utils::update_and_persist_node_metrics;
 pub use lightning;
 use lightning::chain::BlockLocator;
@@ -4020,13 +4020,46 @@ impl Node {
 	/// Splice on arrival: room is being added for this held payment (a splice of our own funds
 	/// into the client's channel): forward it, less `fee_msat`, as soon as it fits. The client's
 	/// node has to accept the withheld fee ([`Node::allow_provider_fee`] on ours).
+	///
+	/// Blocknil patch (ldk3-held-fee-gate): this also releases a part held gated by
+	/// [`Node::hold_held_payment_with_fee`], with the fee given here, which replaces the one it was
+	/// gated with.
 	pub fn set_held_payment_fee(
 		&self, intercept_id: InterceptId, fee_msat: u64,
 	) -> Result<(), Error> {
-		let customer =
-			self.held_payments.set_fee(intercept_id, fee_msat).ok_or(Error::InvalidPaymentId)?;
+		let customer = self
+			.runtime
+			.block_on(self.held_payments.set_fee(intercept_id, fee_msat))
+			.ok_or(Error::InvalidPaymentId)?;
 		self.held_payments.release_for(customer);
 		Ok(())
+	}
+
+	/// Blocknil patch (ldk3-held-fee-gate): splice on arrival, before the splice: hold this part
+	/// gated, with `fee_msat` (clamped to the part) set as its fee. A gated part is never forwarded,
+	/// whatever room the client's channel has, until [`Node::set_held_payment_fee`] releases it
+	/// (once the splice is negotiated) or [`Node::refuse_held_payment`] fails it back; it still
+	/// fails back at the hold's deadline. The gate is saved before this returns: a part
+	/// rust-lightning hands back after a restart is gated again with its fee, and listed in
+	/// [`Node::held_payment_gates`]. Gating a gated part again sets its new fee.
+	///
+	/// Errors with [`Error::InvalidPaymentId`] when the part is no longer held, and with
+	/// [`Error::PersistenceFailed`] when the gate couldn't be saved (the part is gated until a
+	/// restart then).
+	pub fn hold_held_payment_with_fee(
+		&self, intercept_id: InterceptId, fee_msat: u64,
+	) -> Result<(), Error> {
+		match self.runtime.block_on(self.held_payments.gate(intercept_id, fee_msat))? {
+			Some(_) => Ok(()),
+			None => Err(Error::InvalidPaymentId),
+		}
+	}
+
+	/// Blocknil patch (ldk3-held-fee-gate): the parts held gated right now
+	/// ([`Node::hold_held_payment_with_fee`]), for the LSP to release or refuse, after a restart
+	/// above all.
+	pub fn held_payment_gates(&self) -> Vec<GatedPayment> {
+		self.held_payments.gated()
 	}
 
 	/// Splice on arrival: no room will be added for this held payment: fail it back now, with
