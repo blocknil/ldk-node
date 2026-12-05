@@ -103,6 +103,18 @@ pub struct HTLCLocator {
 	/// This is only `None` for HTLCs received prior to LDK Node v0.5 or for events serialized by
 	/// versions prior to v0.5.
 	pub node_id: Option<PublicKey>,
+	/// The id of the HTLC within the channel `channel_id`, for an HTLC we received (an entry of
+	/// [`Event::PaymentForwarded::prev_htlcs`]). With `channel_id` it names the HTLC: LDK
+	/// identifies a forward by the (`channel_id`, `htlc_id`) pairs of its inbound HTLCs, and
+	/// derives an intercepted HTLC's [`InterceptId`] from `htlc_id`, `channel_id` and `node_id`.
+	///
+	/// This is always `None` for an HTLC we sent (an entry of
+	/// [`Event::PaymentForwarded::next_htlcs`]), for which LDK reports no id. For an HTLC we
+	/// received it is `None` only for events serialized before this field was added, or by LDK
+	/// prior to v0.3.
+	///
+	/// [`InterceptId`]: lightning::ln::channelmanager::InterceptId
+	pub htlc_id: Option<u64>,
 }
 
 impl_writeable_tlv_based!(HTLCLocator, {
@@ -110,6 +122,9 @@ impl_writeable_tlv_based!(HTLCLocator, {
 	(3, user_channel_id, option),
 	(5, node_id, option),
 	(7, amount_msat, option),
+	// Odd, and the type LDK's `InboundHTLCLocator` uses: a reader without the field skips it, and
+	// an event written without it reads as `None`.
+	(9, htlc_id, option),
 });
 
 impl From<LdkInboundHtlcLocator> for HTLCLocator {
@@ -119,6 +134,7 @@ impl From<LdkInboundHtlcLocator> for HTLCLocator {
 			amount_msat: value.amount_msat,
 			user_channel_id: value.user_channel_id.map(|u| UserChannelId(u)),
 			node_id: value.node_id,
+			htlc_id: value.htlc_id,
 		}
 	}
 }
@@ -130,6 +146,8 @@ impl From<LdkOutboundHtlcLocator> for HTLCLocator {
 			amount_msat: value.amount_msat,
 			user_channel_id: value.user_channel_id.map(|u| UserChannelId(u)),
 			node_id: value.node_id,
+			// LDK's `OutboundHTLCLocator` carries no HTLC id.
+			htlc_id: None,
 		}
 	}
 }
@@ -578,12 +596,14 @@ impl_writeable_tlv_based_enum!(Event,
 			amount_msat: None,
 			user_channel_id: legacy_prev_user_channel_id.map(UserChannelId),
 			node_id: legacy_prev_node_id,
+			htlc_id: None,
 		}])),
 		(17, next_htlcs, (default_value_vec, vec![HTLCLocator {
 			channel_id: legacy_next_channel_id.ok_or(lightning::ln::msgs::DecodeError::InvalidValue)?,
 			amount_msat: None,
 			user_channel_id: legacy_next_user_channel_id.map(UserChannelId),
 			node_id: legacy_next_node_id,
+			htlc_id: None,
 		}])),
 	},
 	(8, SpliceNegotiated) => {
@@ -3473,6 +3493,7 @@ mod tests {
 			amount_msat: Some(channel_byte as u64),
 			user_channel_id: Some(UserChannelId(channel_byte as u128)),
 			node_id: None,
+			htlc_id: None,
 		}
 	}
 
@@ -4059,12 +4080,14 @@ mod tests {
 			amount_msat: None,
 			user_channel_id: None,
 			node_id: None,
+			htlc_id: None,
 		}];
 		let next_htlcs = vec![HTLCLocator {
 			channel_id: ChannelId([2; 32]),
 			amount_msat: None,
 			user_channel_id: None,
 			node_id: None,
+			htlc_id: None,
 		}];
 		let legacy_event = LegacyEvent::PaymentForwarded {
 			prev_htlcs: prev_htlcs.clone(),
@@ -4136,6 +4159,181 @@ mod tests {
 		};
 
 		assert_eq!(Event::read(&mut &event.encode()[..]).unwrap(), event);
+	}
+
+	/// One TLV record: type, length, value (each of type and length in a single byte).
+	fn tlv_record(tlv_type: u8, value: &[u8]) -> Vec<u8> {
+		assert!(tlv_type < 253 && value.len() < 253, "would need a multi-byte BigSize");
+		let mut record = vec![tlv_type, value.len() as u8];
+		record.extend_from_slice(value);
+		record
+	}
+
+	/// A length-prefixed TLV stream, as `impl_writeable_tlv_based!` writes a struct.
+	fn tlv_stream(records: &[Vec<u8>]) -> Vec<u8> {
+		let body = records.concat();
+		assert!(body.len() < 253, "would need a multi-byte BigSize");
+		let mut stream = vec![body.len() as u8];
+		stream.extend_from_slice(&body);
+		stream
+	}
+
+	fn test_node_id() -> PublicKey {
+		PublicKey::from_str("0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
+			.unwrap()
+	}
+
+	/// The bytes of a full [`HTLCLocator`] as written before `htlc_id` existed (types 1, 3, 5 and
+	/// 7), put together by hand so that they don't depend on today's writer, and what they read as.
+	fn locator_written_without_htlc_id(channel_byte: u8) -> (Vec<u8>, HTLCLocator) {
+		let bytes = tlv_stream(&[
+			tlv_record(1, &[channel_byte; 32]),
+			tlv_record(3, &4242u128.to_be_bytes()),
+			tlv_record(5, &test_node_id().serialize()),
+			tlv_record(7, &150_000u64.to_be_bytes()),
+		]);
+		let locator = HTLCLocator {
+			channel_id: ChannelId([channel_byte; 32]),
+			amount_msat: Some(150_000),
+			user_channel_id: Some(UserChannelId(4242)),
+			node_id: Some(test_node_id()),
+			htlc_id: None,
+		};
+		(bytes, locator)
+	}
+
+	/// [`HTLCLocator`] as it was before `htlc_id`: the reader of a version without the field.
+	#[derive(Debug, PartialEq, Eq)]
+	struct LocatorBeforeHtlcId {
+		channel_id: ChannelId,
+		amount_msat: Option<u64>,
+		user_channel_id: Option<UserChannelId>,
+		node_id: Option<PublicKey>,
+	}
+
+	impl_writeable_tlv_based!(LocatorBeforeHtlcId, {
+		(1, channel_id, required),
+		(3, user_channel_id, option),
+		(5, node_id, option),
+		(7, amount_msat, option),
+	});
+
+	#[test]
+	fn htlc_locator_written_without_htlc_id_reads_as_none() {
+		let (without_id, expected) = locator_written_without_htlc_id(0x11);
+		let locator = HTLCLocator::read(&mut &without_id[..]).unwrap();
+		assert_eq!(locator.htlc_id, None);
+		assert_eq!(locator, expected);
+		// `None` writes nothing: a locator with no id is byte for byte what was written before.
+		assert_eq!(locator.encode(), without_id);
+
+		// An id is one more record, type 9 (odd), after the others.
+		let with = HTLCLocator { htlc_id: Some(7), ..expected };
+		let with_id = tlv_stream(&[
+			tlv_record(1, &[0x11; 32]),
+			tlv_record(3, &4242u128.to_be_bytes()),
+			tlv_record(5, &test_node_id().serialize()),
+			tlv_record(7, &150_000u64.to_be_bytes()),
+			tlv_record(9, &7u64.to_be_bytes()),
+		]);
+		assert_eq!(with.encode(), with_id);
+		assert_eq!(HTLCLocator::read(&mut &with_id[..]).unwrap(), with);
+
+		// A version without the field skips the odd record and reads the rest.
+		let before = LocatorBeforeHtlcId::read(&mut &with_id[..]).unwrap();
+		assert_eq!(
+			before,
+			LocatorBeforeHtlcId {
+				channel_id: with.channel_id,
+				amount_msat: with.amount_msat,
+				user_channel_id: with.user_channel_id,
+				node_id: with.node_id,
+			}
+		);
+	}
+
+	#[test]
+	fn event_queue_reads_forward_written_without_htlc_id() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let logger = Arc::new(TestLogger::new());
+		let (prev_bytes, prev_htlc) = locator_written_without_htlc_id(0x11);
+		// The outbound locator: a channel and an amount only.
+		let next_bytes =
+			tlv_stream(&[tlv_record(1, &[0x22; 32]), tlv_record(7, &149_000u64.to_be_bytes())]);
+		let next_htlc = HTLCLocator {
+			channel_id: ChannelId([0x22; 32]),
+			amount_msat: Some(149_000),
+			user_channel_id: None,
+			node_id: None,
+			htlc_id: None,
+		};
+
+		// A queue holding one `PaymentForwarded` (variant 7), as persisted before `htlc_id`
+		// existed: the count, the variant, then its fields. A vec of locators is the locators
+		// one after the other.
+		let mut persisted_bytes = 1u16.to_be_bytes().to_vec();
+		persisted_bytes.push(7);
+		persisted_bytes.extend_from_slice(&tlv_stream(&[
+			tlv_record(8, &1_000u64.to_be_bytes()), // total_fee_earned_msat
+			tlv_record(12, &[0]),                   // claim_from_onchain_tx
+			tlv_record(14, &149_000u64.to_be_bytes()), // outbound_amount_forwarded_msat
+			tlv_record(15, &prev_bytes),            // prev_htlcs
+			tlv_record(17, &next_bytes),            // next_htlcs
+		]));
+
+		let event_queue =
+			EventQueue::read(&mut &persisted_bytes[..], (Arc::clone(&store), logger)).unwrap();
+		let event = event_queue.next_event().unwrap();
+		match &event {
+			Event::PaymentForwarded { prev_htlcs, next_htlcs, .. } => {
+				assert_eq!(prev_htlcs[0].htlc_id, None);
+				assert_eq!(next_htlcs[0].htlc_id, None);
+			},
+			other => panic!("expected a forward, got {other:?}"),
+		}
+		assert_eq!(
+			event,
+			Event::PaymentForwarded {
+				prev_htlcs: vec![prev_htlc],
+				next_htlcs: vec![next_htlc],
+				total_fee_earned_msat: Some(1_000),
+				skimmed_fee_msat: None,
+				claim_from_onchain_tx: false,
+				outbound_amount_forwarded_msat: 149_000,
+			}
+		);
+		// With no id to write, today's writer gives the same bytes back.
+		assert_eq!(event.encode(), persisted_bytes[2..]);
+	}
+
+	#[tokio::test]
+	async fn payment_forwarded_keeps_its_htlc_id_in_the_persisted_queue() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let logger = Arc::new(TestLogger::new());
+		let event_queue = Arc::new(EventQueue::new(Arc::clone(&store), Arc::clone(&logger)));
+
+		let expected_event = Event::PaymentForwarded {
+			prev_htlcs: vec![HTLCLocator { htlc_id: Some(7), ..htlc_locator(1) }],
+			next_htlcs: vec![htlc_locator(2)],
+			total_fee_earned_msat: Some(200),
+			skimmed_fee_msat: None,
+			claim_from_onchain_tx: false,
+			outbound_amount_forwarded_msat: 800,
+		};
+		event_queue.add_event(expected_event.clone()).await.unwrap();
+
+		// What a restart reads.
+		let persisted_bytes = KVStore::read(
+			&*store,
+			EVENT_QUEUE_PERSISTENCE_PRIMARY_NAMESPACE,
+			EVENT_QUEUE_PERSISTENCE_SECONDARY_NAMESPACE,
+			EVENT_QUEUE_PERSISTENCE_KEY,
+		)
+		.await
+		.unwrap();
+		let deser_event_queue =
+			EventQueue::read(&mut &persisted_bytes[..], (Arc::clone(&store), logger)).unwrap();
+		assert_eq!(deser_event_queue.next_event(), Some(expected_event));
 	}
 
 	#[tokio::test]

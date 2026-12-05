@@ -15,6 +15,7 @@ mod common;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use bitcoin::hashes::{sha256, Hash, HashEngine};
 use bitcoin::secp256k1::PublicKey;
 use bitcoin::Amount;
 use common::{
@@ -27,6 +28,7 @@ use electrsd::ElectrsD;
 use ldk_node::config::AsyncPaymentsRole;
 use ldk_node::io::sqlite_store::{SqliteStore, KV_TABLE_NAME, SQLITE_DB_FILE_NAME};
 use ldk_node::{Event, ShortOfRoom, UserChannelId};
+use lightning::ln::channelmanager::InterceptId;
 use lightning::util::persist::KVStore;
 use lightning_invoice::{Bolt11Invoice, Bolt11InvoiceDescription, Description};
 
@@ -1143,5 +1145,94 @@ async fn a_released_part_keeps_its_fee_after_a_restart() {
 	wait_for(&s.customer, "the payment less the fee", is_received(amount_msat - fee_msat)).await;
 	wait_for(&s.payer, "its success", is_successful).await;
 	assert_eq!(skimmed_fee_msat(&s.customer, &invoice), Some(fee_msat));
+	s.stop();
+}
+
+/// A part too large for the customer's room is intercepted and reported ([`ShortOfRoom`] names
+/// its intercept id); the provider splices room in and releases it, and the customer gets it.
+/// Returns the report and the provider's `PaymentForwarded` for the part, which is left
+/// unhandled, at the front of the provider's persisted event queue.
+async fn intercepted_part_forwarded(s: &Setup) -> (ShortOfRoom, Event) {
+	let reports = short_of_room_reports(&s.provider);
+	let large = invoice(&s.customer, 150_000_000);
+	// A payment that fits goes first, so the part is not the first HTLC on the payer's channel.
+	s.shrink_room_to(50_000_000).await;
+	s.payer.bolt11_payment().send(&large, None).unwrap();
+	let short = next_report(&reports, Duration::from_secs(30)).await.expect("reported");
+	assert_eq!(short.amount_msat, 150_000_000);
+	s.provider.splice_in(&s.customer_channel(), s.customer.node_id(), 300_000, None).unwrap();
+	s.provider.set_held_payment_fee(short.intercept_id, 0).unwrap();
+	wait_for(&s.customer, "the large payment", is_received(150_000_000)).await;
+	wait_for(&s.payer, "its success", is_successful).await;
+	(short, next_forward_unhandled(&s.provider, 150_000_000).await)
+}
+
+/// Waits for `provider`'s `PaymentForwarded` of `amount_msat`, handling the events before it, and
+/// leaves it unhandled: the node gives it again, also after a restart.
+async fn next_forward_unhandled(provider: &TestNode, amount_msat: u64) -> Event {
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+	loop {
+		let event = tokio::time::timeout_at(deadline, provider.next_event_async())
+			.await
+			.expect("timed out waiting for the provider's forward");
+		if matches!(&event, Event::PaymentForwarded { outbound_amount_forwarded_msat, .. }
+			if *outbound_amount_forwarded_msat == amount_msat)
+		{
+			println!("{} got {:?}", provider.node_id(), event);
+			return event;
+		}
+		provider.event_handled().unwrap();
+	}
+}
+
+/// The intercept id of the HTLC a forward came in on, recomputed from the event alone as an LSP
+/// would: rust-lightning derives an intercepted HTLC's `InterceptId` as `sha256(htlc_id, 8 bytes
+/// big-endian || channel_id || the sending peer's node id)` (`InterceptId::from_htlc_id_and_chan_id`
+/// in `channelmanager.rs`, which is private, so the formula is repeated here; this test goes red
+/// if rust-lightning changes it).
+fn forward_intercept_id(forward: &Event, payer: PublicKey) -> InterceptId {
+	let Event::PaymentForwarded { prev_htlcs, next_htlcs, .. } = forward else {
+		panic!("expected a forward, got {forward:?}");
+	};
+	assert_eq!(prev_htlcs.len(), 1);
+	let prev = &prev_htlcs[0];
+	assert_eq!(prev.node_id, Some(payer));
+	let htlc_id = prev.htlc_id.expect("a forward names the HTLC it came in on");
+	// An HTLC we sent has no id in rust-lightning's event.
+	assert!(next_htlcs.iter().all(|next| next.htlc_id.is_none()));
+
+	let mut sha = sha256::Hash::engine();
+	sha.input(&htlc_id.to_be_bytes());
+	sha.input(&prev.channel_id.0);
+	sha.input(&payer.serialize());
+	InterceptId(sha256::Hash::from_engine(sha).to_byte_array())
+}
+
+/// `HTLCLocator.htlc_id`: the forward of a part that was intercepted names the HTLC it came in on,
+/// and the `InterceptId` recomputed from it is the one the part was intercepted with. So an LSP
+/// can tell which held part a `PaymentForwarded` was for, where two parts of equal amount and fee
+/// could not be told apart (bitcoin-wallet PR #325 review, F7).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forward_names_the_part_that_was_intercepted() {
+	let s = setup(&[1_000_000], 300_000).await;
+	let (short, forward) = intercepted_part_forwarded(&s).await;
+	assert_eq!(forward_intercept_id(&forward, s.payer.node_id()), short.intercept_id);
+	s.stop();
+}
+
+/// The same after a restart: the provider stops before it handled the `PaymentForwarded`, so the
+/// event is given again from its persisted queue, and it still names the part.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forward_replayed_after_a_restart_names_the_same_part() {
+	let mut s = setup(&[1_000_000], 300_000).await;
+	let (short, forward) = intercepted_part_forwarded(&s).await;
+
+	s.provider.stop().unwrap();
+	let chain_source = TestChainSource::Esplora(&s.electrsd);
+	s.provider = setup_node(&chain_source, s.provider_config.clone());
+	let replayed = next_forward_unhandled(&s.provider, 150_000_000).await;
+	assert_eq!(replayed, forward);
+	assert_eq!(forward_intercept_id(&replayed, s.payer.node_id()), short.intercept_id);
+	s.provider.event_handled().unwrap();
 	s.stop();
 }
