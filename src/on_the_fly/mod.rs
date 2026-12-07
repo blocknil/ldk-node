@@ -15,24 +15,36 @@
 //! that queues the four messages. Every message is queued under the connection it was made for,
 //! and goes nowhere else: not to a peer without the bit, not to a disconnected peer, not to a later
 //! connection of the same peer.
+//!
+//! bLIP-36 4/8 (design §6, §7): a held part that doesn't fit its customer's channel is offered with
+//! `will_add_htlc` instead of being reported short of room, and its hash's timer is (re)started.
+//! The order: read the next hop (outside every lock); add the part to its hash's one record;
+//! save the record; only then queue the message, on the connection noted when the part was added.
+//! A save that fails or a send refused (the customer went away meanwhile) fails the part back.
+//! Lock order: `held_payments`' `held`, then this module's state lock or the records' lock (never
+//! both at once). Nothing here takes `held`.
 
-#[allow(dead_code)] // Used from bLIP-36 4/8 on.
 pub(crate) mod msgs;
 pub(crate) mod store;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
+use bitcoin::constants::ChainHash;
 use bitcoin::secp256k1::PublicKey;
 use lightning::ln::channelmanager::InterceptId;
 use lightning::ln::msgs::DecodeError;
+use lightning::types::payment::PaymentHash;
 use lightning::util::ser::LengthLimitedRead;
 use lightning_types::features::InitFeatures;
-use msgs::OnTheFlyMessage;
-use store::{LoadError, Records, Run};
+use msgs::{OnTheFlyMessage, WillAddHtlc};
+use store::{Key, LoadError, Origin, Part, PartState, Records, Run};
 
-use crate::logger::{log_debug, log_error, LdkLogger, Logger};
-use crate::types::DynStore;
+use crate::held_payments::now_secs;
+use crate::logger::{log_debug, log_error, log_info, LdkLogger, Logger};
+use crate::runtime::Runtime;
+use crate::types::{ChannelManager, DynStore, PeerManager};
 
 /// The optional feature bit for bLIP-36 in `init` (the pair is 560/561). bLIP-36 names no bit;
 /// eclair uses this pair (`on_the_fly_funding`), and Esra chose it (Q8; recorded as a gap in the
@@ -95,6 +107,16 @@ impl State {
 	}
 }
 
+/// bLIP-36 4/8: what offering needs from the node, set once at build.
+pub(crate) struct Context {
+	pub(crate) channel_manager: Arc<ChannelManager>,
+	pub(crate) runtime: Arc<Runtime>,
+	/// The `chain_hash` of `will_add_htlc`: our network's.
+	pub(crate) chain_hash: ChainHash,
+	/// `Config::will_add_htlc_timeout_secs`.
+	pub(crate) timeout: Duration,
+}
+
 /// Blocknil patch: the provider's bLIP-36 state (see the module's doc).
 pub(crate) struct OnTheFly {
 	/// `Config::on_the_fly_funding`.
@@ -104,19 +126,201 @@ pub(crate) struct OnTheFly {
 	/// connection in the queue.
 	state: Mutex<State>,
 	/// bLIP-36 3/8: the held state per `(customer, payment_hash)`, and its store.
-	#[allow(dead_code)] // Used from bLIP-36 4/8 on.
 	records: Records,
 	/// bLIP-36 3/8: this run, drawn at each build. A part made in an earlier run is acted on only
 	/// by its `HTLCIntercepted` (design §10).
-	#[allow(dead_code)] // Used from bLIP-36 4/8 on.
 	run: Run,
+	/// bLIP-36 4/8: set at build.
+	context: OnceLock<Context>,
+	/// bLIP-36 4/8: set once the `PeerManager` is built; weak, as the `PeerManager` holds us.
+	peer_manager: OnceLock<Weak<PeerManager>>,
+	/// Test only (`blip36-test-peer`): every bLIP-36 message received, in order.
+	#[cfg(feature = "blip36-test-peer")]
+	test_received: Mutex<Vec<(PublicKey, OnTheFlyMessage)>>,
 	logger: Arc<Logger>,
+}
+
+/// Test only (`blip36-test-peer`): a bLIP-36 message a node received, as on the wire after its
+/// type.
+#[cfg(feature = "blip36-test-peer")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Blip36TestMessage {
+	/// Who sent it.
+	pub peer: PublicKey,
+	/// Its type: 41041-41044.
+	pub message_type: u16,
+	/// What follows the type.
+	pub body: Vec<u8>,
 }
 
 impl OnTheFly {
 	pub(crate) fn new(enabled: bool, store: Arc<DynStore>, logger: Arc<Logger>) -> Self {
 		let records = Records::new(store, Arc::clone(&logger));
-		Self { enabled, state: Mutex::new(State::default()), records, run: Run::random(), logger }
+		Self {
+			enabled,
+			state: Mutex::new(State::default()),
+			records,
+			run: Run::random(),
+			context: OnceLock::new(),
+			peer_manager: OnceLock::new(),
+			#[cfg(feature = "blip36-test-peer")]
+			test_received: Mutex::new(Vec::new()),
+			logger,
+		}
+	}
+
+	/// bLIP-36 4/8: what offering needs, at build.
+	pub(crate) fn set_context(&self, context: Context) {
+		if self.context.set(context).is_err() {
+			debug_assert!(false, "set once");
+		}
+	}
+
+	/// bLIP-36 4/8: the `PeerManager`, once built.
+	pub(crate) fn set_peer_manager(&self, peer_manager: Weak<PeerManager>) {
+		if self.peer_manager.set(peer_manager).is_err() {
+			debug_assert!(false, "set once");
+		}
+	}
+
+	fn process_events(&self) {
+		if let Some(peer_manager) = self.peer_manager.get().and_then(Weak::upgrade) {
+			peer_manager.process_events();
+		}
+	}
+
+	/// bLIP-36 4/8: whether a held part for `customer` that doesn't fit their channel is ours to
+	/// offer: our config is on, and the customer is connected and set 560 or 561 (design §6).
+	pub(crate) fn takes(&self, customer: &PublicKey) -> bool {
+		self.enabled && self.connection(customer).is_some()
+	}
+
+	/// bLIP-36 4/8: offers a held part that doesn't fit with `will_add_htlc` (design §6). The part
+	/// is ours from here: `held_payments` has let it go. Called outside `held_payments`' lock.
+	pub(crate) fn offer(
+		self: &Arc<Self>, intercept_id: InterceptId, payment_hash: PaymentHash,
+		customer: PublicKey, amount_msat: u64,
+	) {
+		let context = match self.context.get() {
+			Some(context) => context,
+			None => {
+				debug_assert!(false, "the context is set at build");
+				return;
+			},
+		};
+		// 1. Outside every lock. `None`: rust-lightning no longer holds it (forwarded or failed
+		// since); nothing is recorded or sent.
+		let next_hop = match context.channel_manager.intercepted_htlc_next_hop(intercept_id) {
+			Some(next_hop) => next_hop,
+			None => {
+				log_debug!(
+					self.logger,
+					"A payment for customer {} to offer with will_add_htlc is no longer held",
+					customer
+				);
+				return;
+			},
+		};
+		// 2. The connection it is made for, then the record. The customer may have left since
+		// `takes`: a part never offered is failed back rather than held again, so it is in one
+		// place only (design §6).
+		let connection = match self.connection(&customer) {
+			Some(connection) => connection,
+			None => {
+				log_info!(
+					self.logger,
+					"Customer {} left before a payment of {} msat could be offered; failing it back",
+					customer,
+					amount_msat
+				);
+				self.fail_upstream(context, intercept_id);
+				return;
+			},
+		};
+		let mut offer_id = [0u8; 32];
+		getrandom::fill(&mut offer_id).expect("getrandom failed");
+		let key = (customer, payment_hash);
+		let part = Part {
+			intercept_id,
+			offer_id,
+			amount_msat,
+			cltv_expiry: next_hop.cltv_expiry,
+			state: PartState::Offered,
+			origin: Some(Origin { run: self.run, connection }),
+		};
+		let deadline = Instant::now() + context.timeout;
+		let added = self.records.update(key, now_secs(), |r| r.add_offered(part, deadline));
+		if let Err(not_added) = added {
+			log_error!(
+				self.logger,
+				"Didn't offer a payment of {} msat for customer {} ({:?}); failing it back",
+				amount_msat,
+				customer,
+				not_added
+			);
+			self.fail_upstream(context, intercept_id);
+			return;
+		}
+		let message = OnTheFlyMessage::WillAddHtlc(WillAddHtlc {
+			chain_hash: context.chain_hash,
+			id: offer_id,
+			amount_msat,
+			payment_hash,
+			cltv_expiry: next_hop.cltv_expiry,
+			onion_routing_packet: next_hop.onion_packet,
+			blinding_point: next_hop.blinding_point,
+		});
+		// 3. and 4. On a task: saved before the message is queued, so a crash after the send
+		// always finds the part recorded as offered (design §5.2).
+		let this = Arc::clone(self);
+		context.runtime.spawn_cancellable_background_task(async move {
+			if this.records.save(&key).await.is_err() {
+				log_error!(
+					this.logger,
+					"Couldn't save the offer of a payment for customer {}; failing it back",
+					customer
+				);
+				this.end_part(&key, intercept_id).await;
+				return;
+			}
+			match this.send(customer, connection, message) {
+				Ok(()) => {
+					log_info!(
+						this.logger,
+						"Offered a payment of {} msat to customer {} with will_add_htlc",
+						amount_msat,
+						customer
+					);
+					this.process_events();
+				},
+				// The customer left (and maybe came back) during the save: the part was never
+				// sent. Failed back now, unless the disconnect's own failing got to it first.
+				Err(_) => this.end_part(&key, intercept_id).await,
+			}
+		});
+	}
+
+	/// Fails `intercept_id` back upstream with `unknown_next_peer`, as rust-lightning's
+	/// `fail_intercepted_htlc` does: the failure eclair uses when it has none from downstream
+	/// (`OnTheFlyFunding.scala` `createFailureCommands(None)`).
+	fn fail_upstream(&self, context: &Context, intercept_id: InterceptId) {
+		if let Err(e) = context.channel_manager.fail_intercepted_htlc(intercept_id) {
+			log_error!(self.logger, "Failed to fail back an on-the-fly funding part: {:?}", e);
+		}
+	}
+
+	/// Ends an offered part of this run: marks it ended (a tombstone), fails it upstream, and
+	/// saves the record. Nothing if the part isn't offered any more (another path ended it).
+	async fn end_part(&self, key: &Key, intercept_id: InterceptId) {
+		let ended = self.records.modify(key, now_secs(), |r| r.end_offered(&intercept_id));
+		if ended != Some(true) {
+			return;
+		}
+		if let Some(context) = self.context.get() {
+			self.fail_upstream(context, intercept_id);
+		}
+		// Not saved, the part stays offered in the store, and a restart fails it again: harmless.
+		let _ = self.records.save(key).await;
 	}
 
 	/// bLIP-36 3/8: reads the saved records at build, after the `ChannelManager` is read, whatever
@@ -161,6 +365,8 @@ impl OnTheFly {
 	/// `will_fail_htlc` and `will_fail_malformed_htlc`; the provider never takes `will_add_htlc` or
 	/// `cancel_on_the_fly_funding` (they are a provider's to send), so those are dropped.
 	pub(crate) fn received(&self, peer: PublicKey, msg: OnTheFlyMessage) {
+		#[cfg(feature = "blip36-test-peer")]
+		self.test_received.lock().expect("lock").push((peer, msg.clone()));
 		let supports =
 			self.state.lock().expect("lock").peers.get(&peer).map_or(false, |p| p.supports);
 		if !supports {
@@ -197,7 +403,6 @@ impl OnTheFly {
 
 	/// The connection `peer` is on now, if it is connected and set bLIP-36's bit: what a message
 	/// for it is made under.
-	#[allow(dead_code)] // Used from bLIP-36 4/8 on.
 	pub(crate) fn connection(&self, peer: &PublicKey) -> Option<Connection> {
 		let state = self.state.lock().expect("lock");
 		state.peers.get(peer).filter(|p| p.supports).map(|p| p.connection)
@@ -207,7 +412,6 @@ impl OnTheFly {
 	/// (and logged) with the config off, or unless `peer` is connected, set 560 or 561, and is
 	/// still on `connection`. `Ok` means queued, not delivered: a disconnect first drops it. The
 	/// caller then has the `PeerManager` process its events.
-	#[allow(dead_code)] // Used from bLIP-36 4/8 on.
 	pub(crate) fn send(
 		&self, peer: PublicKey, connection: Connection, msg: OnTheFlyMessage,
 	) -> Result<(), Refused> {
@@ -243,6 +447,43 @@ impl OnTheFly {
 			.filter(|(peer, connection, _)| state.check(peer, *connection).is_ok())
 			.map(|(peer, _, msg)| (peer, msg))
 			.collect()
+	}
+}
+
+/// Test only (`blip36-test-peer`): what the regtest tests look at and steer.
+#[cfg(feature = "blip36-test-peer")]
+impl OnTheFly {
+	pub(crate) fn test_received(&self) -> Vec<Blip36TestMessage> {
+		use lightning::ln::wire::Type;
+		use lightning::util::ser::Writeable;
+		let received = self.test_received.lock().expect("lock");
+		received
+			.iter()
+			.map(|(peer, msg)| Blip36TestMessage {
+				peer: *peer,
+				message_type: msg.type_id(),
+				body: msg.encode(),
+			})
+			.collect()
+	}
+
+	/// The parts of `customer`'s `payment_hash`: intercept id, offer id, state.
+	pub(crate) fn test_parts(
+		&self, customer: PublicKey, payment_hash: PaymentHash,
+	) -> Vec<(InterceptId, [u8; 32], String)> {
+		let parts = self.records.test_parts(&(customer, payment_hash));
+		parts
+			.into_iter()
+			.map(|(id, offer_id, state)| (id, offer_id, format!("{:?}", state)))
+			.collect()
+	}
+
+	pub(crate) fn test_hold_saves(&self, hold: bool) {
+		self.records.test_hold_saves(hold);
+	}
+
+	pub(crate) fn test_saves_waiting(&self) -> usize {
+		self.records.test_saves_waiting()
 	}
 }
 

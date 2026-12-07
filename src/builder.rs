@@ -249,6 +249,9 @@ pub enum BuildError {
 	ChainTipFetchFailed,
 	/// The configured wallet rescan height is above the current chain tip.
 	WalletRescanHeightTooHigh,
+	/// Blocknil patch (bLIP-36 4/8): `Config::will_add_htlc_timeout_secs` is below bLIP-36's 90
+	/// seconds.
+	InvalidWillAddHtlcTimeout,
 }
 
 impl fmt::Display for BuildError {
@@ -295,6 +298,9 @@ impl fmt::Display for BuildError {
 			},
 			Self::WalletRescanHeightTooHigh => {
 				write!(f, "Wallet rescan height is above the current chain tip.")
+			},
+			Self::InvalidWillAddHtlcTimeout => {
+				write!(f, "The will_add_htlc timeout is below bLIP-36's 90 seconds.")
 			},
 		}
 	}
@@ -1708,6 +1714,17 @@ fn build_with_store_internal(
 ) -> Result<Node, BuildError> {
 	optionally_install_rustls_cryptoprovider();
 
+	// Blocknil patch (bLIP-36 4/8): bLIP-36's SHOULD, kept whatever the setting.
+	if config.will_add_htlc_timeout_secs < crate::config::MIN_WILL_ADD_HTLC_TIMEOUT_SECS {
+		log_error!(
+			logger,
+			"will_add_htlc_timeout_secs is {}, below bLIP-36's {}",
+			config.will_add_htlc_timeout_secs,
+			crate::config::MIN_WILL_ADD_HTLC_TIMEOUT_SECS
+		);
+		return Err(BuildError::InvalidWillAddHtlcTimeout);
+	}
+
 	if let Err(err) = may_announce_channel(&config) {
 		if config.announcement_addresses.is_some() {
 			log_error!(logger, "Announcement addresses were set but some required configuration options for node announcement are missing: {}", err);
@@ -2614,10 +2631,35 @@ fn build_with_store_internal(
 		},
 	};
 
+	// Blocknil patch (bLIP-36 2/8): bLIP-36 on-the-fly funding, beside LSPS and app messages. Made
+	// before `held_payments`, which hands it the parts it offers (4/8).
+	let on_the_fly = Arc::new(OnTheFly::new(
+		config.on_the_fly_funding,
+		Arc::clone(&kv_store),
+		Arc::clone(&logger),
+	));
+	on_the_fly.set_context(crate::on_the_fly::Context {
+		channel_manager: Arc::clone(&channel_manager),
+		runtime: Arc::clone(&runtime),
+		chain_hash: bitcoin::constants::ChainHash::using_genesis_block(config.network),
+		timeout: std::time::Duration::from_secs(config.will_add_htlc_timeout_secs),
+	});
+	// Blocknil patch (bLIP-36 3/8): bLIP-36's held records, after the `ChannelManager` is read so
+	// a part rust-lightning still holds is known, whatever the config. An unreadable record, or
+	// one a later build wrote, fails the build.
+	runtime
+		.block_on(on_the_fly.load(crate::held_payments::now_secs(), &|intercept_id| {
+			// Called under `on_the_fly`'s records lock; takes only rust-lightning's
+			// `pending_intercepted_htlcs` lock, under which rust-lightning never calls us.
+			channel_manager.is_intercepted_htlc_pending(*intercept_id)
+		}))
+		.map_err(|_| BuildError::ReadFailed)?;
+
 	// Blocknil patch: payments held for our clients (see `held_payments`).
 	let held_payments = Arc::new(HeldPayments::new(
 		Arc::clone(&channel_manager),
 		Arc::clone(&kv_store),
+		Arc::clone(&on_the_fly),
 		Arc::clone(&logger),
 	));
 	// Blocknil patch: hold SCIDs of invoices handed out before (see `held_payments`).
@@ -2638,22 +2680,6 @@ fn build_with_store_internal(
 
 	// Blocknil patch: app messages beside LSPS (see `message_handler`).
 	let app_messages = Arc::new(AppMessages::new(app_message_handler, Arc::clone(&logger)));
-	// Blocknil patch (bLIP-36 2/8): bLIP-36 beside both.
-	let on_the_fly = Arc::new(OnTheFly::new(
-		config.on_the_fly_funding,
-		Arc::clone(&kv_store),
-		Arc::clone(&logger),
-	));
-	// Blocknil patch (bLIP-36 3/8): bLIP-36's held records, after the `ChannelManager` is read so
-	// a part rust-lightning still holds is known, whatever the config. An unreadable record, or
-	// one a later build wrote, fails the build.
-	runtime
-		.block_on(on_the_fly.load(crate::held_payments::now_secs(), &|intercept_id| {
-			// Called under `on_the_fly`'s records lock; takes only rust-lightning's
-			// `pending_intercepted_htlcs` lock, under which rust-lightning never calls us.
-			channel_manager.is_intercepted_htlc_pending(*intercept_id)
-		}))
-		.map_err(|_| BuildError::ReadFailed)?;
 
 	let (liquidity_source, custom_message_handler) = {
 		let mut liquidity_source_builder = LiquiditySourceBuilder::new(
@@ -2757,6 +2783,8 @@ fn build_with_store_internal(
 	}
 
 	liquidity_source.lsps2_service().set_peer_manager(Arc::downgrade(&peer_manager));
+	// Blocknil patch (bLIP-36 4/8): to send what it queues at once.
+	on_the_fly.set_peer_manager(Arc::downgrade(&peer_manager));
 
 	let connection_manager = Arc::new(ConnectionManager::new(
 		Arc::clone(&peer_manager),
@@ -3097,7 +3125,8 @@ mod tests {
 		fn list_paginated(
 			&self, primary_namespace: &str, secondary_namespace: &str,
 			page_token: Option<PageToken>,
-		) -> impl Future<Output = Result<PaginatedListResponse, io::Error>> + 'static + Send {
+		) -> impl Future<Output = Result<PaginatedListResponse, io::Error>> + 'static + Send
+		{
 			PaginatedKVStore::list_paginated(
 				&self.0,
 				primary_namespace,

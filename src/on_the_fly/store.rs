@@ -21,6 +21,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use bitcoin::hashes::{sha256, Hash, HashEngine};
 use bitcoin::secp256k1::PublicKey;
@@ -40,8 +41,13 @@ use crate::types::DynStore;
 pub(crate) const NAMESPACE: &str = "blocknil_blip36";
 /// The store's secondary namespace for the records.
 pub(crate) const HELD_NAMESPACE: &str = "held";
-/// A record is cleaned up no sooner than this after it was made (design §5.2).
+/// A record is cleaned up no sooner than this after it last changed (design §5.2).
 pub(crate) const RECORD_MIN_AGE_SECS: u64 = 24 * 60 * 60;
+/// The most parts one record holds, ended ones included (review of 3/8, item 8). Every part stays
+/// at least a day as a tombstone and the whole record is rewritten on each change, so a payer
+/// retrying one hash could otherwise grow one stored value without end. A part over it is failed
+/// back, never offered. Far above any multi-part payment's part count.
+pub(crate) const MAX_PARTS_PER_RECORD: usize = 64;
 
 /// A record's identity: one customer's payment hash. Two customers never share a record, even if
 /// a payer reused a hash.
@@ -97,7 +103,6 @@ impl Phase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PartState {
 	/// Live, offered in this run.
-	#[allow(dead_code)] // Made from bLIP-36 4/8 on.
 	Offered,
 	/// Read from the store at start, not ended: only its `HTLCIntercepted` acts on it (§10).
 	Restored,
@@ -154,11 +159,58 @@ pub(crate) struct Record {
 	/// [`Records::update`], so a part added to an old record (a payer's retry of the hash) and then
 	/// ended gets the full age as a tombstone (review of 3/8, item 1).
 	pub(crate) changed_at: u64,
+	/// bLIP-36 4/8: the hash's `will_add_htlc_timeout` timer (design §7), set each time a part is
+	/// offered. Not saved: parts in B or C are failed at restart (§10).
+	pub(crate) deadline: Option<Instant>,
+}
+
+/// Why [`Record::add_offered`] didn't take a part.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NotAdded {
+	/// The record already names this intercept id (a tombstone, or offered already).
+	AlreadyThere,
+	/// The record holds [`MAX_PARTS_PER_RECORD`] parts.
+	Full,
+	/// The record isn't in phase B (stage F's phases; stage D never makes them).
+	NotOffering,
 }
 
 impl Record {
 	pub(crate) fn new(changed_at: u64) -> Self {
-		Self { phase: Phase::Offered, parts: Vec::new(), changed_at }
+		Self { phase: Phase::Offered, parts: Vec::new(), changed_at, deadline: None }
+	}
+
+	/// bLIP-36 4/8: adds `part`, offered, and (re)starts the hash's timer at `deadline`: bLIP-36
+	/// "MUST start a `will_add_htlc_timeout` timer associated with that `payment_hash`. If a
+	/// `will_add_htlc_timeout` timer was already running for that `payment_hash`: MUST restart it"
+	/// (lines 142-144). A record in B holding only ended parts, or parts of an earlier run, takes it
+	/// as one more part (design §6).
+	pub(crate) fn add_offered(&mut self, part: Part, deadline: Instant) -> Result<(), NotAdded> {
+		if self.phase != Phase::Offered {
+			return Err(NotAdded::NotOffering);
+		}
+		if self.parts.iter().any(|p| p.intercept_id == part.intercept_id) {
+			return Err(NotAdded::AlreadyThere);
+		}
+		if self.parts.len() >= MAX_PARTS_PER_RECORD {
+			return Err(NotAdded::Full);
+		}
+		debug_assert_eq!(part.state, PartState::Offered);
+		self.parts.push(part);
+		self.deadline = Some(deadline);
+		Ok(())
+	}
+
+	/// Marks `intercept_id`'s part ended if it is offered in this run. Whether it was: the caller
+	/// then fails it upstream, once.
+	pub(crate) fn end_offered(&mut self, intercept_id: &InterceptId) -> bool {
+		match self.parts.iter_mut().find(|p| &p.intercept_id == intercept_id) {
+			Some(part) if part.state == PartState::Offered => {
+				part.state = PartState::Ended;
+				true
+			},
+			_ => false,
+		}
 	}
 
 	/// Whether it may be cleaned up at `now` (design §5.2): it last changed at least
@@ -257,7 +309,7 @@ fn decode(mut bytes: &[u8]) -> Result<(Key, Record), DecodeError> {
 		.collect();
 	Ok((
 		(saved.customer, saved.payment_hash),
-		Record { phase, parts, changed_at: saved.changed_at },
+		Record { phase, parts, changed_at: saved.changed_at, deadline: None },
 	))
 }
 
@@ -287,12 +339,29 @@ struct State {
 pub(crate) struct Records {
 	store: Arc<DynStore>,
 	state: Mutex<State>,
+	/// Test only (`blip36-test-peer`): holds every save back before its write while set.
+	#[cfg(feature = "blip36-test-peer")]
+	test_hold: TestHold,
 	logger: Arc<Logger>,
+}
+
+#[cfg(feature = "blip36-test-peer")]
+#[derive(Default)]
+struct TestHold {
+	held: std::sync::atomic::AtomicBool,
+	waiting: std::sync::atomic::AtomicUsize,
+	released: tokio::sync::Notify,
 }
 
 impl Records {
 	pub(crate) fn new(store: Arc<DynStore>, logger: Arc<Logger>) -> Self {
-		Self { store, state: Mutex::new(State::default()), logger }
+		Self {
+			store,
+			state: Mutex::new(State::default()),
+			#[cfg(feature = "blip36-test-peer")]
+			test_hold: TestHold::default(),
+			logger,
+		}
 	}
 
 	/// Reads every saved record, at build, after the `ChannelManager` is read, whatever the config
@@ -356,13 +425,25 @@ impl Records {
 	}
 
 	/// Changes the record of `key`, made if there is none, in memory, and sets its `changed_at` to
-	/// `now`. The caller then saves it with [`Self::save`].
-	#[allow(dead_code)] // Used from bLIP-36 4/8 on.
+	/// `now`. The caller then saves it with [`Self::save`]. `f` must not call back into `Records`:
+	/// it runs under the records' lock.
 	pub(crate) fn update<R>(&self, key: Key, now: u64, f: impl FnOnce(&mut Record) -> R) -> R {
 		let mut state = self.state.lock().expect("lock");
 		let record = state.records.entry(key).or_insert_with(|| Record::new(now));
 		record.changed_at = now;
 		f(record)
+	}
+
+	/// Changes the record of `key` if there is one, in memory, setting its `changed_at` to `now`.
+	/// `None` if there is none. The caller then saves it with [`Self::save`]. `f` must not call
+	/// back into `Records`: it runs under the records' lock.
+	pub(crate) fn modify<R>(
+		&self, key: &Key, now: u64, f: impl FnOnce(&mut Record) -> R,
+	) -> Option<R> {
+		let mut state = self.state.lock().expect("lock");
+		let record = state.records.get_mut(key)?;
+		record.changed_at = now;
+		Some(f(record))
 	}
 
 	/// A copy of the record of `key`.
@@ -379,7 +460,6 @@ impl Records {
 	/// Writes the record of `key` as it is now. One save at a time per key: the snapshot is taken
 	/// under the key's save lock, so an older one never overwrites a newer one. A record that is
 	/// gone (cleaned up) is not written.
-	#[allow(dead_code)] // Used from bLIP-36 4/8 on.
 	pub(crate) async fn save(&self, key: &Key) -> Result<(), io::Error> {
 		let lock = self.save_lock(key);
 		let saving = lock.lock().await;
@@ -393,6 +473,8 @@ impl Records {
 				return Ok(());
 			},
 		};
+		#[cfg(feature = "blip36-test-peer")]
+		self.test_wait_for_release().await;
 		KVStore::write(&*self.store, NAMESPACE, HELD_NAMESPACE, &store_key(key), bytes)
 			.await
 			.map_err(|e| {
@@ -463,6 +545,44 @@ impl Records {
 		}
 	}
 
+	/// Test only: waits while saves are held.
+	#[cfg(feature = "blip36-test-peer")]
+	async fn test_wait_for_release(&self) {
+		use std::sync::atomic::Ordering;
+		loop {
+			let released = self.test_hold.released.notified();
+			if !self.test_hold.held.load(Ordering::Acquire) {
+				return;
+			}
+			self.test_hold.waiting.fetch_add(1, Ordering::AcqRel);
+			released.await;
+			self.test_hold.waiting.fetch_sub(1, Ordering::AcqRel);
+		}
+	}
+
+	/// Test only: holds saves back before their write, or lets them all go.
+	#[cfg(feature = "blip36-test-peer")]
+	pub(crate) fn test_hold_saves(&self, hold: bool) {
+		self.test_hold.held.store(hold, std::sync::atomic::Ordering::Release);
+		if !hold {
+			self.test_hold.released.notify_waiters();
+		}
+	}
+
+	/// Test only: how many saves wait to be let go.
+	#[cfg(feature = "blip36-test-peer")]
+	pub(crate) fn test_saves_waiting(&self) -> usize {
+		self.test_hold.waiting.load(std::sync::atomic::Ordering::Acquire)
+	}
+
+	/// Test only: the parts of `key`'s record: intercept id, offer id, state.
+	#[cfg(feature = "blip36-test-peer")]
+	pub(crate) fn test_parts(&self, key: &Key) -> Vec<(InterceptId, [u8; 32], PartState)> {
+		let state = self.state.lock().expect("lock");
+		let parts = state.records.get(key).map(|r| r.parts.clone()).unwrap_or_default();
+		parts.into_iter().map(|p| (p.intercept_id, p.offer_id, p.state)).collect()
+	}
+
 	/// How many records are in memory.
 	#[cfg(test)]
 	fn records_len(&self) -> usize {
@@ -505,7 +625,7 @@ mod tests {
 	}
 
 	fn record(phase: Phase, parts: Vec<Part>, changed_at: u64) -> Record {
-		Record { phase, parts, changed_at }
+		Record { phase, parts, changed_at, deadline: None }
 	}
 
 	fn never_held(_: &InterceptId) -> bool {
@@ -515,6 +635,7 @@ mod tests {
 	/// What a record reads back as: its live parts restored, with no origin.
 	fn as_read_back(record: &Record) -> Record {
 		let mut record = record.clone();
+		record.deadline = None;
 		for part in &mut record.parts {
 			part.origin = None;
 			if part.state != PartState::Ended {
@@ -848,6 +969,82 @@ mod tests {
 		assert_eq!(runtime.block_on(records.clean_up(NOW, &never_held)), 1);
 		runtime.block_on(records.save(&key)).unwrap();
 		assert!(stored_keys(&store).is_empty());
+		assert!(records.state.lock().unwrap().save_locks.is_empty());
+	}
+
+	fn offered(id: u8) -> Part {
+		let mut part = part(id, PartState::Offered);
+		part.origin = Some(Origin { run: Run([1; 16]), connection: Connection(1) });
+		part
+	}
+
+	/// bLIP-36 lines 142-144: each part offered (re)starts the hash's one timer.
+	#[test]
+	fn each_offered_part_restarts_the_hashs_timer() {
+		let start = Instant::now();
+		let mut record = Record::new(NOW);
+		record.add_offered(offered(1), start + std::time::Duration::from_secs(90)).unwrap();
+		assert_eq!(record.deadline, Some(start + std::time::Duration::from_secs(90)));
+		record.add_offered(offered(2), start + std::time::Duration::from_secs(150)).unwrap();
+		assert_eq!(record.deadline, Some(start + std::time::Duration::from_secs(150)));
+		// Ending a part doesn't touch it (design §7: only an offer restarts it).
+		assert!(record.end_offered(&InterceptId([1; 32])));
+		assert_eq!(record.deadline, Some(start + std::time::Duration::from_secs(150)));
+	}
+
+	#[test]
+	fn a_part_is_added_once_only_in_phase_b_and_below_the_cap() {
+		let deadline = Instant::now();
+		let mut record = Record::new(NOW);
+		record.add_offered(offered(1), deadline).unwrap();
+		assert_eq!(record.add_offered(offered(1), deadline), Err(NotAdded::AlreadyThere));
+		// A tombstone of the same intercept id refuses it too.
+		assert!(record.end_offered(&InterceptId([1; 32])));
+		assert_eq!(record.add_offered(offered(1), deadline), Err(NotAdded::AlreadyThere));
+		// A record holding only ended or restored parts takes a new one.
+		record.parts.push(part(2, PartState::Restored));
+		record.add_offered(offered(3), deadline).unwrap();
+		for id in 4..(MAX_PARTS_PER_RECORD as u8 + 1) {
+			record.add_offered(offered(id), deadline).unwrap();
+		}
+		assert_eq!(record.parts.len(), MAX_PARTS_PER_RECORD);
+		assert_eq!(record.add_offered(offered(200), deadline), Err(NotAdded::Full));
+		for phase in [Phase::Negotiating, Phase::Signed, Phase::Relayed] {
+			let mut record = Record::new(NOW);
+			record.phase = phase;
+			assert_eq!(record.add_offered(offered(1), deadline), Err(NotAdded::NotOffering));
+		}
+	}
+
+	#[test]
+	fn only_an_offered_part_is_ended_and_only_once() {
+		let mut record = Record::new(NOW);
+		record.add_offered(offered(1), Instant::now()).unwrap();
+		record.parts.push(part(2, PartState::Restored));
+		record.parts.push(part(3, PartState::Ending));
+		assert!(record.end_offered(&InterceptId([1; 32])));
+		assert!(!record.end_offered(&InterceptId([1; 32])));
+		assert!(!record.end_offered(&InterceptId([2; 32])));
+		assert!(!record.end_offered(&InterceptId([3; 32])));
+		assert!(!record.end_offered(&InterceptId([9; 32])));
+	}
+
+	/// The clean-up forgets a key's save lock only when nobody else holds a copy: a save waiting
+	/// on it keeps it, so two saves of one key never run at once (re-check of 3/8, N1).
+	#[test]
+	fn a_save_lock_someone_holds_is_not_forgotten() {
+		let store = store();
+		let records = Records::new(Arc::clone(&store), logger());
+		let key = (customer(1), PaymentHash([1; 32]));
+		records.update(key, NOW - RECORD_MIN_AGE_SECS, |r| r.parts.push(part(2, PartState::Ended)));
+		let runtime = runtime();
+		runtime.block_on(records.save(&key)).unwrap();
+		let held_copy = records.save_lock(&key);
+		assert_eq!(runtime.block_on(records.clean_up(NOW, &never_held)), 1);
+		assert!(records.state.lock().unwrap().save_locks.contains_key(&key));
+		drop(held_copy);
+		// Forgotten by the next one that finds the record gone.
+		runtime.block_on(records.save(&key)).unwrap();
 		assert!(records.state.lock().unwrap().save_locks.is_empty());
 	}
 }

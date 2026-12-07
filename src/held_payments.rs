@@ -53,6 +53,7 @@ use lightning::types::payment::PaymentHash;
 use lightning::util::persist::KVStore;
 
 use crate::logger::{log_debug, log_error, log_info, LdkLogger, Logger};
+use crate::on_the_fly::OnTheFly;
 use crate::types::{ChannelManager, DynStore};
 use crate::Error;
 
@@ -248,6 +249,9 @@ pub(crate) struct HeldPayments {
 	/// Blocknil patch (ldk3-held-fee-gate): held across taking a snapshot of `fee_gates` and
 	/// writing it, so an older snapshot never overwrites a newer one.
 	fee_gates_saving: tokio::sync::Mutex<()>,
+	/// Blocknil patch (bLIP-36 4/8): takes the parts that don't fit for a customer that speaks
+	/// bLIP-36, to offer them with `will_add_htlc` (see `process_for`).
+	on_the_fly: Arc<OnTheFly>,
 	channel_manager: Arc<ChannelManager>,
 	logger: Arc<Logger>,
 }
@@ -532,7 +536,8 @@ impl ForwardLedger {
 
 impl HeldPayments {
 	pub(crate) fn new(
-		channel_manager: Arc<ChannelManager>, kv_store: Arc<DynStore>, logger: Arc<Logger>,
+		channel_manager: Arc<ChannelManager>, kv_store: Arc<DynStore>, on_the_fly: Arc<OnTheFly>,
+		logger: Arc<Logger>,
 	) -> Self {
 		Self {
 			held: Mutex::new(Vec::new()),
@@ -546,6 +551,7 @@ impl HeldPayments {
 			reconnect_notify: tokio::sync::Notify::new(),
 			fee_gates: Mutex::new(HashMap::new()),
 			fee_gates_saving: tokio::sync::Mutex::new(()),
+			on_the_fly,
 			channel_manager,
 			logger,
 		}
@@ -945,6 +951,7 @@ impl HeldPayments {
 		let now = Instant::now();
 		let mut announce = Vec::new();
 		let mut short_of_room = Vec::new();
+		let mut offers = Vec::new();
 		{
 			let mut held = self.held.lock().expect("lock");
 			let mut keep = Vec::with_capacity(held.len());
@@ -1021,6 +1028,35 @@ impl HeldPayments {
 					.filter(|c| c.is_usable)
 					.map(|c| c.next_outbound_htlc_limit_msat)
 					.max();
+				// Blocknil patch (bLIP-36 4/8): online, with a usable channel too small for it, and
+				// the customer speaks bLIP-36 (our config on, its `init` set 560/561): bLIP-36
+				// "SHOULD send `will_add_htlc` if it doesn't have enough channel balance to send
+				// `update_add_htlc`" (line 139). Taken out of `held` here, under its lock, so it is
+				// never both forwarded and offered, and never reported short of room; offered below,
+				// outside the lock. A part the LSP already answered for (asked about, gated, with a
+				// fee) stays on today's path.
+				if room_msat.is_some()
+					&& !h.room_asked
+					&& !h.gated
+					&& h.fee_msat == 0
+					&& self.on_the_fly.takes(&h.customer)
+				{
+					// Design §6 (review F11): the limit is set by balance, but also by the HTLC
+					// count and in-flight maximum, which no funding fixes; name both numbers.
+					for c in channels.iter().filter(|c| c.is_usable) {
+						log_info!(
+							self.logger,
+							"Offering a payment of {} msat to customer {} with will_add_htlc: channel {} can send {} msat now, holds {} msat",
+							h.amount_msat,
+							h.customer,
+							c.channel_id,
+							c.next_outbound_htlc_limit_msat,
+							c.outbound_capacity_msat
+						);
+					}
+					offers.push((h.intercept_id, h.payment_hash, h.customer, h.amount_msat));
+					continue;
+				}
 				let deciding = self.on_short_of_room.read().expect("lock").is_some();
 				// Announced only to a handler: one set later still gets it (`set_on_held`).
 				let waking = self.on_held.read().expect("lock").is_some();
@@ -1062,6 +1098,10 @@ impl HeldPayments {
 				keep.push(h);
 			}
 			*held = keep;
+		}
+		// Blocknil patch (bLIP-36 4/8): outside the lock (the next hop is read and the record saved).
+		for (intercept_id, payment_hash, customer, amount_msat) in offers {
+			self.on_the_fly.offer(intercept_id, payment_hash, customer, amount_msat);
 		}
 		// Outside the lock: the LSP's answer comes back through `set_fee` or `refuse`.
 		if !short_of_room.is_empty() {

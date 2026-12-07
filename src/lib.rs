@@ -4003,6 +4003,36 @@ impl Node {
 	pub fn blip36_test_peer_supports_on_the_fly(&self, peer: &PublicKey) -> bool {
 		self.on_the_fly.connection(peer).is_some()
 	}
+
+	/// Every bLIP-36 message this node received, in order (4/8).
+	pub fn blip36_test_peer_received(&self) -> Vec<on_the_fly::Blip36TestMessage> {
+		self.on_the_fly.test_received()
+	}
+
+	/// The parts of `customer`'s `payment_hash` in this node's bLIP-36 record: intercept id, offer
+	/// id, state (`Offered`, `Restored`, `Ending`, `Ended`) (4/8).
+	pub fn blip36_test_parts(
+		&self, customer: PublicKey, payment_hash: lightning::types::payment::PaymentHash,
+	) -> Vec<(lightning::ln::channelmanager::InterceptId, [u8; 32], String)> {
+		self.on_the_fly.test_parts(customer, payment_hash)
+	}
+
+	/// What rust-lightning would forward for an intercepted HTLC (4/8).
+	pub fn blip36_test_next_hop(
+		&self, intercept_id: lightning::ln::channelmanager::InterceptId,
+	) -> Option<lightning::ln::channelmanager::InterceptedNextHop> {
+		self.channel_manager.intercepted_htlc_next_hop(intercept_id)
+	}
+
+	/// Holds this node's bLIP-36 record saves back before their write, or lets them go (4/8).
+	pub fn blip36_test_hold_saves(&self, hold: bool) {
+		self.on_the_fly.test_hold_saves(hold)
+	}
+
+	/// How many bLIP-36 record saves are held back (4/8).
+	pub fn blip36_test_saves_waiting(&self) -> usize {
+		self.on_the_fly.test_saves_waiting()
+	}
 }
 
 /// Blocknil patch: held payments and splice on arrival (see `held_payments`). r8's names.

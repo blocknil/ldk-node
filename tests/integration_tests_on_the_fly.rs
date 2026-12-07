@@ -14,16 +14,25 @@
 
 mod common;
 
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use bitcoin::hashes::{sha256, Hash, HashEngine};
-use common::{random_config, setup_bitcoind_and_electrsd, setup_builder};
+use bitcoin::Amount;
+use common::{
+	generate_blocks_and_wait, open_channel_no_wait, premine_and_distribute_funds, random_config,
+	setup_bitcoind_and_electrsd, setup_builder, setup_node, TestChainSource, TestNode,
+};
+use electrsd::corepc_node::Node as BitcoinD;
 use electrsd::ElectrsD;
 use ldk_node::config::EsploraSyncConfig;
 use ldk_node::io::sqlite_store::{SqliteStore, KV_TABLE_NAME, SQLITE_DB_FILE_NAME};
-use ldk_node::{BuildError, Builder, Node};
+use ldk_node::{BuildError, Builder, Event, Node, ShortOfRoom};
+use lightning::ln::channelmanager::InterceptId;
+use lightning::types::payment::PaymentHash;
 use lightning::util::persist::KVStore;
+use lightning::util::ser::Writeable;
+use lightning_invoice::{Bolt11Invoice, Bolt11InvoiceDescription, Description};
 
 /// A started node, with `Config::on_the_fly_funding` set to `on_the_fly`.
 fn node(electrsd: &ElectrsD, on_the_fly: bool) -> Arc<Node> {
@@ -166,6 +175,304 @@ async fn an_unreadable_or_later_phase_held_record_fails_the_build() {
 					built.map(|_| "a node")
 				),
 			}
+		}
+	}
+}
+
+/// Waits for the first event matching `want`, handling (and printing) the others.
+async fn wait_for(node: &TestNode, what: &str, want: impl Fn(&Event) -> bool) -> Event {
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+	loop {
+		let event = tokio::time::timeout_at(deadline, node.next_event_async())
+			.await
+			.unwrap_or_else(|_| panic!("{} timed out waiting for {}", node.node_id(), what));
+		node.event_handled().unwrap();
+		if want(&event) {
+			println!("{} got {:?}", node.node_id(), event);
+			return event;
+		}
+		println!("{} skipping {:?} while waiting for {}", node.node_id(), event, what);
+	}
+}
+
+/// A payer with a channel of 1,000,000 sats to the provider; the provider with a channel of
+/// 100,000 sats to the customer, which it opened, so the customer can take a little under that.
+/// The provider holds its clients' payments; `on_the_fly_funding` is set on the provider and the
+/// customer as given.
+struct Setup {
+	_bitcoind: BitcoinD,
+	_electrsd: ElectrsD,
+	payer: TestNode,
+	provider: TestNode,
+	customer: TestNode,
+}
+
+async fn setup(provider_on_the_fly: bool, customer_on_the_fly: bool) -> Setup {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::Esplora(&electrsd);
+	let payer = setup_node(&chain_source, random_config());
+	let mut provider_config = random_config();
+	provider_config.node_config.hold_private_forwards = true;
+	provider_config.node_config.on_the_fly_funding = provider_on_the_fly;
+	let provider = setup_node(&chain_source, provider_config);
+	let mut customer_config = random_config();
+	customer_config.node_config.on_the_fly_funding = customer_on_the_fly;
+	customer_config.node_config.trusted_peers_0conf.push(provider.node_id());
+	let customer = setup_node(&chain_source, customer_config);
+
+	let addresses = vec![
+		payer.onchain_payment().new_address().unwrap(),
+		provider.onchain_payment().new_address().unwrap(),
+	];
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		addresses,
+		Amount::from_sat(2_000_000),
+	)
+	.await;
+	payer.sync_wallets().unwrap();
+	provider.sync_wallets().unwrap();
+	let txids = [
+		open_channel_no_wait(&payer, &provider, 1_000_000, None, false).await.txid,
+		open_channel_no_wait(&provider, &customer, 300_000, None, false).await.txid,
+	];
+	for txid in txids {
+		common::wait_for_tx(&electrsd.client, txid).await;
+	}
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	for node in [&payer, &provider, &customer] {
+		node.sync_wallets().unwrap();
+	}
+	let ready = |peer: bitcoin::secp256k1::PublicKey| {
+		move |e: &Event| {
+			matches!(e, Event::ChannelReady { counterparty_node_id, .. }
+				if *counterparty_node_id == Some(peer))
+		}
+	};
+	wait_for(&payer, "the payer's channel", ready(provider.node_id())).await;
+	wait_for(&customer, "the customer's channel", ready(provider.node_id())).await;
+	for _ in 0..2 {
+		wait_for(&provider, "a channel", |e| matches!(e, Event::ChannelReady { .. })).await;
+	}
+	common::wait_for_channel_ready_to_send(&payer, &provider, 900_000_000).await;
+	let s = Setup { _bitcoind: bitcoind, _electrsd: electrsd, payer, provider, customer };
+	// About 50k sats of room left: a 150k-sat payment then has a route (the invoice's hint is
+	// sized by the channel) but doesn't fit (as in `integration_tests_held_payments`).
+	let room_msat = s
+		.provider
+		.list_channels()
+		.into_iter()
+		.filter(|c| c.counterparty.node_id == s.customer.node_id() && c.is_usable)
+		.map(|c| c.next_outbound_htlc_limit_msat)
+		.max()
+		.unwrap();
+	let fitting_msat = room_msat - 50_000_000;
+	s.pay(fitting_msat);
+	wait_for(
+		&s.customer,
+		"the payment that fits",
+		move |e| matches!(e, Event::PaymentReceived { amount_msat, .. } if *amount_msat == fitting_msat),
+	)
+	.await;
+	wait_for(&s.payer, "its success", |e| matches!(e, Event::PaymentSuccessful { .. })).await;
+	s
+}
+
+impl Setup {
+	fn stop(&self) {
+		for node in [&self.payer, &self.provider, &self.customer] {
+			let _ = node.stop();
+		}
+	}
+
+	/// Has the payer pay the customer `amount_msat` with a new invoice; returns its hash.
+	fn pay(&self, amount_msat: u64) -> PaymentHash {
+		let description =
+			Bolt11InvoiceDescription::Direct(Description::new("on the fly".to_string()).unwrap());
+		let invoice: Bolt11Invoice =
+			self.customer.bolt11_payment().receive(amount_msat, &description, 3600).unwrap();
+		self.payer.bolt11_payment().send(&invoice, None).unwrap();
+		invoice.payment_hash()
+	}
+
+	/// The `will_add_htlc`s the customer received.
+	fn offers_received(&self) -> Vec<WillAddHtlc> {
+		let received = self.customer.blip36_test_peer_received();
+		received
+			.into_iter()
+			.filter(|m| m.message_type == 41041)
+			.map(|m| WillAddHtlc::parse(&m.body))
+			.collect()
+	}
+
+	fn parts(&self, payment_hash: PaymentHash) -> Vec<(InterceptId, [u8; 32], String)> {
+		self.provider.blip36_test_parts(self.customer.node_id(), payment_hash)
+	}
+}
+
+/// A `will_add_htlc` as received, read field by field (bLIP-36 lines 88-102).
+#[derive(Debug)]
+struct WillAddHtlc {
+	chain_hash: [u8; 32],
+	id: [u8; 32],
+	amount_msat: u64,
+	payment_hash: [u8; 32],
+	cltv_expiry: u32,
+	onion: Vec<u8>,
+	tlvs: Vec<u8>,
+}
+
+impl WillAddHtlc {
+	fn parse(body: &[u8]) -> Self {
+		let take = |from: usize, len: usize| body[from..from + len].to_vec();
+		Self {
+			chain_hash: take(0, 32).try_into().unwrap(),
+			id: take(32, 32).try_into().unwrap(),
+			amount_msat: u64::from_be_bytes(take(64, 8).try_into().unwrap()),
+			payment_hash: take(72, 32).try_into().unwrap(),
+			cltv_expiry: u32::from_be_bytes(take(104, 4).try_into().unwrap()),
+			onion: take(108, 1366),
+			tlvs: body[108 + 1366..].to_vec(),
+		}
+	}
+}
+
+/// Collects the provider's short-of-room reports.
+fn short_of_room_reports(provider: &TestNode) -> mpsc::Receiver<ShortOfRoom> {
+	let (tx, rx) = mpsc::channel();
+	let tx = Mutex::new(tx);
+	provider.set_short_of_room_handler(Arc::new(move |short| {
+		let _ = tx.lock().unwrap().send(short);
+	}));
+	rx
+}
+
+fn next_report(rx: &mpsc::Receiver<ShortOfRoom>, wait: Duration) -> Option<ShortOfRoom> {
+	tokio::task::block_in_place(|| rx.recv_timeout(wait).ok())
+}
+
+/// bLIP-36 4/8 (design §6): a part too large for a bLIP-36 customer's channel is offered with one
+/// `will_add_htlc` carrying exactly what rust-lightning would forward (amount, hash, expiry, onion,
+/// no blinding point outside a blinded path), under a random id that is not the intercept id, and
+/// is not reported short of room. A payment that fits, next to it, goes out at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_part_short_of_room_is_offered_with_will_add_htlc() {
+	let s = setup(true, true).await;
+	let reports = short_of_room_reports(&s.provider);
+	let payment_hash = s.pay(150_000_000);
+
+	until("the customer to receive a will_add_htlc", || !s.offers_received().is_empty()).await;
+	let offers = s.offers_received();
+	assert_eq!(offers.len(), 1, "{offers:?}");
+	let offer = &offers[0];
+	assert_eq!(offer.chain_hash, bitcoin::constants::ChainHash::REGTEST.to_bytes());
+	assert_eq!(offer.amount_msat, 150_000_000);
+	assert_eq!(offer.payment_hash, payment_hash.0);
+	assert!(offer.tlvs.is_empty(), "no blinding point outside a blinded path");
+
+	let parts = s.parts(payment_hash);
+	assert_eq!(parts.len(), 1, "{parts:?}");
+	let (intercept_id, offer_id, state) = &parts[0];
+	assert_eq!(offer_id, &offer.id);
+	assert_ne!(&intercept_id.0, offer_id, "the id is not the intercept id");
+	assert_eq!(state, "Offered");
+	let next_hop = s.provider.blip36_test_next_hop(*intercept_id).expect("still held");
+	assert_eq!(offer.cltv_expiry, next_hop.cltv_expiry);
+	assert_eq!(offer.onion, next_hop.onion_packet.encode());
+	assert!(next_hop.blinding_point.is_none());
+
+	assert!(next_report(&reports, Duration::from_secs(3)).is_none(), "not reported short of room");
+
+	// A payment that fits goes out at once, while the other stays offered.
+	s.pay(10_000_000);
+	wait_for(&s.customer, "the payment that fits", |e| {
+		matches!(e, Event::PaymentReceived { amount_msat: 10_000_000, .. })
+	})
+	.await;
+	assert_eq!(s.offers_received().len(), 1);
+	assert_eq!(s.parts(payment_hash)[0].2, "Offered");
+	s.stop();
+}
+
+/// bLIP-36 4/8: a customer that didn't set 561, or a provider with the setting off, gets today's
+/// path: the part is reported short of room, and no `will_add_htlc` is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_561_or_with_the_setting_off_a_part_is_reported_short_of_room() {
+	for (provider_on, customer_on) in [(true, false), (false, true)] {
+		let s = setup(provider_on, customer_on).await;
+		let reports = short_of_room_reports(&s.provider);
+		let payment_hash = s.pay(150_000_000);
+		let report = next_report(&reports, Duration::from_secs(30))
+			.unwrap_or_else(|| panic!("no report with ({provider_on}, {customer_on})"));
+		assert_eq!(report.payment_hash, payment_hash);
+		assert!(s.offers_received().is_empty());
+		assert!(s.parts(payment_hash).is_empty());
+		s.stop();
+	}
+}
+
+/// bLIP-36 4/8, the disconnect race (design §6, review F1): the customer disconnects and comes
+/// back while the record of an offer is being saved. The offer, made for the first connection, is
+/// never sent on the second: the part is failed back and ended. An offer made after the reconnect
+/// is received and stays offered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_offer_whose_customer_reconnects_during_its_save_is_failed_not_sent() {
+	let s = setup(true, true).await;
+	s.provider.blip36_test_hold_saves(true);
+	let first = s.pay(150_000_000);
+	until("the offer's save to be held", || s.provider.blip36_test_saves_waiting() == 1).await;
+	let parts = s.parts(first);
+	assert_eq!(parts.len(), 1, "{parts:?}");
+	let (first_part, first_offer_id, _) = parts[0].clone();
+
+	s.customer.disconnect(s.provider.node_id()).unwrap();
+	until("the provider to see the customer go", || {
+		!s.provider.blip36_test_peer_supports_on_the_fly(&s.customer.node_id())
+	})
+	.await;
+	let address = s.provider.listening_addresses().unwrap().first().unwrap().clone();
+	s.customer.connect(s.provider.node_id(), address, true).unwrap();
+	until("the provider to see the customer back", || {
+		s.provider.blip36_test_peer_supports_on_the_fly(&s.customer.node_id())
+	})
+	.await;
+	s.provider.blip36_test_hold_saves(false);
+
+	until("the first part to end", || {
+		s.parts(first).iter().any(|(id, _, state)| *id == first_part && state == "Ended")
+	})
+	.await;
+	assert!(s.provider.blip36_test_next_hop(first_part).is_none(), "failed back upstream");
+	// Nothing for that part ever reached the customer. (The payer may retry the hash: a retry is
+	// a new part, offered on the new connection.)
+	assert!(s.offers_received().iter().all(|o| o.id != first_offer_id));
+
+	let second = s.pay(120_000_000);
+	until("an offer after the reconnect", || {
+		s.offers_received().iter().any(|o| o.payment_hash == second.0)
+	})
+	.await;
+	let parts = s.parts(second);
+	assert_eq!(parts.len(), 1, "{parts:?}");
+	assert_eq!(parts[0].2, "Offered");
+	s.stop();
+}
+
+/// bLIP-36 4/8: `will_add_htlc_timeout` "SHOULD be at least 90 seconds": a smaller setting fails
+/// the build, whatever `on_the_fly_funding` is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_will_add_htlc_timeout_below_90_s_fails_the_build() {
+	let (_bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let esplora_url = format!("http://{}", electrsd.esplora_url.as_ref().unwrap());
+	for (secs, builds) in [(89, false), (90, true)] {
+		let mut config = random_config();
+		config.node_config.will_add_htlc_timeout_secs = secs;
+		setup_builder!(builder, config.node_config);
+		builder.set_chain_source_esplora(esplora_url.clone(), None);
+		match (builds, builder.build(config.node_entropy.into())) {
+			(true, Ok(_)) | (false, Err(BuildError::InvalidWillAddHtlcTimeout)) => {},
+			(_, built) => panic!("{secs} s: {:?}", built.map(|_| "a node")),
 		}
 	}
 }
