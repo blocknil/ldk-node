@@ -364,6 +364,9 @@ impl Node {
 		);
 
 		self.runtime.allow_cancellable_background_task_spawns();
+		// Blocknil patch (bLIP-36 7/8): parts whose customer disconnected as the node stopped
+		// are failed before anything is served (design §10).
+		self.on_the_fly.start();
 
 		// Blocknil patch: a claim-only start (`Config::claim_only`) does not touch the chain. It
 		// claims payments on channels it already has, between a push and the end of a few seconds
@@ -892,6 +895,7 @@ impl Node {
 			Arc::clone(&self.external_funding),
 			Arc::clone(&self.held_payments),
 			Arc::clone(&self.provider_fees),
+			Arc::clone(&self.on_the_fly),
 		));
 
 		if let Some(prober) = self.prober.clone() {

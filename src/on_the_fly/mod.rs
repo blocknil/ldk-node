@@ -201,6 +201,9 @@ pub enum Blip36TestFault {
 	AddRefused,
 	/// The customer is gone by the time the part is offered.
 	CustomerGone,
+	/// Queued messages stay queued: the `PeerManager` drains nothing (7/8), so a disconnect
+	/// comes between the queueing and the drain.
+	KeepQueued,
 }
 
 /// Test only (`blip36-test-peer`): a bLIP-36 message a node received, as on the wire after its
@@ -636,8 +639,11 @@ impl OnTheFly {
 		self.fail_upstream(context, intercept_id);
 	}
 
-	/// A new connection of `peer`, with the `init` it sent.
-	pub(crate) fn peer_connected(&self, peer: PublicKey, features: &InitFeatures) {
+	/// A new connection of `peer`, with the `init` it sent. One that replaces a connection LDK
+	/// didn't report as gone ends that connection's offers first, as a disconnect does (bLIP-36
+	/// 7/8; eclair does the same on a connection switch, `Peer.scala`:938-947).
+	pub(crate) fn peer_connected(self: &Arc<Self>, peer: PublicKey, features: &InitFeatures) {
+		self.end_offers(&peer);
 		let mut state = self.state.lock().expect("lock");
 		state.counter += 1;
 		let connection = Connection(state.counter);
@@ -649,14 +655,128 @@ impl OnTheFly {
 		state.peers.insert(peer, Peer { connection, supports });
 	}
 
-	/// `peer` disconnected: forgets it, and drops what is still queued for it, so nothing reaches
-	/// its next connection.
-	pub(crate) fn peer_disconnected(&self, peer: &PublicKey) {
+	/// `peer` disconnected: ends its offers (bLIP-36 7/8), forgets it, and drops what is still
+	/// queued for it, so nothing reaches its next connection.
+	pub(crate) fn peer_disconnected(self: &Arc<Self>, peer: &PublicKey) {
+		self.end_offers(peer);
 		let mut state = self.state.lock().expect("lock");
 		state.counter += 1;
 		state.peers.remove(peer);
 		state.pending.retain(|(to, _, _)| to != peer);
 		state.warnings.retain(|(to, _, _)| to != peer);
+	}
+
+	/// bLIP-36 7/8: `customer`'s connection ended (design §10): in each of its records in B, every
+	/// part offered in this run becomes ending and the timer is cancelled, synchronously; a task
+	/// then fails them upstream (`unknown_next_peer`, as on expiry) and saves. No `warning`: there
+	/// is no connection. Called before the state lock is taken (the lock order is records, then
+	/// state): an offer that slips in between was made for the old connection, and `send` refuses
+	/// it once the connection number moves, so it ends the other way (`end_part`). If the task
+	/// can't run (`stop` is under way), the parts stay ending and `start` fails them.
+	fn end_offers(self: &Arc<Self>, customer: &PublicKey) {
+		let ending = self.records.begin_ending(customer, now_secs());
+		if ending.is_empty() {
+			return;
+		}
+		log_info!(
+			self.logger,
+			"Customer {} disconnected: failing back the {} payment(s) offered to it",
+			customer,
+			ending.len()
+		);
+		let context = match self.context.get() {
+			Some(context) => context,
+			None => return,
+		};
+		let this = Arc::clone(self);
+		context.runtime.spawn_cancellable_background_task(async move {
+			let keys = this.finish_ending(ending);
+			for key in keys {
+				let _ = this.records.save(&key).await;
+			}
+		});
+	}
+
+	/// bLIP-36 7/8: marks each of `ending`'s parts ended and fails it upstream, if it is still
+	/// ending (another path may have ended it). The keys to save.
+	fn finish_ending(&self, ending: Vec<(Key, Vec<InterceptId>)>) -> Vec<Key> {
+		let context = self.context.get();
+		let mut keys = Vec::new();
+		for (key, parts) in ending {
+			for intercept_id in parts {
+				let ended =
+					self.records.modify(&key, now_secs(), |r| r.finish_ending(&intercept_id));
+				if ended == Some(true) {
+					if let Some(context) = context {
+						self.fail_upstream(context, intercept_id);
+					}
+				}
+			}
+			keys.push(key);
+		}
+		keys
+	}
+
+	/// bLIP-36 7/8: at `start`, before anything is served, fails every part still ending: a
+	/// disconnect whose task `stop` aborted, or `stop`'s own disconnects, which come after the
+	/// tasks are aborted (design §10, re-check N2). ldk-node can start the same `Node` again
+	/// without rebuilding it, so no load or `HTLCIntercepted` replay would find them. The saves
+	/// run on a task.
+	pub(crate) fn start(self: &Arc<Self>) {
+		let ending = self.records.ending();
+		if ending.is_empty() {
+			return;
+		}
+		log_info!(
+			self.logger,
+			"Failing back {} payment(s) whose customer disconnected as the node stopped",
+			ending.len()
+		);
+		let keys = self.finish_ending(ending);
+		let context = match self.context.get() {
+			Some(context) => context,
+			None => return,
+		};
+		let this = Arc::clone(self);
+		context.runtime.spawn_cancellable_background_task(async move {
+			for key in keys {
+				let _ = this.records.save(&key).await;
+			}
+		});
+	}
+
+	/// bLIP-36 7/8: rust-lightning raised `HTLCIntercepted` for `intercept_id`. If it is a part of
+	/// a record in B, or an ended part (design §10, "Restart"), it is failed at once
+	/// (`unknown_next_peer`) and saved, and `true` is returned: the caller then leaves it alone,
+	/// so it is never held, offered again, reported `ShortOfRoom` or woken for. Called before
+	/// `held_payments` looks at the HTLC, so a part whose customer's channel closed while we were
+	/// down still finds its record, and whatever the config: the restart rule covers what was
+	/// offered before. Rust-lightning doesn't raise it again for an HTLC whose `hold_htlc` flag is
+	/// set, which only its `RECONSTRUCT_HTLCS_FROM_CHANS` mode (off) leaves set on a released
+	/// part: switching that mode on is blocked on this (design §10, §11).
+	pub(crate) fn intercepted(self: &Arc<Self>, intercept_id: InterceptId) -> bool {
+		let key = match self.records.take_back(&intercept_id, now_secs()) {
+			Some(key) => key,
+			None => return false,
+		};
+		log_info!(
+			self.logger,
+			"Failing back a payment for customer {} offered with will_add_htlc before a restart",
+			key.0
+		);
+		let context = match self.context.get() {
+			Some(context) => context,
+			None => {
+				debug_assert!(false, "the context is set at build");
+				return true;
+			},
+		};
+		self.fail_upstream(context, intercept_id);
+		let this = Arc::clone(self);
+		context.runtime.spawn_cancellable_background_task(async move {
+			let _ = this.records.save(&key).await;
+		});
+		true
 	}
 
 	/// The connection `peer` is on now, if it is connected and set bLIP-36's bit: what a message
@@ -732,6 +852,10 @@ impl OnTheFly {
 	/// again against its peer's connection as it leaves; a disconnect has already dropped it, so
 	/// this only guards that rule.
 	pub(crate) fn take_pending(&self) -> Vec<(PublicKey, OnTheFlyMessage)> {
+		#[cfg(feature = "blip36-test-peer")]
+		if self.test_fault_is(Blip36TestFault::KeepQueued) {
+			return Vec::new();
+		}
 		let mut state = self.state.lock().expect("lock");
 		let pending = std::mem::take(&mut state.pending);
 		pending
@@ -884,7 +1008,7 @@ mod tests {
 
 	#[test]
 	fn a_peer_supports_with_561_or_560_and_not_with_neither() {
-		let on_the_fly = OnTheFly::new(true, test_store(), logger());
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
 		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
 		on_the_fly.peer_connected(peer(2), &with_bit(Some(560)));
 		on_the_fly.peer_connected(peer(3), &with_bit(None));
@@ -897,7 +1021,7 @@ mod tests {
 
 	#[test]
 	fn a_disconnect_forgets_the_peer() {
-		let on_the_fly = OnTheFly::new(true, test_store(), logger());
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
 		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
 		let connection = on_the_fly.connection(&peer(1)).unwrap();
 		on_the_fly.peer_disconnected(&peer(1));
@@ -906,9 +1030,47 @@ mod tests {
 		assert!(on_the_fly.take_pending().is_empty());
 	}
 
+	/// bLIP-36 7/8, design §10: a disconnect, or a connection LDK replaces without one, makes
+	/// the customer's offered parts ending at once, inside the call (no task needed, so a
+	/// reconnect right after finds nothing offered); `start` then ends them. Another customer's
+	/// part is untouched.
+	#[test]
+	fn a_disconnect_or_a_replacing_connect_ends_that_customers_offers_at_once() {
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
+		let offer = |customer: u8, id: u8| {
+			let key = (peer(customer), PaymentHash([customer; 32]));
+			let connection = on_the_fly.connection(&peer(customer)).unwrap();
+			let part = Part {
+				intercept_id: InterceptId([id; 32]),
+				offer_id: [id; 32],
+				amount_msat: 1_000,
+				cltv_expiry: 800_000,
+				state: PartState::Offered,
+				origin: Some(Origin { run: on_the_fly.run, connection }),
+			};
+			on_the_fly.records.update(key, now_secs(), |r| r.add_offered(part)).unwrap();
+			key
+		};
+		let state = |key: Key| on_the_fly.records.get(&key).unwrap().parts[0].state;
+		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+		on_the_fly.peer_connected(peer(2), &with_bit(Some(561)));
+		let (mine, other) = (offer(1, 1), offer(2, 2));
+		on_the_fly.peer_disconnected(&peer(1));
+		assert_eq!(state(mine), PartState::Ending);
+		assert_eq!(state(other), PartState::Offered);
+		// A connection replaced without a disconnect: the same.
+		on_the_fly.peer_connected(peer(2), &with_bit(Some(561)));
+		assert_eq!(state(other), PartState::Ending);
+		// `start` ends them (no context here: nothing to fail upstream).
+		on_the_fly.start();
+		assert_eq!(state(mine), PartState::Ended);
+		assert_eq!(state(other), PartState::Ended);
+		assert!(on_the_fly.records.ending().is_empty());
+	}
+
 	#[test]
 	fn send_refuses_a_peer_without_the_bit_a_disconnected_one_and_a_stale_connection() {
-		let on_the_fly = OnTheFly::new(true, test_store(), logger());
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
 		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
 		on_the_fly.peer_connected(peer(2), &with_bit(None));
 		let first = on_the_fly.connection(&peer(1)).unwrap();
@@ -933,7 +1095,7 @@ mod tests {
 
 	#[test]
 	fn send_refuses_with_the_config_off() {
-		let on_the_fly = OnTheFly::new(false, test_store(), logger());
+		let on_the_fly = Arc::new(OnTheFly::new(false, test_store(), logger()));
 		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
 		let connection = on_the_fly.connection(&peer(1)).unwrap();
 		assert_eq!(on_the_fly.send(peer(1), connection, message(1)), Err(Refused::Disabled));
@@ -942,7 +1104,7 @@ mod tests {
 
 	#[test]
 	fn a_disconnect_drops_what_is_queued_for_that_peer_only() {
-		let on_the_fly = OnTheFly::new(true, test_store(), logger());
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
 		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
 		on_the_fly.peer_connected(peer(2), &with_bit(Some(561)));
 		let one = on_the_fly.connection(&peer(1)).unwrap();
@@ -958,7 +1120,7 @@ mod tests {
 
 	#[test]
 	fn a_reconnect_without_a_disconnect_drops_the_old_connections_queue() {
-		let on_the_fly = OnTheFly::new(true, test_store(), logger());
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
 		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
 		let first = on_the_fly.connection(&peer(1)).unwrap();
 		on_the_fly.send(peer(1), first, message(1)).unwrap();
@@ -974,7 +1136,7 @@ mod tests {
 	/// the drop on a replacing connect, and the check as the queue drains.
 	#[test]
 	fn a_disconnect_alone_empties_that_peers_queue() {
-		let on_the_fly = OnTheFly::new(true, test_store(), logger());
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
 		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
 		on_the_fly.peer_connected(peer(2), &with_bit(Some(561)));
 		let one = on_the_fly.connection(&peer(1)).unwrap();
@@ -988,7 +1150,7 @@ mod tests {
 
 	#[test]
 	fn a_replacing_connect_alone_empties_that_peers_queue() {
-		let on_the_fly = OnTheFly::new(true, test_store(), logger());
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
 		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
 		let first = on_the_fly.connection(&peer(1)).unwrap();
 		on_the_fly.send(peer(1), first, message(1)).unwrap();
@@ -1005,7 +1167,7 @@ mod tests {
 	/// disconnect and on a replacing connect, checked again as it drains.
 	#[test]
 	fn a_warning_is_queued_only_for_its_peers_current_connection() {
-		let on_the_fly = OnTheFly::new(true, test_store(), logger());
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
 		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
 		on_the_fly.peer_connected(peer(2), &with_bit(None));
 		let one = on_the_fly.connection(&peer(1)).unwrap();
@@ -1019,7 +1181,7 @@ mod tests {
 
 	#[test]
 	fn a_disconnect_alone_empties_that_peers_warnings() {
-		let on_the_fly = OnTheFly::new(true, test_store(), logger());
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
 		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
 		on_the_fly.peer_connected(peer(2), &with_bit(Some(561)));
 		let one = on_the_fly.connection(&peer(1)).unwrap();
@@ -1033,7 +1195,7 @@ mod tests {
 
 	#[test]
 	fn a_replacing_connect_alone_empties_that_peers_warnings() {
-		let on_the_fly = OnTheFly::new(true, test_store(), logger());
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
 		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
 		let first = on_the_fly.connection(&peer(1)).unwrap();
 		on_the_fly.send_warning(peer(1), first, "first".to_string(), false);
@@ -1043,7 +1205,7 @@ mod tests {
 
 	#[test]
 	fn the_drain_alone_drops_a_warning_for_a_gone_connection() {
-		let on_the_fly = OnTheFly::new(true, test_store(), logger());
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
 		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
 		let current = on_the_fly.connection(&peer(1)).unwrap();
 		let warning = |data: &str| ErrorAction::SendWarningMessage {
@@ -1075,7 +1237,7 @@ mod tests {
 
 	#[test]
 	fn the_drain_alone_drops_a_message_for_a_gone_connection() {
-		let on_the_fly = OnTheFly::new(true, test_store(), logger());
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
 		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
 		on_the_fly.peer_connected(peer(2), &with_bit(Some(561)));
 		let current = on_the_fly.connection(&peer(1)).unwrap();

@@ -107,7 +107,6 @@ pub(crate) enum PartState {
 	/// Read from the store at start, not ended: only its `HTLCIntercepted` acts on it (§10).
 	Restored,
 	/// Taken by a disconnect, not yet failed (§10). Saved as not ended.
-	#[allow(dead_code)] // Made from bLIP-36 7/8 on.
 	Ending,
 	/// Failed upstream by us. Kept as a tombstone.
 	Ended,
@@ -159,8 +158,9 @@ pub(crate) struct Record {
 	/// [`Records::update`], so a part added to an old record (a payer's retry of the hash) and then
 	/// ended gets the full age as a tombstone (review of 3/8, item 1).
 	pub(crate) changed_at: u64,
-	/// bLIP-36 4/8: the hash's `will_add_htlc_timeout` timer (design §7), set each time a part is
-	/// offered. Not saved: parts in B or C are failed at restart (§10).
+	/// bLIP-36 4/8: the hash's `will_add_htlc_timeout` timer (design §7), set each time one of its
+	/// `will_add_htlc`s is sent ([`Records::while_offered`]), cancelled by a disconnect (7/8). Not
+	/// saved: parts in B or C are failed at restart (§10).
 	pub(crate) deadline: Option<Instant>,
 }
 
@@ -261,6 +261,57 @@ impl Record {
 				part.state = PartState::Ended;
 				true
 			},
+			_ => false,
+		}
+	}
+
+	/// bLIP-36 7/8: the customer disconnected (design §10). In phase B, every part offered in
+	/// this run becomes ending, and the timer is cancelled: bLIP-36 "On disconnection or restart:
+	/// If no funding transaction was signed that matches the pending `will_add_htlc`: MUST cancel
+	/// the `will_add_htlc_timeout` timer. MUST forget all `will_add_htlc` associated with that
+	/// `payment_hash`" (lines 196-199). A restored part is left to its `HTLCIntercepted`, an
+	/// ending or ended one to its own path. Returns the parts made ending, which the caller fails
+	/// upstream with [`Self::finish_ending`]. Only in phase B: stage D reaches no other (C waits
+	/// for stage F).
+	pub(crate) fn begin_ending(&mut self) -> Vec<InterceptId> {
+		if self.phase != Phase::Offered {
+			return Vec::new();
+		}
+		self.deadline = None;
+		let mut ending = Vec::new();
+		for part in self.parts.iter_mut().filter(|p| p.state == PartState::Offered) {
+			part.state = PartState::Ending;
+			ending.push(part.intercept_id);
+		}
+		ending
+	}
+
+	/// bLIP-36 7/8: marks `intercept_id`'s part ended if it is ending. Whether it was: the caller
+	/// then fails it upstream, once.
+	pub(crate) fn finish_ending(&mut self, intercept_id: &InterceptId) -> bool {
+		match self.parts.iter_mut().find(|p| &p.intercept_id == intercept_id) {
+			Some(part) if part.state == PartState::Ending => {
+				part.state = PartState::Ended;
+				true
+			},
+			_ => false,
+		}
+	}
+
+	/// bLIP-36 7/8: rust-lightning raised `HTLCIntercepted` for `intercept_id` (design §10,
+	/// "Restart"): after a restart, it hands back every HTLC it still holds, and after a crash
+	/// that lost our fail, one we had failed. A part of this record is failed at once, never held
+	/// or offered again, if the record is in B (bLIP-36 "On disconnection or restart: ... MUST
+	/// fail all matching upstream HTLCs", line 200) or the part is ended (its tombstone). Marks it
+	/// ended and returns whether the caller fails it upstream. `false` if it isn't one of ours.
+	pub(crate) fn take_back(&mut self, intercept_id: &InterceptId) -> bool {
+		let in_b = self.phase == Phase::Offered;
+		match self.parts.iter_mut().find(|p| &p.intercept_id == intercept_id) {
+			Some(part) if in_b || part.state == PartState::Ended => {
+				part.state = PartState::Ended;
+				true
+			},
+			// Not reached in stage D: a build refuses a record in C, D or E (`LaterPhase`).
 			_ => false,
 		}
 	}
@@ -559,6 +610,56 @@ impl Records {
 			}
 		}
 		expired
+	}
+
+	/// bLIP-36 7/8: runs [`Record::begin_ending`] on every record of `customer`: the keys with
+	/// the parts made ending. Each such record's `changed_at` is set to `now`.
+	pub(crate) fn begin_ending(
+		&self, customer: &PublicKey, now: u64,
+	) -> Vec<(Key, Vec<InterceptId>)> {
+		let mut state = self.state.lock().expect("lock");
+		let mut ending = Vec::new();
+		for (key, record) in state.records.iter_mut().filter(|(key, _)| &key.0 == customer) {
+			let parts = record.begin_ending();
+			if !parts.is_empty() {
+				record.changed_at = now;
+				ending.push((*key, parts));
+			}
+		}
+		ending
+	}
+
+	/// bLIP-36 7/8: every ending part, by key: what `start` fails (design §10, re-check N2).
+	pub(crate) fn ending(&self) -> Vec<(Key, Vec<InterceptId>)> {
+		let state = self.state.lock().expect("lock");
+		state
+			.records
+			.iter()
+			.filter_map(|(key, record)| {
+				let parts: Vec<_> = record
+					.parts
+					.iter()
+					.filter(|p| p.state == PartState::Ending)
+					.map(|p| p.intercept_id)
+					.collect();
+				(!parts.is_empty()).then(|| (*key, parts))
+			})
+			.collect()
+	}
+
+	/// bLIP-36 7/8: runs [`Record::take_back`] on the record holding `intercept_id`, if any: its
+	/// key if the caller fails the part upstream. That record's `changed_at` is set to `now`.
+	pub(crate) fn take_back(&self, intercept_id: &InterceptId, now: u64) -> Option<Key> {
+		let mut state = self.state.lock().expect("lock");
+		let (key, record) = state
+			.records
+			.iter_mut()
+			.find(|(_, record)| record.parts.iter().any(|p| &p.intercept_id == intercept_id))?;
+		if !record.take_back(intercept_id) {
+			return None;
+		}
+		record.changed_at = now;
+		Some(*key)
 	}
 
 	/// A copy of the record of `key`.
@@ -952,6 +1053,94 @@ mod tests {
 		}
 	}
 
+	/// A store that lists keys in the reverse of its inner store's order: the load and the
+	/// restart rule must not depend on the order a store lists keys in (VSS, SQLite and the test
+	/// stores each have their own).
+	struct ReversedListStore(Arc<DynStore>);
+
+	impl DynStoreTrait for ReversedListStore {
+		fn read_async(
+			&self, p: &str, s: &str, k: &str,
+		) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, io::Error>> + Send>>
+		{
+			self.0.read_async(p, s, k)
+		}
+		fn write_async(
+			&self, p: &str, s: &str, k: &str, v: Vec<u8>,
+		) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), io::Error>> + Send>>
+		{
+			self.0.write_async(p, s, k, v)
+		}
+		fn remove_async(
+			&self, p: &str, s: &str, k: &str, lazy: bool,
+		) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), io::Error>> + Send>>
+		{
+			self.0.remove_async(p, s, k, lazy)
+		}
+		fn list_async(
+			&self, p: &str, s: &str,
+		) -> std::pin::Pin<
+			Box<dyn std::future::Future<Output = Result<Vec<String>, io::Error>> + Send>,
+		> {
+			let list = self.0.list_async(p, s);
+			Box::pin(async move {
+				let mut keys = list.await?;
+				keys.reverse();
+				Ok(keys)
+			})
+		}
+		fn list_paginated_async(
+			&self, _: &str, _: &str, _: Option<lightning::util::persist::PageToken>,
+		) -> std::pin::Pin<
+			Box<
+				dyn std::future::Future<
+						Output = Result<lightning::util::persist::PaginatedListResponse, io::Error>,
+					> + Send,
+			>,
+		> {
+			failed()
+		}
+	}
+
+	/// bLIP-36 7/8 (the coordinator's question at the D7 checkpoint): records read back in either
+	/// list order give the same records, and the restart rule fails the same parts.
+	#[test]
+	fn the_load_and_the_restart_rule_dont_depend_on_the_list_order() {
+		let store = store();
+		let first = Records::new(Arc::clone(&store), logger());
+		let mut keys = Vec::new();
+		for id in 1..=3u8 {
+			let key = (customer(id), PaymentHash([id; 32]));
+			first.update(key, NOW, |r| {
+				r.parts.push(part(id, PartState::Offered));
+				r.parts.push(part(id + 10, PartState::Ended));
+			});
+			runtime().block_on(first.save(&key)).unwrap();
+			keys.push(key);
+		}
+		let reversed: Arc<DynStore> = Arc::new(ReversedListStore(Arc::clone(&store)));
+		let mut listed = stored_keys(&store);
+		listed.reverse();
+		assert_eq!(stored_keys(&reversed), listed);
+		assert_ne!(stored_keys(&reversed), stored_keys(&store), "the orders differ");
+
+		let (plain, other) =
+			(Records::new(Arc::clone(&store), logger()), Records::new(reversed, logger()));
+		runtime().block_on(plain.load(NOW, &never_held)).unwrap();
+		runtime().block_on(other.load(NOW, &never_held)).unwrap();
+		for key in &keys {
+			assert_eq!(plain.get(key), other.get(key));
+		}
+		for id in [1u8, 2, 3, 11, 12, 13, 99] {
+			let intercept_id = InterceptId([id; 32]);
+			assert_eq!(plain.take_back(&intercept_id, NOW), other.take_back(&intercept_id, NOW));
+		}
+		for key in &keys {
+			assert_eq!(plain.get(key), other.get(key));
+			assert!(plain.get(key).unwrap().parts.iter().all(|p| p.state == PartState::Ended));
+		}
+	}
+
 	#[test]
 	fn a_store_read_error_fails_the_load() {
 		let records = Records::new(Arc::new(FailingStore), logger());
@@ -1297,6 +1486,88 @@ mod tests {
 			Some(InterceptId([1; 32]))
 		);
 		assert_eq!(records.get(&key).unwrap().changed_at, NOW + 10, "a match: changed");
+	}
+
+	/// bLIP-36 7/8, design §10: a disconnect makes every part offered in this run ending and
+	/// cancels the timer, in phase B only; each ending part is then ended once; restored, ending
+	/// and ended parts are left alone.
+	#[test]
+	fn a_disconnect_ends_only_the_offered_parts_once_and_cancels_the_timer() {
+		let start = Instant::now();
+		let mut record = Record::new(NOW);
+		record.add_offered(offered(1)).unwrap();
+		record.add_offered(offered(2)).unwrap();
+		record.deadline = Some(start);
+		record.parts.push(part(3, PartState::Restored));
+		record.parts.push(part(4, PartState::Ended));
+		assert_eq!(record.begin_ending(), vec![InterceptId([1; 32]), InterceptId([2; 32])]);
+		assert_eq!(record.deadline, None, "the timer is cancelled");
+		assert_eq!(record.expire(start + Duration::from_secs(1_000)), None, "nothing to expire");
+		assert!(record.begin_ending().is_empty(), "once only");
+		// Ending parts aren't ended by the other paths, only by `finish_ending`, once.
+		assert!(!record.end_offered(&InterceptId([1; 32])));
+		assert!(record.finish_ending(&InterceptId([1; 32])));
+		assert!(!record.finish_ending(&InterceptId([1; 32])));
+		assert!(!record.finish_ending(&InterceptId([3; 32])), "a restored part");
+		let states: Vec<_> = record.parts.iter().map(|p| p.state).collect();
+		assert_eq!(
+			states,
+			vec![PartState::Ended, PartState::Ending, PartState::Restored, PartState::Ended]
+		);
+		// Outside phase B, nothing (stage F).
+		let mut record = Record::new(NOW);
+		record.add_offered(offered(1)).unwrap();
+		record.phase = Phase::Negotiating;
+		assert!(record.begin_ending().is_empty());
+	}
+
+	/// bLIP-36 7/8: only the disconnected customer's records are touched, and `ending` lists
+	/// every ending part for `start`.
+	#[test]
+	fn a_disconnect_touches_only_its_customers_records() {
+		let records = Records::new(store(), logger());
+		let (mine, other) =
+			((customer(1), PaymentHash([1; 32])), (customer(2), PaymentHash([2; 32])));
+		records.update(mine, NOW, |r| r.add_offered(offered(1))).unwrap();
+		records.update(other, NOW, |r| r.add_offered(offered(2))).unwrap();
+		let ending = records.begin_ending(&customer(1), NOW + 5);
+		assert_eq!(ending, vec![(mine, vec![InterceptId([1; 32])])]);
+		assert_eq!(records.ending(), ending);
+		assert_eq!(records.get(&mine).unwrap().changed_at, NOW + 5);
+		assert_eq!(records.get(&other).unwrap().changed_at, NOW);
+		assert_eq!(records.get(&other).unwrap().parts[0].state, PartState::Offered);
+		assert!(records.begin_ending(&customer(3), NOW + 5).is_empty());
+		records.modify(&mine, NOW, |r| assert!(r.finish_ending(&InterceptId([1; 32]))));
+		assert!(records.ending().is_empty());
+	}
+
+	/// bLIP-36 7/8, design §10 "Restart": a replayed `HTLCIntercepted` for a part of a record in
+	/// B is failed, whatever its state, and so is an ended part (its tombstone); an HTLC that
+	/// isn't ours is left to `held_payments`.
+	#[test]
+	fn a_part_handed_back_is_failed_if_in_b_or_ended() {
+		let records = Records::new(store(), logger());
+		let key = (customer(1), PaymentHash([1; 32]));
+		records
+			.update(key, NOW, |r| {
+				r.parts.push(part(1, PartState::Restored));
+				r.parts.push(part(2, PartState::Ended));
+				r.add_offered(offered(3))
+			})
+			.unwrap();
+		for id in [1, 2, 3] {
+			assert_eq!(records.take_back(&InterceptId([id; 32]), NOW + 5), Some(key));
+		}
+		assert!(records.get(&key).unwrap().parts.iter().all(|p| p.state == PartState::Ended));
+		assert_eq!(records.get(&key).unwrap().changed_at, NOW + 5);
+		assert_eq!(records.take_back(&InterceptId([9; 32]), NOW), None, "not ours");
+		// Outside phase B (stage F), only a tombstone.
+		let mut record = Record::new(NOW);
+		record.phase = Phase::Signed;
+		record.parts.push(part(1, PartState::Restored));
+		record.parts.push(part(2, PartState::Ended));
+		assert!(!record.take_back(&InterceptId([1; 32])));
+		assert!(record.take_back(&InterceptId([2; 32])));
 	}
 
 	#[test]
