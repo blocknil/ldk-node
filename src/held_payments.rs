@@ -46,7 +46,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bitcoin::secp256k1::PublicKey;
 use lightning::events::{HTLCHandlingFailureReason, HTLCHandlingFailureType};
-use lightning::ln::channelmanager::InterceptId;
+use lightning::ln::channelmanager::{InterceptId, InterceptedNextHop};
 use lightning::ln::onion_utils::LocalHTLCFailureReason;
 use lightning::ln::types::ChannelId;
 use lightning::types::payment::PaymentHash;
@@ -113,7 +113,7 @@ pub type OnHeld = Arc<dyn Fn(PublicKey) + Send + Sync>;
 /// funds into the channel has started, or [`crate::Node::refuse_held_payment`]. Until then the
 /// payment stays held, under its usual deadline. A multi-part payment is one of these per part,
 /// all with the same `payment_hash`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShortOfRoom {
 	/// Names the part in the answer.
 	pub intercept_id: InterceptId,
@@ -125,6 +125,12 @@ pub struct ShortOfRoom {
 	pub amount_msat: u64,
 	/// The most the client's channel can take right now.
 	pub room_msat: u64,
+	/// The onion, and within a blinded path the blinding point, the part would carry to the
+	/// client if forwarded: what bLIP-36's `will_add_htlc` carries to offer it before the room
+	/// is there.
+	///
+	/// Blocknil patch (blip36-c6).
+	pub next_hop: InterceptedNextHop,
 }
 
 /// Called once per held payment that is short of room (see [`ShortOfRoom`]). It runs on the
@@ -1034,13 +1040,13 @@ impl HeldPayments {
 							h.customer,
 							room_msat
 						);
-						short_of_room.push(ShortOfRoom {
-							intercept_id: h.intercept_id,
-							payment_hash: h.payment_hash,
-							customer: h.customer,
-							amount_msat: h.amount_msat,
+						short_of_room.push((
+							h.intercept_id,
+							h.payment_hash,
+							h.customer,
+							h.amount_msat,
 							room_msat,
-						});
+						));
 					}
 				} else if room_msat.is_none() && !h.announced && waking {
 					h.announced = true;
@@ -1060,8 +1066,31 @@ impl HeldPayments {
 		// Outside the lock: the LSP's answer comes back through `set_fee` or `refuse`.
 		if !short_of_room.is_empty() {
 			if let Some(on_short_of_room) = self.on_short_of_room.read().expect("lock").clone() {
-				for short in short_of_room {
-					on_short_of_room(short);
+				for (intercept_id, payment_hash, customer, amount_msat, room_msat) in short_of_room
+				{
+					// Blocknil patch (blip36-c6): read here, outside the lock on `held`, so
+					// rust-lightning's lock is never taken under ours. `None` only if the part
+					// was forwarded or failed since: then there is nothing to report.
+					let next_hop =
+						match self.channel_manager.intercepted_htlc_next_hop(intercept_id) {
+							Some(next_hop) => next_hop,
+							None => {
+								log_debug!(
+									self.logger,
+									"A payment short of room for customer {} is no longer held",
+									customer
+								);
+								continue;
+							},
+						};
+					on_short_of_room(ShortOfRoom {
+						intercept_id,
+						payment_hash,
+						customer,
+						amount_msat,
+						room_msat,
+						next_hop,
+					});
 				}
 			}
 		}
@@ -1078,8 +1107,9 @@ impl HeldPayments {
 
 #[cfg(test)]
 mod tests {
-	use super::*;
 	use std::sync::atomic::AtomicBool;
+
+	use super::*;
 
 	#[test]
 	fn a_forward_failed_back_as_its_client_went_offline_is_found() {

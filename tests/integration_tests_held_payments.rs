@@ -317,6 +317,18 @@ async fn next_report(rx: &mpsc::Receiver<ShortOfRoom>, wait: Duration) -> Option
 	tokio::task::block_in_place(|| rx.recv_timeout(wait).ok())
 }
 
+/// Blocknil patch (blip36-c6): a report carries the onion the part would take to the customer
+/// (version 0, a valid ephemeral key, a MAC for the customer to check), and a blinding point only
+/// within a blinded path. That it is exactly the forwarded onion is rust-lightning's test
+/// (`intercepted_htlc_next_hop`).
+fn assert_carries_next_hop(short: &ShortOfRoom, blinded: bool) {
+	let onion = &short.next_hop.onion_packet;
+	assert_eq!(onion.version, 0);
+	assert!(onion.public_key.is_ok());
+	assert_ne!(onion.hmac, [0; 32]);
+	assert_eq!(short.next_hop.blinding_point.is_some(), blinded);
+}
+
 /// A payment that fits goes straight through; one too large for the customer's room is held
 /// and reported once; the provider splices its own coins in and lets it go; the customer gets it
 /// with no block mined.
@@ -338,6 +350,7 @@ async fn short_of_room_is_spliced_and_forwarded_without_a_block() {
 	assert_eq!(short.amount_msat, 150_000_000);
 	assert_eq!(short.payment_hash.0, large.payment_hash().0);
 	assert!(short.room_msat < short.amount_msat);
+	assert_carries_next_hop(&short, false);
 	assert_eq!(s.provider.held_payments().len(), 1);
 	assert!(next_report(&reports, Duration::from_secs(1)).await.is_none(), "reported once");
 
@@ -400,11 +413,19 @@ async fn multi_part_payment_short_of_room_is_reported_per_part() {
 	while parts.iter().map(|p: &ShortOfRoom| p.amount_msat).sum::<u64>() < 200_000_000 {
 		parts.push(next_report(&reports, Duration::from_secs(30)).await.expect("a part reported"));
 	}
-	println!("{} parts reported: {:?}", parts.len(), parts);
+	let amounts: Vec<u64> = parts.iter().map(|p| p.amount_msat).collect();
+	println!("{} parts reported: {:?}", parts.len(), amounts);
 	assert!(parts.len() >= 2, "a multi-part payment");
 	for part in &parts {
 		assert_eq!(part.payment_hash.0, large.payment_hash().0);
 		assert!(part.room_msat < part.amount_msat);
+		assert_carries_next_hop(part, false);
+	}
+	// Each part carries its own onion.
+	for (i, a) in parts.iter().enumerate() {
+		for b in &parts[i + 1..] {
+			assert_ne!(a.next_hop.onion_packet, b.next_hop.onion_packet);
+		}
 	}
 	assert_eq!(parts.iter().map(|p| p.amount_msat).sum::<u64>(), 200_000_000);
 	assert_eq!(s.provider.held_payments().len(), parts.len());
@@ -804,6 +825,9 @@ async fn offer_payment_larger_than_the_room_reaches_the_provider() {
 	let short = next_report(&reports, Duration::from_secs(30)).await.expect("reached the provider");
 	assert_eq!(short.customer, s.customer.node_id());
 	assert_eq!(short.amount_msat, 400_000_000);
+	// The provider is the blinded path's introduction node: the customer needs the blinding
+	// point with the onion.
+	assert_carries_next_hop(&short, true);
 	s.provider.splice_in(&s.customer_channel(), s.customer.node_id(), 300_000, None).unwrap();
 	s.provider.set_held_payment_fee(short.intercept_id, 0).unwrap();
 	wait_for(&s.customer, "the offer payment", is_received(400_000_000)).await;
