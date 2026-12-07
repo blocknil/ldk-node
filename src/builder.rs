@@ -2639,7 +2639,19 @@ fn build_with_store_internal(
 	// Blocknil patch: app messages beside LSPS (see `message_handler`).
 	let app_messages = Arc::new(AppMessages::new(app_message_handler, Arc::clone(&logger)));
 	// Blocknil patch (bLIP-36 2/8): bLIP-36 beside both.
-	let on_the_fly = Arc::new(OnTheFly::new(config.on_the_fly_funding, Arc::clone(&logger)));
+	let on_the_fly = Arc::new(OnTheFly::new(
+		config.on_the_fly_funding,
+		Arc::clone(&kv_store),
+		Arc::clone(&logger),
+	));
+	// Blocknil patch (bLIP-36 3/8): bLIP-36's held records, after the `ChannelManager` is read so
+	// a part rust-lightning still holds is known, whatever the config. An unreadable record, or
+	// one a later build wrote, fails the build.
+	runtime
+		.block_on(on_the_fly.load(crate::held_payments::now_secs(), &|intercept_id| {
+			channel_manager.intercepted_htlc_next_hop(*intercept_id).is_some()
+		}))
+		.map_err(|_| BuildError::ReadFailed)?;
 
 	let (liquidity_source, custom_message_handler) = {
 		let mut liquidity_source_builder = LiquiditySourceBuilder::new(

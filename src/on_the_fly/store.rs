@@ -1,0 +1,799 @@
+// This file is Copyright its original authors, visible in version control history.
+//
+// This file is licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+// http://www.apache.org/licenses/LICENSE-2.0> or the MIT license <LICENSE-MIT or
+// http://opensource.org/licenses/MIT>, at your option. You may not use this file except in
+// accordance with one or both of these licenses.
+
+//! Blocknil patch (bLIP-36 3/8): the held state per `(customer, payment_hash)`, its phases, and its
+//! store (infra `docs/notes/blip36-stage-d-design.md` §5).
+//!
+//! **Exactly one record per `(customer, payment_hash)`,** in memory and in the store. Every part of
+//! that hash lives in it, whatever happened before (a restart, a disconnect, a payer's retry), and
+//! everything that depends on where a part came from is decided per part. bLIP-36 keys its timer and
+//! every failure by `payment_hash` (`blip-0036.md` lines 142-149, 196-206); eclair keeps one pending
+//! entry per hash per peer (`Peer.scala` `pendingOnTheFlyFunding`).
+//!
+//! **Ended parts stay in the record** (a tombstone) until it is cleaned up: rust-lightning drops a
+//! failed intercepted HTLC from disk only at the next `ChannelManager` persist, so a crash before it
+//! raises `HTLCIntercepted` for the part again at the next start, and the tombstone says to fail it
+//! again rather than hold and offer it a second time (design §5.2, §10).
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use bitcoin::hashes::{sha256, Hash, HashEngine};
+use bitcoin::secp256k1::PublicKey;
+use lightning::ln::channelmanager::InterceptId;
+use lightning::ln::msgs::DecodeError;
+use lightning::types::payment::PaymentHash;
+use lightning::util::persist::KVStore;
+use lightning::util::ser::{Readable, Writeable};
+use lightning::{impl_writeable_tlv_based, io};
+
+use super::Connection;
+use crate::hex_utils;
+use crate::logger::{log_error, log_info, LdkLogger, Logger};
+use crate::types::DynStore;
+
+/// The store's primary namespace for bLIP-36's held state.
+pub(crate) const NAMESPACE: &str = "blocknil_blip36";
+/// The store's secondary namespace for the records.
+pub(crate) const HELD_NAMESPACE: &str = "held";
+/// A record is cleaned up no sooner than this after it was made (design §5.2).
+pub(crate) const RECORD_MIN_AGE_SECS: u64 = 24 * 60 * 60;
+
+/// A record's identity: one customer's payment hash. Two customers never share a record, even if
+/// a payer reused a hash.
+pub(crate) type Key = (PublicKey, PaymentHash);
+
+/// The record's store key: `hex(sha256(customer ‖ payment_hash))`, 64 characters. The customer's id
+/// and the hash together (130 hex characters) are longer than the store's 120-character key limit;
+/// both are in the value.
+pub(crate) fn store_key(key: &Key) -> String {
+	let mut engine = sha256::Hash::engine();
+	engine.input(&key.0.serialize());
+	engine.input(&key.1 .0);
+	hex_utils::to_string(sha256::Hash::from_engine(engine).as_byte_array())
+}
+
+/// Where a hash is (design §5.1). Stage D reaches only [`Phase::Offered`]; the others are defined
+/// now so the record keeps its shape in stage F, and stage D's build refuses to start on them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Phase {
+	/// B: at least one `will_add_htlc` made; nothing negotiated.
+	Offered,
+	/// C: the customer's `splice_init` names the hash; nothing signed (stage F).
+	Negotiating,
+	/// D: we signed the funding (stage F).
+	Signed,
+	/// E: relayed with `funding_fee` after `splice_locked` (stage F).
+	Relayed,
+}
+
+impl Phase {
+	fn to_byte(self) -> u8 {
+		match self {
+			Self::Offered => 1,
+			Self::Negotiating => 2,
+			Self::Signed => 3,
+			Self::Relayed => 4,
+		}
+	}
+
+	fn from_byte(byte: u8) -> Option<Self> {
+		match byte {
+			1 => Some(Self::Offered),
+			2 => Some(Self::Negotiating),
+			3 => Some(Self::Signed),
+			4 => Some(Self::Relayed),
+			_ => None,
+		}
+	}
+}
+
+/// A part's state (design §5.2). The disconnect, the timer and the margin act on
+/// [`PartState::Offered`] parts only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PartState {
+	/// Live, offered in this run.
+	#[allow(dead_code)] // Made from bLIP-36 4/8 on.
+	Offered,
+	/// Read from the store at start, not ended: only its `HTLCIntercepted` acts on it (§10).
+	Restored,
+	/// Taken by a disconnect, not yet failed (§10). Saved as not ended.
+	#[allow(dead_code)] // Made from bLIP-36 7/8 on.
+	Ending,
+	/// Failed upstream by us. Kept as a tombstone.
+	Ended,
+}
+
+/// One run of this node: 16 random bytes drawn at each build. Parts read from the store are from
+/// an earlier run and have none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Run(pub(crate) [u8; 16]);
+
+impl Run {
+	pub(crate) fn random() -> Self {
+		let mut bytes = [0u8; 16];
+		getrandom::fill(&mut bytes).expect("getrandom failed");
+		Self(bytes)
+	}
+}
+
+/// Where a part was offered: in which run, on which connection of its customer (§3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Origin {
+	pub(crate) run: Run,
+	pub(crate) connection: Connection,
+}
+
+/// One part (one intercepted HTLC) of a hash.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Part {
+	/// How rust-lightning and `held_payments` name it.
+	pub(crate) intercept_id: InterceptId,
+	/// The `id` sent in its `will_add_htlc`: 32 random bytes, never the intercept id, which would
+	/// let the customer search for the channel the payment came through (review F4).
+	pub(crate) offer_id: [u8; 32],
+	/// What it carries to the customer.
+	pub(crate) amount_msat: u64,
+	/// Its outgoing CLTV expiry.
+	pub(crate) cltv_expiry: u32,
+	pub(crate) state: PartState,
+	/// `None` for a part read from the store.
+	pub(crate) origin: Option<Origin>,
+}
+
+/// The held state of one `(customer, payment_hash)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Record {
+	pub(crate) phase: Phase,
+	pub(crate) parts: Vec<Part>,
+	/// Seconds since the Unix epoch.
+	pub(crate) created_at: u64,
+}
+
+impl Record {
+	pub(crate) fn new(created_at: u64) -> Self {
+		Self { phase: Phase::Offered, parts: Vec::new(), created_at }
+	}
+
+	/// Whether it may be cleaned up at `now` (design §5.2): it is at least
+	/// [`RECORD_MIN_AGE_SECS`] old, and none of its parts is live. A part is live while it is
+	/// offered or ending in this run (whether rust-lightning holds it or not), or while it was read
+	/// from the store and rust-lightning still holds it (its `HTLCIntercepted` is still to come).
+	/// An ended part is a tombstone, kept only for the age.
+	fn removable(&self, now: u64, is_held: &(dyn Fn(&InterceptId) -> bool + Sync)) -> bool {
+		now.saturating_sub(self.created_at) >= RECORD_MIN_AGE_SECS
+			&& self.parts.iter().all(|part| match part.state {
+				PartState::Offered | PartState::Ending => false,
+				PartState::Restored => !is_held(&part.intercept_id),
+				PartState::Ended => true,
+			})
+	}
+}
+
+/// A part as saved: no run or connection (everything read is from an earlier run), and an
+/// `ending` part saved as not ended, so the restart rule fails it.
+struct SavedPart {
+	intercept_id: InterceptId,
+	offer_id: [u8; 32],
+	amount_msat: u64,
+	cltv_expiry: u32,
+	ended: bool,
+}
+
+impl_writeable_tlv_based!(SavedPart, {
+	(0, intercept_id, required),
+	(2, offer_id, required),
+	(4, amount_msat, required),
+	(6, cltv_expiry, required),
+	(8, ended, required),
+});
+
+/// A record as saved, in LDK's TLV format, so later stages add odd fields without breaking this
+/// reader. An unknown even field fails the read.
+struct SavedRecord {
+	customer: PublicKey,
+	payment_hash: PaymentHash,
+	phase: u8,
+	parts: Vec<SavedPart>,
+	created_at: u64,
+}
+
+impl_writeable_tlv_based!(SavedRecord, {
+	(0, customer, required),
+	(2, payment_hash, required),
+	(4, phase, required),
+	(6, parts, required_vec),
+	(8, created_at, required),
+});
+
+fn encode(key: &Key, record: &Record) -> Vec<u8> {
+	SavedRecord {
+		customer: key.0,
+		payment_hash: key.1,
+		phase: record.phase.to_byte(),
+		parts: record
+			.parts
+			.iter()
+			.map(|part| SavedPart {
+				intercept_id: part.intercept_id,
+				offer_id: part.offer_id,
+				amount_msat: part.amount_msat,
+				cltv_expiry: part.cltv_expiry,
+				ended: part.state == PartState::Ended,
+			})
+			.collect(),
+		created_at: record.created_at,
+	}
+	.encode()
+}
+
+/// Reads a saved record. Its parts come back [`PartState::Ended`] or [`PartState::Restored`], with
+/// no origin. An unknown phase or an unknown even field is an error.
+fn decode(mut bytes: &[u8]) -> Result<(Key, Record), DecodeError> {
+	let saved: SavedRecord = Readable::read(&mut bytes)?;
+	let phase = Phase::from_byte(saved.phase).ok_or(DecodeError::InvalidValue)?;
+	let parts = saved
+		.parts
+		.into_iter()
+		.map(|part| Part {
+			intercept_id: part.intercept_id,
+			offer_id: part.offer_id,
+			amount_msat: part.amount_msat,
+			cltv_expiry: part.cltv_expiry,
+			state: if part.ended { PartState::Ended } else { PartState::Restored },
+			origin: None,
+		})
+		.collect();
+	Ok((
+		(saved.customer, saved.payment_hash),
+		Record { phase, parts, created_at: saved.created_at },
+	))
+}
+
+/// Why [`Records::load`] failed; the build fails with it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LoadError {
+	/// The store couldn't be read.
+	Store,
+	/// A record doesn't decode (an unknown even field, an unknown phase), or isn't under its own
+	/// key. Skipping it would let its parts be held and offered again (review F2 d).
+	Undecodable(String),
+	/// A record in phase C, D or E: only stage F writes those, and this build can't relay a funded
+	/// part (design §17).
+	LaterPhase(String),
+}
+
+#[derive(Default)]
+struct State {
+	records: HashMap<Key, Record>,
+	/// One save at a time per key, held across taking the snapshot and writing it, so an older
+	/// snapshot never overwrites a newer one. Kept by key, not in the record, so a clean-up's
+	/// delete and a new record's first save of the same key are ordered too.
+	save_locks: HashMap<Key, Arc<tokio::sync::Mutex<()>>>,
+}
+
+/// Blocknil patch (bLIP-36 3/8): the records, in memory and in the store.
+pub(crate) struct Records {
+	store: Arc<DynStore>,
+	state: Mutex<State>,
+	logger: Arc<Logger>,
+}
+
+impl Records {
+	pub(crate) fn new(store: Arc<DynStore>, logger: Arc<Logger>) -> Self {
+		Self { store, state: Mutex::new(State::default()), logger }
+	}
+
+	/// Reads every saved record, at build, after the `ChannelManager` is read, whatever the config
+	/// (design §10: what was offered is failed at restart even with the setting turned off). Then
+	/// cleans up what may be, from memory and the store. `is_held`: whether rust-lightning still
+	/// holds an intercepted HTLC (`intercepted_htlc_next_hop` is `Some`).
+	pub(crate) async fn load(
+		&self, now: u64, is_held: &(dyn Fn(&InterceptId) -> bool + Sync),
+	) -> Result<(), LoadError> {
+		let keys = KVStore::list(&*self.store, NAMESPACE, HELD_NAMESPACE).await.map_err(|e| {
+			log_error!(self.logger, "Failed to list the bLIP-36 held records: {}", e);
+			LoadError::Store
+		})?;
+		let mut records = HashMap::new();
+		for store_key_read in keys {
+			let bytes = KVStore::read(&*self.store, NAMESPACE, HELD_NAMESPACE, &store_key_read)
+				.await
+				.map_err(|e| {
+					log_error!(
+						self.logger,
+						"Failed to read the bLIP-36 held record {}: {}",
+						store_key_read,
+						e
+					);
+					LoadError::Store
+				})?;
+			let (key, record) = match decode(&bytes) {
+				Ok((key, record)) if store_key(&key) == store_key_read => (key, record),
+				result => {
+					log_error!(
+						self.logger,
+						"The bLIP-36 held record {} can't be read ({:?}): refusing to start",
+						store_key_read,
+						result.err()
+					);
+					return Err(LoadError::Undecodable(store_key_read));
+				},
+			};
+			if record.phase != Phase::Offered {
+				log_error!(
+					self.logger,
+					"The bLIP-36 held record {} is in phase {:?}, which only a later build \
+					 writes: refusing to start",
+					store_key_read,
+					record.phase
+				);
+				return Err(LoadError::LaterPhase(store_key_read));
+			}
+			records.insert(key, record);
+		}
+		let count = records.len();
+		self.state.lock().expect("lock").records = records;
+		let removed = self.clean_up(now, is_held).await;
+		log_info!(
+			self.logger,
+			"Read {} bLIP-36 held record(s); cleaned up {} of them",
+			count,
+			removed
+		);
+		Ok(())
+	}
+
+	/// Changes the record of `key`, made at `now` if there is none, in memory. The caller then
+	/// saves it with [`Self::save`].
+	#[allow(dead_code)] // Used from bLIP-36 4/8 on.
+	pub(crate) fn update<R>(&self, key: Key, now: u64, f: impl FnOnce(&mut Record) -> R) -> R {
+		let mut state = self.state.lock().expect("lock");
+		f(state.records.entry(key).or_insert_with(|| Record::new(now)))
+	}
+
+	/// A copy of the record of `key`.
+	#[allow(dead_code)] // Used from bLIP-36 4/8 on.
+	pub(crate) fn get(&self, key: &Key) -> Option<Record> {
+		self.state.lock().expect("lock").records.get(key).cloned()
+	}
+
+	fn save_lock(&self, key: &Key) -> Arc<tokio::sync::Mutex<()>> {
+		let mut state = self.state.lock().expect("lock");
+		Arc::clone(state.save_locks.entry(*key).or_default())
+	}
+
+	/// Writes the record of `key` as it is now. One save at a time per key: the snapshot is taken
+	/// under the key's save lock, so an older one never overwrites a newer one. A record that is
+	/// gone (cleaned up) is not written.
+	#[allow(dead_code)] // Used from bLIP-36 4/8 on.
+	pub(crate) async fn save(&self, key: &Key) -> Result<(), io::Error> {
+		let lock = self.save_lock(key);
+		let _saving = lock.lock().await;
+		let bytes = match self.state.lock().expect("lock").records.get(key) {
+			Some(record) => encode(key, record),
+			None => return Ok(()),
+		};
+		KVStore::write(&*self.store, NAMESPACE, HELD_NAMESPACE, &store_key(key), bytes)
+			.await
+			.map_err(|e| {
+				log_error!(
+					self.logger,
+					"Failed to save the bLIP-36 held record of {:?}: {}",
+					key,
+					e
+				);
+				e
+			})
+	}
+
+	/// Removes every record that may be (see [`Record::removable`]), from memory and the store.
+	/// Each removal checks again under the key's save lock and the records' lock, so a part added
+	/// to the same hash meanwhile (a reused invoice, a keysend) keeps its record (re-check R2), and
+	/// deletes the key while still holding the save lock, so it can't land after a new save of the
+	/// same key. Returns how many were removed.
+	pub(crate) async fn clean_up(
+		&self, now: u64, is_held: &(dyn Fn(&InterceptId) -> bool + Sync),
+	) -> usize {
+		let candidates: Vec<Key> = {
+			let state = self.state.lock().expect("lock");
+			let removable = state.records.iter().filter(|(_, r)| r.removable(now, is_held));
+			removable.map(|(key, _)| *key).collect()
+		};
+		let mut removed = 0;
+		for key in candidates {
+			let lock = self.save_lock(&key);
+			let saving = lock.lock().await;
+			let still_removable = {
+				let mut state = self.state.lock().expect("lock");
+				let removable =
+					state.records.get(&key).map_or(false, |r| r.removable(now, is_held));
+				if removable {
+					state.records.remove(&key);
+				}
+				removable
+			};
+			if still_removable {
+				removed += 1;
+				let store_key = store_key(&key);
+				let result =
+					KVStore::remove(&*self.store, NAMESPACE, HELD_NAMESPACE, &store_key, false)
+						.await;
+				if let Err(e) = result {
+					// Gone from memory; the next load removes it from the store.
+					log_error!(
+						self.logger,
+						"Failed to remove the bLIP-36 held record {}: {}",
+						store_key,
+						e
+					);
+				}
+			}
+			drop(saving);
+			// Forget the key's save lock unless a record of the key is back, or someone else holds
+			// a copy (only taken under this lock).
+			let mut state = self.state.lock().expect("lock");
+			if !state.records.contains_key(&key) && Arc::strong_count(&lock) == 2 {
+				state.save_locks.remove(&key);
+			}
+		}
+		removed
+	}
+
+	/// How many records are in memory.
+	#[cfg(test)]
+	fn records_len(&self) -> usize {
+		self.state.lock().unwrap().records.len()
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use lightning::util::ser::Writer;
+
+	use super::*;
+	use crate::io::test_utils::InMemoryStore;
+	use crate::types::{DynStoreTrait, DynStoreWrapper};
+
+	const NOW: u64 = 1_790_000_000;
+
+	fn customer(byte: u8) -> PublicKey {
+		let secret = bitcoin::secp256k1::SecretKey::from_slice(&[byte; 32]).unwrap();
+		PublicKey::from_secret_key(&bitcoin::secp256k1::Secp256k1::new(), &secret)
+	}
+
+	fn logger() -> Arc<Logger> {
+		Arc::new(Logger::new_log_facade())
+	}
+
+	fn runtime() -> tokio::runtime::Runtime {
+		tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+	}
+
+	fn part(id: u8, state: PartState) -> Part {
+		Part {
+			intercept_id: InterceptId([id; 32]),
+			offer_id: [id.wrapping_add(100); 32],
+			amount_msat: 1_000 * id as u64,
+			cltv_expiry: 800_000 + id as u32,
+			state,
+			origin: None,
+		}
+	}
+
+	fn record(phase: Phase, parts: Vec<Part>, created_at: u64) -> Record {
+		Record { phase, parts, created_at }
+	}
+
+	fn never_held(_: &InterceptId) -> bool {
+		false
+	}
+
+	/// What a record reads back as: its live parts restored, with no origin.
+	fn as_read_back(record: &Record) -> Record {
+		let mut record = record.clone();
+		for part in &mut record.parts {
+			part.origin = None;
+			if part.state != PartState::Ended {
+				part.state = PartState::Restored;
+			}
+		}
+		record
+	}
+
+	fn store() -> Arc<DynStore> {
+		Arc::new(DynStoreWrapper(InMemoryStore::new()))
+	}
+
+	fn write_raw(store: &Arc<DynStore>, key: &str, bytes: Vec<u8>) {
+		runtime()
+			.block_on(KVStore::write(&**store, NAMESPACE, HELD_NAMESPACE, key, bytes))
+			.unwrap();
+	}
+
+	fn stored_keys(store: &Arc<DynStore>) -> Vec<String> {
+		runtime().block_on(KVStore::list(&**store, NAMESPACE, HELD_NAMESPACE)).unwrap()
+	}
+
+	#[test]
+	fn a_record_in_each_phase_reads_back_field_by_field_with_its_ended_parts() {
+		let origin = Origin { run: Run([7; 16]), connection: Connection(3) };
+		for phase in [Phase::Offered, Phase::Negotiating, Phase::Signed, Phase::Relayed] {
+			let key = (customer(1), PaymentHash([phase.to_byte(); 32]));
+			let mut offered = part(1, PartState::Offered);
+			offered.origin = Some(origin);
+			let parts = vec![
+				offered,
+				part(2, PartState::Ended),
+				part(3, PartState::Ending),
+				part(4, PartState::Restored),
+			];
+			let record = record(phase, parts, NOW);
+			let (read_key, read) = decode(&encode(&key, &record)).unwrap();
+			assert_eq!(read_key, key);
+			assert_eq!(read, as_read_back(&record));
+			assert_eq!(
+				read.parts.iter().map(|p| p.state).collect::<Vec<_>>(),
+				[PartState::Restored, PartState::Ended, PartState::Restored, PartState::Restored]
+			);
+		}
+	}
+
+	#[test]
+	fn a_saved_record_is_read_back_by_a_store_reopened_as_after_a_restart() {
+		let store = store();
+		let key = (customer(1), PaymentHash([9; 32]));
+		let first = Records::new(Arc::clone(&store), logger());
+		first.update(key, NOW, |record| {
+			record.parts.push(part(1, PartState::Offered));
+			record.parts.push(part(2, PartState::Ended));
+		});
+		runtime().block_on(first.save(&key)).unwrap();
+		assert_eq!(stored_keys(&store), vec![store_key(&key)]);
+		assert_eq!(store_key(&key).len(), 64);
+
+		let second = Records::new(Arc::clone(&store), logger());
+		runtime().block_on(second.load(NOW + 60, &never_held)).unwrap();
+		assert_eq!(second.get(&key), Some(as_read_back(&first.get(&key).unwrap())));
+	}
+
+	#[test]
+	fn an_unknown_odd_field_is_skipped() {
+		let key = (customer(1), PaymentHash([1; 32]));
+		let record = record(Phase::Offered, vec![part(1, PartState::Ended)], NOW);
+		let mut bytes = encode(&key, &record);
+		// `impl_writeable_tlv_based!` writes a length-prefixed TLV stream: add type 11, 2 bytes,
+		// and fix the length.
+		let extra = [11u8, 2, 0xab, 0xcd];
+		bytes = with_extra_tlv(bytes, &extra);
+		let (read_key, read) = decode(&bytes).unwrap();
+		assert_eq!((read_key, read), (key, as_read_back(&record)));
+	}
+
+	/// `bytes` is a `BigSize` length then a TLV stream; appends `extra` to the stream.
+	fn with_extra_tlv(bytes: Vec<u8>, extra: &[u8]) -> Vec<u8> {
+		let mut reader = &bytes[..];
+		let length: lightning::util::ser::BigSize = Readable::read(&mut reader).unwrap();
+		assert_eq!(length.0 as usize, reader.len());
+		let mut stream = reader.to_vec();
+		stream.extend_from_slice(extra);
+		let mut out = Vec::new();
+		lightning::util::ser::BigSize(stream.len() as u64).write(&mut out).unwrap();
+		out.write_all(&stream).unwrap();
+		out
+	}
+
+	#[test]
+	fn an_unknown_phase_or_even_field_or_a_later_phase_fails_the_load() {
+		let key = (customer(1), PaymentHash([1; 32]));
+		let good = encode(&key, &record(Phase::Offered, vec![part(1, PartState::Ended)], NOW));
+
+		let unknown_phase = SavedRecord {
+			customer: key.0,
+			payment_hash: key.1,
+			phase: 5,
+			parts: Vec::new(),
+			created_at: NOW,
+		}
+		.encode();
+		let unknown_even = with_extra_tlv(good.clone(), &[10u8, 1, 0]);
+		let wrong_key = good.clone();
+		for (bytes, stored_under) in [
+			(unknown_phase.clone(), store_key(&key)),
+			(unknown_even, store_key(&key)),
+			(wrong_key, store_key(&(customer(2), key.1))),
+			(vec![0xff], store_key(&key)),
+		] {
+			let store = store();
+			write_raw(&store, &stored_under, bytes);
+			let records = Records::new(store, logger());
+			assert_eq!(
+				runtime().block_on(records.load(NOW, &never_held)),
+				Err(LoadError::Undecodable(stored_under))
+			);
+		}
+
+		for phase in [Phase::Negotiating, Phase::Signed, Phase::Relayed] {
+			let store = store();
+			write_raw(&store, &store_key(&key), encode(&key, &record(phase, Vec::new(), NOW)));
+			let records = Records::new(store, logger());
+			assert_eq!(
+				runtime().block_on(records.load(NOW, &never_held)),
+				Err(LoadError::LaterPhase(store_key(&key)))
+			);
+		}
+	}
+
+	/// A store whose reads, lists, writes and removes all fail.
+	struct FailingStore;
+
+	fn failed<T: Send + 'static>(
+	) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, io::Error>> + Send>> {
+		Box::pin(async { Err(io::Error::new(io::ErrorKind::Other, "test")) })
+	}
+
+	impl DynStoreTrait for FailingStore {
+		fn read_async(
+			&self, _: &str, _: &str, _: &str,
+		) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, io::Error>> + Send>>
+		{
+			failed()
+		}
+		fn write_async(
+			&self, _: &str, _: &str, _: &str, _: Vec<u8>,
+		) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), io::Error>> + Send>>
+		{
+			failed()
+		}
+		fn remove_async(
+			&self, _: &str, _: &str, _: &str, _: bool,
+		) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), io::Error>> + Send>>
+		{
+			failed()
+		}
+		fn list_async(
+			&self, _: &str, _: &str,
+		) -> std::pin::Pin<
+			Box<dyn std::future::Future<Output = Result<Vec<String>, io::Error>> + Send>,
+		> {
+			failed()
+		}
+		fn list_paginated_async(
+			&self, _: &str, _: &str, _: Option<lightning::util::persist::PageToken>,
+		) -> std::pin::Pin<
+			Box<
+				dyn std::future::Future<
+						Output = Result<lightning::util::persist::PaginatedListResponse, io::Error>,
+					> + Send,
+			>,
+		> {
+			failed()
+		}
+	}
+
+	#[test]
+	fn a_store_read_error_fails_the_load() {
+		let records = Records::new(Arc::new(FailingStore), logger());
+		assert_eq!(runtime().block_on(records.load(NOW, &never_held)), Err(LoadError::Store));
+	}
+
+	#[test]
+	fn a_record_is_cleaned_up_only_when_old_enough_and_nothing_is_held() {
+		let held = |id: &InterceptId| id.0[0] == 1;
+		let old = NOW - RECORD_MIN_AGE_SECS;
+		let young = NOW - RECORD_MIN_AGE_SECS + 1;
+		// (parts, created_at, removed?)
+		let cases = [
+			// Old, every part ended: removed.
+			(vec![part(2, PartState::Ended)], old, true),
+			// Old, a part read from the store that rust-lightning no longer holds: removed.
+			(vec![part(2, PartState::Restored), part(3, PartState::Ended)], old, true),
+			// Young: kept, even with nothing held.
+			(vec![part(2, PartState::Ended)], young, false),
+			// Old, but a restored part is still held: kept.
+			(vec![part(1, PartState::Restored), part(2, PartState::Ended)], old, false),
+			// Old, a part offered or ending in this run: kept, held or not.
+			(vec![part(2, PartState::Offered)], old, false),
+			(vec![part(2, PartState::Ending)], old, false),
+			// An ended part still held (the fail not yet persisted by rust-lightning): removed
+			// once old; the tombstone is kept for the age only.
+			(vec![part(1, PartState::Ended)], old, true),
+		];
+		for (i, (parts, created_at, removed)) in cases.into_iter().enumerate() {
+			let store = store();
+			let records = Records::new(Arc::clone(&store), logger());
+			let key = (customer(1), PaymentHash([i as u8; 32]));
+			records.update(key, created_at, |r| r.parts = parts.clone());
+			runtime().block_on(records.save(&key)).unwrap();
+			let count = runtime().block_on(records.clean_up(NOW, &held));
+			assert_eq!(count, removed as usize, "case {i}");
+			assert_eq!(records.get(&key).is_none(), removed, "case {i}");
+			assert_eq!(stored_keys(&store).is_empty(), removed, "case {i}");
+		}
+	}
+
+	#[test]
+	fn the_load_cleans_up_from_memory_and_the_store() {
+		let store = store();
+		let old = (customer(1), PaymentHash([1; 32]));
+		let kept = (customer(1), PaymentHash([2; 32]));
+		for (key, created_at) in [(old, NOW - RECORD_MIN_AGE_SECS), (kept, NOW)] {
+			let bytes =
+				encode(&key, &record(Phase::Offered, vec![part(1, PartState::Ended)], created_at));
+			write_raw(&store, &store_key(&key), bytes);
+		}
+		let records = Records::new(Arc::clone(&store), logger());
+		runtime().block_on(records.load(NOW, &never_held)).unwrap();
+		assert!(records.get(&old).is_none());
+		assert!(records.get(&kept).is_some());
+		assert_eq!(stored_keys(&store), vec![store_key(&kept)]);
+	}
+
+	#[test]
+	fn two_customers_with_one_hash_are_kept_apart() {
+		let store = store();
+		let hash = PaymentHash([5; 32]);
+		let (one, two) = ((customer(1), hash), (customer(2), hash));
+		let records = Records::new(Arc::clone(&store), logger());
+		records.update(one, NOW, |r| r.parts.push(part(1, PartState::Offered)));
+		records.update(two, NOW, |r| r.parts.push(part(2, PartState::Ended)));
+		runtime().block_on(records.save(&one)).unwrap();
+		runtime().block_on(records.save(&two)).unwrap();
+		assert_ne!(store_key(&one), store_key(&two));
+		assert_eq!(stored_keys(&store).len(), 2);
+
+		let reopened = Records::new(Arc::clone(&store), logger());
+		runtime().block_on(reopened.load(NOW, &never_held)).unwrap();
+		assert_eq!(reopened.get(&one).unwrap().parts[0].intercept_id, InterceptId([1; 32]));
+		assert_eq!(reopened.get(&two).unwrap().parts[0].intercept_id, InterceptId([2; 32]));
+		assert_eq!(reopened.records_len(), 2);
+	}
+
+	/// A part added to a hash after the clean-up chose it, before it checks again: the record
+	/// stays, in memory and in the store (re-check R2).
+	#[test]
+	fn a_part_added_during_a_clean_up_keeps_its_record() {
+		let store = store();
+		let records = Arc::new(Records::new(Arc::clone(&store), logger()));
+		let key = (customer(1), PaymentHash([1; 32]));
+		records.update(key, NOW - RECORD_MIN_AGE_SECS, |r| r.parts.push(part(2, PartState::Ended)));
+		let runtime = runtime();
+		runtime.block_on(records.save(&key)).unwrap();
+
+		// Hold the key's save lock, as a save under way would, so the clean-up chooses the record
+		// and then waits before checking again.
+		let lock = records.save_lock(&key);
+		let guard = runtime.block_on(lock.lock());
+		let clean_up = {
+			let records = Arc::clone(&records);
+			runtime.spawn(async move { records.clean_up(NOW, &never_held).await })
+		};
+		runtime.block_on(tokio::task::yield_now());
+		// A new part arrives for the same hash meanwhile.
+		records.update(key, NOW, |r| r.parts.push(part(3, PartState::Offered)));
+		drop(guard);
+		assert_eq!(runtime.block_on(clean_up).unwrap(), 0);
+		assert_eq!(records.get(&key).unwrap().parts.len(), 2);
+		assert_eq!(stored_keys(&store), vec![store_key(&key)]);
+	}
+
+	/// A hash cleaned up and then offered again gets a new record, saved again.
+	#[test]
+	fn a_cleaned_up_key_is_saved_again_by_a_new_record() {
+		let store = store();
+		let records = Arc::new(Records::new(Arc::clone(&store), logger()));
+		let key = (customer(1), PaymentHash([1; 32]));
+		records.update(key, NOW - RECORD_MIN_AGE_SECS, |r| r.parts.push(part(2, PartState::Ended)));
+		let runtime = runtime();
+		runtime.block_on(records.save(&key)).unwrap();
+		runtime.block_on(records.clean_up(NOW, &never_held));
+		assert!(stored_keys(&store).is_empty());
+		records.update(key, NOW, |r| r.parts.push(part(3, PartState::Offered)));
+		runtime.block_on(records.save(&key)).unwrap();
+		assert_eq!(stored_keys(&store), vec![store_key(&key)]);
+	}
+}

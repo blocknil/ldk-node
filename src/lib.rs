@@ -316,6 +316,7 @@ pub struct Node {
 	/// Blocknil patch: app messages beside LSPS (see `message_handler`).
 	app_messages: Arc<message_handler::AppMessages>,
 	/// Blocknil patch (bLIP-36 2/8): bLIP-36 on-the-fly funding (see `on_the_fly`).
+	#[allow(dead_code)] // Read with `blip36-test-peer`, and from bLIP-36 4/8 on.
 	on_the_fly: Arc<on_the_fly::OnTheFly>,
 	#[cfg(feature = "unified-payments")]
 	hrn_resolver: HRNResolver,

@@ -18,17 +18,21 @@
 
 #[allow(dead_code)] // Used from bLIP-36 4/8 on.
 pub(crate) mod msgs;
+pub(crate) mod store;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use bitcoin::secp256k1::PublicKey;
+use lightning::ln::channelmanager::InterceptId;
 use lightning::ln::msgs::DecodeError;
 use lightning::util::ser::LengthLimitedRead;
 use lightning_types::features::InitFeatures;
 use msgs::OnTheFlyMessage;
+use store::{LoadError, Records, Run};
 
 use crate::logger::{log_debug, log_error, LdkLogger, Logger};
+use crate::types::DynStore;
 
 /// The optional feature bit for bLIP-36 in `init` (the pair is 560/561). bLIP-36 names no bit;
 /// eclair uses this pair (`on_the_fly_funding`), and Esra chose it (Q8; recorded as a gap in the
@@ -99,12 +103,28 @@ pub(crate) struct OnTheFly {
 	/// together, so a disconnect can't come between them and leave a message for a gone
 	/// connection in the queue.
 	state: Mutex<State>,
+	/// bLIP-36 3/8: the held state per `(customer, payment_hash)`, and its store.
+	#[allow(dead_code)] // Used from bLIP-36 4/8 on.
+	records: Records,
+	/// bLIP-36 3/8: this run, drawn at each build. A part made in an earlier run is acted on only
+	/// by its `HTLCIntercepted` (design §10).
+	#[allow(dead_code)] // Used from bLIP-36 4/8 on.
+	run: Run,
 	logger: Arc<Logger>,
 }
 
 impl OnTheFly {
-	pub(crate) fn new(enabled: bool, logger: Arc<Logger>) -> Self {
-		Self { enabled, state: Mutex::new(State::default()), logger }
+	pub(crate) fn new(enabled: bool, store: Arc<DynStore>, logger: Arc<Logger>) -> Self {
+		let records = Records::new(store, Arc::clone(&logger));
+		Self { enabled, state: Mutex::new(State::default()), records, run: Run::random(), logger }
+	}
+
+	/// bLIP-36 3/8: reads the saved records at build, after the `ChannelManager` is read, whatever
+	/// the config, and cleans up what may be. Any error fails the build (design §5.2).
+	pub(crate) async fn load(
+		&self, now: u64, is_held: &(dyn Fn(&InterceptId) -> bool + Sync),
+	) -> Result<(), LoadError> {
+		self.records.load(now, is_held).await
 	}
 
 	/// Adds bit 561 to our `init`, with the config on.
@@ -243,6 +263,11 @@ mod tests {
 		Arc::new(Logger::new_log_facade())
 	}
 
+	fn test_store() -> Arc<DynStore> {
+		use crate::io::test_utils::InMemoryStore;
+		Arc::new(crate::types::DynStoreWrapper(InMemoryStore::new()))
+	}
+
 	fn with_bit(bit: Option<usize>) -> InitFeatures {
 		let mut features = InitFeatures::empty();
 		if let Some(bit) = bit {
@@ -270,15 +295,15 @@ mod tests {
 	#[test]
 	fn our_init_has_561_only_with_the_config_on() {
 		let mut features = InitFeatures::empty();
-		OnTheFly::new(false, logger()).add_init_feature(&mut features);
+		OnTheFly::new(false, test_store(), logger()).add_init_feature(&mut features);
 		assert!(!has_bit(&features, 560) && !has_bit(&features, 561));
-		OnTheFly::new(true, logger()).add_init_feature(&mut features);
+		OnTheFly::new(true, test_store(), logger()).add_init_feature(&mut features);
 		assert!(has_bit(&features, 561) && !has_bit(&features, 560));
 	}
 
 	#[test]
 	fn a_peer_supports_with_561_or_560_and_not_with_neither() {
-		let on_the_fly = OnTheFly::new(true, logger());
+		let on_the_fly = OnTheFly::new(true, test_store(), logger());
 		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
 		on_the_fly.peer_connected(peer(2), &with_bit(Some(560)));
 		on_the_fly.peer_connected(peer(3), &with_bit(None));
@@ -291,7 +316,7 @@ mod tests {
 
 	#[test]
 	fn a_disconnect_forgets_the_peer() {
-		let on_the_fly = OnTheFly::new(true, logger());
+		let on_the_fly = OnTheFly::new(true, test_store(), logger());
 		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
 		let connection = on_the_fly.connection(&peer(1)).unwrap();
 		on_the_fly.peer_disconnected(&peer(1));
@@ -302,7 +327,7 @@ mod tests {
 
 	#[test]
 	fn send_refuses_a_peer_without_the_bit_a_disconnected_one_and_a_stale_connection() {
-		let on_the_fly = OnTheFly::new(true, logger());
+		let on_the_fly = OnTheFly::new(true, test_store(), logger());
 		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
 		on_the_fly.peer_connected(peer(2), &with_bit(None));
 		let first = on_the_fly.connection(&peer(1)).unwrap();
@@ -327,7 +352,7 @@ mod tests {
 
 	#[test]
 	fn send_refuses_with_the_config_off() {
-		let on_the_fly = OnTheFly::new(false, logger());
+		let on_the_fly = OnTheFly::new(false, test_store(), logger());
 		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
 		let connection = on_the_fly.connection(&peer(1)).unwrap();
 		assert_eq!(on_the_fly.send(peer(1), connection, message(1)), Err(Refused::Disabled));
@@ -336,7 +361,7 @@ mod tests {
 
 	#[test]
 	fn a_disconnect_drops_what_is_queued_for_that_peer_only() {
-		let on_the_fly = OnTheFly::new(true, logger());
+		let on_the_fly = OnTheFly::new(true, test_store(), logger());
 		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
 		on_the_fly.peer_connected(peer(2), &with_bit(Some(561)));
 		let one = on_the_fly.connection(&peer(1)).unwrap();
@@ -352,7 +377,7 @@ mod tests {
 
 	#[test]
 	fn a_reconnect_without_a_disconnect_drops_the_old_connections_queue() {
-		let on_the_fly = OnTheFly::new(true, logger());
+		let on_the_fly = OnTheFly::new(true, test_store(), logger());
 		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
 		let first = on_the_fly.connection(&peer(1)).unwrap();
 		on_the_fly.send(peer(1), first, message(1)).unwrap();
@@ -368,7 +393,7 @@ mod tests {
 		let read = |enabled: bool, message_type: u16| {
 			let mut bytes = &body[..];
 			let mut reader = FixedLengthReader::new(&mut bytes, body.len() as u64);
-			OnTheFly::new(enabled, logger()).read(message_type, &mut reader)
+			OnTheFly::new(enabled, test_store(), logger()).read(message_type, &mut reader)
 		};
 		assert!(matches!(
 			read(true, msgs::CANCEL_ON_THE_FLY_FUNDING_TYPE),
