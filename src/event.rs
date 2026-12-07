@@ -514,6 +514,31 @@ pub enum Event {
 		/// before an upgrade to this version and reports after it.
 		parameters: Option<SpliceParameters>,
 	},
+	/// The `commitment_signed` exchange of a splice round is done: the counterparty's
+	/// `commitment_signed` for the new funding output has been processed and stored, ours sent.
+	///
+	/// Emitted on both sides of every splice round, whoever started it and whatever each side
+	/// added, and before [`Event::SpliceNegotiated`] of the same round (which only a side that
+	/// added inputs or outputs gets). With an asynchronous signer it can come before our own
+	/// `commitment_signed` is sent.
+	///
+	/// Only emitted with [`Config::splice_commitments_signed_events`] set.
+	///
+	/// Blocknil patch (blip36-c11): bLIP-36 has the funding node stop a held payment's timer, and
+	/// the buyer store the fees it owes, at this point. An LDK Node build without this patch can't
+	/// read an event queue holding this event.
+	///
+	/// [`Config::splice_commitments_signed_events`]: crate::config::Config::splice_commitments_signed_events
+	SpliceCommitmentsSigned {
+		/// The `channel_id` of the channel.
+		channel_id: ChannelId,
+		/// The `user_channel_id` of the channel.
+		user_channel_id: UserChannelId,
+		/// The `node_id` of the channel counterparty.
+		counterparty_node_id: PublicKey,
+		/// The outpoint of the round's splice funding transaction.
+		new_funding_txo: OutPoint,
+	},
 }
 
 impl_writeable_tlv_based_enum!(Event,
@@ -599,6 +624,14 @@ impl_writeable_tlv_based_enum!(Event,
 		// TLV 7 (abandoned_funding_txo) may be set for LDK Node v0.7.
 		(9, reason, upgradable_option),
 		(11, parameters, upgradable_option),
+	},
+	// Blocknil patch (blip36-c11): far above upstream's variants (9 today), so one upstream adds
+	// later can't take the same number on a rebase.
+	(201, SpliceCommitmentsSigned) => {
+		(1, channel_id, required),
+		(3, counterparty_node_id, required),
+		(5, user_channel_id, required),
+		(7, new_funding_txo, required),
 	},
 );
 
@@ -3411,15 +3444,39 @@ where
 					},
 				};
 			},
-			// Blocknil patch (blip36-c10): raised by our rust-lightning fork when a splice's
-			// `commitment_signed` exchange is done. Not passed on yet.
-			LdkEvent::SpliceCommitmentsSigned { channel_id, new_funding_txo, .. } => {
+			// Blocknil patch (blip36-c11): passed on as it is, if the application asked for it
+			// (see `Event::SpliceCommitmentsSigned`).
+			LdkEvent::SpliceCommitmentsSigned {
+				channel_id,
+				user_channel_id,
+				counterparty_node_id,
+				new_funding_txo,
+			} => {
 				log_info!(
 					self.logger,
-					"Channel {} exchanged commitment_signed for splice funding_txo {}",
+					"Channel {} with counterparty {} exchanged commitment_signed for splice funding_txo {}",
 					channel_id,
+					counterparty_node_id,
 					new_funding_txo,
 				);
+				if !self.config.splice_commitments_signed_events {
+					return Ok(());
+				}
+				let event = Event::SpliceCommitmentsSigned {
+					channel_id,
+					user_channel_id: UserChannelId(user_channel_id),
+					counterparty_node_id,
+					new_funding_txo,
+				};
+				// On a failed write, replay: LDK re-offers the event in-session and persists it
+				// across restarts.
+				match self.event_queue.add_event(event).await {
+					Ok(_) => {},
+					Err(e) => {
+						log_error!(self.logger, "Failed to push to event queue: {}", e);
+						return Err(ReplayEvent());
+					},
+				};
 			},
 		}
 		Ok(())
@@ -4133,6 +4190,42 @@ mod tests {
 				outbound_amount_forwarded_msat: 800,
 			})
 		);
+	}
+
+	#[tokio::test]
+	async fn splice_commitments_signed_event_persists() {
+		// Blocknil patch (blip36-c11): the event reads back as written, alone and from a
+		// persisted queue, and its number is pinned.
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let logger = Arc::new(TestLogger::new());
+		let event_queue = EventQueue::new(Arc::clone(&store), Arc::clone(&logger));
+		let secp = bitcoin::secp256k1::Secp256k1::new();
+		let key = bitcoin::secp256k1::SecretKey::from_slice(&[42; 32]).unwrap();
+		let event = Event::SpliceCommitmentsSigned {
+			channel_id: ChannelId([7; 32]),
+			user_channel_id: UserChannelId(77),
+			counterparty_node_id: PublicKey::from_secret_key(&secp, &key),
+			new_funding_txo: OutPoint {
+				txid: <bitcoin::Txid as bitcoin::hashes::Hash>::from_byte_array([8; 32]),
+				vout: 3,
+			},
+		};
+		let encoded = event.encode();
+		assert_eq!(encoded[0], 201);
+		assert_eq!(Event::read(&mut &encoded[..]).unwrap(), event);
+
+		event_queue.add_event(event.clone()).await.unwrap();
+		let persisted_bytes = KVStore::read(
+			&*store,
+			EVENT_QUEUE_PERSISTENCE_PRIMARY_NAMESPACE,
+			EVENT_QUEUE_PERSISTENCE_SECONDARY_NAMESPACE,
+			EVENT_QUEUE_PERSISTENCE_KEY,
+		)
+		.await
+		.unwrap();
+		let read_queue =
+			EventQueue::read(&mut &persisted_bytes[..], (Arc::clone(&store), logger)).unwrap();
+		assert_eq!(read_queue.next_event(), Some(event));
 	}
 
 	#[test]

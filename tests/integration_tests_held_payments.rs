@@ -376,6 +376,52 @@ async fn short_of_room_is_spliced_and_forwarded_without_a_block() {
 	s.stop();
 }
 
+/// Blocknil patch (blip36-c11): with `splice_commitments_signed_events` set on both, the
+/// provider's splice for a held payment (the customer adds nothing) raises
+/// `SpliceCommitmentsSigned` on both sides for the same funding outpoint, on the provider before
+/// its `SpliceNegotiated`. Every other test leaves the setting off and gets no such event.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn splice_commitments_signed_is_raised_on_both_sides_when_asked_for() {
+	let s = setup_with(&[1_000_000], 300_000, |provider, customer| {
+		provider.node_config.splice_commitments_signed_events = true;
+		customer.node_config.splice_commitments_signed_events = true;
+	})
+	.await;
+	let reports = short_of_room_reports(&s.provider);
+	let large = invoice(&s.customer, 150_000_000);
+	s.shrink_room_to(50_000_000).await;
+	s.payer.bolt11_payment().send(&large, None).unwrap();
+	let short = next_report(&reports, Duration::from_secs(30)).await.expect("reported");
+
+	s.provider.splice_in(&s.customer_channel(), s.customer.node_id(), 300_000, None).unwrap();
+	s.provider.set_held_payment_fee(short.intercept_id, 0).unwrap();
+	let is_splice_event = |e: &Event| {
+		matches!(e, Event::SpliceCommitmentsSigned { .. } | Event::SpliceNegotiated { .. })
+	};
+	let signed_txo = match wait_for(&s.provider, "the splice's events", is_splice_event).await {
+		Event::SpliceCommitmentsSigned { counterparty_node_id, new_funding_txo, .. } => {
+			assert_eq!(counterparty_node_id, s.customer.node_id());
+			new_funding_txo
+		},
+		e => panic!("SpliceNegotiated came first: {e:?}"),
+	};
+	match wait_for(&s.provider, "SpliceNegotiated", is_splice_event).await {
+		Event::SpliceNegotiated { new_funding_txo, .. } => assert_eq!(new_funding_txo, signed_txo),
+		e => panic!("a second SpliceCommitmentsSigned: {e:?}"),
+	}
+	let is_signed = |e: &Event| matches!(e, Event::SpliceCommitmentsSigned { .. });
+	match wait_for(&s.customer, "SpliceCommitmentsSigned", is_signed).await {
+		Event::SpliceCommitmentsSigned { counterparty_node_id, new_funding_txo, .. } => {
+			assert_eq!(counterparty_node_id, s.provider.node_id());
+			assert_eq!(new_funding_txo, signed_txo);
+		},
+		_ => unreachable!(),
+	}
+	wait_for(&s.customer, "the large payment", is_received(150_000_000)).await;
+	wait_for(&s.payer, "its success", is_successful).await;
+	s.stop();
+}
+
 /// A refused payment fails back to the payer at once, not at the hold's deadline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refused_payment_fails_back_at_once() {

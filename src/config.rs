@@ -282,6 +282,7 @@ impl Default for ForwardedPaymentTrackingMode {
 /// | `route_messages_via_lsp`               | false                               |
 /// | `trust_own_splice_inputs_0conf`        | false                               |
 /// | `hold_private_forwards`                | false                               |
+/// | `splice_commitments_signed_events`     | false                               |
 ///
 /// See [`AnchorChannelsConfig`], [`RouteParametersConfig`], and
 /// [`ForwardedPaymentTrackingMode`] for more information regarding their respective default values.
@@ -431,6 +432,14 @@ pub struct Config {
 	/// [`Node::set_payment_held_handler`]: crate::Node::set_payment_held_handler
 	/// [`Node::set_short_of_room_handler`]: crate::Node::set_short_of_room_handler
 	pub hold_private_forwards: bool,
+	/// Blocknil patch (blip36-c11): emit [`Event::SpliceCommitmentsSigned`] when a splice round's
+	/// `commitment_signed` exchange is done, on every splice, whichever side started it. Off by
+	/// default: the event comes on both sides of every splice, which an application not waiting
+	/// for it would find in its event queue, and an LDK Node build without this patch can't read
+	/// a queue holding it.
+	///
+	/// [`Event::SpliceCommitmentsSigned`]: crate::Event::SpliceCommitmentsSigned
+	pub splice_commitments_signed_events: bool,
 }
 
 /// Blocknil patch: the forwarding fee of [`Config::forwarding_fees`].
@@ -468,6 +477,7 @@ impl Default for Config {
 			route_messages_via_lsp: false,
 			trust_own_splice_inputs_0conf: false,
 			hold_private_forwards: false,
+			splice_commitments_signed_events: false,
 		}
 	}
 }
