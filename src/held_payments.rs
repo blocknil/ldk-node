@@ -276,13 +276,13 @@ enum OnTheFlyPath {
 }
 
 /// Blocknil patch (bLIP-36 4/8): `None` is today's path: the customer is offline (`room_msat`
-/// `None`, held for its return), doesn't speak bLIP-36 or has it off (`takes` false), or the LSP
-/// already answered for the part (`answered`: asked about, gated or with a fee).
-fn on_the_fly_path(
-	room_msat: Option<u64>, forward_msat: u64, answered: bool, takes: bool,
-) -> Option<OnTheFlyPath> {
+/// `None`, held for its return), or doesn't speak bLIP-36 or has it off (`takes` false). A
+/// bLIP-36 customer's part never goes through the quote path (asked about, gated or given a fee):
+/// the two paths never run side by side (no coexistence, Esra 2026-12-07; rule 4 of
+/// `specs-move-small-steps.md`).
+fn on_the_fly_path(room_msat: Option<u64>, forward_msat: u64, takes: bool) -> Option<OnTheFlyPath> {
 	let room_msat = room_msat?;
-	if answered || !takes {
+	if !takes {
 		return None;
 	}
 	if room_msat < forward_msat {
@@ -1064,9 +1064,8 @@ impl HeldPayments {
 				// took (see `on_the_fly_path`). One to offer is taken out of `held` here, under its
 				// lock, so it is never both forwarded and offered, and never reported short of
 				// room; offered below, outside the lock.
-				let answered = h.room_asked || h.gated || h.fee_msat > 0;
-				let takes = room_msat.is_some() && !answered && self.on_the_fly.takes(&h.customer);
-				match on_the_fly_path(room_msat, forward_msat, answered, takes) {
+				let takes = room_msat.is_some() && self.on_the_fly.takes(&h.customer);
+				match on_the_fly_path(room_msat, forward_msat, takes) {
 					Some(OnTheFlyPath::Offer) => {
 						// Design §6 (review F11): the limit is set by balance, but also by the HTLC
 						// count and in-flight maximum, which no funding fixes; name both numbers.
@@ -1188,14 +1187,13 @@ mod tests {
 	#[test]
 	fn a_blip36_customers_part_is_offered_only_when_larger_than_the_room() {
 		use OnTheFlyPath::*;
-		assert_eq!(on_the_fly_path(Some(49_999), 50_000, false, true), Some(Offer));
+		assert_eq!(on_the_fly_path(Some(49_999), 50_000, true), Some(Offer));
 		// It fits, but its forward failed: held, not offered and not reported (N1).
-		assert_eq!(on_the_fly_path(Some(50_000), 50_000, false, true), Some(KeepHeld));
-		assert_eq!(on_the_fly_path(Some(80_000), 50_000, false, true), Some(KeepHeld));
-		// Today's path: offline, answered for, or not bLIP-36.
-		assert_eq!(on_the_fly_path(None, 50_000, false, true), None);
-		assert_eq!(on_the_fly_path(Some(1), 50_000, true, true), None);
-		assert_eq!(on_the_fly_path(Some(1), 50_000, false, false), None);
+		assert_eq!(on_the_fly_path(Some(50_000), 50_000, true), Some(KeepHeld));
+		assert_eq!(on_the_fly_path(Some(80_000), 50_000, true), Some(KeepHeld));
+		// Today's path: offline, or not bLIP-36.
+		assert_eq!(on_the_fly_path(None, 50_000, true), None);
+		assert_eq!(on_the_fly_path(Some(1), 50_000, false), None);
 	}
 
 	#[test]
