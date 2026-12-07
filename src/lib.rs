@@ -4046,6 +4046,17 @@ impl Node {
 		self.on_the_fly.test_stored_parts(customer, payment_hash).await
 	}
 
+	/// Sends `peer` a `will_fail_htlc` for its offer `id`, or with `malformed`
+	/// (`sha256_of_onion`, `failure_code`) a `will_fail_malformed_htlc`, as a buyer refusing an
+	/// offer would; whether it was queued (6/8).
+	pub fn blip36_test_send_will_fail(
+		&self, peer: PublicKey, id: [u8; 32],
+		payment_hash: lightning::types::payment::PaymentHash, reason: Vec<u8>,
+		malformed: Option<([u8; 32], u16)>,
+	) -> bool {
+		self.on_the_fly.test_send_will_fail(peer, id, payment_hash, reason, malformed)
+	}
+
 	/// What rust-lightning would forward for an intercepted HTLC (4/8).
 	pub fn blip36_test_next_hop(
 		&self, intercept_id: lightning::ln::channelmanager::InterceptId,

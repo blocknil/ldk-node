@@ -235,6 +235,29 @@ impl Record {
 		Some((ended, connection))
 	}
 
+	/// bLIP-36 6/8: ends the part a `will_fail_htlc` or `will_fail_malformed_htlc` names, if it
+	/// is one: in phase B, offered in this run (`run`) on the connection the message came on, with
+	/// that `offer_id` (design §9 "Matching"; a part read at start never matches). If it was the
+	/// hash's last offered part, the timer stops; otherwise it runs on. Returns its intercept id,
+	/// for the caller to fail upstream once.
+	pub(crate) fn end_refused(
+		&mut self, offer_id: &[u8; 32], run: Run, connection: Connection,
+	) -> Option<InterceptId> {
+		if self.phase != Phase::Offered {
+			return None;
+		}
+		let origin = Some(Origin { run, connection });
+		let part = self.parts.iter_mut().find(|p| {
+			&p.offer_id == offer_id && p.state == PartState::Offered && p.origin == origin
+		})?;
+		part.state = PartState::Ended;
+		let intercept_id = part.intercept_id;
+		if !self.parts.iter().any(|p| p.state == PartState::Offered) {
+			self.deadline = None;
+		}
+		Some(intercept_id)
+	}
+
 	/// Marks `intercept_id`'s part ended if it is offered in this run. Whether it was: the caller
 	/// then fails it upstream, once.
 	pub(crate) fn end_offered(&mut self, intercept_id: &InterceptId) -> bool {
@@ -501,6 +524,19 @@ impl Records {
 		} else {
 			None
 		}
+	}
+
+	/// bLIP-36 6/8: runs [`Record::end_refused`] on `key`'s record. Its `changed_at` is set to
+	/// `now` only if a part matched, so messages that match nothing never keep a record from its
+	/// clean-up. The caller saves it with [`Self::save`].
+	pub(crate) fn end_refused(
+		&self, key: &Key, now: u64, offer_id: &[u8; 32], run: Run, connection: Connection,
+	) -> Option<InterceptId> {
+		let mut state = self.state.lock().expect("lock");
+		let record = state.records.get_mut(key)?;
+		let ended = record.end_refused(offer_id, run, connection)?;
+		record.changed_at = now;
+		Some(ended)
 	}
 
 	/// bLIP-36 5/8: runs [`Record::expire`] on every record at `now`: the keys whose timer ran
@@ -1184,6 +1220,36 @@ mod tests {
 		assert!(record.end_offered(&InterceptId([1; 32])));
 		assert_eq!(record.expire(start), None);
 		assert_eq!(record.deadline, None);
+	}
+
+	#[test]
+	fn a_will_fail_ends_only_the_part_it_names_on_its_connection_in_this_run() {
+		let (run, connection) = (Run([1; 16]), Connection(1));
+		let start = Instant::now();
+		let mut record = Record::new(NOW);
+		record.add_offered(offered(1), start).unwrap();
+		record.add_offered(offered(2), start).unwrap();
+		record.parts.push(part(3, PartState::Restored));
+		let offer_id = |id: u8| [id.wrapping_add(100); 32];
+		// Not a match: an unknown id, another connection, another run, a part read at start.
+		assert_eq!(record.end_refused(&offer_id(9), run, connection), None);
+		assert_eq!(record.end_refused(&offer_id(1), run, Connection(2)), None);
+		assert_eq!(record.end_refused(&offer_id(1), Run([2; 16]), connection), None);
+		assert_eq!(record.end_refused(&offer_id(3), run, connection), None);
+		// The first of two: ended, the timer runs on.
+		assert_eq!(record.end_refused(&offer_id(1), run, connection), Some(InterceptId([1; 32])));
+		assert_eq!(record.parts[0].state, PartState::Ended);
+		assert_eq!(record.deadline, Some(start));
+		assert_eq!(record.end_refused(&offer_id(1), run, connection), None, "once only");
+		// The last offered part: the timer stops.
+		assert_eq!(record.end_refused(&offer_id(2), run, connection), Some(InterceptId([2; 32])));
+		assert_eq!(record.deadline, None);
+		assert_eq!(record.parts[2].state, PartState::Restored, "left to its own path");
+		// Outside phase B, nothing matches (stage F's phases).
+		let mut record = Record::new(NOW);
+		record.add_offered(offered(1), start).unwrap();
+		record.phase = Phase::Negotiating;
+		assert_eq!(record.end_refused(&offer_id(1), run, connection), None);
 	}
 
 	#[test]

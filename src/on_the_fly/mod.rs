@@ -38,6 +38,7 @@ use bitcoin::constants::ChainHash;
 use bitcoin::secp256k1::PublicKey;
 use lightning::ln::channelmanager::InterceptId;
 use lightning::ln::msgs::{DecodeError, ErrorAction, MessageSendEvent, WarningMessage};
+use lightning::ln::onion_utils::AttributionData;
 use lightning::ln::types::ChannelId;
 use lightning::types::payment::PaymentHash;
 use lightning::util::logger::Level;
@@ -114,6 +115,25 @@ impl State {
 		}
 		Ok(())
 	}
+}
+
+/// BOLT 4's BADONION bit, which `update_fail_malformed_htlc` (and so `will_fail_malformed_htlc`)
+/// must set.
+const BADONION: u16 = 0x8000;
+
+/// bLIP-36 6/8: the failure a customer gave for an offered part (design §9), kept to pass on
+/// upstream (see [`OnTheFly::fail_refused`]).
+#[derive(Debug)]
+enum CustomerFailure {
+	/// `will_fail_htlc`: its encrypted reason, and its attribution data if any.
+	#[allow(dead_code)] // Passed on once rust-lightning can (design §9).
+	Fail { reason: Vec<u8>, attribution_data: Option<AttributionData> },
+	/// `will_fail_malformed_htlc`.
+	Malformed {
+		#[allow(dead_code)] // Passed on once rust-lightning can (design §9).
+		sha256_of_onion: [u8; 32],
+		failure_code: u16,
+	},
 }
 
 /// bLIP-36 4/8: what offering needs from the node, set once at build.
@@ -480,20 +500,122 @@ impl OnTheFly {
 	/// A message from `peer`. Dropped from a peer that didn't set the bit. bLIP-36 6/8 handles
 	/// `will_fail_htlc` and `will_fail_malformed_htlc`; the provider never takes `will_add_htlc` or
 	/// `cancel_on_the_fly_funding` (they are a provider's to send), so those are dropped.
-	pub(crate) fn received(&self, peer: PublicKey, msg: OnTheFlyMessage) {
+	pub(crate) fn received(self: &Arc<Self>, peer: PublicKey, msg: OnTheFlyMessage) {
 		#[cfg(feature = "blip36-test-peer")]
 		self.test_received.lock().expect("lock").push((peer, msg.clone()));
-		let supports =
-			self.state.lock().expect("lock").peers.get(&peer).map_or(false, |p| p.supports);
-		if !supports {
-			log_debug!(
+		// The connection it came on: the `PeerManager` hands us a message on the peer's current
+		// connection, between its `peer_connected` and `peer_disconnected`.
+		let connection = match self.connection(&peer) {
+			Some(connection) => connection,
+			None => {
+				log_debug!(
+					self.logger,
+					"Dropped an on-the-fly funding message from {}, which didn't set its bit",
+					peer
+				);
+				return;
+			},
+		};
+		match msg {
+			OnTheFlyMessage::WillFailHtlc(msg) => {
+				let failure = CustomerFailure::Fail {
+					reason: msg.reason,
+					attribution_data: msg.attribution_data,
+				};
+				self.refused(peer, connection, msg.payment_hash, msg.id, failure);
+			},
+			OnTheFlyMessage::WillFailMalformedHtlc(msg) => {
+				let failure = CustomerFailure::Malformed {
+					sha256_of_onion: msg.sha256_of_onion,
+					failure_code: msg.failure_code,
+				};
+				self.refused(peer, connection, msg.payment_hash, msg.id, failure);
+			},
+			msg => log_debug!(
 				self.logger,
-				"Dropped an on-the-fly funding message from {}, which didn't set its bit",
-				peer
-			);
-			return;
+				"Dropped an on-the-fly funding message from {}: {:?}",
+				peer,
+				msg
+			),
 		}
-		log_debug!(self.logger, "Dropped an on-the-fly funding message from {}: {:?}", peer, msg);
+	}
+
+	/// bLIP-36 6/8: the customer refused an offer: bLIP-36 has the receiving node "send
+	/// `will_fail_htlc` or `will_fail_malformed_htlc`" where it would have failed the HTLC, and
+	/// "forget this `will_add_htlc`" (lines 213-215). The part it names, offered in this run on
+	/// this connection, is failed upstream and ended; anything else is logged and ignored, without
+	/// the `warning` eclair sends there, which the spec doesn't ask for (design §9). Runs inside
+	/// the `PeerManager`: the save goes to a task.
+	fn refused(
+		self: &Arc<Self>, customer: PublicKey, connection: Connection, payment_hash: PaymentHash,
+		offer_id: [u8; 32], failure: CustomerFailure,
+	) {
+		let context = match self.context.get() {
+			Some(context) => context,
+			None => return,
+		};
+		let key = (customer, payment_hash);
+		let ended = self.records.end_refused(&key, now_secs(), &offer_id, self.run, connection);
+		let intercept_id = match ended {
+			Some(intercept_id) => intercept_id,
+			None => {
+				log_info!(
+					self.logger,
+					"Ignored a refusal from customer {} naming no payment offered to it on this connection: {:?}",
+					customer,
+					failure
+				);
+				return;
+			},
+		};
+		let payment_hash = crate::hex_utils::to_string(&payment_hash.0);
+		match failure {
+			// BOLT 2 requires BADONION of `update_fail_malformed_htlc`, and has a channel closed
+			// without it. There is no channel here, and the customer has already forgotten the
+			// part: it is failed at once, and the customer told why (design §9, review F6).
+			CustomerFailure::Malformed { failure_code, .. } if failure_code & BADONION == 0 => {
+				log_error!(
+					self.logger,
+					"Customer {} refused payment {} as malformed without BADONION ({:#06x}); failing it back",
+					customer,
+					payment_hash,
+					failure_code
+				);
+				self.fail_upstream(context, intercept_id);
+				let data = format!(
+					"will_fail_malformed_htlc without BADONION (failure_code={:#06x}) for payment_hash={}",
+					failure_code, payment_hash
+				);
+				self.send_warning(customer, connection, data);
+			},
+			failure => {
+				log_info!(
+					self.logger,
+					"Customer {} refused a part of payment {}; failing it back",
+					customer,
+					payment_hash
+				);
+				self.fail_refused(context, intercept_id, failure);
+			},
+		}
+		let this = Arc::clone(self);
+		context.runtime.spawn_cancellable_background_task(async move {
+			// Not saved, the part stays offered in the store, and a restart fails it again:
+			// harmless (as `end_part`).
+			let _ = this.records.save(&key).await;
+		});
+	}
+
+	/// bLIP-36 6/8: fails upstream a part the customer refused, with its failure. **For now
+	/// always `unknown_next_peer`** (Esra, 2026-12-07: D6 without a rust-lightning change): only
+	/// rust-lightning can wrap the customer's encrypted reason with the incoming HTLC's shared
+	/// secret, as it does for an `update_fail_htlc` (design §9). A known gap, written in
+	/// `bitcoin-wallet` `docs/specs.md` ("what we lack", item 7): bLIP-36 doesn't say what the
+	/// sending node returns upstream, and BOLT 2 would pass the customer's failure on. Passing it
+	/// on later changes only this function.
+	fn fail_refused(&self, context: &Context, intercept_id: InterceptId, failure: CustomerFailure) {
+		log_debug!(self.logger, "Not passed on yet: the customer's failure {:?}", failure);
+		self.fail_upstream(context, intercept_id);
 	}
 
 	/// A new connection of `peer`, with the `init` it sent.
@@ -642,6 +764,37 @@ impl OnTheFly {
 	) -> Vec<(InterceptId, String)> {
 		let parts = self.records.test_stored_parts(&(customer, payment_hash)).await;
 		parts.into_iter().map(|(id, state)| (id, format!("{:?}", state))).collect()
+	}
+
+	/// Sends `peer` a `will_fail_htlc` (`malformed`: `None`) or a `will_fail_malformed_htlc`
+	/// (`Some((sha256_of_onion, failure_code))`) for offer `id`, as a buyer would; `false` if it
+	/// couldn't be queued (6/8).
+	pub(crate) fn test_send_will_fail(
+		&self, peer: PublicKey, id: [u8; 32], payment_hash: PaymentHash, reason: Vec<u8>,
+		malformed: Option<([u8; 32], u16)>,
+	) -> bool {
+		let msg = match malformed {
+			None => OnTheFlyMessage::WillFailHtlc(msgs::WillFailHtlc {
+				id,
+				payment_hash,
+				reason,
+				attribution_data: None,
+			}),
+			Some((sha256_of_onion, failure_code)) => {
+				OnTheFlyMessage::WillFailMalformedHtlc(msgs::WillFailMalformedHtlc {
+					id,
+					payment_hash,
+					sha256_of_onion,
+					failure_code,
+				})
+			},
+		};
+		let sent = match self.connection(&peer) {
+			Some(connection) => self.send(peer, connection, msg).is_ok(),
+			None => false,
+		};
+		self.process_events();
+		sent
 	}
 
 	pub(crate) fn test_hold_saves(&self, hold: bool) {

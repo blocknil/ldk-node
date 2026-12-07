@@ -227,7 +227,12 @@ async fn setup_with(
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = TestChainSource::Esplora(&electrsd);
 	let payer = setup_node(&chain_source, random_config());
-	let second_payer = second_payer.then(|| setup_node(&chain_source, random_config()));
+	// The second payer sets bit 561 too, to play another bLIP-36 peer (6/8); paying is the same.
+	let second_payer = second_payer.then(|| {
+		let mut config = random_config();
+		config.node_config.on_the_fly_funding = true;
+		setup_node(&chain_source, config)
+	});
 	let mut provider_config = random_config();
 	provider_config.node_config.hold_private_forwards = true;
 	provider_config.node_config.on_the_fly_funding = provider_on_the_fly;
@@ -651,6 +656,143 @@ async fn an_offer_whose_save_outlasts_the_timer_is_never_sent() {
 		s.offers_received().iter().all(|o| o.id != offer_id),
 		"no will_add_htlc for an HTLC the timer failed"
 	);
+	s.stop();
+}
+
+fn is_failed(payment_hash: PaymentHash) -> impl Fn(&Event) -> bool {
+	move |e| matches!(e, Event::PaymentFailed { payment_hash: Some(h), .. } if *h == payment_hash)
+}
+
+/// The offer the customer received for `intercept_id`'s part of `payment_hash`.
+fn offer_for(s: &Setup, payment_hash: PaymentHash, intercept_id: InterceptId) -> WillAddHtlc {
+	let parts = s.parts(payment_hash);
+	let (_, offer_id, _) = parts.iter().find(|p| p.0 == intercept_id).expect("a part");
+	s.offers_received().into_iter().find(|o| &o.id == offer_id).expect("its offer")
+}
+
+/// bLIP-36 6/8, design §9: the customer refuses one of two parts of a hash with
+/// `will_fail_htlc`. That part fails at its payer (with `unknown_next_peer` for now) and is
+/// ended; the other stays offered. Then the second: both ended, and no timer is left: nothing
+/// fires at the hash's 90 s (no `warning`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_part_the_customer_refuses_fails_back_alone_and_the_last_stops_the_timer() {
+	let logs = Arc::new(CollectingLogWriter::new());
+	let s = setup_with(true, true, true, Some(Arc::clone(&logs))).await;
+	let second_payer = s.second_payer.as_ref().unwrap();
+	let invoice = s.invoice(150_000_000);
+	let payment_hash = invoice.payment_hash();
+	s.payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("the first offer", || s.offers_received().len() == 1).await;
+	let started = tokio::time::Instant::now();
+	let first = s.parts(payment_hash)[0].0;
+	second_payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("the second offer", || s.offers_received().len() == 2).await;
+	let second = s.parts(payment_hash).into_iter().find(|p| p.0 != first).unwrap().0;
+
+	let provider = s.provider.node_id();
+	let offer = offer_for(&s, payment_hash, first);
+	assert!(s.customer.blip36_test_send_will_fail(
+		provider,
+		offer.id,
+		payment_hash,
+		vec![1; 32],
+		None
+	));
+	wait_for(&s.payer, "the first payment to fail", is_failed(payment_hash)).await;
+	let state = |id: InterceptId| s.parts(payment_hash).into_iter().find(|p| p.0 == id).unwrap().2;
+	assert_eq!(state(first), "Ended");
+	assert_eq!(state(second), "Offered", "the other part stays offered");
+	assert!(s.provider.blip36_test_next_hop(first).is_none(), "failed back upstream");
+	assert!(s.provider.blip36_test_next_hop(second).is_some());
+
+	let offer = offer_for(&s, payment_hash, second);
+	assert!(s.customer.blip36_test_send_will_fail(
+		provider,
+		offer.id,
+		payment_hash,
+		vec![2; 32],
+		None
+	));
+	wait_for(second_payer, "the second payment to fail", is_failed(payment_hash)).await;
+	assert_eq!(state(second), "Ended");
+	assert!(s.provider.blip36_test_next_hop(second).is_none());
+
+	// Past the hash's 90 s and a tick: no timer was left to fire.
+	tokio::time::sleep_until(started + Duration::from_secs(100)).await;
+	assert_eq!(logs.count("on-the-fly funding proposal timed out"), 0, "{:#?}", logs.lines());
+	assert_eq!(s.offers_received().len(), 2, "nothing offered again");
+	s.stop();
+}
+
+/// bLIP-36 6/8, design §9: refusals that name no part offered to this customer on this
+/// connection are ignored: from another peer, with an unknown id, with a hash that isn't the
+/// id's. `will_fail_malformed_htlc` with BADONION fails the part at its payer; without it, the part
+/// fails at once too, and the customer is told why with a `warning`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn malformed_refusals_fail_the_part_and_stray_refusals_are_ignored() {
+	let logs = Arc::new(CollectingLogWriter::new());
+	let s = setup_with(true, true, true, Some(Arc::clone(&logs))).await;
+	let second_payer = s.second_payer.as_ref().unwrap();
+	let provider = s.provider.node_id();
+	let payment_hash = s.pay(150_000_000);
+	until("an offer", || s.offers_received().len() == 1).await;
+	let part = s.parts(payment_hash)[0].0;
+	let offer = offer_for(&s, payment_hash, part);
+
+	let other_hash = PaymentHash([7; 32]);
+	assert!(second_payer.blip36_test_send_will_fail(
+		provider,
+		offer.id,
+		payment_hash,
+		vec![1],
+		None
+	));
+	assert!(s.customer.blip36_test_send_will_fail(provider, [9; 32], payment_hash, vec![1], None));
+	assert!(s.customer.blip36_test_send_will_fail(provider, offer.id, other_hash, vec![1], None));
+	// Each is handled before what the customer sends next: send one that counts, then look.
+	until("the provider to read the three", || {
+		s.provider.blip36_test_peer_received().iter().filter(|m| m.message_type == 41042).count()
+			== 3
+	})
+	.await;
+	tokio::time::sleep(Duration::from_secs(1)).await;
+	assert_eq!(s.parts(payment_hash)[0].2, "Offered", "ignored");
+	assert!(s.provider.blip36_test_next_hop(part).is_some());
+
+	// With BADONION (invalid_onion_hmac: BADONION | PERM | 5).
+	let malformed = Some(([3; 32], 0xc005));
+	assert!(s.customer.blip36_test_send_will_fail(
+		provider,
+		offer.id,
+		payment_hash,
+		vec![],
+		malformed
+	));
+	wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
+	assert_eq!(s.parts(payment_hash)[0].2, "Ended");
+	assert!(s.provider.blip36_test_next_hop(part).is_none());
+	assert_eq!(logs.count("without BADONION"), 0);
+
+	// Without BADONION (PERM | 5): failed at once all the same, and a warning.
+	let payment_hash = s.pay(150_000_000);
+	until("a second offer", || s.offers_received().len() == 2).await;
+	let part = s.parts(payment_hash)[0].0;
+	let offer = offer_for(&s, payment_hash, part);
+	let malformed = Some(([3; 32], 0x4005));
+	assert!(s.customer.blip36_test_send_will_fail(
+		provider,
+		offer.id,
+		payment_hash,
+		vec![],
+		malformed
+	));
+	wait_for(&s.payer, "the second payment to fail", is_failed(payment_hash)).await;
+	assert_eq!(s.parts(payment_hash)[0].2, "Ended");
+	let hash_hex: String = payment_hash.0.iter().map(|b| format!("{b:02x}")).collect();
+	let warning = format!(
+		"Got warning message: will_fail_malformed_htlc without BADONION (failure_code=0x4005) for payment_hash={hash_hex}"
+	);
+	assert!(logs.wait_for(&warning).await, "the customer is told why: {:#?}", logs.lines());
 	s.stop();
 }
 
