@@ -1068,8 +1068,8 @@ impl HeldPayments {
 			if let Some(on_short_of_room) = self.on_short_of_room.read().expect("lock").clone() {
 				for (intercept_id, payment_hash, customer, amount_msat, room_msat) in short_of_room
 				{
-					// Blocknil patch (blip36-c6): read here, outside the lock on `held`, so
-					// rust-lightning's lock is never taken under ours. `None` only if the part
+					// Blocknil patch (blip36-c6): read here, outside the lock on `held`, to
+					// keep that lock's critical section short. `None` only if the part
 					// was forwarded or failed since: then there is nothing to report.
 					let next_hop =
 						match self.channel_manager.intercepted_htlc_next_hop(intercept_id) {

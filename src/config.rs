@@ -436,7 +436,8 @@ pub struct Config {
 	/// `commitment_signed` exchange is done, on every splice, whichever side started it. Off by
 	/// default: the event comes on both sides of every splice, which an application not waiting
 	/// for it would find in its event queue, and an LDK Node build without this patch can't read
-	/// a queue holding it.
+	/// a queue holding it: before rolling back to such a build, turn this off and let the
+	/// application handle every event already queued.
 	///
 	/// [`Event::SpliceCommitmentsSigned`]: crate::Event::SpliceCommitmentsSigned
 	pub splice_commitments_signed_events: bool,

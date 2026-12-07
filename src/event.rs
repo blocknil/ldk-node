@@ -524,6 +524,12 @@ pub enum Event {
 	///
 	/// Only emitted with [`Config::splice_commitments_signed_events`] set.
 	///
+	/// It can come more than once for the same round (it is replayed if the node stops before
+	/// handling it is recorded), so handle it once per `(channel_id, new_funding_txo)`. Each
+	/// fee-bump (RBF) round has its own `new_funding_txo` and its own event. It does not mean the
+	/// round will finish: the round can still be lost to a disconnect, replaced by a fee bump, or
+	/// never confirm, as [`Event::SpliceNegotiationFailed`] or a later event then tells.
+	///
 	/// Blocknil patch (blip36-c11): bLIP-36 has the funding node stop a held payment's timer, and
 	/// the buyer store the fees it owes, at this point. An LDK Node build without this patch can't
 	/// read an event queue holding this event.
