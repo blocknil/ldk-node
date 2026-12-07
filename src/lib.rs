@@ -103,6 +103,7 @@ mod funding_signer;
 mod gossip;
 pub mod graph;
 mod held_payments;
+mod on_the_fly;
 mod hex_utils;
 pub mod io;
 pub mod liquidity;
