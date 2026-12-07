@@ -260,13 +260,36 @@ pub(crate) fn now_secs() -> u64 {
 	SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default()
 }
 
-/// Blocknil patch (bLIP-36 4/8, review of 4/8 item 2): whether a part of `forward_msat` is short
-/// of room on a usable channel. A part can reach the short-of-room branch of `process_for` though
-/// a channel fits, when its forward failed (the customer disconnecting as it ran); such a part is
-/// never offered with `will_add_htlc` (bLIP-36 line 139: only when there isn't "enough channel
-/// balance") and stays held for the customer's return.
-fn doesnt_fit(room_msat: Option<u64>, forward_msat: u64) -> bool {
-	room_msat.is_some_and(|room_msat| room_msat < forward_msat)
+/// Blocknil patch (bLIP-36 4/8): what `process_for` does with a part no channel took, for a
+/// customer that speaks bLIP-36.
+#[derive(Debug, PartialEq, Eq)]
+enum OnTheFlyPath {
+	/// Offer it with `will_add_htlc`: online, and larger than the room. bLIP-36 "SHOULD send
+	/// `will_add_htlc` if it doesn't have enough channel balance to send `update_add_htlc`" (line
+	/// 139).
+	Offer,
+	/// Keep it held, unreported: it fits, but its forward failed (the customer disconnecting as
+	/// it ran; review of 4/8, item 2). The next pass forwards it, or offers it if it no longer
+	/// fits. Never reported short of room: the quote path never sees a bLIP-36 customer's parts
+	/// (design §6; re-check of 4/8, N1).
+	KeepHeld,
+}
+
+/// Blocknil patch (bLIP-36 4/8): `None` is today's path: the customer is offline (`room_msat`
+/// `None`, held for its return), doesn't speak bLIP-36 or has it off (`takes` false), or the LSP
+/// already answered for the part (`answered`: asked about, gated or with a fee).
+fn on_the_fly_path(
+	room_msat: Option<u64>, forward_msat: u64, answered: bool, takes: bool,
+) -> Option<OnTheFlyPath> {
+	let room_msat = room_msat?;
+	if answered || !takes {
+		return None;
+	}
+	if room_msat < forward_msat {
+		Some(OnTheFlyPath::Offer)
+	} else {
+		Some(OnTheFlyPath::KeepHeld)
+	}
 }
 
 fn encode_fee_gates(gates: &HashMap<InterceptId, FeeGate>) -> Vec<u8> {
@@ -1037,34 +1060,36 @@ impl HeldPayments {
 					.filter(|c| c.is_usable)
 					.map(|c| c.next_outbound_htlc_limit_msat)
 					.max();
-				// Blocknil patch (bLIP-36 4/8): online, with a usable channel too small for it, and
-				// the customer speaks bLIP-36 (our config on, its `init` set 560/561): bLIP-36
-				// "SHOULD send `will_add_htlc` if it doesn't have enough channel balance to send
-				// `update_add_htlc`" (line 139). Taken out of `held` here, under its lock, so it is
-				// never both forwarded and offered, and never reported short of room; offered below,
-				// outside the lock. A part the LSP already answered for (asked about, gated, with a
-				// fee) stays on today's path.
-				if doesnt_fit(room_msat, forward_msat)
-					&& !h.room_asked
-					&& !h.gated
-					&& h.fee_msat == 0
-					&& self.on_the_fly.takes(&h.customer)
-				{
-					// Design §6 (review F11): the limit is set by balance, but also by the HTLC
-					// count and in-flight maximum, which no funding fixes; name both numbers.
-					for c in channels.iter().filter(|c| c.is_usable) {
-						log_info!(
-							self.logger,
-							"Offering a payment of {} msat to customer {} with will_add_htlc: channel {} can send {} msat now, holds {} msat",
-							h.amount_msat,
-							h.customer,
-							c.channel_id,
-							c.next_outbound_htlc_limit_msat,
-							c.outbound_capacity_msat
-						);
-					}
-					offers.push((h.intercept_id, h.payment_hash, h.customer, h.amount_msat));
-					continue;
+				// Blocknil patch (bLIP-36 4/8): a bLIP-36 customer's part, online, that no channel
+				// took (see `on_the_fly_path`). One to offer is taken out of `held` here, under its
+				// lock, so it is never both forwarded and offered, and never reported short of
+				// room; offered below, outside the lock.
+				let answered = h.room_asked || h.gated || h.fee_msat > 0;
+				let takes = room_msat.is_some() && !answered && self.on_the_fly.takes(&h.customer);
+				match on_the_fly_path(room_msat, forward_msat, answered, takes) {
+					Some(OnTheFlyPath::Offer) => {
+						// Design §6 (review F11): the limit is set by balance, but also by the HTLC
+						// count and in-flight maximum, which no funding fixes; name both numbers.
+						for c in channels.iter().filter(|c| c.is_usable) {
+							log_info!(
+								self.logger,
+								"Offering a payment of {} msat to customer {} with will_add_htlc: channel {} can send {} msat now, holds {} msat",
+								h.amount_msat,
+								h.customer,
+								c.channel_id,
+								c.next_outbound_htlc_limit_msat,
+								c.outbound_capacity_msat
+							);
+						}
+						offers.push((h.intercept_id, h.payment_hash, h.customer, h.amount_msat));
+						continue;
+					},
+					Some(OnTheFlyPath::KeepHeld) => {
+						h.was_held = true;
+						keep.push(h);
+						continue;
+					},
+					None => {},
 				}
 				let deciding = self.on_short_of_room.read().expect("lock").is_some();
 				// Announced only to a handler: one set later still gets it (`set_on_held`).
@@ -1161,11 +1186,16 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn only_a_part_larger_than_the_room_is_short_of_it() {
-		assert!(doesnt_fit(Some(49_999), 50_000));
-		assert!(!doesnt_fit(Some(50_000), 50_000), "a part that fits isn't offered");
-		assert!(!doesnt_fit(Some(80_000), 50_000));
-		assert!(!doesnt_fit(None, 50_000), "no usable channel: offline, held for the return");
+	fn a_blip36_customers_part_is_offered_only_when_larger_than_the_room() {
+		use OnTheFlyPath::*;
+		assert_eq!(on_the_fly_path(Some(49_999), 50_000, false, true), Some(Offer));
+		// It fits, but its forward failed: held, not offered and not reported (N1).
+		assert_eq!(on_the_fly_path(Some(50_000), 50_000, false, true), Some(KeepHeld));
+		assert_eq!(on_the_fly_path(Some(80_000), 50_000, false, true), Some(KeepHeld));
+		// Today's path: offline, answered for, or not bLIP-36.
+		assert_eq!(on_the_fly_path(None, 50_000, false, true), None);
+		assert_eq!(on_the_fly_path(Some(1), 50_000, true, true), None);
+		assert_eq!(on_the_fly_path(Some(1), 50_000, false, false), None);
 	}
 
 	#[test]
