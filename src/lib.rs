@@ -364,8 +364,8 @@ impl Node {
 		);
 
 		self.runtime.allow_cancellable_background_task_spawns();
-		// Blocknil patch (bLIP-36 7/8): parts whose customer disconnected as the node stopped
-		// are failed before anything is served (design §10).
+		// Blocknil patch (bLIP-36 7/8): parts offered before the node stopped are failed before
+		// anything is served (design §10).
 		self.on_the_fly.start();
 
 		// Blocknil patch: a claim-only start (`Config::claim_only`) does not touch the chain. It

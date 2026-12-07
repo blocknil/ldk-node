@@ -613,9 +613,13 @@ impl Records {
 	}
 
 	/// bLIP-36 7/8: runs [`Record::begin_ending`] on every record of `customer`: the keys with
-	/// the parts made ending. Each such record's `changed_at` is set to `now`.
+	/// the parts made ending. Each such record's `changed_at` is set to `now`. `then` runs before
+	/// the records' lock is let go: the caller moves the customer's connection number in it, so
+	/// no offer can be made, sent and timed on the old connection between the two (review of 7/8,
+	/// L1). It may take `OnTheFly`'s state lock (the lock order is records, then state) and must
+	/// not call back into `Records`.
 	pub(crate) fn begin_ending(
-		&self, customer: &PublicKey, now: u64,
+		&self, customer: &PublicKey, now: u64, then: impl FnOnce(),
 	) -> Vec<(Key, Vec<InterceptId>)> {
 		let mut state = self.state.lock().expect("lock");
 		let mut ending = Vec::new();
@@ -626,7 +630,20 @@ impl Records {
 				ending.push((*key, parts));
 			}
 		}
+		then();
 		ending
+	}
+
+	/// bLIP-36 7/8: runs [`Record::begin_ending`] on every record, whoever its customer, at
+	/// `start`, when no offer of this `Node` can still be under way (review of 7/8, L2). Each
+	/// record changed has its `changed_at` set to `now`.
+	pub(crate) fn begin_ending_all(&self, now: u64) {
+		let mut state = self.state.lock().expect("lock");
+		for record in state.records.values_mut() {
+			if !record.begin_ending().is_empty() {
+				record.changed_at = now;
+			}
+		}
 	}
 
 	/// bLIP-36 7/8: every ending part, by key: what `start` fails (design §10, re-check N2).
@@ -1530,13 +1547,13 @@ mod tests {
 			((customer(1), PaymentHash([1; 32])), (customer(2), PaymentHash([2; 32])));
 		records.update(mine, NOW, |r| r.add_offered(offered(1))).unwrap();
 		records.update(other, NOW, |r| r.add_offered(offered(2))).unwrap();
-		let ending = records.begin_ending(&customer(1), NOW + 5);
+		let ending = records.begin_ending(&customer(1), NOW + 5, || ());
 		assert_eq!(ending, vec![(mine, vec![InterceptId([1; 32])])]);
 		assert_eq!(records.ending(), ending);
 		assert_eq!(records.get(&mine).unwrap().changed_at, NOW + 5);
 		assert_eq!(records.get(&other).unwrap().changed_at, NOW);
 		assert_eq!(records.get(&other).unwrap().parts[0].state, PartState::Offered);
-		assert!(records.begin_ending(&customer(3), NOW + 5).is_empty());
+		assert!(records.begin_ending(&customer(3), NOW + 5, || ()).is_empty());
 		records.modify(&mine, NOW, |r| assert!(r.finish_ending(&InterceptId([1; 32]))));
 		assert!(records.ending().is_empty());
 	}

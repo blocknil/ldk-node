@@ -858,12 +858,28 @@ fn has_failed(node: &TestNode, payment_hash: PaymentHash) -> bool {
 	false
 }
 
-/// Has the payer and the customer connect to `provider` again; a failed connect is no matter
-/// (the provider may be dialling them at the same time).
-fn reconnect(s: &Setup, provider: &TestNode) {
+/// Has each of `nodes` connect to `provider` again, until the provider sees it connected. A
+/// provider that starts dials its saved peers itself: when both sides dial at once, the two
+/// connections can close each other, and neither side dials again for 60 s
+/// (`PEER_RECONNECTION_INTERVAL`), so the dial is repeated until one holds (review of 7/8, S2).
+async fn reconnect(provider: &TestNode, nodes: &[&TestNode]) {
 	let address = provider.listening_addresses().unwrap()[0].clone();
-	let _ = s.payer.connect(provider.node_id(), address.clone(), true);
-	let _ = s.customer.connect(provider.node_id(), address, true);
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+	loop {
+		let connected = |node: &TestNode| {
+			provider.list_peers().iter().any(|p| p.node_id == node.node_id() && p.is_connected)
+		};
+		let away: Vec<_> = nodes.iter().filter(|node| !connected(node)).collect();
+		if away.is_empty() {
+			return;
+		}
+		assert!(tokio::time::Instant::now() < deadline, "timed out reconnecting to the provider");
+		for node in away {
+			let _ = node.connect(provider.node_id(), address.clone(), true);
+		}
+		// Long enough for crossed dials to have closed each other.
+		tokio::time::sleep(Duration::from_secs(2)).await;
+	}
 }
 
 /// bLIP-36 7/8, design §10: the customer disconnects with two parts of a hash offered. Both fail
@@ -894,7 +910,7 @@ async fn a_disconnect_fails_every_offered_part_at_once() {
 	})
 	.await;
 
-	reconnect(&s, &s.provider);
+	reconnect(&s.provider, &[&s.payer, &s.customer]).await;
 	until("the customer to be back", || {
 		s.provider.blip36_test_peer_supports_on_the_fly(&s.customer.node_id())
 	})
@@ -924,7 +940,7 @@ async fn an_offer_a_disconnect_drops_before_it_left_is_failed_back() {
 	wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
 	assert!(s.parts(payment_hash).iter().all(|(_, _, state)| state == "Ended"));
 	s.provider.blip36_test_fault(None);
-	reconnect(&s, &s.provider);
+	reconnect(&s.provider, &[&s.payer, &s.customer]).await;
 	until("the customer to be back", || {
 		s.provider.blip36_test_peer_supports_on_the_fly(&s.customer.node_id())
 	})
@@ -963,14 +979,16 @@ async fn stop_and_start_fail_the_parts_offered_before_the_stop() {
 	let started = tokio::time::Instant::now();
 	s.provider.start().unwrap();
 	assert!(s.parts(payment_hash).iter().all(|(_, _, state)| state == "Ended"), "at start");
-	reconnect(&s, &s.provider);
-	if let Some(second_payer) = &s.second_payer {
-		let address = s.provider.listening_addresses().unwrap()[0].clone();
-		let _ = second_payer.connect(s.provider.node_id(), address, true);
-	}
+	reconnect(&s.provider, &[&s.payer, second_payer, &s.customer]).await;
 	wait_for(&s.payer, "the first payment to fail", is_failed(payment_hash)).await;
 	wait_for(second_payer, "the second payment to fail", is_failed(payment_hash)).await;
 	assert!(started.elapsed() < Duration::from_secs(30), "at start, not at the timeout");
+	// Saved ended by `start` (review of 7/8, L3): the second part's own save never ran.
+	until("both saved ended", || {
+		let stored = stored_parts(&s.provider, &s, payment_hash);
+		stored.len() == 2 && stored.iter().all(|(_, state)| state == "Ended")
+	})
+	.await;
 	tokio::time::sleep(Duration::from_secs(5)).await;
 	assert_eq!(s.offers_received().len(), 1, "nothing offered again");
 	s.stop();
@@ -979,7 +997,9 @@ async fn stop_and_start_fail_the_parts_offered_before_the_stop() {
 /// bLIP-36 7/8, design §10 "Restart": the provider is rebuilt on its store with a part offered.
 /// The payer's HTLC isn't failed while the provider is down; at start rust-lightning hands it back
 /// and the restart rule fails it at once: never held, never offered again, never reported short
-/// of room. With `setting_on` false, the rebuilt provider has `on_the_fly_funding` off: the rule
+/// of room, and saved ended. The customer stays away across the rebuild, so only the restart
+/// rule can fail it: with the customer back, 4/8's `AlreadyThere` would fail it too, and hide a
+/// missing rule (review of 7/8, S1). With `setting_on` false, the rebuilt provider has `on_the_fly_funding` off: the rule
 /// applies all the same (review F2 c).
 async fn a_rebuilt_provider_fails_the_parts_offered_before(setting_on: bool) {
 	let s = setup(true, true).await;
@@ -994,7 +1014,10 @@ async fn a_rebuilt_provider_fails_the_parts_offered_before(setting_on: bool) {
 	})
 	.await;
 
+	// The provider first: the customer's own disconnect would fail the part (7/8's disconnect
+	// rule), not the restart rule.
 	s.provider.stop().unwrap();
+	s.customer.stop().unwrap();
 	tokio::time::sleep(Duration::from_secs(5)).await;
 	assert!(!has_failed(&s.payer, payment_hash), "not failed while the provider is down");
 
@@ -1003,13 +1026,20 @@ async fn a_rebuilt_provider_fails_the_parts_offered_before(setting_on: bool) {
 	let chain_source = TestChainSource::Esplora(&s.electrsd);
 	let provider = setup_node(&chain_source, config);
 	let reports = short_of_room_reports(&provider);
-	reconnect(&s, &provider);
+	reconnect(&provider, &[&s.payer]).await;
 	wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
 	let parts = provider.blip36_test_parts(s.customer.node_id(), payment_hash);
 	assert_eq!(parts.len(), 1);
 	assert_eq!(parts[0].2, "Ended");
 	assert!(provider.held_payments().is_empty(), "never held");
 	assert!(next_report(&reports, Duration::from_secs(5)).is_none(), "never reported");
+	// Saved ended by the replay (review of 7/8, L3): it was saved offered before the stop.
+	until("the part to be saved ended", || {
+		stored_parts(&provider, &s, payment_hash).iter().all(|(_, state)| state == "Ended")
+	})
+	.await;
+	s.customer.start().unwrap();
+	reconnect(&provider, &[&s.customer]).await;
 	assert_eq!(s.offers_received().len(), 1, "never offered again");
 	if setting_on {
 		// A `will_fail` for the old offer (review F2 b) names a part read at start: ignored. It
@@ -1078,10 +1108,10 @@ fn write_provider_key(s: &Setup, key: &str, value: Vec<u8>) {
 }
 
 /// The provider rebuilt on its store, with the payer and the customer reconnected.
-fn rebuild_provider(s: &Setup) -> TestNode {
+async fn rebuild_provider(s: &Setup) -> TestNode {
 	let chain_source = TestChainSource::Esplora(&s.electrsd);
 	let provider = setup_node(&chain_source, s.provider_config.clone());
-	reconnect(s, &provider);
+	reconnect(&provider, &[&s.payer, &s.customer]).await;
 	provider
 }
 
@@ -1090,7 +1120,14 @@ fn rebuild_provider(s: &Setup) -> TestNode {
 /// (the payer is away, so the fail sits in its channel's holding cell and no channel monitor
 /// moves past that copy). After the rebuild, rust-lightning hands the HTLC back; the ended part
 /// in its record (the tombstone, kept while rust-lightning holds the HTLC) fails it again:
-/// never held, never offered again, never reported.
+/// never held, never offered again, never reported. The customer stays away across the rebuild,
+/// so only that rule can fail it: with the customer back, 4/8's `AlreadyThere` would fail it
+/// too, and hide a missing rule (review of 7/8, S1).
+///
+/// The provider funds the customer's channel: an `update_fee` on it between the `manager` copy
+/// and the stop would leave that channel's monitor ahead of the copy, and LDK would close it.
+/// Not seen (review of 7/8, L4); the copy is read a few seconds before the stop to keep the
+/// window short.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_part_whose_fail_a_crash_lost_is_failed_again() {
 	let s = setup(true, true).await;
@@ -1112,25 +1149,27 @@ async fn a_part_whose_fail_a_crash_lost_is_failed_again() {
 	})
 	.await;
 	s.provider.stop().unwrap();
+	s.customer.stop().unwrap();
 	write_provider_key(&s, "manager", manager);
 
-	let provider = rebuild_provider(&s);
+	let chain_source = TestChainSource::Esplora(&s.electrsd);
+	let provider = setup_node(&chain_source, s.provider_config.clone());
 	let reports = short_of_room_reports(&provider);
-	until("the customer to be back", || {
-		provider.blip36_test_peer_supports_on_the_fly(&s.customer.node_id())
-	})
-	.await;
 	tokio::time::sleep(Duration::from_secs(5)).await;
-	assert!(provider.held_payments().is_empty(), "never held");
+	assert!(provider.held_payments().is_empty(), "never held, with the customer away");
 	assert!(next_report(&reports, Duration::from_secs(1)).is_none(), "never reported");
-	assert_eq!(s.offers_received().len(), 1, "never offered again");
 	let parts = provider.blip36_test_parts(s.customer.node_id(), payment_hash);
 	assert_eq!(parts.len(), 1);
 	assert_eq!(parts[0].2, "Ended");
 
 	s.payer.start().unwrap();
-	reconnect(&s, &provider);
+	reconnect(&provider, &[&s.payer]).await;
 	wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
+	assert_eq!(provider.list_channels().len(), 2, "no channel closed by the old manager");
+	s.customer.start().unwrap();
+	reconnect(&provider, &[&s.customer]).await;
+	tokio::time::sleep(Duration::from_secs(5)).await;
+	assert_eq!(s.offers_received().len(), 1, "never offered again");
 	provider.stop().unwrap();
 	s.stop();
 }
@@ -1148,7 +1187,7 @@ async fn a_retry_after_a_restart_is_offered_in_the_same_record_and_failed_at_the
 	until("the offer", || s.offers_received().len() == 1).await;
 	until("the offer to be saved", || stored_parts(&s.provider, &s, payment_hash).len() == 1).await;
 	s.provider.stop().unwrap();
-	let provider = rebuild_provider(&s);
+	let provider = rebuild_provider(&s).await;
 	wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
 
 	until("the customer to be back", || {
@@ -1163,7 +1202,7 @@ async fn a_retry_after_a_restart_is_offered_in_the_same_record_and_failed_at_the
 	until("the retry to be saved", || stored_parts(&provider, &s, payment_hash).len() == 2).await;
 
 	provider.stop().unwrap();
-	let provider = rebuild_provider(&s);
+	let provider = rebuild_provider(&s).await;
 	let reports = short_of_room_reports(&provider);
 	wait_for(&s.payer, "the retry to fail", is_failed(payment_hash)).await;
 	let parts = provider.blip36_test_parts(s.customer.node_id(), payment_hash);

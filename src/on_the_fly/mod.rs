@@ -643,44 +643,48 @@ impl OnTheFly {
 	/// didn't report as gone ends that connection's offers first, as a disconnect does (bLIP-36
 	/// 7/8; eclair does the same on a connection switch, `Peer.scala`:938-947).
 	pub(crate) fn peer_connected(self: &Arc<Self>, peer: PublicKey, features: &InitFeatures) {
-		self.end_offers(&peer);
-		let mut state = self.state.lock().expect("lock");
-		state.counter += 1;
-		let connection = Connection(state.counter);
 		let supports = sets_on_the_fly_bit(features);
-		// A connection LDK replaces without telling us of a disconnect: nothing queued for the old
-		// one may reach the new one.
-		state.pending.retain(|(to, _, _)| *to != peer);
-		state.warnings.retain(|(to, _, _)| *to != peer);
-		state.peers.insert(peer, Peer { connection, supports });
+		self.end_offers(&peer, || {
+			let mut state = self.state.lock().expect("lock");
+			state.counter += 1;
+			let connection = Connection(state.counter);
+			// A connection LDK replaces without telling us of a disconnect: nothing queued for
+			// the old one may reach the new one.
+			state.pending.retain(|(to, _, _)| *to != peer);
+			state.warnings.retain(|(to, _, _)| *to != peer);
+			state.peers.insert(peer, Peer { connection, supports });
+		});
 	}
 
 	/// `peer` disconnected: ends its offers (bLIP-36 7/8), forgets it, and drops what is still
 	/// queued for it, so nothing reaches its next connection.
 	pub(crate) fn peer_disconnected(self: &Arc<Self>, peer: &PublicKey) {
-		self.end_offers(peer);
-		let mut state = self.state.lock().expect("lock");
-		state.counter += 1;
-		state.peers.remove(peer);
-		state.pending.retain(|(to, _, _)| to != peer);
-		state.warnings.retain(|(to, _, _)| to != peer);
+		self.end_offers(peer, || {
+			let mut state = self.state.lock().expect("lock");
+			state.counter += 1;
+			state.peers.remove(peer);
+			state.pending.retain(|(to, _, _)| to != peer);
+			state.warnings.retain(|(to, _, _)| to != peer);
+		});
 	}
 
 	/// bLIP-36 7/8: `customer`'s connection ended (design §10): in each of its records in B, every
 	/// part offered in this run becomes ending and the timer is cancelled, synchronously; a task
 	/// then fails them upstream (`unknown_next_peer`, as on expiry) and saves. No `warning`: there
-	/// is no connection. Called before the state lock is taken (the lock order is records, then
-	/// state): an offer that slips in between was made for the old connection, and `send` refuses
-	/// it once the connection number moves, so it ends the other way (`end_part`). If the task
-	/// can't run (`stop` is under way), the parts stay ending and `start` fails them.
-	fn end_offers(self: &Arc<Self>, customer: &PublicKey) {
-		let ending = self.records.begin_ending(customer, now_secs());
+	/// is no connection. `move_connection` moves the customer's connection number under the
+	/// records' lock, in the same step (the lock order is records, then state): an offer added
+	/// before it is made ending here, and one added after it was made for the old connection,
+	/// which `send` refuses, so it ends the other way (`end_part`). No offer can be sent and timed
+	/// on the old connection in between (review of 7/8, L1). If the task can't run (`stop` is under
+	/// way), the parts stay ending and `start` fails them.
+	fn end_offers(self: &Arc<Self>, customer: &PublicKey, move_connection: impl FnOnce()) {
+		let ending = self.records.begin_ending(customer, now_secs(), move_connection);
 		if ending.is_empty() {
 			return;
 		}
 		log_info!(
 			self.logger,
-			"Customer {} disconnected: failing back the {} payment(s) offered to it",
+			"Customer {} disconnected: failing back the parts offered to it, in {} payment hash(es)",
 			customer,
 			ending.len()
 		);
@@ -717,19 +721,23 @@ impl OnTheFly {
 		keys
 	}
 
-	/// bLIP-36 7/8: at `start`, before anything is served, fails every part still ending: a
-	/// disconnect whose task `stop` aborted, or `stop`'s own disconnects, which come after the
-	/// tasks are aborted (design §10, re-check N2). ldk-node can start the same `Node` again
-	/// without rebuilding it, so no load or `HTLCIntercepted` replay would find them. The saves
-	/// run on a task.
+	/// bLIP-36 7/8: at `start`, before anything is served, fails every part still ending or
+	/// offered: a disconnect whose task `stop` aborted, `stop`'s own disconnects, which come after
+	/// the tasks are aborted (design §10, re-check N2), or an offer added after `stop`'s
+	/// disconnect, whose task `stop` refused to spawn (review of 7/8, L2). No offer of this `Node`
+	/// can still be under way here: bLIP-36 "On disconnection or restart: ... MUST fail all
+	/// matching upstream HTLCs" (lines 196-200). ldk-node can start the same `Node` again without
+	/// rebuilding it, so no load or `HTLCIntercepted` replay would find them. The saves run on a
+	/// task.
 	pub(crate) fn start(self: &Arc<Self>) {
+		self.records.begin_ending_all(now_secs());
 		let ending = self.records.ending();
 		if ending.is_empty() {
 			return;
 		}
 		log_info!(
 			self.logger,
-			"Failing back {} payment(s) whose customer disconnected as the node stopped",
+			"Failing back the parts offered before the node stopped, in {} payment hash(es)",
 			ending.len()
 		);
 		let keys = self.finish_ending(ending);
@@ -1066,6 +1074,111 @@ mod tests {
 		assert_eq!(state(mine), PartState::Ended);
 		assert_eq!(state(other), PartState::Ended);
 		assert!(on_the_fly.records.ending().is_empty());
+	}
+
+	/// Review of 7/8, L1: an offer made from inside a disconnect (or a replacing connect), at the
+	/// point where `end_offers` logs, after its parts were made ending. Whatever it does there,
+	/// no part may be left offered on a connection that is no longer the customer's: nothing would
+	/// end it before its 90 s timer. The offer reads the customer's connection as `offer` does,
+	/// then adds, sends and times its part.
+	#[cfg(not(feature = "uniffi"))]
+	#[test]
+	fn no_offer_is_left_on_a_connection_a_disconnect_or_a_replacing_connect_ended() {
+		use std::sync::{OnceLock, Weak};
+
+		use crate::logger::{LogRecord, LogWriter};
+
+		struct OfferInTheGap(OnceLock<Weak<OnTheFly>>);
+		impl LogWriter for OfferInTheGap {
+			fn log<'a>(&self, record: LogRecord<'a>) {
+				if !format!("{}", record.args).contains("disconnected: failing back") {
+					return;
+				}
+				let on_the_fly = self.0.get().unwrap().upgrade().unwrap();
+				let connection = match on_the_fly.connection(&peer(1)) {
+					Some(connection) => connection,
+					// Gone: `offer` would fail the part back, never offer it.
+					None => return,
+				};
+				let key = (peer(1), PaymentHash([2; 32]));
+				let part = Part {
+					intercept_id: InterceptId([2; 32]),
+					offer_id: [2; 32],
+					amount_msat: 1_000,
+					cltv_expiry: 800_000,
+					state: PartState::Offered,
+					origin: Some(Origin { run: on_the_fly.run, connection }),
+				};
+				on_the_fly.records.update(key, now_secs(), |r| r.add_offered(part)).unwrap();
+				let _ = on_the_fly.records.while_offered(
+					&key,
+					&InterceptId([2; 32]),
+					Duration::from_secs(90),
+					|| on_the_fly.send(peer(1), connection, message(2)),
+				);
+			}
+		}
+
+		for replacing in [false, true] {
+			let hook = Arc::new(OfferInTheGap(OnceLock::new()));
+			let logger =
+				Arc::new(Logger::new_custom_writer(Arc::clone(&hook) as Arc<dyn LogWriter>));
+			let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger));
+			hook.0.set(Arc::downgrade(&on_the_fly)).ok().unwrap();
+			on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+			let connection = on_the_fly.connection(&peer(1)).unwrap();
+			let first = Part {
+				intercept_id: InterceptId([1; 32]),
+				offer_id: [1; 32],
+				amount_msat: 1_000,
+				cltv_expiry: 800_000,
+				state: PartState::Offered,
+				origin: Some(Origin { run: on_the_fly.run, connection }),
+			};
+			let key = (peer(1), PaymentHash([1; 32]));
+			on_the_fly.records.update(key, now_secs(), |r| r.add_offered(first)).unwrap();
+
+			if replacing {
+				on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+			} else {
+				on_the_fly.peer_disconnected(&peer(1));
+			}
+
+			let now = on_the_fly.connection(&peer(1));
+			let left = on_the_fly.records.get(&(peer(1), PaymentHash([2; 32])));
+			for part in left.iter().flat_map(|record| &record.parts) {
+				if part.state == PartState::Offered {
+					assert_eq!(
+						part.origin.map(|origin| origin.connection),
+						now,
+						"replacing: {replacing}: offered on a connection that ended"
+					);
+				}
+			}
+		}
+	}
+
+	/// Review of 7/8, L2: a part added after `stop`'s disconnect (its `offer` read the connection
+	/// before), whose task `stop` refused to spawn, is left offered with no timer: `start` ends it
+	/// with the ending ones.
+	#[test]
+	fn start_ends_a_part_left_offered_as_the_node_stopped() {
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
+		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+		let connection = on_the_fly.connection(&peer(1)).unwrap();
+		on_the_fly.peer_disconnected(&peer(1));
+		let key = (peer(1), PaymentHash([1; 32]));
+		let part = Part {
+			intercept_id: InterceptId([1; 32]),
+			offer_id: [1; 32],
+			amount_msat: 1_000,
+			cltv_expiry: 800_000,
+			state: PartState::Offered,
+			origin: Some(Origin { run: on_the_fly.run, connection }),
+		};
+		on_the_fly.records.update(key, now_secs(), |r| r.add_offered(part)).unwrap();
+		on_the_fly.start();
+		assert_eq!(on_the_fly.records.get(&key).unwrap().parts[0].state, PartState::Ended);
 	}
 
 	#[test]
