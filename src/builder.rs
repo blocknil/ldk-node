@@ -2736,6 +2736,9 @@ fn build_with_store_internal(
 		(liquidity_source, custom_message_handler)
 	};
 
+	// Blocknil patch (bLIP-36 5/8): the chain monitor's slot, with bLIP-36's `warning`s added.
+	let send_only =
+		Arc::new(crate::on_the_fly::SendOnly::new(Arc::clone(&chain_monitor), Arc::clone(&on_the_fly)));
 	let msg_handler = match gossip_source.as_gossip_sync() {
 		GossipSync::P2P(p2p_gossip_sync) if !config.claim_only => MessageHandler {
 			chan_handler: Arc::clone(&channel_manager),
@@ -2743,7 +2746,7 @@ fn build_with_store_internal(
 				as Arc<dyn RoutingMessageHandler + Sync + Send>,
 			onion_message_handler: Arc::clone(&onion_messenger),
 			custom_message_handler,
-			send_only_message_handler: Arc::clone(&chain_monitor),
+			send_only_message_handler: Arc::clone(&send_only),
 		},
 		// Blocknil patch: a claim-only node (`Config::claim_only`) takes no gossip from its peers
 		// either. It doesn't route, and the full graph a peer sends on connecting is the largest
@@ -2754,7 +2757,7 @@ fn build_with_store_internal(
 				as Arc<dyn RoutingMessageHandler + Sync + Send>,
 			onion_message_handler: Arc::clone(&onion_messenger),
 			custom_message_handler,
-			send_only_message_handler: Arc::clone(&chain_monitor),
+			send_only_message_handler: Arc::clone(&send_only),
 		},
 		GossipSync::None => {
 			unreachable!("We must always have a gossip sync!");

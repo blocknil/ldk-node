@@ -25,6 +25,7 @@
 //! both at once). Nothing here takes `held`.
 
 pub(crate) mod msgs;
+pub(crate) mod send_only;
 pub(crate) mod store;
 
 use std::collections::HashMap;
@@ -34,11 +35,14 @@ use std::time::{Duration, Instant};
 use bitcoin::constants::ChainHash;
 use bitcoin::secp256k1::PublicKey;
 use lightning::ln::channelmanager::InterceptId;
-use lightning::ln::msgs::DecodeError;
+use lightning::ln::msgs::{DecodeError, ErrorAction, MessageSendEvent, WarningMessage};
+use lightning::ln::types::ChannelId;
 use lightning::types::payment::PaymentHash;
+use lightning::util::logger::Level;
 use lightning::util::ser::LengthLimitedRead;
 use lightning_types::features::InitFeatures;
 use msgs::{OnTheFlyMessage, WillAddHtlc};
+pub(crate) use send_only::SendOnly;
 use store::{Key, LoadError, NotAdded, Origin, Part, PartState, Records, Run};
 
 use crate::held_payments::now_secs;
@@ -92,6 +96,9 @@ struct State {
 	peers: HashMap<PublicKey, Peer>,
 	/// What waits for the `PeerManager`, each with the connection it was made for.
 	pending: Vec<(PublicKey, Connection, OnTheFlyMessage)>,
+	/// bLIP-36 5/8: the `warning`s waiting for the `PeerManager` (through [`SendOnly`]), each with
+	/// the connection it was made for, under the same rules as `pending`.
+	warnings: Vec<(PublicKey, Connection, WarningMessage)>,
 }
 
 impl State {
@@ -350,6 +357,51 @@ impl OnTheFly {
 	/// Fails `intercept_id` back upstream with `unknown_next_peer`, as rust-lightning's
 	/// `fail_intercepted_htlc` does: the failure eclair uses when it has none from downstream
 	/// (`OnTheFlyFunding.scala` `createFailureCommands(None)`).
+	/// bLIP-36 5/8: on the held-payments tick (every 5 s, so up to 5 s late, design §7), ends
+	/// every hash whose `will_add_htlc_timeout` timer ran out: each part offered is failed
+	/// upstream (`unknown_next_peer`, as eclair with no failure from downstream) and ended, the
+	/// record saved, and a `warning` sent to the customer if it is still on the connection the
+	/// last part was offered on: bLIP-36 "SHOULD send a `warning` to its peer" (line 148), with
+	/// eclair's text.
+	pub(crate) fn expire(self: &Arc<Self>) {
+		let context = match self.context.get() {
+			Some(context) => context,
+			None => return,
+		};
+		let expired = self.records.expire(Instant::now(), now_secs());
+		if expired.is_empty() {
+			return;
+		}
+		for ((customer, payment_hash), ended, connection) in &expired {
+			log_info!(
+				self.logger,
+				"The will_add_htlc timeout ran out for customer {}'s payment {}: failing {} part(s) back",
+				customer,
+				payment_hash,
+				ended.len()
+			);
+			for intercept_id in ended {
+				self.fail_upstream(context, *intercept_id);
+			}
+			if let Some(connection) = connection {
+				let data = format!(
+					"on-the-fly funding proposal timed out for payment_hash={}",
+					payment_hash
+				);
+				self.send_warning(*customer, *connection, data);
+			}
+		}
+		self.process_events();
+		// Not saved, the parts stay offered in the store, and a restart fails them again:
+		// harmless (as `end_part`).
+		let this = Arc::clone(self);
+		context.runtime.spawn_cancellable_background_task(async move {
+			for (key, _, _) in expired {
+				let _ = this.records.save(&key).await;
+			}
+		});
+	}
+
 	fn fail_upstream(&self, context: &Context, intercept_id: InterceptId) {
 		if let Err(e) = context.channel_manager.fail_intercepted_htlc(intercept_id) {
 			log_error!(self.logger, "Failed to fail back an on-the-fly funding part: {:?}", e);
@@ -436,6 +488,7 @@ impl OnTheFly {
 		// A connection LDK replaces without telling us of a disconnect: nothing queued for the old
 		// one may reach the new one.
 		state.pending.retain(|(to, _, _)| *to != peer);
+		state.warnings.retain(|(to, _, _)| *to != peer);
 		state.peers.insert(peer, Peer { connection, supports });
 	}
 
@@ -446,6 +499,7 @@ impl OnTheFly {
 		state.counter += 1;
 		state.peers.remove(peer);
 		state.pending.retain(|(to, _, _)| to != peer);
+		state.warnings.retain(|(to, _, _)| to != peer);
 	}
 
 	/// The connection `peer` is on now, if it is connected and set bLIP-36's bit: what a message
@@ -481,6 +535,37 @@ impl OnTheFly {
 			);
 		}
 		result
+	}
+
+	/// bLIP-36 5/8: queues a `warning` for `peer` on `connection`, under the same check as
+	/// [`Self::send`]: never for a peer without the bit, a peer gone, or a later connection.
+	fn send_warning(&self, peer: PublicKey, connection: Connection, data: String) {
+		let mut state = self.state.lock().expect("lock");
+		match state.check(&peer, connection) {
+			Ok(()) => {
+				// The connection, not a channel: all zero, as eclair's `Warning(String)`.
+				let msg = WarningMessage { channel_id: ChannelId::new_zero(), data };
+				state.warnings.push((peer, connection, msg));
+			},
+			Err(refused) => {
+				log_debug!(self.logger, "Didn't send a warning to {}: {:?}", peer, refused);
+			},
+		}
+	}
+
+	/// bLIP-36 5/8: the `warning`s that go to the `PeerManager` now, each checked again against
+	/// its peer's connection as it leaves, as [`Self::take_pending`].
+	pub(crate) fn take_warnings(&self) -> Vec<MessageSendEvent> {
+		let mut state = self.state.lock().expect("lock");
+		let warnings = std::mem::take(&mut state.warnings);
+		warnings
+			.into_iter()
+			.filter(|(peer, connection, _)| state.check(peer, *connection).is_ok())
+			.map(|(node_id, _, msg)| MessageSendEvent::HandleError {
+				node_id,
+				action: ErrorAction::SendWarningMessage { msg, log_level: Level::Info },
+			})
+			.collect()
 	}
 
 	/// What goes to the `PeerManager` now, in the order it was queued. Each message is checked
@@ -532,6 +617,14 @@ impl OnTheFly {
 
 	fn test_fault_is(&self, fault: Blip36TestFault) -> bool {
 		*self.test_fault.lock().expect("lock") == Some(fault)
+	}
+
+	/// The parts of `customer`'s `payment_hash` as saved: intercept id, state.
+	pub(crate) async fn test_stored_parts(
+		&self, customer: PublicKey, payment_hash: PaymentHash,
+	) -> Vec<(InterceptId, String)> {
+		let parts = self.records.test_stored_parts(&(customer, payment_hash)).await;
+		parts.into_iter().map(|(id, state)| (id, format!("{:?}", state))).collect()
 	}
 
 	pub(crate) fn test_hold_saves(&self, hold: bool) {

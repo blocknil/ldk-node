@@ -246,7 +246,8 @@ pub(crate) type PeerManager = lightning::ln::peer_handler::PeerManager<
 	Arc<Logger>,
 	Arc<NodeCustomMessageHandler<Arc<Logger>>>,
 	Arc<KeysManager>,
-	Arc<ChainMonitor>,
+	// Blocknil patch (bLIP-36 5/8): the chain monitor, with bLIP-36's `warning`s added.
+	Arc<crate::on_the_fly::SendOnly>,
 >;
 
 pub(crate) type LiquidityManager = lightning_liquidity::LiquidityManager<

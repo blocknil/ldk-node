@@ -319,7 +319,6 @@ pub struct Node {
 	/// Blocknil patch: app messages beside LSPS (see `message_handler`).
 	app_messages: Arc<message_handler::AppMessages>,
 	/// Blocknil patch (bLIP-36 2/8): bLIP-36 on-the-fly funding (see `on_the_fly`).
-	#[allow(dead_code)] // Read with `blip36-test-peer`, and from bLIP-36 4/8 on.
 	on_the_fly: Arc<on_the_fly::OnTheFly>,
 	#[cfg(feature = "unified-payments")]
 	hrn_resolver: HRNResolver,
@@ -933,6 +932,9 @@ impl Node {
 			// their channel is ready or bigger (`ChannelReady`, also for a splice that locked). The
 			// timer is only the fallback: the deadline, and a channel usable without an event.
 			let held_payments = Arc::clone(&self.held_payments);
+			// Blocknil patch (bLIP-36 5/8): bLIP-36's `will_add_htlc_timeout` timers run on the
+			// same tick (design §7). Offers come only from held parts, so only here.
+			let on_the_fly = Arc::clone(&self.on_the_fly);
 			let runtime = Arc::clone(&self.runtime);
 			let mut stop_held = self.stop_sender.subscribe();
 			self.runtime.spawn_cancellable_background_task(async move {
@@ -941,7 +943,10 @@ impl Node {
 				loop {
 					tokio::select! {
 						_ = stop_held.changed() => return,
-						_ = interval.tick() => held_payments.process(),
+						_ = interval.tick() => {
+							held_payments.process();
+							on_the_fly.expire();
+						},
 						peers = held_payments.next_reconnected() => {
 							for peer in peers {
 								let held_payments = Arc::clone(&held_payments);
@@ -4018,6 +4023,14 @@ impl Node {
 		&self, customer: PublicKey, payment_hash: lightning::types::payment::PaymentHash,
 	) -> Vec<(lightning::ln::channelmanager::InterceptId, [u8; 32], String)> {
 		self.on_the_fly.test_parts(customer, payment_hash)
+	}
+
+	/// The parts of `customer`'s `payment_hash` in this node's bLIP-36 record as saved in its
+	/// store: intercept id, state (5/8).
+	pub async fn blip36_test_stored_parts(
+		&self, customer: PublicKey, payment_hash: lightning::types::payment::PaymentHash,
+	) -> Vec<(lightning::ln::channelmanager::InterceptId, String)> {
+		self.on_the_fly.test_stored_parts(customer, payment_hash).await
 	}
 
 	/// What rust-lightning would forward for an intercepted HTLC (4/8).

@@ -21,6 +21,8 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+#[cfg(test)]
+use std::time::Duration;
 use std::time::Instant;
 
 use bitcoin::hashes::{sha256, Hash, HashEngine};
@@ -202,6 +204,30 @@ impl Record {
 		self.parts.push(part);
 		self.deadline = Some(deadline);
 		Ok(())
+	}
+
+	/// bLIP-36 5/8: if the hash's `will_add_htlc_timeout` timer has run out at `now`, ends every
+	/// part offered in this run and stops the timer: bLIP-36 "If the `will_add_htlc_timeout` timer
+	/// expires before signing a matching funding transaction: MUST fail all matching upstream
+	/// HTLCs. MUST forget all `will_add_htlc` associated with that `payment_hash`" (lines 145-147;
+	/// design §7). Returns the parts the caller fails upstream, once, and the connection the last
+	/// of them was offered on, for the `warning`. Only in phase B: stage F stops the timer at
+	/// signing. A restored, ending or ended part is left to its own path (§10).
+	pub(crate) fn expire(
+		&mut self, now: Instant,
+	) -> Option<(Vec<InterceptId>, Option<Connection>)> {
+		if self.phase != Phase::Offered || !self.deadline.is_some_and(|deadline| deadline <= now) {
+			return None;
+		}
+		self.deadline = None;
+		let mut ended = Vec::new();
+		let mut connection = None;
+		for part in self.parts.iter_mut().filter(|p| p.state == PartState::Offered) {
+			part.state = PartState::Ended;
+			ended.push(part.intercept_id);
+			connection = part.origin.map(|origin| origin.connection).or(connection);
+		}
+		Some((ended, connection))
 	}
 
 	/// Marks `intercept_id`'s part ended if it is offered in this run. Whether it was: the caller
@@ -451,6 +477,23 @@ impl Records {
 		Some(f(record))
 	}
 
+	/// bLIP-36 5/8: runs [`Record::expire`] on every record at `now`: the keys whose timer ran
+	/// out, each with the parts to fail upstream and the connection to warn. Each such record's
+	/// `changed_at` is set to `now_secs`; the caller saves it with [`Self::save`].
+	pub(crate) fn expire(
+		&self, now: Instant, now_secs: u64,
+	) -> Vec<(Key, Vec<InterceptId>, Option<Connection>)> {
+		let mut state = self.state.lock().expect("lock");
+		let mut expired = Vec::new();
+		for (key, record) in state.records.iter_mut() {
+			if let Some((ended, connection)) = record.expire(now) {
+				record.changed_at = now_secs;
+				expired.push((*key, ended, connection));
+			}
+		}
+		expired
+	}
+
 	/// A copy of the record of `key`.
 	#[allow(dead_code)] // Used from bLIP-36 4/8 on.
 	pub(crate) fn get(&self, key: &Key) -> Option<Record> {
@@ -590,6 +633,18 @@ impl Records {
 	}
 
 	/// Test only: the parts of `key`'s record: intercept id, offer id, state.
+	/// The parts of `key`'s record as saved: intercept id and state; empty if none is saved.
+	#[cfg(feature = "blip36-test-peer")]
+	pub(crate) async fn test_stored_parts(&self, key: &Key) -> Vec<(InterceptId, PartState)> {
+		match KVStore::read(&*self.store, NAMESPACE, HELD_NAMESPACE, &store_key(key)).await {
+			Ok(bytes) => {
+				let (_, record) = decode(&bytes).expect("a saved record reads back");
+				record.parts.iter().map(|p| (p.intercept_id, p.state)).collect()
+			},
+			Err(_) => Vec::new(),
+		}
+	}
+
 	#[cfg(feature = "blip36-test-peer")]
 	pub(crate) fn test_parts(&self, key: &Key) -> Vec<(InterceptId, [u8; 32], PartState)> {
 		let state = self.state.lock().expect("lock");
@@ -1059,6 +1114,59 @@ mod tests {
 		assert!(!record.end_offered(&InterceptId([2; 32])));
 		assert!(!record.end_offered(&InterceptId([3; 32])));
 		assert!(!record.end_offered(&InterceptId([9; 32])));
+	}
+
+	#[test]
+	fn a_hash_whose_timer_runs_out_ends_its_offered_parts_once() {
+		let start = Instant::now();
+		let mut record = Record::new(NOW);
+		record.add_offered(offered(1), start + Duration::from_secs(90)).unwrap();
+		let mut second = offered(2);
+		second.origin = Some(Origin { run: Run([1; 16]), connection: Connection(7) });
+		// The second part restarts the timer: not run out at the first part's 90 s.
+		record.add_offered(second, start + Duration::from_secs(120)).unwrap();
+		record.parts.push(part(3, PartState::Restored));
+		record.parts.push(part(4, PartState::Ending));
+		record.parts.push(part(5, PartState::Ended));
+		assert_eq!(record.expire(start + Duration::from_secs(90)), None);
+		assert_eq!(
+			record.expire(start + Duration::from_secs(120)),
+			Some((vec![InterceptId([1; 32]), InterceptId([2; 32])], Some(Connection(7))))
+		);
+		let states: Vec<_> = record.parts.iter().map(|p| p.state).collect();
+		assert_eq!(
+			states,
+			vec![
+				PartState::Ended,
+				PartState::Ended,
+				PartState::Restored,
+				PartState::Ending,
+				PartState::Ended
+			]
+		);
+		assert_eq!(record.deadline, None);
+		assert_eq!(record.expire(start + Duration::from_secs(1_000)), None, "once only");
+		// Outside phase B, the timer is stopped (stage F).
+		let mut record = Record::new(NOW);
+		record.add_offered(offered(1), start).unwrap();
+		record.phase = Phase::Negotiating;
+		assert_eq!(record.expire(start + Duration::from_secs(1_000)), None);
+	}
+
+	#[test]
+	fn the_records_whose_timer_ran_out_are_expired_and_marked_changed() {
+		let records = Records::new(store(), logger());
+		let start = Instant::now();
+		let (late, early) =
+			((customer(1), PaymentHash([1; 32])), (customer(2), PaymentHash([2; 32])));
+		records.update(late, NOW, |r| r.add_offered(offered(1), start)).unwrap();
+		let later = start + Duration::from_secs(60);
+		records.update(early, NOW, |r| r.add_offered(offered(2), later)).unwrap();
+		let expired = records.expire(start, NOW + 5);
+		assert_eq!(expired, vec![(late, vec![InterceptId([1; 32])], Some(Connection(1)))]);
+		assert_eq!(records.get(&late).unwrap().changed_at, NOW + 5);
+		assert_eq!(records.get(&early).unwrap().changed_at, NOW);
+		assert!(records.expire(start, NOW + 10).is_empty());
 	}
 
 	/// The clean-up forgets a key's save lock only when nobody else holds a copy: a save waiting

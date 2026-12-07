@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use bitcoin::hashes::{sha256, Hash, HashEngine};
 use bitcoin::Amount;
+use common::logging::{CollectingLogWriter, TestLogWriter};
 use common::{
 	generate_blocks_and_wait, open_channel_no_wait, premine_and_distribute_funds, random_config,
 	setup_bitcoind_and_electrsd, setup_builder, setup_node, TestChainSource, TestNode,
@@ -55,7 +56,11 @@ fn connect(from: &Node, to: &Node) {
 
 /// Waits until `check` holds, for at most 30 s.
 async fn until(what: &str, check: impl Fn() -> bool) {
-	let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+	until_within(what, Duration::from_secs(30), check).await
+}
+
+async fn until_within(what: &str, within: Duration, check: impl Fn() -> bool) {
+	let deadline = tokio::time::Instant::now() + within;
 	while !check() {
 		assert!(tokio::time::Instant::now() < deadline, "timed out waiting for {}", what);
 		tokio::time::sleep(Duration::from_millis(50)).await;
@@ -203,14 +208,26 @@ struct Setup {
 	_bitcoind: BitcoinD,
 	_electrsd: ElectrsD,
 	payer: TestNode,
+	/// A second payer, with its own channel to the provider, for two parts of one hash (5/8).
+	second_payer: Option<TestNode>,
 	provider: TestNode,
 	customer: TestNode,
 }
 
 async fn setup(provider_on_the_fly: bool, customer_on_the_fly: bool) -> Setup {
+	setup_with(provider_on_the_fly, customer_on_the_fly, false, None).await
+}
+
+/// [`setup`], with a second payer if `second_payer`, and the customer's log lines collected in
+/// `customer_logs` if given.
+async fn setup_with(
+	provider_on_the_fly: bool, customer_on_the_fly: bool, second_payer: bool,
+	customer_logs: Option<Arc<CollectingLogWriter>>,
+) -> Setup {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = TestChainSource::Esplora(&electrsd);
 	let payer = setup_node(&chain_source, random_config());
+	let second_payer = second_payer.then(|| setup_node(&chain_source, random_config()));
 	let mut provider_config = random_config();
 	provider_config.node_config.hold_private_forwards = true;
 	provider_config.node_config.on_the_fly_funding = provider_on_the_fly;
@@ -218,12 +235,18 @@ async fn setup(provider_on_the_fly: bool, customer_on_the_fly: bool) -> Setup {
 	let mut customer_config = random_config();
 	customer_config.node_config.on_the_fly_funding = customer_on_the_fly;
 	customer_config.node_config.trusted_peers_0conf.push(provider.node_id());
+	if let Some(logs) = customer_logs {
+		customer_config.log_writer = TestLogWriter::Custom(logs);
+	}
 	let customer = setup_node(&chain_source, customer_config);
 
-	let addresses = vec![
+	let mut addresses = vec![
 		payer.onchain_payment().new_address().unwrap(),
 		provider.onchain_payment().new_address().unwrap(),
 	];
+	if let Some(second_payer) = &second_payer {
+		addresses.push(second_payer.onchain_payment().new_address().unwrap());
+	}
 	premine_and_distribute_funds(
 		&bitcoind.client,
 		&electrsd.client,
@@ -233,15 +256,21 @@ async fn setup(provider_on_the_fly: bool, customer_on_the_fly: bool) -> Setup {
 	.await;
 	payer.sync_wallets().unwrap();
 	provider.sync_wallets().unwrap();
-	let txids = [
-		open_channel_no_wait(&payer, &provider, 1_000_000, None, false).await.txid,
-		open_channel_no_wait(&provider, &customer, 300_000, None, false).await.txid,
-	];
+	// The payers' channels first: the customer's is zero-conf, and its `ChannelReady` on the
+	// provider would come between another open's events.
+	let mut txids =
+		vec![open_channel_no_wait(&payer, &provider, 1_000_000, None, false).await.txid];
+	if let Some(second_payer) = &second_payer {
+		second_payer.sync_wallets().unwrap();
+		txids
+			.push(open_channel_no_wait(second_payer, &provider, 1_000_000, None, false).await.txid);
+	}
+	txids.push(open_channel_no_wait(&provider, &customer, 300_000, None, false).await.txid);
 	for txid in txids {
 		common::wait_for_tx(&electrsd.client, txid).await;
 	}
 	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
-	for node in [&payer, &provider, &customer] {
+	for node in [&payer, &provider, &customer].into_iter().chain(&second_payer) {
 		node.sync_wallets().unwrap();
 	}
 	let ready = |peer: bitcoin::secp256k1::PublicKey| {
@@ -252,11 +281,18 @@ async fn setup(provider_on_the_fly: bool, customer_on_the_fly: bool) -> Setup {
 	};
 	wait_for(&payer, "the payer's channel", ready(provider.node_id())).await;
 	wait_for(&customer, "the customer's channel", ready(provider.node_id())).await;
-	for _ in 0..2 {
+	if let Some(second_payer) = &second_payer {
+		wait_for(second_payer, "the second payer's channel", ready(provider.node_id())).await;
+	}
+	for _ in 0..(2 + second_payer.iter().count()) {
 		wait_for(&provider, "a channel", |e| matches!(e, Event::ChannelReady { .. })).await;
 	}
 	common::wait_for_channel_ready_to_send(&payer, &provider, 900_000_000).await;
-	let s = Setup { _bitcoind: bitcoind, _electrsd: electrsd, payer, provider, customer };
+	if let Some(second_payer) = &second_payer {
+		common::wait_for_channel_ready_to_send(second_payer, &provider, 900_000_000).await;
+	}
+	let s =
+		Setup { _bitcoind: bitcoind, _electrsd: electrsd, payer, second_payer, provider, customer };
 	// About 50k sats of room left: a 150k-sat payment then has a route (the invoice's hint is
 	// sized by the channel) but doesn't fit (as in `integration_tests_held_payments`).
 	let room_msat = s
@@ -281,17 +317,23 @@ async fn setup(provider_on_the_fly: bool, customer_on_the_fly: bool) -> Setup {
 
 impl Setup {
 	fn stop(&self) {
-		for node in [&self.payer, &self.provider, &self.customer] {
+		for node in
+			[&self.payer, &self.provider, &self.customer].into_iter().chain(&self.second_payer)
+		{
 			let _ = node.stop();
 		}
 	}
 
-	/// Has the payer pay the customer `amount_msat` with a new invoice; returns its hash.
-	fn pay(&self, amount_msat: u64) -> PaymentHash {
+	/// A new invoice of the customer's for `amount_msat`.
+	fn invoice(&self, amount_msat: u64) -> Bolt11Invoice {
 		let description =
 			Bolt11InvoiceDescription::Direct(Description::new("on the fly".to_string()).unwrap());
-		let invoice: Bolt11Invoice =
-			self.customer.bolt11_payment().receive(amount_msat, &description, 3600).unwrap();
+		self.customer.bolt11_payment().receive(amount_msat, &description, 3600).unwrap()
+	}
+
+	/// Has the payer pay the customer `amount_msat` with a new invoice; returns its hash.
+	fn pay(&self, amount_msat: u64) -> PaymentHash {
+		let invoice = self.invoice(amount_msat);
 		self.payer.bolt11_payment().send(&invoice, None).unwrap();
 		invoice.payment_hash()
 	}
@@ -501,6 +543,80 @@ async fn a_part_whose_offer_fails_is_failed_back_never_left_hanging() {
 		s.offers_received().iter().any(|o| o.payment_hash == payment_hash.0)
 	})
 	.await;
+	s.stop();
+}
+
+/// bLIP-36 5/8, design §7: two parts of one hash, offered 40 s apart (two payers of one invoice).
+/// The second restarts the hash's timer: nothing is failed at the first part's 90 s. At the
+/// second's, both payer-side HTLCs are failed (each payer sees its payment fail), both parts are
+/// ended in memory and in the store, and the customer gets one `warning` naming the hash.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn when_the_hashs_timer_runs_out_every_part_fails_back_and_the_customer_is_warned() {
+	let logs = Arc::new(CollectingLogWriter::new());
+	let s = setup_with(true, true, true, Some(Arc::clone(&logs))).await;
+	let second_payer = s.second_payer.as_ref().unwrap();
+	let invoice = s.invoice(150_000_000);
+	let payment_hash = invoice.payment_hash();
+	s.payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("the first part offered", || s.parts(payment_hash).len() == 1).await;
+	let first_offered = tokio::time::Instant::now();
+	let first = s.parts(payment_hash)[0].0;
+
+	tokio::time::sleep(Duration::from_secs(40)).await;
+	second_payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("the second part offered", || s.parts(payment_hash).len() == 2).await;
+	let second_offered = tokio::time::Instant::now();
+	let second = s.parts(payment_hash).into_iter().find(|p| p.0 != first).unwrap().0;
+	// Recorded before it is sent (design §6): wait for the customer to have it.
+	until("the second offer received", || s.offers_received().len() == 2).await;
+
+	// Past the first part's 90 s and the 5 s tick: the timer was restarted, nothing is failed.
+	tokio::time::sleep_until(first_offered + Duration::from_secs(100)).await;
+	assert!(s.parts(payment_hash).iter().all(|(_, _, state)| state == "Offered"));
+	assert!(s.provider.blip36_test_next_hop(first).is_some(), "the first part is still held");
+
+	until_within("both parts to end", Duration::from_secs(45), || {
+		s.parts(payment_hash).iter().all(|(_, _, state)| state == "Ended")
+	})
+	.await;
+	let elapsed = second_offered.elapsed();
+	assert!(elapsed >= Duration::from_secs(90), "not before the second part's 90 s: {elapsed:?}");
+	for (payer, which) in [(&s.payer, "the first payer"), (second_payer, "the second payer")] {
+		wait_for(
+			payer,
+			&format!("{which}'s payment to fail"),
+			|e| matches!(e, Event::PaymentFailed { payment_hash: Some(h), .. } if *h == payment_hash),
+		)
+		.await;
+	}
+	for part in [first, second] {
+		assert!(s.provider.blip36_test_next_hop(part).is_none(), "failed back upstream");
+	}
+	let mut stored = Vec::new();
+	for _ in 0..100 {
+		stored = s.provider.blip36_test_stored_parts(s.customer.node_id(), payment_hash).await;
+		if stored.len() == 2 && stored.iter().all(|(_, state)| state == "Ended") {
+			break;
+		}
+		tokio::time::sleep(Duration::from_millis(100)).await;
+	}
+	assert_eq!(
+		stored,
+		vec![(first, "Ended".to_string()), (second, "Ended".to_string())],
+		"ended in the store"
+	);
+
+	let hash_hex: String = payment_hash.0.iter().map(|b| format!("{b:02x}")).collect();
+	let warning = format!("on-the-fly funding proposal timed out for payment_hash={hash_hex}");
+	assert!(logs.wait_for(&warning).await, "the customer got the warning");
+	// The customer's `PeerManager` logs each warning it gets once with this prefix (and once
+	// more at trace level, with the whole message).
+	let got = format!("Got warning message: {warning}");
+	assert_eq!(logs.count(&got), 1, "one warning per hash: {:#?}", logs.lines());
+	let zero = format!("channel_id: {}, data: \"{warning}\"", "0".repeat(64));
+	assert_eq!(logs.count(&zero), 1, "for the connection: channel_id all zero");
+	assert!(s.provider.held_payments().is_empty(), "not put back on hold");
+	assert_eq!(s.offers_received().len(), 2, "nothing offered again");
 	s.stop();
 }
 
