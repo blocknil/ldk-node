@@ -260,6 +260,15 @@ pub(crate) fn now_secs() -> u64 {
 	SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default()
 }
 
+/// Blocknil patch (bLIP-36 4/8, review of 4/8 item 2): whether a part of `forward_msat` is short
+/// of room on a usable channel. A part can reach the short-of-room branch of `process_for` though
+/// a channel fits, when its forward failed (the customer disconnecting as it ran); such a part is
+/// never offered with `will_add_htlc` (bLIP-36 line 139: only when there isn't "enough channel
+/// balance") and stays held for the customer's return.
+fn doesnt_fit(room_msat: Option<u64>, forward_msat: u64) -> bool {
+	room_msat.is_some_and(|room_msat| room_msat < forward_msat)
+}
+
 fn encode_fee_gates(gates: &HashMap<InterceptId, FeeGate>) -> Vec<u8> {
 	let mut lines: Vec<_> = gates
 		.iter()
@@ -1035,7 +1044,7 @@ impl HeldPayments {
 				// never both forwarded and offered, and never reported short of room; offered below,
 				// outside the lock. A part the LSP already answered for (asked about, gated, with a
 				// fee) stays on today's path.
-				if room_msat.is_some()
+				if doesnt_fit(room_msat, forward_msat)
 					&& !h.room_asked
 					&& !h.gated
 					&& h.fee_msat == 0
@@ -1150,6 +1159,14 @@ mod tests {
 	use std::sync::atomic::AtomicBool;
 
 	use super::*;
+
+	#[test]
+	fn only_a_part_larger_than_the_room_is_short_of_it() {
+		assert!(doesnt_fit(Some(49_999), 50_000));
+		assert!(!doesnt_fit(Some(50_000), 50_000), "a part that fits isn't offered");
+		assert!(!doesnt_fit(Some(80_000), 50_000));
+		assert!(!doesnt_fit(None, 50_000), "no usable channel: offline, held for the return");
+	}
 
 	#[test]
 	fn a_forward_failed_back_as_its_client_went_offline_is_found() {

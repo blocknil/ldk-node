@@ -159,6 +159,9 @@ pub use funding_signer::FundingInputSigner;
 use gossip::GossipSource;
 use graph::NetworkGraph;
 pub use held_payments::{GatedPayment, HoldRecord, OnHeld, OnShortOfRoom, ShortOfRoom};
+/// Blocknil patch (bLIP-36 4/8): test only (`blip36-test-peer`).
+#[cfg(feature = "blip36-test-peer")]
+pub use on_the_fly::Blip36TestFault;
 use io::utils::update_and_persist_node_metrics;
 pub use lightning;
 use lightning::chain::BlockLocator;
@@ -4027,6 +4030,11 @@ impl Node {
 	/// Holds this node's bLIP-36 record saves back before their write, or lets them go (4/8).
 	pub fn blip36_test_hold_saves(&self, hold: bool) {
 		self.on_the_fly.test_hold_saves(hold)
+	}
+
+	/// Has this node's bLIP-36 offers meet `fault` from now on, or none (4/8).
+	pub fn blip36_test_fault(&self, fault: Option<on_the_fly::Blip36TestFault>) {
+		self.on_the_fly.test_fault(fault)
 	}
 
 	/// How many bLIP-36 record saves are held back (4/8).

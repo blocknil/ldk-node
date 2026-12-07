@@ -39,7 +39,7 @@ use lightning::types::payment::PaymentHash;
 use lightning::util::ser::LengthLimitedRead;
 use lightning_types::features::InitFeatures;
 use msgs::{OnTheFlyMessage, WillAddHtlc};
-use store::{Key, LoadError, Origin, Part, PartState, Records, Run};
+use store::{Key, LoadError, NotAdded, Origin, Part, PartState, Records, Run};
 
 use crate::held_payments::now_secs;
 use crate::logger::{log_debug, log_error, log_info, LdkLogger, Logger};
@@ -137,7 +137,23 @@ pub(crate) struct OnTheFly {
 	/// Test only (`blip36-test-peer`): every bLIP-36 message received, in order.
 	#[cfg(feature = "blip36-test-peer")]
 	test_received: Mutex<Vec<(PublicKey, OnTheFlyMessage)>>,
+	/// Test only (`blip36-test-peer`): the fault `offer` meets, if any.
+	#[cfg(feature = "blip36-test-peer")]
+	test_fault: Mutex<Option<Blip36TestFault>>,
 	logger: Arc<Logger>,
+}
+
+/// Test only (`blip36-test-peer`): a fault for `offer` to meet, so each of its fail-back paths is
+/// tested (review of 4/8, item 1).
+#[cfg(feature = "blip36-test-peer")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Blip36TestFault {
+	/// The record's save fails.
+	SaveFails,
+	/// The record refuses the part (as when it holds `MAX_PARTS_PER_RECORD`).
+	AddRefused,
+	/// The customer is gone by the time the part is offered.
+	CustomerGone,
 }
 
 /// Test only (`blip36-test-peer`): a bLIP-36 message a node received, as on the wire after its
@@ -165,6 +181,8 @@ impl OnTheFly {
 			peer_manager: OnceLock::new(),
 			#[cfg(feature = "blip36-test-peer")]
 			test_received: Mutex::new(Vec::new()),
+			#[cfg(feature = "blip36-test-peer")]
+			test_fault: Mutex::new(None),
 			logger,
 		}
 	}
@@ -224,7 +242,10 @@ impl OnTheFly {
 		// 2. The connection it is made for, then the record. The customer may have left since
 		// `takes`: a part never offered is failed back rather than held again, so it is in one
 		// place only (design §6).
-		let connection = match self.connection(&customer) {
+		let connection = self.connection(&customer);
+		#[cfg(feature = "blip36-test-peer")]
+		let connection = connection.filter(|_| !self.test_fault_is(Blip36TestFault::CustomerGone));
+		let connection = match connection {
 			Some(connection) => connection,
 			None => {
 				log_info!(
@@ -248,8 +269,34 @@ impl OnTheFly {
 			state: PartState::Offered,
 			origin: Some(Origin { run: self.run, connection }),
 		};
-		let deadline = Instant::now() + context.timeout;
-		let added = self.records.update(key, now_secs(), |r| r.add_offered(part, deadline));
+		// The build refuses a timeout whose double the clock can't add (review of 4/8, item 7);
+		// should it still not fit, the deadline is now, and the part is failed at the next tick
+		// rather than panicking here.
+		let now = Instant::now();
+		let deadline = now.checked_add(context.timeout).unwrap_or(now);
+		#[cfg(feature = "blip36-test-peer")]
+		let refuse = self.test_fault_is(Blip36TestFault::AddRefused);
+		#[cfg(not(feature = "blip36-test-peer"))]
+		let refuse = false;
+		let added = self.records.update(key, now_secs(), |r| {
+			if refuse {
+				return Err(NotAdded::Full);
+			}
+			r.add_offered(part, deadline)
+		});
+		if let Err(NotAdded::AlreadyThere { live: true }) = added {
+			// The same HTLC is already offered, or being ended, in this run: whatever acts on that
+			// part fails it, once. Failing it here would leave a `will_add_htlc` standing for an
+			// HTLC already failed (review of 4/8, item 3). Not reached today: rust-lightning
+			// raises one `HTLCIntercepted` per HTLC per run, and `process_for` takes a part once.
+			log_error!(
+				self.logger,
+				"A payment for customer {} is already offered; not offering it again",
+				customer
+			);
+			debug_assert!(false, "a part is offered once");
+			return;
+		}
 		if let Err(not_added) = added {
 			log_error!(
 				self.logger,
@@ -476,6 +523,15 @@ impl OnTheFly {
 			.into_iter()
 			.map(|(id, offer_id, state)| (id, offer_id, format!("{:?}", state)))
 			.collect()
+	}
+
+	pub(crate) fn test_fault(&self, fault: Option<Blip36TestFault>) {
+		*self.test_fault.lock().expect("lock") = fault;
+		self.records.test_fail_saves(fault == Some(Blip36TestFault::SaveFails));
+	}
+
+	fn test_fault_is(&self, fault: Blip36TestFault) -> bool {
+		*self.test_fault.lock().expect("lock") == Some(fault)
 	}
 
 	pub(crate) fn test_hold_saves(&self, hold: bool) {

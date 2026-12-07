@@ -167,8 +167,10 @@ pub(crate) struct Record {
 /// Why [`Record::add_offered`] didn't take a part.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NotAdded {
-	/// The record already names this intercept id (a tombstone, or offered already).
-	AlreadyThere,
+	/// The record already names this intercept id. `live`: its part is offered or being ended in
+	/// this run, so the HTLC is already in hand and must not be failed for this attempt (review of
+	/// 4/8, item 3); otherwise it is a tombstone or a part of an earlier run, never offered again.
+	AlreadyThere { live: bool },
 	/// The record holds [`MAX_PARTS_PER_RECORD`] parts.
 	Full,
 	/// The record isn't in phase B (stage F's phases; stage D never makes them).
@@ -189,8 +191,9 @@ impl Record {
 		if self.phase != Phase::Offered {
 			return Err(NotAdded::NotOffering);
 		}
-		if self.parts.iter().any(|p| p.intercept_id == part.intercept_id) {
-			return Err(NotAdded::AlreadyThere);
+		if let Some(there) = self.parts.iter().find(|p| p.intercept_id == part.intercept_id) {
+			let live = matches!(there.state, PartState::Offered | PartState::Ending);
+			return Err(NotAdded::AlreadyThere { live });
 		}
 		if self.parts.len() >= MAX_PARTS_PER_RECORD {
 			return Err(NotAdded::Full);
@@ -349,6 +352,8 @@ pub(crate) struct Records {
 #[derive(Default)]
 struct TestHold {
 	held: std::sync::atomic::AtomicBool,
+	/// Every save fails before its write while set (review of 4/8, item 1).
+	fail: std::sync::atomic::AtomicBool,
 	waiting: std::sync::atomic::AtomicUsize,
 	released: tokio::sync::Notify,
 }
@@ -475,6 +480,10 @@ impl Records {
 		};
 		#[cfg(feature = "blip36-test-peer")]
 		self.test_wait_for_release().await;
+		#[cfg(feature = "blip36-test-peer")]
+		if self.test_hold.fail.load(std::sync::atomic::Ordering::Acquire) {
+			return Err(io::Error::new(io::ErrorKind::Other, "test: saves fail"));
+		}
 		KVStore::write(&*self.store, NAMESPACE, HELD_NAMESPACE, &store_key(key), bytes)
 			.await
 			.map_err(|e| {
@@ -570,6 +579,11 @@ impl Records {
 	}
 
 	/// Test only: how many saves wait to be let go.
+	#[cfg(feature = "blip36-test-peer")]
+	pub(crate) fn test_fail_saves(&self, fail: bool) {
+		self.test_hold.fail.store(fail, std::sync::atomic::Ordering::Release);
+	}
+
 	#[cfg(feature = "blip36-test-peer")]
 	pub(crate) fn test_saves_waiting(&self) -> usize {
 		self.test_hold.waiting.load(std::sync::atomic::Ordering::Acquire)
@@ -997,12 +1011,30 @@ mod tests {
 		let deadline = Instant::now();
 		let mut record = Record::new(NOW);
 		record.add_offered(offered(1), deadline).unwrap();
-		assert_eq!(record.add_offered(offered(1), deadline), Err(NotAdded::AlreadyThere));
+		assert_eq!(
+			record.add_offered(offered(1), deadline),
+			Err(NotAdded::AlreadyThere { live: true })
+		);
 		// A tombstone of the same intercept id refuses it too.
 		assert!(record.end_offered(&InterceptId([1; 32])));
-		assert_eq!(record.add_offered(offered(1), deadline), Err(NotAdded::AlreadyThere));
+		assert_eq!(
+			record.add_offered(offered(1), deadline),
+			Err(NotAdded::AlreadyThere { live: false })
+		);
 		// A record holding only ended or restored parts takes a new one.
 		record.parts.push(part(2, PartState::Restored));
+		assert_eq!(
+			record.add_offered(offered(2), deadline),
+			Err(NotAdded::AlreadyThere { live: false }),
+			"a part of an earlier run"
+		);
+		record.parts.push(part(90, PartState::Ending));
+		assert_eq!(
+			record.add_offered(offered(90), deadline),
+			Err(NotAdded::AlreadyThere { live: true }),
+			"a part being ended"
+		);
+		record.parts.pop();
 		record.add_offered(offered(3), deadline).unwrap();
 		for id in 4..(MAX_PARTS_PER_RECORD as u8 + 1) {
 			record.add_offered(offered(id), deadline).unwrap();

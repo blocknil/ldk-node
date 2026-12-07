@@ -27,7 +27,7 @@ use electrsd::corepc_node::Node as BitcoinD;
 use electrsd::ElectrsD;
 use ldk_node::config::EsploraSyncConfig;
 use ldk_node::io::sqlite_store::{SqliteStore, KV_TABLE_NAME, SQLITE_DB_FILE_NAME};
-use ldk_node::{BuildError, Builder, Event, Node, ShortOfRoom};
+use ldk_node::{Blip36TestFault, BuildError, Builder, Event, Node, ShortOfRoom};
 use lightning::ln::channelmanager::InterceptId;
 use lightning::types::payment::PaymentHash;
 use lightning::util::persist::KVStore;
@@ -459,13 +459,59 @@ async fn an_offer_whose_customer_reconnects_during_its_save_is_failed_not_sent()
 	s.stop();
 }
 
+/// bLIP-36 4/8, design §6's fail-back rules (review of 4/8, item 1): a part taken from `held` to
+/// be offered, whose save fails, which the record refuses, or whose customer is gone by then, is
+/// failed back upstream at once and never offered. Without that it would be neither held, nor
+/// offered, nor failed: the payer's HTLC would sit until near its expiry. Here the payer's payment
+/// fails (after its retries, which meet the same fault), and nothing reaches the customer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_part_whose_offer_fails_is_failed_back_never_left_hanging() {
+	let s = setup(true, true).await;
+	for fault in
+		[Blip36TestFault::SaveFails, Blip36TestFault::AddRefused, Blip36TestFault::CustomerGone]
+	{
+		s.provider.blip36_test_fault(Some(fault));
+		let payment_hash = s.pay(150_000_000);
+		wait_for(
+			&s.payer,
+			&format!("the payment to fail with {fault:?}"),
+			|e| matches!(e, Event::PaymentFailed { payment_hash: Some(h), .. } if *h == payment_hash),
+		)
+		.await;
+		assert!(
+			s.offers_received().iter().all(|o| o.payment_hash != payment_hash.0),
+			"nothing offered with {fault:?}"
+		);
+		let parts = s.parts(payment_hash);
+		match fault {
+			// Recorded, then ended when its save failed.
+			Blip36TestFault::SaveFails => {
+				assert!(!parts.is_empty());
+				assert!(parts.iter().all(|(_, _, state)| state == "Ended"), "{parts:?}");
+			},
+			// Never recorded.
+			_ => assert!(parts.is_empty(), "{fault:?}: {parts:?}"),
+		}
+		assert!(s.provider.held_payments().is_empty(), "not put back on hold with {fault:?}");
+	}
+	// With the fault gone, a part is offered again.
+	s.provider.blip36_test_fault(None);
+	let payment_hash = s.pay(150_000_000);
+	until("an offer once the fault is gone", || {
+		s.offers_received().iter().any(|o| o.payment_hash == payment_hash.0)
+	})
+	.await;
+	s.stop();
+}
+
 /// bLIP-36 4/8: `will_add_htlc_timeout` "SHOULD be at least 90 seconds": a smaller setting fails
-/// the build, whatever `on_the_fly_funding` is.
+/// the build, whatever `on_the_fly_funding` is. So does one too large to add to the clock (review
+/// of 4/8, item 7), which would panic at the first offer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_will_add_htlc_timeout_below_90_s_fails_the_build() {
 	let (_bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let esplora_url = format!("http://{}", electrsd.esplora_url.as_ref().unwrap());
-	for (secs, builds) in [(89, false), (90, true)] {
+	for (secs, builds) in [(89, false), (90, true), (u64::MAX, false)] {
 		let mut config = random_config();
 		config.node_config.will_add_htlc_timeout_secs = secs;
 		setup_builder!(builder, config.node_config);

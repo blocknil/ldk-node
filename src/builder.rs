@@ -250,7 +250,7 @@ pub enum BuildError {
 	/// The configured wallet rescan height is above the current chain tip.
 	WalletRescanHeightTooHigh,
 	/// Blocknil patch (bLIP-36 4/8): `Config::will_add_htlc_timeout_secs` is below bLIP-36's 90
-	/// seconds.
+	/// seconds, or too large for the clock (centuries).
 	InvalidWillAddHtlcTimeout,
 }
 
@@ -300,7 +300,7 @@ impl fmt::Display for BuildError {
 				write!(f, "Wallet rescan height is above the current chain tip.")
 			},
 			Self::InvalidWillAddHtlcTimeout => {
-				write!(f, "The will_add_htlc timeout is below bLIP-36's 90 seconds.")
+				write!(f, "The will_add_htlc timeout is below bLIP-36's 90 seconds, or too large.")
 			},
 		}
 	}
@@ -1714,11 +1714,16 @@ fn build_with_store_internal(
 ) -> Result<Node, BuildError> {
 	optionally_install_rustls_cryptoprovider();
 
-	// Blocknil patch (bLIP-36 4/8): bLIP-36's SHOULD, kept whatever the setting.
-	if config.will_add_htlc_timeout_secs < crate::config::MIN_WILL_ADD_HTLC_TIMEOUT_SECS {
+	// Blocknil patch (bLIP-36 4/8): bLIP-36's SHOULD, kept whatever the setting. A timeout no
+	// clock can add (centuries) is refused too, so a deadline never overflows (review of 4/8,
+	// item 7).
+	let timeout = std::time::Duration::from_secs(config.will_add_htlc_timeout_secs);
+	if config.will_add_htlc_timeout_secs < crate::config::MIN_WILL_ADD_HTLC_TIMEOUT_SECS
+		|| std::time::Instant::now().checked_add(timeout.saturating_mul(2)).is_none()
+	{
 		log_error!(
 			logger,
-			"will_add_htlc_timeout_secs is {}, below bLIP-36's {}",
+			"will_add_htlc_timeout_secs is {}: below bLIP-36's {}, or too large",
 			config.will_add_htlc_timeout_secs,
 			crate::config::MIN_WILL_ADD_HTLC_TIMEOUT_SECS
 		);
@@ -3125,8 +3130,7 @@ mod tests {
 		fn list_paginated(
 			&self, primary_namespace: &str, secondary_namespace: &str,
 			page_token: Option<PageToken>,
-		) -> impl Future<Output = Result<PaginatedListResponse, io::Error>> + 'static + Send
-		{
+		) -> impl Future<Output = Result<PaginatedListResponse, io::Error>> + 'static + Send {
 			PaginatedKVStore::list_paginated(
 				&self.0,
 				primary_namespace,
