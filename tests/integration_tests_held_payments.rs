@@ -389,7 +389,8 @@ async fn short_of_room_is_spliced_and_forwarded_without_a_block() {
 /// Blocknil patch (blip36-c11): with `splice_commitments_signed_events` set on both, the
 /// provider's splice for a held payment (the customer adds nothing) raises
 /// `SpliceCommitmentsSigned` on both sides for the same funding outpoint, on the provider before
-/// its `SpliceNegotiated`. Every other test leaves the setting off and gets no such event.
+/// its `SpliceNegotiated`. With the setting off (the default) no such event comes: the splice
+/// tests in `integration_tests_rust.rs` fail on any event they don't expect.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn splice_commitments_signed_is_raised_on_both_sides_when_asked_for() {
 	let s = setup_with(&[1_000_000], 300_000, |provider, customer| {
