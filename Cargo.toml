@@ -63,6 +63,9 @@ unified-payments = [
 	"dep:lightning-dns-resolver",
 ]
 uniffi = ["dep:uniffi"]
+# Blocknil patch (bLIP-36): test-only hooks for `tests/integration_tests_on_the_fly.rs`. Never in a
+# release build.
+blip36-test-peer = []
 uniffi-default = [
 	"uniffi",
 	"chain-esplora",

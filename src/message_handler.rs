@@ -24,6 +24,8 @@ use crate::error::Error;
 use crate::held_payments::HeldPayments;
 use crate::liquidity::LiquiditySource;
 use crate::logger::{log_debug, log_error};
+use crate::on_the_fly::msgs::OnTheFlyMessage;
+use crate::on_the_fly::OnTheFly;
 
 // Blocknil patch (app messages): a second custom peer message type beside LSPS's 37913, so the
 // user of a node can send and receive its own messages over the Lightning connection. Blocknil's
@@ -105,11 +107,13 @@ impl Writeable for AppMessage {
 	}
 }
 
-/// Blocknil patch: what our one custom message handler carries: LSPS as before, or an app message.
+/// Blocknil patch: what our one custom message handler carries: LSPS as before, an app message, or
+/// one of bLIP-36's four (bLIP-36 2/8).
 #[derive(Debug)]
 pub(crate) enum NodeCustomMessage {
 	Lsps(RawLSPSMessage),
 	App(AppMessage),
+	OnTheFly(OnTheFlyMessage),
 }
 
 impl Type for NodeCustomMessage {
@@ -117,6 +121,7 @@ impl Type for NodeCustomMessage {
 		match self {
 			Self::Lsps(msg) => msg.type_id(),
 			Self::App(msg) => msg.type_id(),
+			Self::OnTheFly(msg) => msg.type_id(),
 		}
 	}
 }
@@ -126,6 +131,7 @@ impl Writeable for NodeCustomMessage {
 		match self {
 			Self::Lsps(msg) => msg.write(w),
 			Self::App(msg) => msg.write(w),
+			Self::OnTheFly(msg) => msg.write(w),
 		}
 	}
 }
@@ -282,6 +288,10 @@ impl AppMessages {
 				self.received(sender, msg);
 				Ok(())
 			},
+			NodeCustomMessage::OnTheFly(_) => {
+				debug_assert!(false, "bLIP-36 messages are handled before this");
+				Ok(())
+			},
 		}
 	}
 
@@ -331,6 +341,8 @@ where
 	held_payments: Arc<HeldPayments>,
 	/// Blocknil patch: app messages, beside LSPS (see [`AppMessageHandler`]).
 	app_messages: Arc<AppMessages>,
+	/// Blocknil patch (bLIP-36 2/8): bLIP-36's four messages and bit 561, beside both.
+	on_the_fly: Arc<OnTheFly>,
 }
 
 impl<L: Deref> NodeCustomMessageHandler<L>
@@ -339,9 +351,9 @@ where
 {
 	pub(crate) fn new(
 		liquidity_source: Arc<LiquiditySource<L>>, held_payments: Arc<HeldPayments>,
-		app_messages: Arc<AppMessages>,
+		app_messages: Arc<AppMessages>, on_the_fly: Arc<OnTheFly>,
 	) -> Self {
-		Self { liquidity_source, held_payments, app_messages }
+		Self { liquidity_source, held_payments, app_messages, on_the_fly }
 	}
 }
 
@@ -354,6 +366,10 @@ where
 	fn read<RD: LengthLimitedRead>(
 		&self, message_type: u16, buffer: &mut RD,
 	) -> Result<Option<Self::CustomMessage>, DecodeError> {
+		// Blocknil patch (bLIP-36 2/8): bLIP-36's four types, with the config on.
+		if self.on_the_fly.reads(message_type) {
+			return Ok(self.on_the_fly.read(message_type, buffer)?.map(NodeCustomMessage::OnTheFly));
+		}
 		// Blocknil patch: app messages beside LSPS (see `AppMessages::read_beside`).
 		let lsps = self.liquidity_source.liquidity_manager();
 		self.app_messages.read_beside(&*lsps, message_type, buffer)
@@ -367,12 +383,22 @@ where
 	fn handle_custom_message(
 		&self, msg: Self::CustomMessage, sender_node_id: PublicKey,
 	) -> Result<(), LightningError> {
+		// Blocknil patch (bLIP-36 2/8). Never an error, so it never costs the peer its connection.
+		if let NodeCustomMessage::OnTheFly(msg) = msg {
+			self.on_the_fly.received(sender_node_id, msg);
+			return Ok(());
+		}
 		let lsps = self.liquidity_source.liquidity_manager();
 		self.app_messages.handle_beside(&*lsps, msg, sender_node_id)
 	}
 
 	fn get_and_clear_pending_msg(&self) -> Vec<(PublicKey, Self::CustomMessage)> {
-		self.app_messages.pending_beside(&*self.liquidity_source.liquidity_manager())
+		let mut pending =
+			self.app_messages.pending_beside(&*self.liquidity_source.liquidity_manager());
+		// Blocknil patch (bLIP-36 2/8): ours last, each checked against its connection.
+		let on_the_fly = self.on_the_fly.take_pending().into_iter();
+		pending.extend(on_the_fly.map(|(peer, msg)| (peer, NodeCustomMessage::OnTheFly(msg))));
+		pending
 	}
 
 	fn provided_node_features(&self) -> NodeFeatures {
@@ -381,7 +407,10 @@ where
 
 	fn provided_init_features(&self, their_node_id: PublicKey) -> InitFeatures {
 		let lsps = self.liquidity_source.liquidity_manager();
-		self.app_messages.init_features_beside(&*lsps, their_node_id)
+		let mut features = self.app_messages.init_features_beside(&*lsps, their_node_id);
+		// Blocknil patch (bLIP-36 2/8): bit 561, with the config on.
+		self.on_the_fly.add_init_feature(&mut features);
+		features
 	}
 
 	fn peer_connected(
@@ -391,7 +420,10 @@ where
 		// reestablished. Every node runs this handler, whatever its async payments role.
 		self.held_payments.peer_connected(their_node_id);
 		let lsps = self.liquidity_source.liquidity_manager();
-		self.app_messages.connected_beside(&*lsps, their_node_id, msg, inbound)
+		self.app_messages.connected_beside(&*lsps, their_node_id, msg, inbound)?;
+		// Blocknil patch (bLIP-36 2/8): a new connection number, once LSPS accepted the peer.
+		self.on_the_fly.peer_connected(their_node_id, &msg.features);
+		Ok(())
 	}
 
 	fn peer_disconnected(&self, their_node_id: PublicKey) {
@@ -401,6 +433,8 @@ where
 		// Blocknil patch (#305): a JIT client leaving an open under way has it abandoned at once,
 		// before it can reconnect (bLIP-52 §5).
 		self.liquidity_source.lsps2_service().client_disconnected(&their_node_id);
+		// Blocknil patch (bLIP-36 2/8): forgets the connection, and drops its queue.
+		self.on_the_fly.peer_disconnected(&their_node_id);
 		let lsps = self.liquidity_source.liquidity_manager();
 		self.app_messages.disconnected_beside(&*lsps, their_node_id)
 	}
@@ -743,6 +777,7 @@ mod tests {
 			.map(|(to, msg)| match msg {
 				NodeCustomMessage::Lsps(m) => (to, format!("lsps:{}", m.payload)),
 				NodeCustomMessage::App(m) => (to, format!("app:{}", m.payload)),
+				NodeCustomMessage::OnTheFly(m) => (to, format!("on-the-fly:{:?}", m)),
 			})
 			.collect();
 		assert_eq!(

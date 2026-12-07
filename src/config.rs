@@ -283,6 +283,7 @@ impl Default for ForwardedPaymentTrackingMode {
 /// | `trust_own_splice_inputs_0conf`        | false                               |
 /// | `hold_private_forwards`                | false                               |
 /// | `splice_commitments_signed_events`     | false                               |
+/// | `on_the_fly_funding`                   | false                               |
 ///
 /// See [`AnchorChannelsConfig`], [`RouteParametersConfig`], and
 /// [`ForwardedPaymentTrackingMode`] for more information regarding their respective default values.
@@ -441,6 +442,11 @@ pub struct Config {
 	///
 	/// [`Event::SpliceCommitmentsSigned`]: crate::Event::SpliceCommitmentsSigned
 	pub splice_commitments_signed_events: bool,
+	/// Blocknil patch (bLIP-36 2/8): as an LSP, take part in bLIP-36 on-the-fly funding: set its
+	/// feature bit (561, optional) in our `init`, and read its four messages (41041-41044).
+	/// Stage D of the bLIP-36 work (infra `docs/notes/blip36-stage-d-design.md`) is being built:
+	/// leave this off outside its tests.
+	pub on_the_fly_funding: bool,
 }
 
 /// Blocknil patch: the forwarding fee of [`Config::forwarding_fees`].
@@ -479,6 +485,7 @@ impl Default for Config {
 			trust_own_splice_inputs_0conf: false,
 			hold_private_forwards: false,
 			splice_commitments_signed_events: false,
+			on_the_fly_funding: false,
 		}
 	}
 }

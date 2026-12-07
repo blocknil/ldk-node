@@ -98,6 +98,7 @@ use crate::liquidity::{LSPS2ServiceConfig, LSPS5ServiceConfig, LiquiditySourceBu
 use crate::lnurl_auth::LnurlAuth;
 use crate::logger::{log_error, LdkLogger, LogLevel, LogWriter, Logger};
 use crate::message_handler::{AppMessageHandler, AppMessages, NodeCustomMessageHandler};
+use crate::on_the_fly::OnTheFly;
 use crate::payment::asynchronous::om_mailbox::OnionMessageMailbox;
 use crate::payment::forwarding_store::ForwardingStore;
 #[cfg(feature = "unified-payments")]
@@ -2637,6 +2638,8 @@ fn build_with_store_internal(
 
 	// Blocknil patch: app messages beside LSPS (see `message_handler`).
 	let app_messages = Arc::new(AppMessages::new(app_message_handler, Arc::clone(&logger)));
+	// Blocknil patch (bLIP-36 2/8): bLIP-36 beside both.
+	let on_the_fly = Arc::new(OnTheFly::new(config.on_the_fly_funding, Arc::clone(&logger)));
 
 	let (liquidity_source, custom_message_handler) = {
 		let mut liquidity_source_builder = LiquiditySourceBuilder::new(
@@ -2682,6 +2685,7 @@ fn build_with_store_internal(
 			Arc::clone(&liquidity_source),
 			Arc::clone(&held_payments),
 			Arc::clone(&app_messages),
+			Arc::clone(&on_the_fly),
 		));
 
 		(liquidity_source, custom_message_handler)
@@ -2932,6 +2936,7 @@ fn build_with_store_internal(
 		held_payments,
 		provider_fees,
 		app_messages,
+		on_the_fly,
 		#[cfg(feature = "unified-payments")]
 		hrn_resolver,
 		prober,

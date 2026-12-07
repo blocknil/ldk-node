@@ -315,6 +315,8 @@ pub struct Node {
 	provider_fees: Arc<provider_fee::ProviderFees>,
 	/// Blocknil patch: app messages beside LSPS (see `message_handler`).
 	app_messages: Arc<message_handler::AppMessages>,
+	/// Blocknil patch (bLIP-36 2/8): bLIP-36 on-the-fly funding (see `on_the_fly`).
+	on_the_fly: Arc<on_the_fly::OnTheFly>,
 	#[cfg(feature = "unified-payments")]
 	hrn_resolver: HRNResolver,
 	prober: Option<Arc<Prober>>,
@@ -3989,6 +3991,16 @@ impl Node {
 	/// ([`APP_MESSAGES_FEATURE_BIT`]).
 	pub fn peer_has_app_messages(&self, peer: &PublicKey) -> bool {
 		self.app_messages.peer_supports(peer)
+	}
+}
+
+/// Blocknil patch (bLIP-36 2/8): what the bLIP-36 integration tests look at. Only with the
+/// `blip36-test-peer` feature, which no release build has.
+#[cfg(feature = "blip36-test-peer")]
+impl Node {
+	/// Whether `peer` is connected and its `init` set bLIP-36's bit (560 or 561).
+	pub fn blip36_test_peer_supports_on_the_fly(&self, peer: &PublicKey) -> bool {
+		self.on_the_fly.connection(peer).is_some()
 	}
 }
 
