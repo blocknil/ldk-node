@@ -227,6 +227,11 @@ impl Record {
 			ended.push(part.intercept_id);
 			connection = part.origin.map(|origin| origin.connection).or(connection);
 		}
+		// Every part already ended another way (a refused send, a failed save; `will_fail` from
+		// 6/8): the timer just stops (review of 5/8, item 3).
+		if ended.is_empty() {
+			return None;
+		}
 		Some((ended, connection))
 	}
 
@@ -477,6 +482,27 @@ impl Records {
 		Some(f(record))
 	}
 
+	/// bLIP-36 5/8: runs `f` under the records' lock if `intercept_id`'s part of `key` is still
+	/// offered, so nothing can end it meanwhile (review of 5/8, item 1); `None` otherwise. `f` may
+	/// take `OnTheFly`'s state lock (the lock order is records, then state), and must not call back
+	/// into `Records`.
+	pub(crate) fn while_offered<R>(
+		&self, key: &Key, intercept_id: &InterceptId, f: impl FnOnce() -> R,
+	) -> Option<R> {
+		let state = self.state.lock().expect("lock");
+		let offered = state.records.get(key).map_or(false, |record| {
+			record
+				.parts
+				.iter()
+				.any(|p| &p.intercept_id == intercept_id && p.state == PartState::Offered)
+		});
+		if offered {
+			Some(f())
+		} else {
+			None
+		}
+	}
+
 	/// bLIP-36 5/8: runs [`Record::expire`] on every record at `now`: the keys whose timer ran
 	/// out, each with the parts to fail upstream and the connection to warn. Each such record's
 	/// `changed_at` is set to `now_secs`; the caller saves it with [`Self::save`].
@@ -632,8 +658,8 @@ impl Records {
 		self.test_hold.waiting.load(std::sync::atomic::Ordering::Acquire)
 	}
 
-	/// Test only: the parts of `key`'s record: intercept id, offer id, state.
-	/// The parts of `key`'s record as saved: intercept id and state; empty if none is saved.
+	/// Test only: the parts of `key`'s record as saved: intercept id and state; empty if none is
+	/// saved.
 	#[cfg(feature = "blip36-test-peer")]
 	pub(crate) async fn test_stored_parts(&self, key: &Key) -> Vec<(InterceptId, PartState)> {
 		match KVStore::read(&*self.store, NAMESPACE, HELD_NAMESPACE, &store_key(key)).await {
@@ -645,6 +671,7 @@ impl Records {
 		}
 	}
 
+	/// Test only: the parts of `key`'s record: intercept id, offer id, state.
 	#[cfg(feature = "blip36-test-peer")]
 	pub(crate) fn test_parts(&self, key: &Key) -> Vec<(InterceptId, [u8; 32], PartState)> {
 		let state = self.state.lock().expect("lock");
@@ -1151,6 +1178,12 @@ mod tests {
 		record.add_offered(offered(1), start).unwrap();
 		record.phase = Phase::Negotiating;
 		assert_eq!(record.expire(start + Duration::from_secs(1_000)), None);
+		// A timer with nothing offered left just stops: nothing to fail, no warning, no save.
+		let mut record = Record::new(NOW);
+		record.add_offered(offered(1), start).unwrap();
+		assert!(record.end_offered(&InterceptId([1; 32])));
+		assert_eq!(record.expire(start), None);
+		assert_eq!(record.deadline, None);
 	}
 
 	#[test]

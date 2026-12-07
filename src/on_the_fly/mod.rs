@@ -21,8 +21,10 @@
 //! The order: read the next hop (outside every lock); add the part to its hash's one record;
 //! save the record; only then queue the message, on the connection noted when the part was added.
 //! A save that fails or a send refused (the customer went away meanwhile) fails the part back.
-//! Lock order: `held_payments`' `held`, then this module's state lock or the records' lock (never
-//! both at once). Nothing here takes `held`.
+//! Lock order: `held_payments`' `held`, then the records' lock, then this module's state lock.
+//! The only place both are held is the offer's send, under the records' lock so that a part the
+//! timer ended can't be sent (review of 5/8, item 1). Nothing here takes `held`, and nothing takes
+//! the records' lock under the state lock.
 
 pub(crate) mod msgs;
 pub(crate) mod send_only;
@@ -337,8 +339,20 @@ impl OnTheFly {
 				this.end_part(&key, intercept_id).await;
 				return;
 			}
-			match this.send(customer, connection, message) {
-				Ok(()) => {
+			// Sent only while the part is still offered, checked and queued under the records'
+			// lock: its timer may have run out during a slow save (a VSS write retries for up to
+			// 180 s) and ended and failed it, and "MUST forget all `will_add_htlc` associated
+			// with that `payment_hash`" (bLIP-36 line 147; review of 5/8, item 1).
+			let sent = this
+				.records
+				.while_offered(&key, &intercept_id, || this.send(customer, connection, message));
+			match sent {
+				None => log_info!(
+					this.logger,
+					"A payment for customer {} ended while its offer was saved; not offered",
+					customer
+				),
+				Some(Ok(())) => {
 					log_info!(
 						this.logger,
 						"Offered a payment of {} msat to customer {} with will_add_htlc",
@@ -349,15 +363,12 @@ impl OnTheFly {
 				},
 				// The customer left (and maybe came back) during the save: the part was never
 				// sent. Failed back now, unless the disconnect's own failing got to it first.
-				Err(_) => this.end_part(&key, intercept_id).await,
+				Some(Err(_)) => this.end_part(&key, intercept_id).await,
 			}
 		});
 	}
 
-	/// Fails `intercept_id` back upstream with `unknown_next_peer`, as rust-lightning's
-	/// `fail_intercepted_htlc` does: the failure eclair uses when it has none from downstream
-	/// (`OnTheFlyFunding.scala` `createFailureCommands(None)`).
-	/// bLIP-36 5/8: on the held-payments tick (every 5 s, so up to 5 s late, design §7), ends
+	/// bLIP-36 5/8: on its own tick (every 5 s, so up to 5 s late, design §7), ends
 	/// every hash whose `will_add_htlc_timeout` timer ran out: each part offered is failed
 	/// upstream (`unknown_next_peer`, as eclair with no failure from downstream) and ended, the
 	/// record saved, and a `warning` sent to the customer if it is still on the connection the
@@ -392,8 +403,10 @@ impl OnTheFly {
 			}
 		}
 		self.process_events();
-		// Not saved, the parts stay offered in the store, and a restart fails them again:
-		// harmless (as `end_part`).
+		// Not saved, the parts stay offered in the store and read back as restored; their
+		// replayed `HTLCIntercepted` finds them in the record and fails them, never offering them
+		// again (4/8's `AlreadyThere { live: false }`; 7/8 fails them at start). Harmless (as
+		// `end_part`; review of 5/8, item 7).
 		let this = Arc::clone(self);
 		context.runtime.spawn_cancellable_background_task(async move {
 			for (key, _, _) in expired {
@@ -402,6 +415,9 @@ impl OnTheFly {
 		});
 	}
 
+	/// Fails `intercept_id` back upstream with `unknown_next_peer`, as rust-lightning's
+	/// `fail_intercepted_htlc` does: the failure eclair uses when it has none from downstream
+	/// (`OnTheFlyFunding.scala` `createFailureCommands(None)`).
 	fn fail_upstream(&self, context: &Context, intercept_id: InterceptId) {
 		if let Err(e) = context.channel_manager.fail_intercepted_htlc(intercept_id) {
 			log_error!(self.logger, "Failed to fail back an on-the-fly funding part: {:?}", e);
@@ -418,7 +434,8 @@ impl OnTheFly {
 		if let Some(context) = self.context.get() {
 			self.fail_upstream(context, intercept_id);
 		}
-		// Not saved, the part stays offered in the store, and a restart fails it again: harmless.
+		// Not saved, the part stays offered in the store and is failed again after a restart
+		// (see `expire`): harmless.
 		let _ = self.records.save(key).await;
 	}
 
@@ -803,6 +820,83 @@ mod tests {
 		on_the_fly.send(peer(1), first, message(1)).unwrap();
 		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
 		assert_eq!(queued_for(&on_the_fly, peer(1)), 0);
+	}
+
+	fn warnings_for(on_the_fly: &OnTheFly, to: PublicKey) -> usize {
+		on_the_fly.state.lock().unwrap().warnings.iter().filter(|(p, _, _)| *p == to).count()
+	}
+
+	/// bLIP-36 5/8: the `warning` queue keeps the messages' rules, each guard on its own (review
+	/// of 5/8, item 2): queued only for a peer with the bit on the connection named, dropped on a
+	/// disconnect and on a replacing connect, checked again as it drains.
+	#[test]
+	fn a_warning_is_queued_only_for_its_peers_current_connection() {
+		let on_the_fly = OnTheFly::new(true, test_store(), logger());
+		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+		on_the_fly.peer_connected(peer(2), &with_bit(None));
+		let one = on_the_fly.connection(&peer(1)).unwrap();
+		on_the_fly.send_warning(peer(1), Connection(one.0 + 100), "stale".to_string());
+		on_the_fly.send_warning(peer(2), one, "no bit".to_string());
+		on_the_fly.send_warning(peer(3), one, "gone".to_string());
+		assert_eq!(on_the_fly.state.lock().unwrap().warnings.len(), 0);
+		on_the_fly.send_warning(peer(1), one, "current".to_string());
+		assert_eq!(warnings_for(&on_the_fly, peer(1)), 1);
+	}
+
+	#[test]
+	fn a_disconnect_alone_empties_that_peers_warnings() {
+		let on_the_fly = OnTheFly::new(true, test_store(), logger());
+		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+		on_the_fly.peer_connected(peer(2), &with_bit(Some(561)));
+		let one = on_the_fly.connection(&peer(1)).unwrap();
+		let two = on_the_fly.connection(&peer(2)).unwrap();
+		on_the_fly.send_warning(peer(1), one, "one".to_string());
+		on_the_fly.send_warning(peer(2), two, "two".to_string());
+		on_the_fly.peer_disconnected(&peer(1));
+		assert_eq!(warnings_for(&on_the_fly, peer(1)), 0);
+		assert_eq!(warnings_for(&on_the_fly, peer(2)), 1);
+	}
+
+	#[test]
+	fn a_replacing_connect_alone_empties_that_peers_warnings() {
+		let on_the_fly = OnTheFly::new(true, test_store(), logger());
+		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+		let first = on_the_fly.connection(&peer(1)).unwrap();
+		on_the_fly.send_warning(peer(1), first, "first".to_string());
+		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+		assert_eq!(warnings_for(&on_the_fly, peer(1)), 0);
+	}
+
+	#[test]
+	fn the_drain_alone_drops_a_warning_for_a_gone_connection() {
+		let on_the_fly = OnTheFly::new(true, test_store(), logger());
+		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+		let current = on_the_fly.connection(&peer(1)).unwrap();
+		let warning = |data: &str| WarningMessage {
+			channel_id: ChannelId::new_zero(),
+			data: data.to_string(),
+		};
+		{
+			// As if a guard above had missed them.
+			let mut state = on_the_fly.state.lock().unwrap();
+			state.warnings.push((peer(1), Connection(current.0 + 100), warning("stale")));
+			state.warnings.push((peer(3), current, warning("gone")));
+			state.warnings.push((peer(1), current, warning("current")));
+		}
+		let drained = on_the_fly.take_warnings();
+		assert_eq!(drained.len(), 1);
+		match &drained[0] {
+			MessageSendEvent::HandleError {
+				node_id,
+				action: ErrorAction::SendWarningMessage { msg, .. },
+			} => {
+				assert_eq!(*node_id, peer(1));
+				assert_eq!(msg.data, "current");
+				assert_eq!(msg.channel_id, ChannelId::new_zero(), "the connection, not a channel");
+			},
+			other => panic!("{other:?}"),
+		}
+		assert!(on_the_fly.state.lock().unwrap().warnings.is_empty());
 	}
 
 	#[test]

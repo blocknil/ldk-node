@@ -926,15 +926,31 @@ impl Node {
 			});
 		}
 
+		if self.config.on_the_fly_funding {
+			// Blocknil patch (bLIP-36 5/8): bLIP-36's `will_add_htlc_timeout` timers, checked
+			// every 5 s, so they fire up to 5 s late (design §7). Their own tick, not the held
+			// payments' one: a part can be held and offered without `hold_private_forwards`
+			// (an LSPS2 hold SCID; review of 5/8, item 4).
+			let on_the_fly = Arc::clone(&self.on_the_fly);
+			let mut stop_on_the_fly = self.stop_sender.subscribe();
+			self.runtime.spawn_cancellable_background_task(async move {
+				let mut interval = tokio::time::interval(held_payments::FALLBACK_TICK);
+				interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+				loop {
+					tokio::select! {
+						_ = stop_on_the_fly.changed() => return,
+						_ = interval.tick() => on_the_fly.expire(),
+					}
+				}
+			});
+		}
+
 		if self.config.hold_private_forwards {
 			// Blocknil patch: held payments go out as soon as their client is back (a reconnect,
 			// then retries while the channel is reestablished, which LDK signals with no event) or
 			// their channel is ready or bigger (`ChannelReady`, also for a splice that locked). The
 			// timer is only the fallback: the deadline, and a channel usable without an event.
 			let held_payments = Arc::clone(&self.held_payments);
-			// Blocknil patch (bLIP-36 5/8): bLIP-36's `will_add_htlc_timeout` timers run on the
-			// same tick (design §7). Offers come only from held parts, so only here.
-			let on_the_fly = Arc::clone(&self.on_the_fly);
 			let runtime = Arc::clone(&self.runtime);
 			let mut stop_held = self.stop_sender.subscribe();
 			self.runtime.spawn_cancellable_background_task(async move {
@@ -943,10 +959,7 @@ impl Node {
 				loop {
 					tokio::select! {
 						_ = stop_held.changed() => return,
-						_ = interval.tick() => {
-							held_payments.process();
-							on_the_fly.expire();
-						},
+						_ = interval.tick() => held_payments.process(),
 						peers = held_payments.next_reconnected() => {
 							for peer in peers {
 								let held_payments = Arc::clone(&held_payments);
