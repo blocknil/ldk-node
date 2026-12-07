@@ -636,13 +636,14 @@ async fn an_offer_whose_save_outlasts_the_timer_is_never_sent() {
 		s.parts(payment_hash).iter().all(|(_, _, state)| state == "Ended")
 	})
 	.await;
-	assert!(s.provider.blip36_test_next_hop(part).is_none(), "failed back upstream");
+	// Marked ended, then failed upstream just after, outside the records' lock.
 	wait_for(
 		&s.payer,
 		"the payment to fail",
 		|e| matches!(e, Event::PaymentFailed { payment_hash: Some(h), .. } if *h == payment_hash),
 	)
 	.await;
+	assert!(s.provider.blip36_test_next_hop(part).is_none(), "failed back upstream");
 	s.provider.blip36_test_hold_saves(false);
 	until("the save to go", || s.provider.blip36_test_saves_waiting() == 0).await;
 	tokio::time::sleep(Duration::from_secs(5)).await;
