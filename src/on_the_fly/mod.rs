@@ -385,6 +385,53 @@ mod tests {
 		assert!(on_the_fly.take_pending().is_empty());
 	}
 
+	fn queued_for(on_the_fly: &OnTheFly, to: PublicKey) -> usize {
+		on_the_fly.state.lock().unwrap().pending.iter().filter(|(peer, _, _)| *peer == to).count()
+	}
+
+	/// Each of the three queue guards on its own (review of 3/8, item 3): the drop on disconnect,
+	/// the drop on a replacing connect, and the check as the queue drains.
+	#[test]
+	fn a_disconnect_alone_empties_that_peers_queue() {
+		let on_the_fly = OnTheFly::new(true, test_store(), logger());
+		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+		on_the_fly.peer_connected(peer(2), &with_bit(Some(561)));
+		let one = on_the_fly.connection(&peer(1)).unwrap();
+		let two = on_the_fly.connection(&peer(2)).unwrap();
+		on_the_fly.send(peer(1), one, message(1)).unwrap();
+		on_the_fly.send(peer(2), two, message(2)).unwrap();
+		on_the_fly.peer_disconnected(&peer(1));
+		assert_eq!(queued_for(&on_the_fly, peer(1)), 0);
+		assert_eq!(queued_for(&on_the_fly, peer(2)), 1);
+	}
+
+	#[test]
+	fn a_replacing_connect_alone_empties_that_peers_queue() {
+		let on_the_fly = OnTheFly::new(true, test_store(), logger());
+		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+		let first = on_the_fly.connection(&peer(1)).unwrap();
+		on_the_fly.send(peer(1), first, message(1)).unwrap();
+		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+		assert_eq!(queued_for(&on_the_fly, peer(1)), 0);
+	}
+
+	#[test]
+	fn the_drain_alone_drops_a_message_for_a_gone_connection() {
+		let on_the_fly = OnTheFly::new(true, test_store(), logger());
+		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+		on_the_fly.peer_connected(peer(2), &with_bit(Some(561)));
+		let current = on_the_fly.connection(&peer(1)).unwrap();
+		{
+			// As if a guard above had missed them: one for a stale connection of a connected peer,
+			// one for a peer that is gone, one current.
+			let mut state = on_the_fly.state.lock().unwrap();
+			state.pending.push((peer(1), Connection(current.0 + 100), message(1)));
+			state.pending.push((peer(3), current, message(3)));
+			state.pending.push((peer(1), current, message(4)));
+		}
+		assert_eq!(on_the_fly.take_pending(), vec![(peer(1), message(4))]);
+	}
+
 	#[test]
 	fn the_four_types_are_read_only_with_the_config_on() {
 		// eclair's `cancel_on_the_fly_funding` vector with no hashes, after its type.

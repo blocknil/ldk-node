@@ -150,26 +150,33 @@ pub(crate) struct Part {
 pub(crate) struct Record {
 	pub(crate) phase: Phase,
 	pub(crate) parts: Vec<Part>,
-	/// Seconds since the Unix epoch.
-	pub(crate) created_at: u64,
+	/// When the record last changed, in seconds since the Unix epoch: set by every
+	/// [`Records::update`], so a part added to an old record (a payer's retry of the hash) and then
+	/// ended gets the full age as a tombstone (review of 3/8, item 1).
+	pub(crate) changed_at: u64,
 }
 
 impl Record {
-	pub(crate) fn new(created_at: u64) -> Self {
-		Self { phase: Phase::Offered, parts: Vec::new(), created_at }
+	pub(crate) fn new(changed_at: u64) -> Self {
+		Self { phase: Phase::Offered, parts: Vec::new(), changed_at }
 	}
 
-	/// Whether it may be cleaned up at `now` (design §5.2): it is at least
-	/// [`RECORD_MIN_AGE_SECS`] old, and none of its parts is live. A part is live while it is
-	/// offered or ending in this run (whether rust-lightning holds it or not), or while it was read
-	/// from the store and rust-lightning still holds it (its `HTLCIntercepted` is still to come).
-	/// An ended part is a tombstone, kept only for the age.
+	/// Whether it may be cleaned up at `now` (design §5.2): it last changed at least
+	/// [`RECORD_MIN_AGE_SECS`] ago, and none of its parts is live. A part offered or ending in this
+	/// run is live whether rust-lightning holds it or not. A part read from the store, or ended, is
+	/// live while rust-lightning still holds it: a restored one's `HTLCIntercepted` is still to come,
+	/// and an ended one's fail hasn't reached rust-lightning's disk yet, so a crash would raise it
+	/// again and its tombstone must be there to fail it (review of 3/8, B1).
+	///
+	/// `is_held` reads rust-lightning's intercepted HTLCs as restored at start. In rust-lightning's
+	/// `RECONSTRUCT_HTLCS_FROM_CHANS` mode that map is empty when the `ChannelManager` is read
+	/// (`channelmanager.rs:21323-21332` at `847c8885e`), so the clean-up at load would delete live
+	/// records: one more reason that mode is blocked with bLIP-36 (design §11 item 14).
 	fn removable(&self, now: u64, is_held: &(dyn Fn(&InterceptId) -> bool + Sync)) -> bool {
-		now.saturating_sub(self.created_at) >= RECORD_MIN_AGE_SECS
+		now.saturating_sub(self.changed_at) >= RECORD_MIN_AGE_SECS
 			&& self.parts.iter().all(|part| match part.state {
 				PartState::Offered | PartState::Ending => false,
-				PartState::Restored => !is_held(&part.intercept_id),
-				PartState::Ended => true,
+				PartState::Restored | PartState::Ended => !is_held(&part.intercept_id),
 			})
 	}
 }
@@ -199,7 +206,7 @@ struct SavedRecord {
 	payment_hash: PaymentHash,
 	phase: u8,
 	parts: Vec<SavedPart>,
-	created_at: u64,
+	changed_at: u64,
 }
 
 impl_writeable_tlv_based!(SavedRecord, {
@@ -207,7 +214,7 @@ impl_writeable_tlv_based!(SavedRecord, {
 	(2, payment_hash, required),
 	(4, phase, required),
 	(6, parts, required_vec),
-	(8, created_at, required),
+	(8, changed_at, required),
 });
 
 fn encode(key: &Key, record: &Record) -> Vec<u8> {
@@ -226,7 +233,7 @@ fn encode(key: &Key, record: &Record) -> Vec<u8> {
 				ended: part.state == PartState::Ended,
 			})
 			.collect(),
-		created_at: record.created_at,
+		changed_at: record.changed_at,
 	}
 	.encode()
 }
@@ -250,7 +257,7 @@ fn decode(mut bytes: &[u8]) -> Result<(Key, Record), DecodeError> {
 		.collect();
 	Ok((
 		(saved.customer, saved.payment_hash),
-		Record { phase, parts, created_at: saved.created_at },
+		Record { phase, parts, changed_at: saved.changed_at },
 	))
 }
 
@@ -348,12 +355,14 @@ impl Records {
 		Ok(())
 	}
 
-	/// Changes the record of `key`, made at `now` if there is none, in memory. The caller then
-	/// saves it with [`Self::save`].
+	/// Changes the record of `key`, made if there is none, in memory, and sets its `changed_at` to
+	/// `now`. The caller then saves it with [`Self::save`].
 	#[allow(dead_code)] // Used from bLIP-36 4/8 on.
 	pub(crate) fn update<R>(&self, key: Key, now: u64, f: impl FnOnce(&mut Record) -> R) -> R {
 		let mut state = self.state.lock().expect("lock");
-		f(state.records.entry(key).or_insert_with(|| Record::new(now)))
+		let record = state.records.entry(key).or_insert_with(|| Record::new(now));
+		record.changed_at = now;
+		f(record)
 	}
 
 	/// A copy of the record of `key`.
@@ -373,10 +382,16 @@ impl Records {
 	#[allow(dead_code)] // Used from bLIP-36 4/8 on.
 	pub(crate) async fn save(&self, key: &Key) -> Result<(), io::Error> {
 		let lock = self.save_lock(key);
-		let _saving = lock.lock().await;
-		let bytes = match self.state.lock().expect("lock").records.get(key) {
-			Some(record) => encode(key, record),
-			None => return Ok(()),
+		let saving = lock.lock().await;
+		// Taken and let go before the `match`: `forget_save_lock` takes the state lock again.
+		let bytes = self.state.lock().expect("lock").records.get(key).map(|r| encode(key, r));
+		let bytes = match bytes {
+			Some(bytes) => bytes,
+			None => {
+				drop(saving);
+				self.forget_save_lock(key, &lock);
+				return Ok(());
+			},
 		};
 		KVStore::write(&*self.store, NAMESPACE, HELD_NAMESPACE, &store_key(key), bytes)
 			.await
@@ -434,14 +449,18 @@ impl Records {
 				}
 			}
 			drop(saving);
-			// Forget the key's save lock unless a record of the key is back, or someone else holds
-			// a copy (only taken under this lock).
-			let mut state = self.state.lock().expect("lock");
-			if !state.records.contains_key(&key) && Arc::strong_count(&lock) == 2 {
-				state.save_locks.remove(&key);
-			}
+			self.forget_save_lock(&key, &lock);
 		}
 		removed
+	}
+
+	/// Forgets `key`'s save lock, of which the caller holds the copy `lock` (not locked), unless a
+	/// record of the key is back or someone else holds a copy (only taken under the state lock).
+	fn forget_save_lock(&self, key: &Key, lock: &Arc<tokio::sync::Mutex<()>>) {
+		let mut state = self.state.lock().expect("lock");
+		if !state.records.contains_key(key) && Arc::strong_count(lock) == 2 {
+			state.save_locks.remove(key);
+		}
 	}
 
 	/// How many records are in memory.
@@ -485,8 +504,8 @@ mod tests {
 		}
 	}
 
-	fn record(phase: Phase, parts: Vec<Part>, created_at: u64) -> Record {
-		Record { phase, parts, created_at }
+	fn record(phase: Phase, parts: Vec<Part>, changed_at: u64) -> Record {
+		Record { phase, parts, changed_at }
 	}
 
 	fn never_held(_: &InterceptId) -> bool {
@@ -597,7 +616,7 @@ mod tests {
 			payment_hash: key.1,
 			phase: 5,
 			parts: Vec::new(),
-			created_at: NOW,
+			changed_at: NOW,
 		}
 		.encode();
 		let unknown_even = with_extra_tlv(good.clone(), &[10u8, 1, 0]);
@@ -686,7 +705,7 @@ mod tests {
 		let held = |id: &InterceptId| id.0[0] == 1;
 		let old = NOW - RECORD_MIN_AGE_SECS;
 		let young = NOW - RECORD_MIN_AGE_SECS + 1;
-		// (parts, created_at, removed?)
+		// (parts, changed_at, removed?)
 		let cases = [
 			// Old, every part ended: removed.
 			(vec![part(2, PartState::Ended)], old, true),
@@ -699,15 +718,15 @@ mod tests {
 			// Old, a part offered or ending in this run: kept, held or not.
 			(vec![part(2, PartState::Offered)], old, false),
 			(vec![part(2, PartState::Ending)], old, false),
-			// An ended part still held (the fail not yet persisted by rust-lightning): removed
-			// once old; the tombstone is kept for the age only.
-			(vec![part(1, PartState::Ended)], old, true),
+			// Old, an ended part rust-lightning still holds (our fail not yet on its disk; a crash
+			// would raise it again): kept, so its tombstone fails it (review of 3/8, B1).
+			(vec![part(1, PartState::Ended), part(2, PartState::Ended)], old, false),
 		];
-		for (i, (parts, created_at, removed)) in cases.into_iter().enumerate() {
+		for (i, (parts, changed_at, removed)) in cases.into_iter().enumerate() {
 			let store = store();
 			let records = Records::new(Arc::clone(&store), logger());
 			let key = (customer(1), PaymentHash([i as u8; 32]));
-			records.update(key, created_at, |r| r.parts = parts.clone());
+			records.update(key, changed_at, |r| r.parts = parts.clone());
 			runtime().block_on(records.save(&key)).unwrap();
 			let count = runtime().block_on(records.clean_up(NOW, &held));
 			assert_eq!(count, removed as usize, "case {i}");
@@ -721,9 +740,9 @@ mod tests {
 		let store = store();
 		let old = (customer(1), PaymentHash([1; 32]));
 		let kept = (customer(1), PaymentHash([2; 32]));
-		for (key, created_at) in [(old, NOW - RECORD_MIN_AGE_SECS), (kept, NOW)] {
+		for (key, changed_at) in [(old, NOW - RECORD_MIN_AGE_SECS), (kept, NOW)] {
 			let bytes =
-				encode(&key, &record(Phase::Offered, vec![part(1, PartState::Ended)], created_at));
+				encode(&key, &record(Phase::Offered, vec![part(1, PartState::Ended)], changed_at));
 			write_raw(&store, &store_key(&key), bytes);
 		}
 		let records = Records::new(Arc::clone(&store), logger());
@@ -795,5 +814,40 @@ mod tests {
 		records.update(key, NOW, |r| r.parts.push(part(3, PartState::Offered)));
 		runtime.block_on(records.save(&key)).unwrap();
 		assert_eq!(stored_keys(&store), vec![store_key(&key)]);
+	}
+
+	/// A part added to an old record, then ended, makes it young again: its tombstone is kept for
+	/// the full age (review of 3/8, item 1).
+	#[test]
+	fn a_change_restarts_the_records_age() {
+		let store = store();
+		let records = Records::new(Arc::clone(&store), logger());
+		let key = (customer(1), PaymentHash([1; 32]));
+		records.update(key, NOW - 2 * RECORD_MIN_AGE_SECS, |r| {
+			r.parts.push(part(2, PartState::Ended))
+		});
+		records.update(key, NOW - 60, |r| r.parts.push(part(3, PartState::Ended)));
+		runtime().block_on(records.save(&key)).unwrap();
+		assert_eq!(runtime().block_on(records.clean_up(NOW, &never_held)), 0);
+		assert_eq!(records.get(&key).unwrap().changed_at, NOW - 60);
+		let reopened = Records::new(Arc::clone(&store), logger());
+		runtime().block_on(reopened.load(NOW, &never_held)).unwrap();
+		assert!(reopened.get(&key).is_some());
+	}
+
+	/// Saving a record that is gone (cleaned up) writes nothing: an empty value would fail every
+	/// later build as undecodable (review of 3/8, item 4).
+	#[test]
+	fn saving_a_cleaned_up_record_writes_nothing() {
+		let store = store();
+		let records = Records::new(Arc::clone(&store), logger());
+		let key = (customer(1), PaymentHash([1; 32]));
+		records.update(key, NOW - RECORD_MIN_AGE_SECS, |r| r.parts.push(part(2, PartState::Ended)));
+		let runtime = runtime();
+		runtime.block_on(records.save(&key)).unwrap();
+		assert_eq!(runtime.block_on(records.clean_up(NOW, &never_held)), 1);
+		runtime.block_on(records.save(&key)).unwrap();
+		assert!(stored_keys(&store).is_empty());
+		assert!(records.state.lock().unwrap().save_locks.is_empty());
 	}
 }

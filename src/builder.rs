@@ -2649,7 +2649,9 @@ fn build_with_store_internal(
 	// one a later build wrote, fails the build.
 	runtime
 		.block_on(on_the_fly.load(crate::held_payments::now_secs(), &|intercept_id| {
-			channel_manager.intercepted_htlc_next_hop(*intercept_id).is_some()
+			// Called under `on_the_fly`'s records lock; takes only rust-lightning's
+			// `pending_intercepted_htlcs` lock, under which rust-lightning never calls us.
+			channel_manager.is_intercepted_htlc_pending(*intercept_id)
 		}))
 		.map_err(|_| BuildError::ReadFailed)?;
 

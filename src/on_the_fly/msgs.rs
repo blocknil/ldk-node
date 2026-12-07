@@ -202,7 +202,8 @@ pub(crate) fn read<R: LengthLimitedRead>(
 		CANCEL_ON_THE_FLY_FUNDING_TYPE => {
 			let channel_id = Readable::read(r)?;
 			let count: u16 = Readable::read(r)?;
-			let mut payment_hashes = Vec::with_capacity(count as usize);
+			// Not `with_capacity(count)`: a 2-byte count alone mustn't allocate 2 MB.
+			let mut payment_hashes = Vec::new();
 			for _ in 0..count {
 				payment_hashes.push(Readable::read(r)?);
 			}
