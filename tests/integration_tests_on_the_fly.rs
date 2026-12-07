@@ -626,36 +626,43 @@ async fn when_the_hashs_timer_runs_out_every_part_fails_back_and_the_customer_is
 	s.stop();
 }
 
-/// bLIP-36 5/8 (review of 5/8, item 1): an offer whose save outlasts the hash's timer (a VSS write
-/// retries for up to 180 s) is never sent: the timer ends and fails the part, and "MUST forget
-/// all `will_add_htlc` associated with that `payment_hash`" (bLIP-36 line 147). The save is held
-/// back past the timer, then let go.
+/// bLIP-36 5/8 (review of 5/8, item 1): a part whose offer is still being saved (a VSS write
+/// retries for up to 180 s) when its hash's timer runs out is never sent: the timer ends and fails
+/// it with the hash's other parts, and "MUST forget all `will_add_htlc` associated with that
+/// `payment_hash`" (bLIP-36 line 147). The timer runs from the first part's send; the second
+/// part's save is held back past it, then let go. (A first part has no timer running during its
+/// save: the timer starts at the send, re-check of 5/8, L2.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_offer_whose_save_outlasts_the_timer_is_never_sent() {
-	let s = setup(true, true).await;
+async fn a_part_whose_save_outlasts_the_hashs_timer_is_never_sent() {
+	let s = setup_with(true, true, true, None).await;
+	let second_payer = s.second_payer.as_ref().unwrap();
+	let invoice = s.invoice(150_000_000);
+	let payment_hash = invoice.payment_hash();
+	s.payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("the first offer", || s.offers_received().len() == 1).await;
+	let first = s.parts(payment_hash)[0].0;
 	s.provider.blip36_test_hold_saves(true);
-	let payment_hash = s.pay(150_000_000);
-	until("the offer's save to be held", || s.provider.blip36_test_saves_waiting() == 1).await;
-	let (part, offer_id, _) = s.parts(payment_hash)[0].clone();
-	until_within("the timer to end the part", Duration::from_secs(110), || {
+	second_payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("the second offer's save to be held", || s.provider.blip36_test_saves_waiting() == 1)
+		.await;
+	let (second, second_offer_id, _) =
+		s.parts(payment_hash).into_iter().find(|p| p.0 != first).unwrap();
+	until_within("the timer to end both parts", Duration::from_secs(110), || {
 		s.parts(payment_hash).iter().all(|(_, _, state)| state == "Ended")
 	})
 	.await;
 	// Marked ended, then failed upstream just after, outside the records' lock.
-	wait_for(
-		&s.payer,
-		"the payment to fail",
-		|e| matches!(e, Event::PaymentFailed { payment_hash: Some(h), .. } if *h == payment_hash),
-	)
-	.await;
-	assert!(s.provider.blip36_test_next_hop(part).is_none(), "failed back upstream");
+	wait_for(&s.payer, "the first payment to fail", is_failed(payment_hash)).await;
+	wait_for(second_payer, "the second payment to fail", is_failed(payment_hash)).await;
+	assert!(s.provider.blip36_test_next_hop(second).is_none(), "failed back upstream");
 	s.provider.blip36_test_hold_saves(false);
 	until("the save to go", || s.provider.blip36_test_saves_waiting() == 0).await;
 	tokio::time::sleep(Duration::from_secs(5)).await;
 	assert!(
-		s.offers_received().iter().all(|o| o.id != offer_id),
+		s.offers_received().iter().all(|o| o.id != second_offer_id),
 		"no will_add_htlc for an HTLC the timer failed"
 	);
+	assert_eq!(s.offers_received().len(), 1);
 	s.stop();
 }
 

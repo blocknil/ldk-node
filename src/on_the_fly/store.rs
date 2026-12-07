@@ -21,9 +21,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-#[cfg(test)]
-use std::time::Duration;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bitcoin::hashes::{sha256, Hash, HashEngine};
 use bitcoin::secp256k1::PublicKey;
@@ -184,12 +182,10 @@ impl Record {
 		Self { phase: Phase::Offered, parts: Vec::new(), changed_at, deadline: None }
 	}
 
-	/// bLIP-36 4/8: adds `part`, offered, and (re)starts the hash's timer at `deadline`: bLIP-36
-	/// "MUST start a `will_add_htlc_timeout` timer associated with that `payment_hash`. If a
-	/// `will_add_htlc_timeout` timer was already running for that `payment_hash`: MUST restart it"
-	/// (lines 142-144). A record in B holding only ended parts, or parts of an earlier run, takes it
-	/// as one more part (design §6).
-	pub(crate) fn add_offered(&mut self, part: Part, deadline: Instant) -> Result<(), NotAdded> {
+	/// bLIP-36 4/8: adds `part`, offered. A record in B holding only ended parts, or parts of an
+	/// earlier run, takes it as one more part (design §6). The hash's timer is (re)started only
+	/// when its `will_add_htlc` is sent ([`Records::while_offered`]).
+	pub(crate) fn add_offered(&mut self, part: Part) -> Result<(), NotAdded> {
 		if self.phase != Phase::Offered {
 			return Err(NotAdded::NotOffering);
 		}
@@ -202,7 +198,6 @@ impl Record {
 		}
 		debug_assert_eq!(part.state, PartState::Offered);
 		self.parts.push(part);
-		self.deadline = Some(deadline);
 		Ok(())
 	}
 
@@ -505,25 +500,35 @@ impl Records {
 		Some(f(record))
 	}
 
-	/// bLIP-36 5/8: runs `f` under the records' lock if `intercept_id`'s part of `key` is still
-	/// offered, so nothing can end it meanwhile (review of 5/8, item 1); `None` otherwise. `f` may
-	/// take `OnTheFly`'s state lock (the lock order is records, then state), and must not call back
-	/// into `Records`.
-	pub(crate) fn while_offered<R>(
-		&self, key: &Key, intercept_id: &InterceptId, f: impl FnOnce() -> R,
-	) -> Option<R> {
-		let state = self.state.lock().expect("lock");
-		let offered = state.records.get(key).map_or(false, |record| {
-			record
-				.parts
-				.iter()
-				.any(|p| &p.intercept_id == intercept_id && p.state == PartState::Offered)
-		});
-		if offered {
-			Some(f())
-		} else {
-			None
+	/// bLIP-36 5/8: runs `send` under the records' lock if `intercept_id`'s part of `key` is
+	/// still offered, so nothing can end it meanwhile (review of 5/8, item 1); `None` otherwise.
+	/// If `send` queued the `will_add_htlc`, (re)starts the hash's timer to run out `timeout`
+	/// from now: bLIP-36 "When sending `will_add_htlc`: MUST start a `will_add_htlc_timeout`
+	/// timer associated with that `payment_hash`. If a `will_add_htlc_timeout` timer was already
+	/// running for that `payment_hash`: MUST restart it" (lines 140-144; re-check of 5/8, L2).
+	/// Started here, not at the add, the customer always has the whole timeout from the send. A
+	/// timeout the clock can't add makes the deadline now (the build refuses such a timeout).
+	/// `send` may take `OnTheFly`'s state lock (the lock order is records, then state), and must
+	/// not call back into `Records`.
+	pub(crate) fn while_offered<T, E>(
+		&self, key: &Key, intercept_id: &InterceptId, timeout: Duration,
+		send: impl FnOnce() -> Result<T, E>,
+	) -> Option<Result<T, E>> {
+		let mut state = self.state.lock().expect("lock");
+		let record = state.records.get_mut(key)?;
+		if !record
+			.parts
+			.iter()
+			.any(|p| &p.intercept_id == intercept_id && p.state == PartState::Offered)
+		{
+			return None;
 		}
+		let sent = send();
+		if sent.is_ok() {
+			let now = Instant::now();
+			record.deadline = Some(now.checked_add(timeout).unwrap_or(now));
+		}
+		Some(sent)
 	}
 
 	/// bLIP-36 6/8: runs [`Record::end_refused`] on `key`'s record. Its `changed_at` is set to
@@ -1110,66 +1115,85 @@ mod tests {
 		part
 	}
 
-	/// bLIP-36 lines 142-144: each part offered (re)starts the hash's one timer.
+	/// bLIP-36 lines 140-144: the hash's one timer is (re)started when a `will_add_htlc` is sent,
+	/// not when its part is added; a send that wasn't queued, or a part no longer offered, leaves
+	/// it as it is (re-check of 5/8, L2).
 	#[test]
-	fn each_offered_part_restarts_the_hashs_timer() {
-		let start = Instant::now();
-		let mut record = Record::new(NOW);
-		record.add_offered(offered(1), start + std::time::Duration::from_secs(90)).unwrap();
-		assert_eq!(record.deadline, Some(start + std::time::Duration::from_secs(90)));
-		record.add_offered(offered(2), start + std::time::Duration::from_secs(150)).unwrap();
-		assert_eq!(record.deadline, Some(start + std::time::Duration::from_secs(150)));
-		// Ending a part doesn't touch it (design §7: only an offer restarts it).
-		assert!(record.end_offered(&InterceptId([1; 32])));
-		assert_eq!(record.deadline, Some(start + std::time::Duration::from_secs(150)));
+	fn each_will_add_htlc_sent_restarts_the_hashs_timer() {
+		let records = Records::new(store(), logger());
+		let key = (customer(1), PaymentHash([1; 32]));
+		let timeout = Duration::from_secs(90);
+		let deadline = || records.get(&key).unwrap().deadline;
+		records.update(key, NOW, |r| r.add_offered(offered(1))).unwrap();
+		assert_eq!(deadline(), None, "not at the add");
+		let before = Instant::now();
+		let sent = records.while_offered(&key, &InterceptId([1; 32]), timeout, || Ok::<_, ()>(()));
+		assert_eq!(sent, Some(Ok(())));
+		let first = deadline().expect("started at the send");
+		assert!(first >= before + timeout && first <= Instant::now() + timeout);
+		// A second part: added, it leaves the timer as it is; sent, it restarts it.
+		records.update(key, NOW, |r| r.add_offered(offered(2))).unwrap();
+		assert_eq!(deadline(), Some(first));
+		std::thread::sleep(Duration::from_millis(10));
+		let sent = records.while_offered(&key, &InterceptId([2; 32]), timeout, || Ok::<_, ()>(()));
+		assert_eq!(sent, Some(Ok(())));
+		let second = deadline().unwrap();
+		assert!(second > first, "restarted");
+		// Not queued (the customer left): not restarted.
+		records.update(key, NOW, |r| r.add_offered(offered(3))).unwrap();
+		let sent = records.while_offered(&key, &InterceptId([3; 32]), timeout, || Err::<(), _>(()));
+		assert_eq!(sent, Some(Err(())));
+		assert_eq!(deadline(), Some(second));
+		// No longer offered: not sent, not restarted.
+		records.update(key, NOW, |r| assert!(r.end_offered(&InterceptId([1; 32]))));
+		assert_eq!(deadline(), Some(second), "ending a part doesn't touch it (design §7)");
+		let sent =
+			records.while_offered(&key, &InterceptId([1; 32]), timeout, || -> Result<(), ()> {
+				panic!("sent for a part no longer offered")
+			});
+		assert_eq!(sent, None);
+		assert_eq!(deadline(), Some(second));
 	}
 
 	#[test]
 	fn a_part_is_added_once_only_in_phase_b_and_below_the_cap() {
-		let deadline = Instant::now();
 		let mut record = Record::new(NOW);
-		record.add_offered(offered(1), deadline).unwrap();
-		assert_eq!(
-			record.add_offered(offered(1), deadline),
-			Err(NotAdded::AlreadyThere { live: true })
-		);
+		record.add_offered(offered(1)).unwrap();
+		assert_eq!(record.add_offered(offered(1)), Err(NotAdded::AlreadyThere { live: true }));
 		// A tombstone of the same intercept id refuses it too.
 		assert!(record.end_offered(&InterceptId([1; 32])));
-		assert_eq!(
-			record.add_offered(offered(1), deadline),
-			Err(NotAdded::AlreadyThere { live: false })
-		);
+		assert_eq!(record.add_offered(offered(1)), Err(NotAdded::AlreadyThere { live: false }));
 		// A record holding only ended or restored parts takes a new one.
 		record.parts.push(part(2, PartState::Restored));
 		assert_eq!(
-			record.add_offered(offered(2), deadline),
+			record.add_offered(offered(2)),
 			Err(NotAdded::AlreadyThere { live: false }),
 			"a part of an earlier run"
 		);
 		record.parts.push(part(90, PartState::Ending));
 		assert_eq!(
-			record.add_offered(offered(90), deadline),
+			record.add_offered(offered(90)),
 			Err(NotAdded::AlreadyThere { live: true }),
 			"a part being ended"
 		);
 		record.parts.pop();
-		record.add_offered(offered(3), deadline).unwrap();
+		record.add_offered(offered(3)).unwrap();
 		for id in 4..(MAX_PARTS_PER_RECORD as u8 + 1) {
-			record.add_offered(offered(id), deadline).unwrap();
+			record.add_offered(offered(id)).unwrap();
 		}
 		assert_eq!(record.parts.len(), MAX_PARTS_PER_RECORD);
-		assert_eq!(record.add_offered(offered(200), deadline), Err(NotAdded::Full));
+		assert_eq!(record.add_offered(offered(200)), Err(NotAdded::Full));
 		for phase in [Phase::Negotiating, Phase::Signed, Phase::Relayed] {
 			let mut record = Record::new(NOW);
 			record.phase = phase;
-			assert_eq!(record.add_offered(offered(1), deadline), Err(NotAdded::NotOffering));
+			assert_eq!(record.add_offered(offered(1)), Err(NotAdded::NotOffering));
 		}
 	}
 
 	#[test]
 	fn only_an_offered_part_is_ended_and_only_once() {
 		let mut record = Record::new(NOW);
-		record.add_offered(offered(1), Instant::now()).unwrap();
+		record.add_offered(offered(1)).unwrap();
 		record.parts.push(part(2, PartState::Restored));
 		record.parts.push(part(3, PartState::Ending));
 		assert!(record.end_offered(&InterceptId([1; 32])));
@@ -1183,11 +1207,12 @@ mod tests {
 	fn a_hash_whose_timer_runs_out_ends_its_offered_parts_once() {
 		let start = Instant::now();
 		let mut record = Record::new(NOW);
-		record.add_offered(offered(1), start + Duration::from_secs(90)).unwrap();
+		record.add_offered(offered(1)).unwrap();
 		let mut second = offered(2);
 		second.origin = Some(Origin { run: Run([1; 16]), connection: Connection(7) });
-		// The second part restarts the timer: not run out at the first part's 90 s.
-		record.add_offered(second, start + Duration::from_secs(120)).unwrap();
+		record.add_offered(second).unwrap();
+		// Restarted by the second part's send: not run out at the first part's 90 s.
+		record.deadline = Some(start + Duration::from_secs(120));
 		record.parts.push(part(3, PartState::Restored));
 		record.parts.push(part(4, PartState::Ending));
 		record.parts.push(part(5, PartState::Ended));
@@ -1211,12 +1236,14 @@ mod tests {
 		assert_eq!(record.expire(start + Duration::from_secs(1_000)), None, "once only");
 		// Outside phase B, the timer is stopped (stage F).
 		let mut record = Record::new(NOW);
-		record.add_offered(offered(1), start).unwrap();
+		record.add_offered(offered(1)).unwrap();
+		record.deadline = Some(start);
 		record.phase = Phase::Negotiating;
 		assert_eq!(record.expire(start + Duration::from_secs(1_000)), None);
 		// A timer with nothing offered left just stops: nothing to fail, no warning, no save.
 		let mut record = Record::new(NOW);
-		record.add_offered(offered(1), start).unwrap();
+		record.add_offered(offered(1)).unwrap();
+		record.deadline = Some(start);
 		assert!(record.end_offered(&InterceptId([1; 32])));
 		assert_eq!(record.expire(start), None);
 		assert_eq!(record.deadline, None);
@@ -1227,8 +1254,9 @@ mod tests {
 		let (run, connection) = (Run([1; 16]), Connection(1));
 		let start = Instant::now();
 		let mut record = Record::new(NOW);
-		record.add_offered(offered(1), start).unwrap();
-		record.add_offered(offered(2), start).unwrap();
+		record.add_offered(offered(1)).unwrap();
+		record.add_offered(offered(2)).unwrap();
+		record.deadline = Some(start);
 		record.parts.push(part(3, PartState::Restored));
 		let offer_id = |id: u8| [id.wrapping_add(100); 32];
 		// Not a match: an unknown id, another connection, another run, a part read at start.
@@ -1247,7 +1275,7 @@ mod tests {
 		assert_eq!(record.parts[2].state, PartState::Restored, "left to its own path");
 		// Outside phase B, nothing matches (stage F's phases).
 		let mut record = Record::new(NOW);
-		record.add_offered(offered(1), start).unwrap();
+		record.add_offered(offered(1)).unwrap();
 		record.phase = Phase::Negotiating;
 		assert_eq!(record.end_refused(&offer_id(1), run, connection), None);
 	}
@@ -1258,9 +1286,19 @@ mod tests {
 		let start = Instant::now();
 		let (late, early) =
 			((customer(1), PaymentHash([1; 32])), (customer(2), PaymentHash([2; 32])));
-		records.update(late, NOW, |r| r.add_offered(offered(1), start)).unwrap();
+		records
+			.update(late, NOW, |r| {
+				r.deadline = Some(start);
+				r.add_offered(offered(1))
+			})
+			.unwrap();
 		let later = start + Duration::from_secs(60);
-		records.update(early, NOW, |r| r.add_offered(offered(2), later)).unwrap();
+		records
+			.update(early, NOW, |r| {
+				r.deadline = Some(later);
+				r.add_offered(offered(2))
+			})
+			.unwrap();
 		let expired = records.expire(start, NOW + 5);
 		assert_eq!(expired, vec![(late, vec![InterceptId([1; 32])], Some(Connection(1)))]);
 		assert_eq!(records.get(&late).unwrap().changed_at, NOW + 5);

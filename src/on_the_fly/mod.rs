@@ -298,11 +298,6 @@ impl OnTheFly {
 			state: PartState::Offered,
 			origin: Some(Origin { run: self.run, connection }),
 		};
-		// The build refuses a timeout whose double the clock can't add (review of 4/8, item 7);
-		// should it still not fit, the deadline is now, and the part is failed at the next tick
-		// rather than panicking here.
-		let now = Instant::now();
-		let deadline = now.checked_add(context.timeout).unwrap_or(now);
 		#[cfg(feature = "blip36-test-peer")]
 		let refuse = self.test_fault_is(Blip36TestFault::AddRefused);
 		#[cfg(not(feature = "blip36-test-peer"))]
@@ -311,7 +306,7 @@ impl OnTheFly {
 			if refuse {
 				return Err(NotAdded::Full);
 			}
-			r.add_offered(part, deadline)
+			r.add_offered(part)
 		});
 		if let Err(NotAdded::AlreadyThere { live: true }) = added {
 			// The same HTLC is already offered, or being ended, in this run: whatever acts on that
@@ -349,6 +344,7 @@ impl OnTheFly {
 		// 3. and 4. On a task: saved before the message is queued, so a crash after the send
 		// always finds the part recorded as offered (design §5.2).
 		let this = Arc::clone(self);
+		let timeout = context.timeout;
 		context.runtime.spawn_cancellable_background_task(async move {
 			if this.records.save(&key).await.is_err() {
 				log_error!(
@@ -362,10 +358,11 @@ impl OnTheFly {
 			// Sent only while the part is still offered, checked and queued under the records'
 			// lock: its timer may have run out during a slow save (a VSS write retries for up to
 			// 180 s) and ended and failed it, and "MUST forget all `will_add_htlc` associated
-			// with that `payment_hash`" (bLIP-36 line 147; review of 5/8, item 1).
-			let sent = this
-				.records
-				.while_offered(&key, &intercept_id, || this.send(customer, connection, message));
+			// with that `payment_hash`" (bLIP-36 line 147; review of 5/8, item 1). The hash's
+			// timer starts there, at the send (re-check of 5/8, L2).
+			let sent = this.records.while_offered(&key, &intercept_id, timeout, || {
+				this.send(customer, connection, message)
+			});
 			match sent {
 				None => log_info!(
 					this.logger,
