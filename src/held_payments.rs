@@ -125,9 +125,9 @@ pub struct ShortOfRoom {
 	pub amount_msat: u64,
 	/// The most the client's channel can take right now.
 	pub room_msat: u64,
-	/// The onion, and within a blinded path the blinding point, the part would carry to the
-	/// client if forwarded: what bLIP-36's `will_add_htlc` carries to offer it before the room
-	/// is there.
+	/// The expiry, the onion, and within a blinded path the blinding point, the part would carry
+	/// to the client if forwarded: what bLIP-36's `will_add_htlc` carries (as its `cltv_expiry`,
+	/// `onion_routing_packet` and `blinding_point`) to offer it before the room is there.
 	///
 	/// Blocknil patch (blip36-c6).
 	pub next_hop: InterceptedNextHop,
