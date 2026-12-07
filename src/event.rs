@@ -3411,6 +3411,16 @@ where
 					},
 				};
 			},
+			// Blocknil patch (blip36-c10): raised by our rust-lightning fork when a splice's
+			// `commitment_signed` exchange is done. Not passed on yet.
+			LdkEvent::SpliceCommitmentsSigned { channel_id, new_funding_txo, .. } => {
+				log_info!(
+					self.logger,
+					"Channel {} exchanged commitment_signed for splice funding_txo {}",
+					channel_id,
+					new_funding_txo,
+				);
+			},
 		}
 		Ok(())
 	}
@@ -3766,6 +3776,7 @@ mod tests {
 				receiving_channel_ids: Vec::new(),
 				claim_deadline: None,
 				payment_id: Some(payment_id),
+				update_add_custom_tlvs: Vec::new(),
 			};
 
 			let (status, queued_event) = node.runtime.block_on(async {
