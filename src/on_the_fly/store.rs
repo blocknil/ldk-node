@@ -1280,6 +1280,25 @@ mod tests {
 		assert_eq!(record.end_refused(&offer_id(1), run, connection), None);
 	}
 
+	/// bLIP-36 6/8: only a refusal that matches marks its record changed, so refusals naming
+	/// nothing (a customer knows its own payment hashes) never keep a record from its clean-up
+	/// (review of 6/8, item 2).
+	#[test]
+	fn only_a_matching_refusal_marks_its_record_changed() {
+		let records = Records::new(store(), logger());
+		let (run, connection) = (Run([1; 16]), Connection(1));
+		let key = (customer(1), PaymentHash([1; 32]));
+		records.update(key, NOW, |r| r.add_offered(offered(1))).unwrap();
+		let offer_id = [101; 32];
+		assert_eq!(records.end_refused(&key, NOW + 5, &[9; 32], run, connection), None);
+		assert_eq!(records.get(&key).unwrap().changed_at, NOW, "no match: untouched");
+		assert_eq!(
+			records.end_refused(&key, NOW + 10, &offer_id, run, connection),
+			Some(InterceptId([1; 32]))
+		);
+		assert_eq!(records.get(&key).unwrap().changed_at, NOW + 10, "a match: changed");
+	}
+
 	#[test]
 	fn the_records_whose_timer_ran_out_are_expired_and_marked_changed() {
 		let records = Records::new(store(), logger());

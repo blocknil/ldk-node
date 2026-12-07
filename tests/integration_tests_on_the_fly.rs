@@ -679,18 +679,17 @@ fn offer_for(s: &Setup, payment_hash: PaymentHash, intercept_id: InterceptId) ->
 
 /// bLIP-36 6/8, design §9: the customer refuses one of two parts of a hash with
 /// `will_fail_htlc`. That part fails at its payer (with `unknown_next_peer` for now) and is
-/// ended; the other stays offered. Then the second: both ended, and no timer is left: nothing
-/// fires at the hash's 90 s (no `warning`).
+/// ended, in memory and in the store; the other stays offered. Then the second: both ended. That
+/// the last one stops the timer is a unit test's (`Record::end_refused`): here 5/8's expiry,
+/// which skips a hash with nothing offered, would hide it (review of 6/8, item 4).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_part_the_customer_refuses_fails_back_alone_and_the_last_stops_the_timer() {
-	let logs = Arc::new(CollectingLogWriter::new());
-	let s = setup_with(true, true, true, Some(Arc::clone(&logs))).await;
+async fn a_part_the_customer_refuses_fails_back_alone_and_is_saved_ended() {
+	let s = setup_with(true, true, true, None).await;
 	let second_payer = s.second_payer.as_ref().unwrap();
 	let invoice = s.invoice(150_000_000);
 	let payment_hash = invoice.payment_hash();
 	s.payer.bolt11_payment().send(&invoice, None).unwrap();
 	until("the first offer", || s.offers_received().len() == 1).await;
-	let started = tokio::time::Instant::now();
 	let first = s.parts(payment_hash)[0].0;
 	second_payer.bolt11_payment().send(&invoice, None).unwrap();
 	until("the second offer", || s.offers_received().len() == 2).await;
@@ -707,7 +706,16 @@ async fn a_part_the_customer_refuses_fails_back_alone_and_the_last_stops_the_tim
 	));
 	wait_for(&s.payer, "the first payment to fail", is_failed(payment_hash)).await;
 	let state = |id: InterceptId| s.parts(payment_hash).into_iter().find(|p| p.0 == id).unwrap().2;
+	// Saved ended too (review of 6/8, item 1).
+	let stored = |id: InterceptId| {
+		let parts = tokio::task::block_in_place(|| {
+			tokio::runtime::Handle::current()
+				.block_on(s.provider.blip36_test_stored_parts(s.customer.node_id(), payment_hash))
+		});
+		parts.into_iter().find(|p| p.0 == id).map(|p| p.1)
+	};
 	assert_eq!(state(first), "Ended");
+	until("the first part to be saved ended", || stored(first).as_deref() == Some("Ended")).await;
 	assert_eq!(state(second), "Offered", "the other part stays offered");
 	assert!(s.provider.blip36_test_next_hop(first).is_none(), "failed back upstream");
 	assert!(s.provider.blip36_test_next_hop(second).is_some());
@@ -722,11 +730,8 @@ async fn a_part_the_customer_refuses_fails_back_alone_and_the_last_stops_the_tim
 	));
 	wait_for(second_payer, "the second payment to fail", is_failed(payment_hash)).await;
 	assert_eq!(state(second), "Ended");
+	until("the second part to be saved ended", || stored(second).as_deref() == Some("Ended")).await;
 	assert!(s.provider.blip36_test_next_hop(second).is_none());
-
-	// Past the hash's 90 s and a tick: no timer was left to fire.
-	tokio::time::sleep_until(started + Duration::from_secs(100)).await;
-	assert_eq!(logs.count("on-the-fly funding proposal timed out"), 0, "{:#?}", logs.lines());
 	assert_eq!(s.offers_received().len(), 2, "nothing offered again");
 	s.stop();
 }
@@ -734,7 +739,8 @@ async fn a_part_the_customer_refuses_fails_back_alone_and_the_last_stops_the_tim
 /// bLIP-36 6/8, design §9: refusals that name no part offered to this customer on this
 /// connection are ignored: from another peer, with an unknown id, with a hash that isn't the
 /// id's. `will_fail_malformed_htlc` with BADONION fails the part at its payer; without it, the part
-/// fails at once too, and the customer is told why with a `warning`.
+/// fails at once too, the customer is told why with a `warning`, and the connection is closed
+/// (BOLT 2's rule for `update_fail_malformed_htlc`; review of 6/8, item 5).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn malformed_refusals_fail_the_part_and_stray_refusals_are_ignored() {
 	let logs = Arc::new(CollectingLogWriter::new());
@@ -800,6 +806,10 @@ async fn malformed_refusals_fail_the_part_and_stray_refusals_are_ignored() {
 		"Got warning message: will_fail_malformed_htlc without BADONION (failure_code=0x4005) for payment_hash={hash_hex}"
 	);
 	assert!(logs.wait_for(&warning).await, "the customer is told why: {:#?}", logs.lines());
+	until("the provider to close the connection", || {
+		!s.provider.blip36_test_peer_supports_on_the_fly(&s.customer.node_id())
+	})
+	.await;
 	s.stop();
 }
 

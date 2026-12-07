@@ -49,7 +49,7 @@ pub(crate) use send_only::SendOnly;
 use store::{Key, LoadError, NotAdded, Origin, Part, PartState, Records, Run};
 
 use crate::held_payments::now_secs;
-use crate::logger::{log_debug, log_error, log_info, LdkLogger, Logger};
+use crate::logger::{log_debug, log_error, log_info, log_warn, LdkLogger, Logger};
 use crate::runtime::Runtime;
 use crate::types::{ChannelManager, DynStore, PeerManager};
 
@@ -100,8 +100,9 @@ struct State {
 	/// What waits for the `PeerManager`, each with the connection it was made for.
 	pending: Vec<(PublicKey, Connection, OnTheFlyMessage)>,
 	/// bLIP-36 5/8: the `warning`s waiting for the `PeerManager` (through [`SendOnly`]), each with
-	/// the connection it was made for, under the same rules as `pending`.
-	warnings: Vec<(PublicKey, Connection, WarningMessage)>,
+	/// the connection it was made for, under the same rules as `pending`: each as the action that
+	/// sends it, alone or closing the connection after it (6/8).
+	warnings: Vec<(PublicKey, Connection, ErrorAction)>,
 }
 
 impl State {
@@ -123,7 +124,6 @@ const BADONION: u16 = 0x8000;
 
 /// bLIP-36 6/8: the failure a customer gave for an offered part (design §9), kept to pass on
 /// upstream (see [`OnTheFly::fail_refused`]).
-#[derive(Debug)]
 enum CustomerFailure {
 	/// `will_fail_htlc`: its encrypted reason, and its attribution data if any.
 	#[allow(dead_code)] // Passed on once rust-lightning can (design §9).
@@ -134,6 +134,24 @@ enum CustomerFailure {
 		sha256_of_onion: [u8; 32],
 		failure_code: u16,
 	},
+}
+
+/// Logged without the reason's bytes: a customer chooses them, up to 65,535 a message (review of
+/// 6/8, item 3).
+impl std::fmt::Debug for CustomerFailure {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Self::Fail { reason, attribution_data } => write!(
+				f,
+				"will_fail_htlc (a reason of {} bytes{})",
+				reason.len(),
+				if attribution_data.is_some() { ", attribution data" } else { "" }
+			),
+			Self::Malformed { failure_code, .. } => {
+				write!(f, "will_fail_malformed_htlc (failure_code={:#06x})", failure_code)
+			},
+		}
+	}
 }
 
 /// bLIP-36 4/8: what offering needs from the node, set once at build.
@@ -416,7 +434,7 @@ impl OnTheFly {
 					"on-the-fly funding proposal timed out for payment_hash={}",
 					payment_hash
 				);
-				self.send_warning(*customer, *connection, data);
+				self.send_warning(*customer, *connection, data, false);
 			}
 		}
 		self.process_events();
@@ -567,11 +585,14 @@ impl OnTheFly {
 		};
 		let payment_hash = crate::hex_utils::to_string(&payment_hash.0);
 		match failure {
-			// BOLT 2 requires BADONION of `update_fail_malformed_htlc`, and has a channel closed
-			// without it. There is no channel here, and the customer has already forgotten the
-			// part: it is failed at once, and the customer told why (design §9, review F6).
+			// bLIP-36 defines it as "similar to `update_fail_malformed_htlc`" (line 115), for which
+			// BOLT 2 says, without BADONION: "MUST send a `warning` and close the connection, or
+			// send an `error` and fail the channel". There is no channel here: the customer is
+			// sent a `warning` and the connection is closed (review of 6/8, item 5). The part is
+			// failed at once: the customer has already forgotten it (design §9, review F6). Logged
+			// at warn: a customer can send this at will.
 			CustomerFailure::Malformed { failure_code, .. } if failure_code & BADONION == 0 => {
-				log_error!(
+				log_warn!(
 					self.logger,
 					"Customer {} refused payment {} as malformed without BADONION ({:#06x}); failing it back",
 					customer,
@@ -583,7 +604,7 @@ impl OnTheFly {
 					"will_fail_malformed_htlc without BADONION (failure_code={:#06x}) for payment_hash={}",
 					failure_code, payment_hash
 				);
-				self.send_warning(customer, connection, data);
+				self.send_warning(customer, connection, data, true);
 			},
 			failure => {
 				log_info!(
@@ -674,14 +695,20 @@ impl OnTheFly {
 	}
 
 	/// bLIP-36 5/8: queues a `warning` for `peer` on `connection`, under the same check as
-	/// [`Self::send`]: never for a peer without the bit, a peer gone, or a later connection.
-	fn send_warning(&self, peer: PublicKey, connection: Connection, data: String) {
+	/// [`Self::send`]: never for a peer without the bit, a peer gone, or a later connection. With
+	/// `close`, the `PeerManager` closes the connection once it has sent it (6/8).
+	fn send_warning(&self, peer: PublicKey, connection: Connection, data: String, close: bool) {
 		let mut state = self.state.lock().expect("lock");
 		match state.check(&peer, connection) {
 			Ok(()) => {
 				// The connection, not a channel: all zero, as eclair's `Warning(String)`.
 				let msg = WarningMessage { channel_id: ChannelId::new_zero(), data };
-				state.warnings.push((peer, connection, msg));
+				let action = if close {
+					ErrorAction::DisconnectPeerWithWarning { msg }
+				} else {
+					ErrorAction::SendWarningMessage { msg, log_level: Level::Info }
+				};
+				state.warnings.push((peer, connection, action));
 			},
 			Err(refused) => {
 				log_debug!(self.logger, "Didn't send a warning to {}: {:?}", peer, refused);
@@ -697,10 +724,7 @@ impl OnTheFly {
 		warnings
 			.into_iter()
 			.filter(|(peer, connection, _)| state.check(peer, *connection).is_ok())
-			.map(|(node_id, _, msg)| MessageSendEvent::HandleError {
-				node_id,
-				action: ErrorAction::SendWarningMessage { msg, log_level: Level::Info },
-			})
+			.map(|(node_id, _, action)| MessageSendEvent::HandleError { node_id, action })
 			.collect()
 	}
 
@@ -985,11 +1009,11 @@ mod tests {
 		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
 		on_the_fly.peer_connected(peer(2), &with_bit(None));
 		let one = on_the_fly.connection(&peer(1)).unwrap();
-		on_the_fly.send_warning(peer(1), Connection(one.0 + 100), "stale".to_string());
-		on_the_fly.send_warning(peer(2), one, "no bit".to_string());
-		on_the_fly.send_warning(peer(3), one, "gone".to_string());
+		on_the_fly.send_warning(peer(1), Connection(one.0 + 100), "stale".to_string(), false);
+		on_the_fly.send_warning(peer(2), one, "no bit".to_string(), false);
+		on_the_fly.send_warning(peer(3), one, "gone".to_string(), false);
 		assert_eq!(on_the_fly.state.lock().unwrap().warnings.len(), 0);
-		on_the_fly.send_warning(peer(1), one, "current".to_string());
+		on_the_fly.send_warning(peer(1), one, "current".to_string(), false);
 		assert_eq!(warnings_for(&on_the_fly, peer(1)), 1);
 	}
 
@@ -1000,8 +1024,8 @@ mod tests {
 		on_the_fly.peer_connected(peer(2), &with_bit(Some(561)));
 		let one = on_the_fly.connection(&peer(1)).unwrap();
 		let two = on_the_fly.connection(&peer(2)).unwrap();
-		on_the_fly.send_warning(peer(1), one, "one".to_string());
-		on_the_fly.send_warning(peer(2), two, "two".to_string());
+		on_the_fly.send_warning(peer(1), one, "one".to_string(), false);
+		on_the_fly.send_warning(peer(2), two, "two".to_string(), false);
 		on_the_fly.peer_disconnected(&peer(1));
 		assert_eq!(warnings_for(&on_the_fly, peer(1)), 0);
 		assert_eq!(warnings_for(&on_the_fly, peer(2)), 1);
@@ -1012,7 +1036,7 @@ mod tests {
 		let on_the_fly = OnTheFly::new(true, test_store(), logger());
 		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
 		let first = on_the_fly.connection(&peer(1)).unwrap();
-		on_the_fly.send_warning(peer(1), first, "first".to_string());
+		on_the_fly.send_warning(peer(1), first, "first".to_string(), false);
 		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
 		assert_eq!(warnings_for(&on_the_fly, peer(1)), 0);
 	}
@@ -1022,9 +1046,9 @@ mod tests {
 		let on_the_fly = OnTheFly::new(true, test_store(), logger());
 		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
 		let current = on_the_fly.connection(&peer(1)).unwrap();
-		let warning = |data: &str| WarningMessage {
-			channel_id: ChannelId::new_zero(),
-			data: data.to_string(),
+		let warning = |data: &str| ErrorAction::SendWarningMessage {
+			msg: WarningMessage { channel_id: ChannelId::new_zero(), data: data.to_string() },
+			log_level: Level::Info,
 		};
 		{
 			// As if a guard above had missed them.
