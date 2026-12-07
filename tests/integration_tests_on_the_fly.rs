@@ -227,6 +227,15 @@ async fn setup_with(
 	provider_on_the_fly: bool, customer_on_the_fly: bool, second_payer: bool,
 	customer_logs: Option<Arc<CollectingLogWriter>>,
 ) -> Setup {
+	setup_timeout(provider_on_the_fly, customer_on_the_fly, second_payer, customer_logs, None).await
+}
+
+/// [`setup_with`], with the provider's `will_add_htlc_timeout_secs` if given (8/8: mining to an
+/// expiry outlasts the 90 s default).
+async fn setup_timeout(
+	provider_on_the_fly: bool, customer_on_the_fly: bool, second_payer: bool,
+	customer_logs: Option<Arc<CollectingLogWriter>>, timeout_secs: Option<u64>,
+) -> Setup {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = TestChainSource::Esplora(&electrsd);
 	let payer = setup_node(&chain_source, random_config());
@@ -244,6 +253,9 @@ async fn setup_with(
 	provider_config.store_type = TestStoreType::Sqlite;
 	provider_config.node_config.hold_private_forwards = true;
 	provider_config.node_config.on_the_fly_funding = provider_on_the_fly;
+	if let Some(timeout_secs) = timeout_secs {
+		provider_config.node_config.will_add_htlc_timeout_secs = timeout_secs;
+	}
 	let provider = setup_node(&chain_source, provider_config.clone());
 	let mut customer_config = random_config();
 	customer_config.node_config.on_the_fly_funding = customer_on_the_fly;
@@ -1222,4 +1234,87 @@ fn stored_parts(
 		tokio::runtime::Handle::current()
 			.block_on(provider.blip36_test_stored_parts(s.customer.node_id(), payment_hash))
 	})
+}
+
+/// Mines to `height` and has the provider sync to it.
+async fn mine_to(s: &Setup, height: u32) {
+	let now = s.provider.status().current_best_block.height;
+	assert!(height >= now, "already at {now}, past {height}");
+	if height > now {
+		generate_blocks_and_wait(&s._bitcoind.client, &s.electrsd.client, (height - now) as usize)
+			.await;
+	}
+	s.provider.sync_wallets().unwrap();
+	assert_eq!(s.provider.status().current_best_block.height, height);
+}
+
+/// bLIP-36 8/8, design §8: two parts of a hash are offered. With the nearer one's expiry 41
+/// blocks out nothing happens; at 40 (one block before rust-lightning's own backstop), both
+/// parts fail at their payers, far before the timer, are ended in memory and in the store, and
+/// the customer gets no `warning`; nothing is offered again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_part_offered_40_blocks_from_its_expiry_fails_its_whole_hash() {
+	let logs = Arc::new(CollectingLogWriter::new());
+	let s = setup_timeout(true, true, true, Some(Arc::clone(&logs)), Some(3600)).await;
+	let second_payer = s.second_payer.as_ref().unwrap();
+	let invoice = s.invoice(150_000_000);
+	let payment_hash = invoice.payment_hash();
+	s.payer.bolt11_payment().send(&invoice, None).unwrap();
+	second_payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("both offers", || s.offers_received().len() == 2).await;
+	let nearest = s.offers_received().iter().map(|o| o.cltv_expiry).min().unwrap();
+
+	mine_to(&s, nearest - 41).await;
+	// Past a 5 s tick.
+	tokio::time::sleep(Duration::from_secs(7)).await;
+	assert!(s.parts(payment_hash).iter().all(|(_, _, state)| state == "Offered"), "41: not yet");
+	assert!(!has_failed(&s.payer, payment_hash));
+	assert!(!has_failed(second_payer, payment_hash));
+
+	mine_to(&s, nearest - 40).await;
+	let mined = tokio::time::Instant::now();
+	wait_for(&s.payer, "the first payment to fail", is_failed(payment_hash)).await;
+	wait_for(second_payer, "the second payment to fail", is_failed(payment_hash)).await;
+	assert!(mined.elapsed() < Duration::from_secs(30), "at the block, not at a timer");
+	let parts = s.parts(payment_hash);
+	assert_eq!(parts.len(), 2);
+	assert!(parts.iter().all(|(_, _, state)| state == "Ended"));
+	for (part, _, _) in &parts {
+		assert!(s.provider.blip36_test_next_hop(*part).is_none(), "failed back upstream");
+	}
+	until("both ended in the store", || {
+		let stored = stored_parts(&s.provider, &s, payment_hash);
+		stored.len() == 2 && stored.iter().all(|(_, state)| state == "Ended")
+	})
+	.await;
+	tokio::time::sleep(Duration::from_secs(6)).await;
+	assert_eq!(logs.count("Got warning message"), 0, "no warning: {:#?}", logs.lines());
+	assert_eq!(s.offers_received().len(), 2, "nothing offered again");
+	s.stop();
+}
+
+/// bLIP-36 8/8, design §6 step 1 and §8: a part held while the customer is offline, until its
+/// expiry is 40 blocks out (one block before rust-lightning's own backstop), is never offered
+/// when the customer comes back: it fails at its payer at once, and no record is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_part_arriving_40_blocks_from_its_expiry_is_never_offered() {
+	let s = setup(true, true).await;
+	// Mining to the expiry outlasts the 50 s default.
+	s.provider.set_hold_duration(Duration::from_secs(3600));
+	s.customer.stop().unwrap();
+	let payment_hash = s.pay(150_000_000);
+	until("the part to be held", || s.provider.blip36_test_held(payment_hash).len() == 1).await;
+	let part = s.provider.blip36_test_held(payment_hash)[0];
+	let cltv_expiry = s.provider.blip36_test_next_hop(part).unwrap().cltv_expiry;
+
+	mine_to(&s, cltv_expiry - 40).await;
+	assert!(s.provider.blip36_test_next_hop(part).is_some(), "rust-lightning still holds it");
+	s.customer.start().unwrap();
+	wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
+	assert!(s.provider.blip36_test_next_hop(part).is_none(), "failed back upstream");
+	assert!(s.provider.blip36_test_peer_supports_on_the_fly(&s.customer.node_id()));
+	tokio::time::sleep(Duration::from_secs(6)).await;
+	assert!(s.offers_received().is_empty(), "never offered");
+	assert!(s.parts(payment_hash).is_empty(), "no record is made");
+	s.stop();
 }

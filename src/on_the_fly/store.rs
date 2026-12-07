@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use bitcoin::hashes::{sha256, Hash, HashEngine};
 use bitcoin::secp256k1::PublicKey;
+use lightning::chain::channelmonitor::HTLC_FAIL_BACK_BUFFER;
 use lightning::ln::channelmanager::InterceptId;
 use lightning::ln::msgs::DecodeError;
 use lightning::types::payment::PaymentHash;
@@ -48,6 +49,22 @@ pub(crate) const RECORD_MIN_AGE_SECS: u64 = 24 * 60 * 60;
 /// retrying one hash could otherwise grow one stored value without end. A part over it is failed
 /// back, never offered. Far above any multi-part payment's part count.
 pub(crate) const MAX_PARTS_PER_RECORD: usize = 64;
+
+/// bLIP-36 8/8: how close to its CLTV expiry a part offered may come before its hash is failed
+/// (design §8): bLIP-36 "If one of the offered `will_add_htlc` is close to its CLTV expiry: ...
+/// MUST fail all matching upstream HTLCs. MUST forget all `will_add_htlc` associated with those
+/// `payment_hash`es" (lines 170-173) leaves "close" open. At `cltv_expiry <= height + 40` the
+/// customer's LDK refuses the part as a final HTLC anyway (`onion_payment.rs:432` at
+/// `847c8885e`), and it is one block before rust-lightning's own backstop fails an intercepted
+/// HTLC alone (`height >= cltv_expiry - HTLC_FAIL_BACK_BUFFER`, `channelmanager.rs:17425`), so
+/// the whole hash is failed and forgotten first.
+pub(crate) const EXPIRY_MARGIN_BLOCKS: u32 = HTLC_FAIL_BACK_BUFFER + 1;
+
+/// bLIP-36 8/8: whether a part expiring at `cltv_expiry` is within [`EXPIRY_MARGIN_BLOCKS`] of
+/// the best block `height`.
+pub(crate) fn near_its_expiry(cltv_expiry: u32, height: u32) -> bool {
+	cltv_expiry <= height.saturating_add(EXPIRY_MARGIN_BLOCKS)
+}
 
 /// A record's identity: one customer's payment hash. Two customers never share a record, even if
 /// a payer reused a hash.
@@ -228,6 +245,36 @@ impl Record {
 			return None;
 		}
 		Some((ended, connection))
+	}
+
+	/// bLIP-36 8/8: if one of the parts offered in this run is within [`EXPIRY_MARGIN_BLOCKS`] of
+	/// its expiry at `height`, ends every part offered in this run (design §8). Returns the parts
+	/// the caller fails upstream, once.
+	pub(crate) fn near_expiry(&mut self, height: u32) -> Vec<InterceptId> {
+		let near = self
+			.parts
+			.iter()
+			.any(|p| p.state == PartState::Offered && near_its_expiry(p.cltv_expiry, height));
+		if !near {
+			return Vec::new();
+		}
+		self.end_all_offered()
+	}
+
+	/// bLIP-36 8/8: as the timer's expiry ([`Self::expire`]), with no `warning`: in phase B, ends
+	/// every part offered in this run and stops the timer. Returns the parts the caller fails
+	/// upstream, once. A restored, ending or ended part is left to its own path (§10).
+	fn end_all_offered(&mut self) -> Vec<InterceptId> {
+		if self.phase != Phase::Offered {
+			return Vec::new();
+		}
+		self.deadline = None;
+		let mut ended = Vec::new();
+		for part in self.parts.iter_mut().filter(|p| p.state == PartState::Offered) {
+			part.state = PartState::Ended;
+			ended.push(part.intercept_id);
+		}
+		ended
 	}
 
 	/// bLIP-36 6/8: ends the part a `will_fail_htlc` or `will_fail_malformed_htlc` names, if it
@@ -610,6 +657,45 @@ impl Records {
 			}
 		}
 		expired
+	}
+
+	/// bLIP-36 8/8: runs [`Record::near_expiry`] on every record at `height`: the keys with the
+	/// parts to fail upstream. Each such record's `changed_at` is set to `now`; the caller saves
+	/// it with [`Self::save`].
+	pub(crate) fn near_expiry(&self, height: u32, now: u64) -> Vec<(Key, Vec<InterceptId>)> {
+		let mut state = self.state.lock().expect("lock");
+		let mut ended = Vec::new();
+		for (key, record) in state.records.iter_mut() {
+			let parts = record.near_expiry(height);
+			if !parts.is_empty() {
+				record.changed_at = now;
+				ended.push((*key, parts));
+			}
+		}
+		ended
+	}
+
+	/// bLIP-36 8/8: a part of `key` about to be offered, expiring at `cltv_expiry`: if it is
+	/// within [`EXPIRY_MARGIN_BLOCKS`] of `height`, it is never offered and its hash is failed
+	/// (design §6 step 1, §8). Then `Some`, with the parts of `key` offered in this run, now
+	/// ended, which the caller fails upstream with the arriving one; `None` if it isn't near. The
+	/// record's `changed_at` is set to `now` only if a part ended; the caller saves it.
+	pub(crate) fn arriving_near_expiry(
+		&self, key: &Key, cltv_expiry: u32, height: u32, now: u64,
+	) -> Option<Vec<InterceptId>> {
+		if !near_its_expiry(cltv_expiry, height) {
+			return None;
+		}
+		let mut state = self.state.lock().expect("lock");
+		let record = match state.records.get_mut(key) {
+			Some(record) => record,
+			None => return Some(Vec::new()),
+		};
+		let ended = record.end_all_offered();
+		if !ended.is_empty() {
+			record.changed_at = now;
+		}
+		Some(ended)
 	}
 
 	/// bLIP-36 7/8: runs [`Record::begin_ending`] on every record of `customer`: the keys with
@@ -1630,5 +1716,94 @@ mod tests {
 		// Forgotten by the next one that finds the record gone.
 		runtime.block_on(records.save(&key)).unwrap();
 		assert!(records.state.lock().unwrap().save_locks.is_empty());
+	}
+
+	/// bLIP-36 8/8, design §8: the margin is 40 blocks, one before rust-lightning's own backstop
+	/// for an intercepted HTLC (`height >= cltv_expiry - 39`).
+	#[test]
+	fn the_expiry_margin_is_40_blocks_one_before_rust_lightnings_backstop() {
+		assert_eq!(EXPIRY_MARGIN_BLOCKS, 40);
+		assert!(!near_its_expiry(1_000, 959));
+		assert!(near_its_expiry(1_000, 960));
+		assert!(near_its_expiry(1_000, 1_000));
+		assert!(near_its_expiry(u32::MAX, u32::MAX - 1));
+		// The backstop fires at 961, a block after us.
+		assert!(960 < 1_000 - HTLC_FAIL_BACK_BUFFER);
+	}
+
+	/// bLIP-36 lines 170-173, design §8: one part offered within the margin ends every part of
+	/// its hash offered in this run and stops the timer; a restored, ending or ended part is left
+	/// to its own path, and a part out of the margin alone ends nothing.
+	#[test]
+	fn a_part_offered_within_the_margin_ends_every_offered_part_of_its_hash() {
+		let mut near = offered(1);
+		near.cltv_expiry = 1_000;
+		let mut far = offered(2);
+		far.cltv_expiry = 2_000;
+		let mut restored = part(3, PartState::Restored);
+		restored.cltv_expiry = 900;
+		let mut ending = offered(4);
+		ending.state = PartState::Ending;
+		ending.cltv_expiry = 900;
+		let mut r = record(Phase::Offered, vec![near, far, restored, ending], NOW);
+		r.deadline = Some(Instant::now() + Duration::from_secs(90));
+		assert!(r.near_expiry(959).is_empty(), "41 blocks out: not yet");
+		assert!(r.deadline.is_some());
+		assert_eq!(r.near_expiry(960), vec![InterceptId([1; 32]), InterceptId([2; 32])]);
+		let states: Vec<_> = r.parts.iter().map(|p| p.state).collect();
+		assert_eq!(
+			states,
+			vec![PartState::Ended, PartState::Ended, PartState::Restored, PartState::Ending]
+		);
+		assert_eq!(r.deadline, None, "the timer stops");
+		assert!(r.near_expiry(2_000).is_empty(), "once");
+
+		// Only a part offered in this run counts.
+		let mut restored = part(5, PartState::Restored);
+		restored.cltv_expiry = 900;
+		let mut r = record(Phase::Offered, vec![restored, offered(6)], NOW);
+		assert!(r.near_expiry(900).is_empty());
+		// Only in phase B.
+		let mut r = record(Phase::Negotiating, vec![offered(7)], NOW);
+		assert!(r.near_expiry(u32::MAX).is_empty());
+		assert!(r.end_all_offered().is_empty());
+		assert_eq!(r.parts[0].state, PartState::Offered);
+	}
+
+	/// bLIP-36 8/8: the tick's check touches only the hashes with a part within the margin, and
+	/// the check before an offer only the record it names; each marks a record changed only if a
+	/// part ended.
+	#[test]
+	fn only_a_hash_near_its_expiry_is_ended_and_marked_changed() {
+		let records = Records::new(store(), logger());
+		let (near, far) =
+			((customer(1), PaymentHash([1; 32])), (customer(1), PaymentHash([2; 32])));
+		let mut part = offered(1);
+		part.cltv_expiry = 1_000;
+		records.update(near, NOW, |r| r.add_offered(part)).unwrap();
+		let mut part = offered(2);
+		part.cltv_expiry = 2_000;
+		records.update(far, NOW, |r| r.add_offered(part)).unwrap();
+		assert!(records.near_expiry(959, NOW + 5).is_empty());
+		assert_eq!(records.get(&near).unwrap().changed_at, NOW);
+		assert_eq!(records.near_expiry(960, NOW + 5), vec![(near, vec![InterceptId([1; 32])])]);
+		assert_eq!(records.get(&near).unwrap().changed_at, NOW + 5);
+		assert_eq!(records.get(&far).unwrap().changed_at, NOW);
+		assert_eq!(records.get(&far).unwrap().parts[0].state, PartState::Offered);
+
+		// A part arriving within the margin: the hash's offered parts end with it, once.
+		assert_eq!(records.arriving_near_expiry(&far, 1_000, 959, NOW + 10), None);
+		assert_eq!(records.get(&far).unwrap().parts[0].state, PartState::Offered);
+		assert_eq!(
+			records.arriving_near_expiry(&far, 1_000, 960, NOW + 10),
+			Some(vec![InterceptId([2; 32])])
+		);
+		assert_eq!(records.get(&far).unwrap().changed_at, NOW + 10);
+		assert_eq!(records.get(&far).unwrap().parts[0].state, PartState::Ended);
+		assert_eq!(records.arriving_near_expiry(&far, 1_000, 960, NOW + 20), Some(vec![]));
+		assert_eq!(records.get(&far).unwrap().changed_at, NOW + 10);
+		let unknown = (customer(2), PaymentHash([2; 32]));
+		assert_eq!(records.arriving_near_expiry(&unknown, 1_000, 960, NOW), Some(vec![]));
+		assert!(records.get(&unknown).is_none(), "no record is made");
 	}
 }

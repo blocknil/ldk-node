@@ -886,6 +886,14 @@ impl HeldPayments {
 			.collect()
 	}
 
+	/// bLIP-36 8/8: the intercept ids held right now for `payment_hash`, for the tests to read
+	/// their expiry.
+	#[cfg(feature = "blip36-test-peer")]
+	pub(crate) fn test_held(&self, payment_hash: &PaymentHash) -> Vec<InterceptId> {
+		let held = self.held.lock().expect("lock");
+		held.iter().filter(|h| &h.payment_hash == payment_hash).map(|h| h.intercept_id).collect()
+	}
+
 	/// Holds that ended, newest first.
 	pub(crate) fn recent(&self) -> Vec<HoldRecord> {
 		self.ledger.recent()

@@ -4068,6 +4068,13 @@ impl Node {
 		self.channel_manager.intercepted_htlc_next_hop(intercept_id)
 	}
 
+	/// The intercept ids `held_payments` holds right now for `payment_hash` (8/8).
+	pub fn blip36_test_held(
+		&self, payment_hash: lightning::types::payment::PaymentHash,
+	) -> Vec<lightning::ln::channelmanager::InterceptId> {
+		self.held_payments.test_held(&payment_hash)
+	}
+
 	/// Holds this node's bLIP-36 record saves back before their write, or lets them go (4/8).
 	pub fn blip36_test_hold_saves(&self, hold: bool) {
 		self.on_the_fly.test_hold_saves(hold)

@@ -46,7 +46,9 @@ use lightning::util::ser::LengthLimitedRead;
 use lightning_types::features::InitFeatures;
 use msgs::{OnTheFlyMessage, WillAddHtlc};
 pub(crate) use send_only::SendOnly;
-use store::{Key, LoadError, NotAdded, Origin, Part, PartState, Records, Run};
+use store::{
+	Key, LoadError, NotAdded, Origin, Part, PartState, Records, Run, EXPIRY_MARGIN_BLOCKS,
+};
 
 use crate::held_payments::now_secs;
 use crate::logger::{log_debug, log_error, log_info, log_warn, LdkLogger, Logger};
@@ -289,6 +291,36 @@ impl OnTheFly {
 				return;
 			},
 		};
+		// bLIP-36 8/8: a part already within the expiry margin is never offered; its hash's
+		// parts offered so far are failed with it (design §6 step 1, §8). It isn't recorded: if a
+		// crash loses its fail, its replayed `HTLCIntercepted` comes here again.
+		let height = context.channel_manager.current_best_block().height;
+		let key = (customer, payment_hash);
+		if let Some(ended) =
+			self.records.arriving_near_expiry(&key, next_hop.cltv_expiry, height, now_secs())
+		{
+			log_info!(
+				self.logger,
+				"A payment for customer {} expires at {}, within {} blocks of height {}: failing it and {} offered part(s) of its hash back",
+				customer,
+				next_hop.cltv_expiry,
+				EXPIRY_MARGIN_BLOCKS,
+				height,
+				ended.len()
+			);
+			self.fail_upstream(context, intercept_id);
+			for ended in &ended {
+				self.fail_upstream(context, *ended);
+			}
+			if !ended.is_empty() {
+				self.process_events();
+				let this = Arc::clone(self);
+				context.runtime.spawn_cancellable_background_task(async move {
+					let _ = this.records.save(&key).await;
+				});
+			}
+			return;
+		}
 		// 2. The connection it is made for, then the record. The customer may have left since
 		// `takes`: a part never offered is failed back rather than held again, so it is in one
 		// place only (design §6).
@@ -310,7 +342,6 @@ impl OnTheFly {
 		};
 		let mut offer_id = [0u8; 32];
 		getrandom::fill(&mut offer_id).expect("getrandom failed");
-		let key = (customer, payment_hash);
 		let part = Part {
 			intercept_id,
 			offer_id,
@@ -412,14 +443,35 @@ impl OnTheFly {
 	/// record saved, and a `warning` sent to the customer if it is still on the connection the
 	/// last part was offered on: bLIP-36 "SHOULD send a `warning` to its peer" (line 148), with
 	/// eclair's text.
+	///
+	/// bLIP-36 8/8: on the same tick, ends every hash with a part offered within
+	/// [`EXPIRY_MARGIN_BLOCKS`] of its expiry (design §8), the same way without the `warning`:
+	/// the spec asks for none there (lines 170-173).
 	pub(crate) fn expire(self: &Arc<Self>) {
 		let context = match self.context.get() {
 			Some(context) => context,
 			None => return,
 		};
-		let expired = self.records.expire(Instant::now(), now_secs());
-		if expired.is_empty() {
+		let now = now_secs();
+		let expired = self.records.expire(Instant::now(), now);
+		let height = context.channel_manager.current_best_block().height;
+		let near = self.records.near_expiry(height, now);
+		if expired.is_empty() && near.is_empty() {
 			return;
+		}
+		for ((customer, payment_hash), ended) in &near {
+			log_info!(
+				self.logger,
+				"Customer {}'s payment {} has a part within {} blocks of its expiry at height {}: failing {} part(s) back",
+				customer,
+				payment_hash,
+				EXPIRY_MARGIN_BLOCKS,
+				height,
+				ended.len()
+			);
+			for intercept_id in ended {
+				self.fail_upstream(context, *intercept_id);
+			}
 		}
 		for ((customer, payment_hash), ended, connection) in &expired {
 			log_info!(
@@ -447,7 +499,8 @@ impl OnTheFly {
 		// `end_part`; review of 5/8, item 7).
 		let this = Arc::clone(self);
 		context.runtime.spawn_cancellable_background_task(async move {
-			for (key, _, _) in expired {
+			let keys = expired.into_iter().map(|(key, _, _)| key);
+			for key in keys.chain(near.into_iter().map(|(key, _)| key)) {
 				let _ = this.records.save(&key).await;
 			}
 		});
