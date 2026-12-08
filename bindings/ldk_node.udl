@@ -221,6 +221,7 @@ enum NodeError {
 	"ChainSourceNotSupported",
 	"InvalidPayerProof",
 	"InvalidAppMessage",
+	"LspsNotificationNotEnabled",
 	"QuiescenceUnsupported",
 	"QuiescenceFailed",
 };

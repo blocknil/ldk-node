@@ -800,8 +800,9 @@ impl NodeBuilder {
 	/// transport with `handler` (see [`LspsExtensionHandler`]). Without one, a request for a method
 	/// that isn't LSPS's is answered -32601 "Method not found" when this node serves LSPS, and any
 	/// other message that isn't LSPS's makes the node ignore that peer's LSPS messages until it
-	/// reconnects. Without one, [`Node::send_lsps_extension_message`] sends responses and
-	/// notifications but refuses requests, whose answer the node couldn't take.
+	/// reconnects. Without one, [`Node::send_lsps_extension_message`] refuses every message: a
+	/// request, whose answer the node couldn't take; a notification, which no peer can have
+	/// enabled by calling one of the node's methods; and a response, with no request to answer.
 	///
 	/// [`Node::send_lsps_extension_message`]: crate::Node::send_lsps_extension_message
 	pub fn set_lsps_extension_handler(
@@ -2768,11 +2769,30 @@ fn build_with_store_internal(
 			}
 		}
 
-		// Blocknil patch (bLIP-50 vendor methods): see `lsps_extension`.
-		if let Some(handler) = lsps_extension_handler {
-			liquidity_source_builder
-				.lsps_extension(Arc::new(LspsExtension::new(handler, Arc::clone(&logger))));
-		}
+		// Blocknil patch (bLIP-50 vendor methods): see `lsps_extension`. Only a channel that cost
+		// something counts, so a peer can't add to the store for free: one we opened, or one with
+		// its funding confirmed. An inbound channel we accepted but that is unfunded or unconfirmed
+		// costs the peer nothing (as LDK's own count of unfunded channels has it).
+		let has_channel = {
+			let channel_manager = Arc::clone(&channel_manager);
+			Box::new(move |peer: &PublicKey| {
+				channel_manager.list_channels_with_counterparty(peer).iter().any(|channel| {
+					channel.is_outbound
+						|| channel.is_channel_ready
+						|| channel.confirmations.unwrap_or(0) > 0
+				})
+			})
+		};
+		let lsps_extension = runtime
+			.block_on(LspsExtension::load(
+				lsps_extension_handler,
+				has_channel,
+				Arc::clone(&kv_store),
+				Arc::downgrade(&runtime),
+				Arc::clone(&logger),
+			))
+			.map_err(|_| BuildError::ReadFailed)?;
+		liquidity_source_builder.lsps_extension(Arc::new(lsps_extension));
 
 		let liquidity_source = runtime
 			.block_on(async move { liquidity_source_builder.build().await.map(Arc::new) })?;

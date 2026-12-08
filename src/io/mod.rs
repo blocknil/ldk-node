@@ -122,3 +122,9 @@ pub(crate) const BDK_WALLET_ADDRESS_POOL_KEY: &str = "address_pool";
 ///
 /// [`StaticInvoice`]: lightning::offers::static_invoice::StaticInvoice
 pub(crate) const STATIC_INVOICE_STORE_PRIMARY_NAMESPACE: &str = "static_invoices";
+
+/// Blocknil patch (bLIP-50 vendor methods): the peers that called one of this node's own methods
+/// at least once, one key per peer: its node id, as 66 lowercase hex characters (see
+/// `crate::lsps_extension`).
+pub(crate) const LSPS_EXTENSION_CALLED_PEERS_PRIMARY_NAMESPACE: &str = "lsps_extension";
+pub(crate) const LSPS_EXTENSION_CALLED_PEERS_SECONDARY_NAMESPACE: &str = "called_peers";
