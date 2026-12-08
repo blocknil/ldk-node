@@ -986,7 +986,14 @@ impl Node {
 		}
 
 		// Setup background processing
-		let background_persister = Arc::clone(&self.kv_store);
+		// Blocknil patch (bLIP-36 part cap): the same store, with its `ChannelManager` writes
+		// counted, so a tombstone is dropped only once its fail is on disk. Every call passes
+		// through unchanged, whatever the setting (`on_the_fly::manager_writes`).
+		let background_persister: Arc<DynStore> =
+			Arc::new(on_the_fly::manager_writes::ManagerWriteCounter::new(
+				Arc::clone(&self.kv_store),
+				self.on_the_fly.manager_writes(),
+			));
 		let background_event_handler = Arc::clone(&event_handler);
 		let background_chain_mon = Arc::clone(&self.chain_monitor);
 		let background_chan_man = Arc::clone(&self.channel_manager);
@@ -4087,6 +4094,17 @@ impl Node {
 	/// Holds this node's bLIP-36 record saves back before their write, or lets them go (4/8).
 	pub fn blip36_test_hold_saves(&self, hold: bool) {
 		self.on_the_fly.test_hold_saves(hold)
+	}
+
+	/// Sets this node's bLIP-36 part cap, the most live parts a record holds (part cap).
+	pub fn blip36_test_set_max_parts(&self, max: usize) {
+		self.on_the_fly.test_set_max_parts(max)
+	}
+
+	/// Stops counting this node's `ChannelManager` writes as completed, as if each were still
+	/// under way, or counts them again; the writes go through (part cap).
+	pub fn blip36_test_hold_manager_writes(&self, hold: bool) {
+		self.on_the_fly.test_hold_manager_writes(hold)
 	}
 
 	/// Has this node's bLIP-36 offers meet `fault` from now on, or none (4/8).

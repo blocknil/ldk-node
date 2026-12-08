@@ -33,6 +33,7 @@ use lightning::util::persist::KVStore;
 use lightning::util::ser::{Readable, Writeable};
 use lightning::{impl_writeable_tlv_based, io};
 
+use super::manager_writes::ManagerWrites;
 use super::Connection;
 use crate::hex_utils;
 use crate::logger::{log_error, log_info, LdkLogger, Logger};
@@ -44,10 +45,15 @@ pub(crate) const NAMESPACE: &str = "blocknil_blip36";
 pub(crate) const HELD_NAMESPACE: &str = "held";
 /// A record is cleaned up no sooner than this after it last changed (design §5.2).
 pub(crate) const RECORD_MIN_AGE_SECS: u64 = 24 * 60 * 60;
-/// The most parts one record holds, ended ones included (review of 3/8, item 8). Every part stays
-/// at least a day as a tombstone and the whole record is rewritten on each change, so a payer
-/// retrying one hash could otherwise grow one stored value without end. A part over it is failed
-/// back, never offered. Far above any multi-part payment's part count.
+/// The most live parts (offered, restored or ending) one record holds (review of 3/8, item 8);
+/// a part over it is failed back, never offered. Far above any multi-part payment's part count.
+///
+/// Ended parts (tombstones) don't count (Esra, 2026-12-08, "yes follow the spec": bLIP-36 says
+/// the provider "SHOULD send `will_add_htlc`" when it lacks the balance, line 139, and sets no
+/// cap). They still bound the stored value, which is rewritten whole on each change: while the
+/// record holds this many parts or more, a new part drops the oldest tombstones whose fail is on
+/// rust-lightning's disk ([`Record::add_offered_dropping`]). So a payer retrying one hash is never
+/// refused while fewer than this many of its parts are live (design §11 item 16).
 pub(crate) const MAX_PARTS_PER_RECORD: usize = 64;
 
 /// bLIP-36 8/8: how close to its CLTV expiry a part offered may come before its hash is failed
@@ -55,9 +61,14 @@ pub(crate) const MAX_PARTS_PER_RECORD: usize = 64;
 /// MUST fail all matching upstream HTLCs. MUST forget all `will_add_htlc` associated with those
 /// `payment_hash`es" (lines 170-173) leaves "close" open. At `cltv_expiry <= height + 40` the
 /// customer's LDK refuses the part as a final HTLC anyway (`onion_payment.rs:432` at
-/// `847c8885e`), and it is one block before rust-lightning's own backstop fails an intercepted
-/// HTLC alone (`height >= cltv_expiry - HTLC_FAIL_BACK_BUFFER`, `channelmanager.rs:17425`), so
-/// the whole hash is failed and forgotten first.
+/// `cdd157cf`), and it is one block before rust-lightning's own backstop fails an intercepted
+/// HTLC alone (`height >= cltv_expiry - HTLC_FAIL_BACK_BUFFER`, `channelmanager.rs:17476` at
+/// `cdd157cf`), so the whole hash is failed and forgotten first.
+///
+/// Applied from phase B on, as soon as a part is offered: lines 170-173 sit under the receipt of
+/// `open_channel2` (and reach `splice_init` through line 187, "similar requirements"), after the
+/// provider answers, and the spec says nothing of a hash still in phase B. Failing it there too
+/// is our choice (design §8, §11 item 3).
 pub(crate) const EXPIRY_MARGIN_BLOCKS: u32 = HTLC_FAIL_BACK_BUFFER + 1;
 
 /// bLIP-36 8/8: whether a part expiring at `cltv_expiry` is within [`EXPIRY_MARGIN_BLOCKS`] of
@@ -188,7 +199,7 @@ pub(crate) enum NotAdded {
 	/// this run, so the HTLC is already in hand and must not be failed for this attempt (review of
 	/// 4/8, item 3); otherwise it is a tombstone or a part of an earlier run, never offered again.
 	AlreadyThere { live: bool },
-	/// The record holds [`MAX_PARTS_PER_RECORD`] parts.
+	/// The record holds [`MAX_PARTS_PER_RECORD`] live parts.
 	Full,
 	/// The record isn't in phase B (stage F's phases; stage D never makes them).
 	NotOffering,
@@ -201,8 +212,21 @@ impl Record {
 
 	/// bLIP-36 4/8: adds `part`, offered. A record in B holding only ended parts, or parts of an
 	/// earlier run, takes it as one more part (design §6). The hash's timer is (re)started only
-	/// when its `will_add_htlc` is sent ([`Records::while_offered`]).
+	/// when its `will_add_htlc` is sent ([`Records::while_offered`]). Drops no tombstone: see
+	/// [`Self::add_offered_dropping`].
+	#[cfg(test)]
 	pub(crate) fn add_offered(&mut self, part: Part) -> Result<(), NotAdded> {
+		self.add_offered_dropping(part, MAX_PARTS_PER_RECORD, &|_| false).map(|_| ())
+	}
+
+	/// As [`Self::add_offered`], with the part cap (design §11 item 16): refused only if the
+	/// record already holds `max` live parts. While it holds `max` parts or more, the oldest
+	/// tombstones that `on_disk` says rust-lightning no longer holds are dropped first; a
+	/// tombstone it may still hold stays, even past `max`, as it alone fails the part again after
+	/// a crash (design §5.2). Returns the intercept ids dropped.
+	pub(crate) fn add_offered_dropping(
+		&mut self, part: Part, max: usize, on_disk: &dyn Fn(&InterceptId) -> bool,
+	) -> Result<Vec<InterceptId>, NotAdded> {
 		if self.phase != Phase::Offered {
 			return Err(NotAdded::NotOffering);
 		}
@@ -210,18 +234,30 @@ impl Record {
 			let live = matches!(there.state, PartState::Offered | PartState::Ending);
 			return Err(NotAdded::AlreadyThere { live });
 		}
-		if self.parts.len() >= MAX_PARTS_PER_RECORD {
+		if self.parts.iter().filter(|p| p.state != PartState::Ended).count() >= max {
 			return Err(NotAdded::Full);
+		}
+		let mut dropped = Vec::new();
+		while self.parts.len() >= max {
+			// The parts are in the order they were added: the first such is the oldest.
+			let oldest = self
+				.parts
+				.iter()
+				.position(|p| p.state == PartState::Ended && on_disk(&p.intercept_id));
+			match oldest {
+				Some(index) => dropped.push(self.parts.remove(index).intercept_id),
+				None => break,
+			}
 		}
 		debug_assert_eq!(part.state, PartState::Offered);
 		self.parts.push(part);
-		Ok(())
+		Ok(dropped)
 	}
 
 	/// bLIP-36 5/8: if the hash's `will_add_htlc_timeout` timer has run out at `now`, ends every
 	/// part offered in this run and stops the timer: bLIP-36 "If the `will_add_htlc_timeout` timer
 	/// expires before signing a matching funding transaction: MUST fail all matching upstream
-	/// HTLCs. MUST forget all `will_add_htlc` associated with that `payment_hash`" (lines 145-147;
+	/// HTLCs. MUST forget all `will_add_htlc` associated with that `payment_hash`" (lines 146-148;
 	/// design §7). Returns the parts the caller fails upstream, once, and the connection the last
 	/// of them was offered on, for the `warning`. Only in phase B: stage F stops the timer at
 	/// signing. A restored, ending or ended part is left to its own path (§10).
@@ -264,6 +300,12 @@ impl Record {
 	/// bLIP-36 8/8: as the timer's expiry ([`Self::expire`]), with no `warning`: in phase B, ends
 	/// every part offered in this run and stops the timer. Returns the parts the caller fails
 	/// upstream, once. A restored, ending or ended part is left to its own path (§10).
+	///
+	/// bLIP-36's "all matching upstream HTLCs" (lines 147, 172, 200) is read as the parts offered
+	/// for this `(customer, payment_hash)`, the parts of this record. Parts of the same hash still
+	/// on offline hold in `held_payments` were never offered and are left held: they may be a
+	/// payer's retry that should wake the phone (design §5.1, §11 item 6). [`Self::expire`],
+	/// [`Self::begin_ending`] and [`Self::take_back`] read it the same way.
 	fn end_all_offered(&mut self) -> Vec<InterceptId> {
 		if self.phase != Phase::Offered {
 			return Vec::new();
@@ -483,12 +525,22 @@ struct State {
 	/// snapshot never overwrites a newer one. Kept by key, not in the record, so a clean-up's
 	/// delete and a new record's first save of the same key are ordered too.
 	save_locks: HashMap<Key, Arc<tokio::sync::Mutex<()>>>,
+	/// Part cap: for each part of a record failed upstream in this run, how many `ChannelManager`
+	/// writes were called just after its fail ([`ManagerWrites::started`]), so its tombstone may
+	/// be dropped once that fail is on disk ([`ManagerWrites::on_disk_since`]).
+	failed: HashMap<InterceptId, u64>,
 }
 
 /// Blocknil patch (bLIP-36 3/8): the records, in memory and in the store.
 pub(crate) struct Records {
 	store: Arc<DynStore>,
 	state: Mutex<State>,
+	/// Part cap: the `ChannelManager` writes the background processor made (design §11 item 16).
+	writes: Arc<ManagerWrites>,
+	/// Test only (`blip36-test-peer`): the part cap, [`MAX_PARTS_PER_RECORD`] unless a test sets
+	/// another.
+	#[cfg(feature = "blip36-test-peer")]
+	test_max_parts: std::sync::atomic::AtomicUsize,
 	/// Test only (`blip36-test-peer`): holds every save back before its write while set.
 	#[cfg(feature = "blip36-test-peer")]
 	test_hold: TestHold,
@@ -510,6 +562,9 @@ impl Records {
 		Self {
 			store,
 			state: Mutex::new(State::default()),
+			writes: Arc::new(ManagerWrites::default()),
+			#[cfg(feature = "blip36-test-peer")]
+			test_max_parts: std::sync::atomic::AtomicUsize::new(MAX_PARTS_PER_RECORD),
 			#[cfg(feature = "blip36-test-peer")]
 			test_hold: TestHold::default(),
 			logger,
@@ -565,13 +620,37 @@ impl Records {
 			records.insert(key, record);
 		}
 		let count = records.len();
+		// Part cap (design §11 item 16): a tombstone of an earlier run whose HTLC rust-lightning
+		// doesn't hold now, as read from its disk, can never be raised again: dropped, in memory.
+		// The stored copy loses it at the record's next save; until then a load drops it again.
+		// Two premises (review of the part cap, findings 2 and 3):
+		// - rust-lightning's `RECONSTRUCT_HTLCS_FROM_CHANS` mode is off (`None` at `cdd157cf`,
+		//   `channelmanager.rs:18769`). With it on, `pending_intercepted_htlcs` is empty at read
+		//   (`21380-21382`), `is_held` is false for every tombstone, and a part whose fail a crash
+		//   lost would be held and offered a second time at the first restart (design §11 item
+		//   14);
+		// - we see `HTLCIntercepted` for an HTLC only after a `ChannelManager` holding it in
+		//   `pending_intercepted_htlcs` is on disk: forwards are processed on the background
+		//   processor, which writes the `ChannelManager` and awaits it before it handles events
+		//   at its next loop's top (`lightning-background-processor` `lib.rs:1034`, `1054-1056`,
+		//   `1331-1333`), or at start, from what was read off disk (`src/lib.rs:924`). Handling
+		//   events or processing forwards anywhere else would break it: a tombstone could exist
+		//   while the disk holds its HTLC only as an undecoded add.
+		let mut dropped = 0;
+		for record in records.values_mut() {
+			let before = record.parts.len();
+			record.parts.retain(|p| p.state != PartState::Ended || is_held(&p.intercept_id));
+			dropped += before - record.parts.len();
+		}
 		self.state.lock().expect("lock").records = records;
 		let removed = self.clean_up(now, is_held).await;
 		log_info!(
 			self.logger,
-			"Read {} bLIP-36 held record(s); cleaned up {} of them",
+			"Read {} bLIP-36 held record(s); cleaned up {} of them; dropped {} tombstone(s) \
+			 rust-lightning no longer holds",
 			count,
-			removed
+			removed,
+			dropped
 		);
 		Ok(())
 	}
@@ -579,11 +658,63 @@ impl Records {
 	/// Changes the record of `key`, made if there is none, in memory, and sets its `changed_at` to
 	/// `now`. The caller then saves it with [`Self::save`]. `f` must not call back into `Records`:
 	/// it runs under the records' lock.
+	#[cfg(test)]
 	pub(crate) fn update<R>(&self, key: Key, now: u64, f: impl FnOnce(&mut Record) -> R) -> R {
 		let mut state = self.state.lock().expect("lock");
 		let record = state.records.entry(key).or_insert_with(|| Record::new(now));
 		record.changed_at = now;
 		f(record)
+	}
+
+	/// bLIP-36 4/8 and the part cap: adds `part` to the record of `key`, made if there is none,
+	/// with [`Record::add_offered_dropping`], dropping tombstones whose fail is on disk. Sets its
+	/// `changed_at` to `now`; the caller then saves it with [`Self::save`].
+	pub(crate) fn add_offered(&self, key: Key, now: u64, part: Part) -> Result<(), NotAdded> {
+		let max = self.max_parts();
+		let mut state = self.state.lock().expect("lock");
+		let State { records, failed, .. } = &mut *state;
+		let record = records.entry(key).or_insert_with(|| Record::new(now));
+		record.changed_at = now;
+		let on_disk = |id: &InterceptId| {
+			failed.get(id).is_some_and(|started| self.writes.on_disk_since(*started))
+		};
+		let dropped = record.add_offered_dropping(part, max, &on_disk)?;
+		for id in &dropped {
+			failed.remove(id);
+		}
+		Ok(())
+	}
+
+	/// Part cap: notes that `intercept_id` was just failed upstream, with `started` the
+	/// `ChannelManager` writes called by then, if it is a part of a record. Called right after
+	/// the fail, never before.
+	pub(crate) fn note_failed(&self, intercept_id: &InterceptId, started: u64) {
+		let mut state = self.state.lock().expect("lock");
+		let ours = state
+			.records
+			.values()
+			.any(|record| record.parts.iter().any(|p| &p.intercept_id == intercept_id));
+		if ours {
+			state.failed.insert(*intercept_id, started);
+		}
+	}
+
+	/// The `ChannelManager` writes, for the store the background processor writes with.
+	pub(crate) fn manager_writes(&self) -> Arc<ManagerWrites> {
+		Arc::clone(&self.writes)
+	}
+
+	fn max_parts(&self) -> usize {
+		#[cfg(feature = "blip36-test-peer")]
+		return self.test_max_parts.load(std::sync::atomic::Ordering::Acquire);
+		#[cfg(not(feature = "blip36-test-peer"))]
+		MAX_PARTS_PER_RECORD
+	}
+
+	/// Test only (`blip36-test-peer`): sets the part cap.
+	#[cfg(feature = "blip36-test-peer")]
+	pub(crate) fn test_set_max_parts(&self, max: usize) {
+		self.test_max_parts.store(max, std::sync::atomic::Ordering::Release);
 	}
 
 	/// Changes the record of `key` if there is one, in memory, setting its `changed_at` to `now`.
@@ -721,8 +852,10 @@ impl Records {
 	}
 
 	/// bLIP-36 7/8: runs [`Record::begin_ending`] on every record, whoever its customer, at
-	/// `start`, when no offer of this `Node` can still be under way (review of 7/8, L2). Each
-	/// record changed has its `changed_at` set to `now`.
+	/// `start` (review of 7/8, L2). An offer still under way (an application thread can reach
+	/// `offer` through the held-payment handlers) is ended once either way: here if its part is
+	/// already added, or else through its stale connection, which `send` refuses (re-check of the
+	/// 7/8 fix, N3). Each record changed has its `changed_at` set to `now`.
 	pub(crate) fn begin_ending_all(&self, now: u64) {
 		let mut state = self.state.lock().expect("lock");
 		for record in state.records.values_mut() {
@@ -833,7 +966,11 @@ impl Records {
 				let removable =
 					state.records.get(&key).map_or(false, |r| r.removable(now, is_held));
 				if removable {
-					state.records.remove(&key);
+					if let Some(record) = state.records.remove(&key) {
+						for part in &record.parts {
+							state.failed.remove(&part.intercept_id);
+						}
+					}
 				}
 				removable
 			};
@@ -973,6 +1110,10 @@ mod tests {
 		false
 	}
 
+	fn always_held(_: &InterceptId) -> bool {
+		true
+	}
+
 	/// What a record reads back as: its live parts restored, with no origin.
 	fn as_read_back(record: &Record) -> Record {
 		let mut record = record.clone();
@@ -1038,7 +1179,8 @@ mod tests {
 		assert_eq!(store_key(&key).len(), 64);
 
 		let second = Records::new(Arc::clone(&store), logger());
-		runtime().block_on(second.load(NOW + 60, &never_held)).unwrap();
+		// Held, so the load keeps the tombstone (a load drops one rust-lightning doesn't hold).
+		runtime().block_on(second.load(NOW + 60, &always_held)).unwrap();
 		assert_eq!(second.get(&key), Some(as_read_back(&first.get(&key).unwrap())));
 	}
 
@@ -1316,7 +1458,7 @@ mod tests {
 		assert_eq!(stored_keys(&store).len(), 2);
 
 		let reopened = Records::new(Arc::clone(&store), logger());
-		runtime().block_on(reopened.load(NOW, &never_held)).unwrap();
+		runtime().block_on(reopened.load(NOW, &always_held)).unwrap();
 		assert_eq!(reopened.get(&one).unwrap().parts[0].intercept_id, InterceptId([1; 32]));
 		assert_eq!(reopened.get(&two).unwrap().parts[0].intercept_id, InterceptId([2; 32]));
 		assert_eq!(reopened.records_len(), 2);
@@ -1474,12 +1616,157 @@ mod tests {
 			record.add_offered(offered(id)).unwrap();
 		}
 		assert_eq!(record.parts.len(), MAX_PARTS_PER_RECORD);
-		assert_eq!(record.add_offered(offered(200)), Err(NotAdded::Full));
+		// Part 1 is a tombstone, so 63 are live: one more is taken (Esra, 2026-12-08), and
+		// with 64 live the record is full.
+		assert_eq!(record.add_offered(offered(200)), Ok(()));
+		assert_eq!(record.add_offered(offered(201)), Err(NotAdded::Full));
 		for phase in [Phase::Negotiating, Phase::Signed, Phase::Relayed] {
 			let mut record = Record::new(NOW);
 			record.phase = phase;
 			assert_eq!(record.add_offered(offered(1)), Err(NotAdded::NotOffering));
 		}
+	}
+
+	/// Part cap (Esra, 2026-12-08): only live parts count. A record of `max` tombstones takes a
+	/// new part; it drops the oldest tombstones whose fail is on disk, and keeps, past `max`, those
+	/// whose fail may not be (they alone fail a part raised again after a crash).
+	#[test]
+	fn only_live_parts_count_and_only_tombstones_on_disk_are_dropped_oldest_first() {
+		let max = 4;
+		let mut record = Record::new(NOW);
+		for id in 1..=4 {
+			record.parts.push(part(id, PartState::Ended));
+		}
+		let on_disk = |id: &InterceptId| id.0[0] == 2 || id.0[0] == 3;
+		assert_eq!(
+			record.add_offered_dropping(offered(10), max, &on_disk),
+			Ok(vec![InterceptId([2; 32])])
+		);
+		let ids = |r: &Record| r.parts.iter().map(|p| p.intercept_id.0[0]).collect::<Vec<_>>();
+		assert_eq!(ids(&record), vec![1, 3, 4, 10], "the oldest on disk, 2, dropped; 1 kept");
+		assert_eq!(
+			record.add_offered_dropping(offered(11), max, &on_disk),
+			Ok(vec![InterceptId([3; 32])])
+		);
+		assert_eq!(ids(&record), vec![1, 4, 10, 11]);
+		// None left on disk: the part is still taken, past `max`.
+		assert_eq!(record.add_offered_dropping(offered(12), max, &on_disk), Ok(vec![]));
+		assert_eq!(ids(&record), vec![1, 4, 10, 11, 12]);
+		// Three live: one more is taken, the fourth live one fills it.
+		assert_eq!(record.add_offered_dropping(offered(13), max, &on_disk), Ok(vec![]));
+		assert_eq!(
+			record.add_offered_dropping(offered(14), max, &|_| true),
+			Err(NotAdded::Full),
+			"four live parts: full, whatever is on disk"
+		);
+		assert_eq!(ids(&record), vec![1, 4, 10, 11, 12, 13], "a refused add drops nothing");
+	}
+
+	/// Part cap: a payer retrying one hash, each part ended and failed in turn, is never refused,
+	/// and the record never grows past the cap once each fail is on disk (the second
+	/// `ChannelManager` write after it completed).
+	#[test]
+	fn a_retrying_payer_is_never_refused_and_the_record_stays_bounded() {
+		let records = Records::new(store(), logger());
+		let writes = records.manager_writes();
+		let key = (customer(1), PaymentHash([1; 32]));
+		for id in 1..=200u8 {
+			assert_eq!(records.add_offered(key, NOW, offered(id)), Ok(()), "retry {id}");
+			let id = InterceptId([id; 32]);
+			assert!(records.modify(&key, NOW, |r| r.end_offered(&id)).unwrap());
+			records.note_failed(&id, writes.started());
+			// The background processor writes the `ChannelManager` twice after each fail.
+			for _ in 0..2 {
+				let number = writes.begin();
+				writes.complete(number);
+			}
+			assert!(records.get(&key).unwrap().parts.len() <= MAX_PARTS_PER_RECORD);
+		}
+		assert_eq!(records.get(&key).unwrap().parts.len(), MAX_PARTS_PER_RECORD);
+		assert!(records.state.lock().unwrap().failed.len() <= MAX_PARTS_PER_RECORD);
+	}
+
+	/// Part cap, design §5.2: a tombstone is kept until the second `ChannelManager` write called
+	/// after its fail has completed; the first may hold a copy encoded before the fail, and a
+	/// crash then raises the part again, which only the tombstone fails.
+	#[test]
+	fn a_tombstone_whose_fail_may_not_be_on_disk_is_kept() {
+		let records = Records::new(store(), logger());
+		let writes = records.manager_writes();
+		let key = (customer(1), PaymentHash([1; 32]));
+		let fill = |from: u8| {
+			for id in from..from + MAX_PARTS_PER_RECORD as u8 - 1 {
+				records.add_offered(key, NOW, offered(id)).unwrap();
+				let id = InterceptId([id; 32]);
+				records.modify(&key, NOW, |r| r.end_offered(&id));
+			}
+		};
+		records.add_offered(key, NOW, offered(1)).unwrap();
+		records.modify(&key, NOW, |r| r.end_offered(&InterceptId([1; 32])));
+		// Not failed yet (ended, its fail still to come): never dropped.
+		fill(2);
+		records.add_offered(key, NOW, offered(100)).unwrap();
+		assert_eq!(records.get(&key).unwrap().parts.len(), MAX_PARTS_PER_RECORD + 1);
+		records.note_failed(&InterceptId([1; 32]), writes.started());
+		let first = writes.begin();
+		writes.complete(first);
+		records.add_offered(key, NOW, offered(101)).unwrap();
+		assert!(
+			records.take_back(&InterceptId([1; 32]), NOW).is_some(),
+			"one write after the fail: kept, so its raise is failed"
+		);
+		let second = writes.begin();
+		writes.complete(second);
+		records.add_offered(key, NOW, offered(102)).unwrap();
+		assert!(
+			records.get(&key).unwrap().parts.iter().all(|p| p.intercept_id != InterceptId([1; 32])),
+			"two writes after the fail: dropped"
+		);
+		assert!(!records.state.lock().unwrap().failed.contains_key(&InterceptId([1; 32])));
+	}
+
+	/// Part cap: a record's clean-up forgets its parts' noted fails too, so the map can't keep
+	/// entries for parts no record holds (review of the part cap, finding 6, M7).
+	#[test]
+	fn a_clean_up_forgets_the_noted_fails_of_the_records_it_removes() {
+		let records = Records::new(store(), logger());
+		let key = (customer(1), PaymentHash([1; 32]));
+		records.add_offered(key, NOW - RECORD_MIN_AGE_SECS, offered(1)).unwrap();
+		records.modify(&key, NOW - RECORD_MIN_AGE_SECS, |r| r.end_offered(&InterceptId([1; 32])));
+		records.note_failed(&InterceptId([1; 32]), 0);
+		assert_eq!(runtime().block_on(records.clean_up(NOW, &never_held)), 1);
+		assert!(records.state.lock().unwrap().failed.is_empty());
+	}
+
+	/// Part cap: only a part of a record is noted as failed.
+	#[test]
+	fn only_a_part_of_a_record_is_noted_failed() {
+		let records = Records::new(store(), logger());
+		records.add_offered((customer(1), PaymentHash([1; 32])), NOW, offered(1)).unwrap();
+		records.note_failed(&InterceptId([9; 32]), 0);
+		records.note_failed(&InterceptId([1; 32]), 0);
+		let failed = records.state.lock().unwrap().failed.clone();
+		assert_eq!(failed.keys().collect::<Vec<_>>(), vec![&InterceptId([1; 32])]);
+	}
+
+	/// Part cap: at load, a tombstone of an earlier run that rust-lightning doesn't hold is
+	/// dropped; one it holds is kept, for its `HTLCIntercepted`; a part not ended is kept.
+	#[test]
+	fn a_load_drops_the_tombstones_rust_lightning_no_longer_holds() {
+		let store = store();
+		let key = (customer(1), PaymentHash([1; 32]));
+		let parts = vec![
+			part(1, PartState::Ended),
+			part(2, PartState::Ended),
+			part(3, PartState::Restored),
+		];
+		write_raw(&store, &store_key(&key), encode(&key, &record(Phase::Offered, parts, NOW)));
+		let records = Records::new(Arc::clone(&store), logger());
+		let held = |id: &InterceptId| id.0[0] == 2;
+		runtime().block_on(records.load(NOW, &held)).unwrap();
+		let ids: Vec<_> =
+			records.get(&key).unwrap().parts.iter().map(|p| p.intercept_id.0[0]).collect();
+		assert_eq!(ids, vec![2, 3]);
 	}
 
 	#[test]
