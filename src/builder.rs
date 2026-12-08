@@ -98,6 +98,7 @@ use crate::liquidity::{LSPS2ServiceConfig, LSPS5ServiceConfig, LiquiditySourceBu
 use crate::lnurl_auth::LnurlAuth;
 use crate::logger::{log_error, LdkLogger, LogLevel, LogWriter, Logger};
 use crate::message_handler::{AppMessageHandler, AppMessages, NodeCustomMessageHandler};
+use crate::on_the_fly::OnTheFly;
 use crate::payment::asynchronous::om_mailbox::OnionMessageMailbox;
 use crate::payment::forwarding_store::ForwardingStore;
 #[cfg(feature = "unified-payments")]
@@ -248,6 +249,9 @@ pub enum BuildError {
 	ChainTipFetchFailed,
 	/// The configured wallet rescan height is above the current chain tip.
 	WalletRescanHeightTooHigh,
+	/// Blocknil patch (bLIP-36 4/8): `Config::will_add_htlc_timeout_secs` is below bLIP-36's 90
+	/// seconds, or too large for the clock (centuries).
+	InvalidWillAddHtlcTimeout,
 }
 
 impl fmt::Display for BuildError {
@@ -294,6 +298,9 @@ impl fmt::Display for BuildError {
 			},
 			Self::WalletRescanHeightTooHigh => {
 				write!(f, "Wallet rescan height is above the current chain tip.")
+			},
+			Self::InvalidWillAddHtlcTimeout => {
+				write!(f, "The will_add_htlc timeout is below bLIP-36's 90 seconds, or too large.")
 			},
 		}
 	}
@@ -1707,6 +1714,22 @@ fn build_with_store_internal(
 ) -> Result<Node, BuildError> {
 	optionally_install_rustls_cryptoprovider();
 
+	// Blocknil patch (bLIP-36 4/8): bLIP-36's SHOULD, kept whatever the setting. A timeout no
+	// clock can add (centuries) is refused too, so a deadline never overflows (review of 4/8,
+	// item 7).
+	let timeout = std::time::Duration::from_secs(config.will_add_htlc_timeout_secs);
+	if config.will_add_htlc_timeout_secs < crate::config::MIN_WILL_ADD_HTLC_TIMEOUT_SECS
+		|| std::time::Instant::now().checked_add(timeout.saturating_mul(2)).is_none()
+	{
+		log_error!(
+			logger,
+			"will_add_htlc_timeout_secs is {}: below bLIP-36's {}, or too large",
+			config.will_add_htlc_timeout_secs,
+			crate::config::MIN_WILL_ADD_HTLC_TIMEOUT_SECS
+		);
+		return Err(BuildError::InvalidWillAddHtlcTimeout);
+	}
+
 	if let Err(err) = may_announce_channel(&config) {
 		if config.announcement_addresses.is_some() {
 			log_error!(logger, "Announcement addresses were set but some required configuration options for node announcement are missing: {}", err);
@@ -2613,10 +2636,35 @@ fn build_with_store_internal(
 		},
 	};
 
+	// Blocknil patch (bLIP-36 2/8): bLIP-36 on-the-fly funding, beside LSPS and app messages. Made
+	// before `held_payments`, which hands it the parts it offers (4/8).
+	let on_the_fly = Arc::new(OnTheFly::new(
+		config.on_the_fly_funding,
+		Arc::clone(&kv_store),
+		Arc::clone(&logger),
+	));
+	on_the_fly.set_context(crate::on_the_fly::Context {
+		channel_manager: Arc::clone(&channel_manager),
+		runtime: Arc::clone(&runtime),
+		chain_hash: bitcoin::constants::ChainHash::using_genesis_block(config.network),
+		timeout: std::time::Duration::from_secs(config.will_add_htlc_timeout_secs),
+	});
+	// Blocknil patch (bLIP-36 3/8): bLIP-36's held records, after the `ChannelManager` is read so
+	// a part rust-lightning still holds is known, whatever the config. An unreadable record, or
+	// one a later build wrote, fails the build.
+	runtime
+		.block_on(on_the_fly.load(crate::held_payments::now_secs(), &|intercept_id| {
+			// Called under `on_the_fly`'s records lock; takes only rust-lightning's
+			// `pending_intercepted_htlcs` lock, under which rust-lightning never calls us.
+			channel_manager.is_intercepted_htlc_pending(*intercept_id)
+		}))
+		.map_err(|_| BuildError::ReadFailed)?;
+
 	// Blocknil patch: payments held for our clients (see `held_payments`).
 	let held_payments = Arc::new(HeldPayments::new(
 		Arc::clone(&channel_manager),
 		Arc::clone(&kv_store),
+		Arc::clone(&on_the_fly),
 		Arc::clone(&logger),
 	));
 	// Blocknil patch: hold SCIDs of invoices handed out before (see `held_payments`).
@@ -2682,11 +2730,15 @@ fn build_with_store_internal(
 			Arc::clone(&liquidity_source),
 			Arc::clone(&held_payments),
 			Arc::clone(&app_messages),
+			Arc::clone(&on_the_fly),
 		));
 
 		(liquidity_source, custom_message_handler)
 	};
 
+	// Blocknil patch (bLIP-36 5/8): the chain monitor's slot, with bLIP-36's `warning`s added.
+	let send_only =
+		Arc::new(crate::on_the_fly::SendOnly::new(Arc::clone(&chain_monitor), Arc::clone(&on_the_fly)));
 	let msg_handler = match gossip_source.as_gossip_sync() {
 		GossipSync::P2P(p2p_gossip_sync) if !config.claim_only => MessageHandler {
 			chan_handler: Arc::clone(&channel_manager),
@@ -2694,7 +2746,7 @@ fn build_with_store_internal(
 				as Arc<dyn RoutingMessageHandler + Sync + Send>,
 			onion_message_handler: Arc::clone(&onion_messenger),
 			custom_message_handler,
-			send_only_message_handler: Arc::clone(&chain_monitor),
+			send_only_message_handler: Arc::clone(&send_only),
 		},
 		// Blocknil patch: a claim-only node (`Config::claim_only`) takes no gossip from its peers
 		// either. It doesn't route, and the full graph a peer sends on connecting is the largest
@@ -2705,7 +2757,7 @@ fn build_with_store_internal(
 				as Arc<dyn RoutingMessageHandler + Sync + Send>,
 			onion_message_handler: Arc::clone(&onion_messenger),
 			custom_message_handler,
-			send_only_message_handler: Arc::clone(&chain_monitor),
+			send_only_message_handler: Arc::clone(&send_only),
 		},
 		GossipSync::None => {
 			unreachable!("We must always have a gossip sync!");
@@ -2739,6 +2791,8 @@ fn build_with_store_internal(
 	}
 
 	liquidity_source.lsps2_service().set_peer_manager(Arc::downgrade(&peer_manager));
+	// Blocknil patch (bLIP-36 4/8): to send what it queues at once.
+	on_the_fly.set_peer_manager(Arc::downgrade(&peer_manager));
 
 	let connection_manager = Arc::new(ConnectionManager::new(
 		Arc::clone(&peer_manager),
@@ -2932,6 +2986,7 @@ fn build_with_store_internal(
 		held_payments,
 		provider_fees,
 		app_messages,
+		on_the_fly,
 		#[cfg(feature = "unified-payments")]
 		hrn_resolver,
 		prober,

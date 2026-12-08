@@ -103,6 +103,7 @@ mod funding_signer;
 mod gossip;
 pub mod graph;
 mod held_payments;
+mod on_the_fly;
 mod hex_utils;
 pub mod io;
 pub mod liquidity;
@@ -158,6 +159,9 @@ pub use funding_signer::FundingInputSigner;
 use gossip::GossipSource;
 use graph::NetworkGraph;
 pub use held_payments::{GatedPayment, HoldRecord, OnHeld, OnShortOfRoom, ShortOfRoom};
+/// Blocknil patch (bLIP-36 4/8): test only (`blip36-test-peer`).
+#[cfg(feature = "blip36-test-peer")]
+pub use on_the_fly::Blip36TestFault;
 use io::utils::update_and_persist_node_metrics;
 pub use lightning;
 use lightning::chain::BlockLocator;
@@ -314,6 +318,8 @@ pub struct Node {
 	provider_fees: Arc<provider_fee::ProviderFees>,
 	/// Blocknil patch: app messages beside LSPS (see `message_handler`).
 	app_messages: Arc<message_handler::AppMessages>,
+	/// Blocknil patch (bLIP-36 2/8): bLIP-36 on-the-fly funding (see `on_the_fly`).
+	on_the_fly: Arc<on_the_fly::OnTheFly>,
 	#[cfg(feature = "unified-payments")]
 	hrn_resolver: HRNResolver,
 	prober: Option<Arc<Prober>>,
@@ -358,6 +364,9 @@ impl Node {
 		);
 
 		self.runtime.allow_cancellable_background_task_spawns();
+		// Blocknil patch (bLIP-36 7/8): parts offered before the node stopped are failed before
+		// anything is served (design §10).
+		self.on_the_fly.start();
 
 		// Blocknil patch: a claim-only start (`Config::claim_only`) does not touch the chain. It
 		// claims payments on channels it already has, between a push and the end of a few seconds
@@ -886,6 +895,7 @@ impl Node {
 			Arc::clone(&self.external_funding),
 			Arc::clone(&self.held_payments),
 			Arc::clone(&self.provider_fees),
+			Arc::clone(&self.on_the_fly),
 		));
 
 		if let Some(prober) = self.prober.clone() {
@@ -916,6 +926,25 @@ impl Node {
 				let lsps2_service = liquidity_source.lsps2_service();
 				if lsps2_service.fail_stuck_channel_opens_at_first_start().await {
 					liquidity_source.drop_replayed_jit_opens().await;
+				}
+			});
+		}
+
+		if self.config.on_the_fly_funding {
+			// Blocknil patch (bLIP-36 5/8): bLIP-36's `will_add_htlc_timeout` timers, checked
+			// every 5 s, so they fire up to 5 s late (design §7). Their own tick, not the held
+			// payments' one: a part can be held and offered without `hold_private_forwards`
+			// (an LSPS2 hold SCID; review of 5/8, item 4).
+			let on_the_fly = Arc::clone(&self.on_the_fly);
+			let mut stop_on_the_fly = self.stop_sender.subscribe();
+			self.runtime.spawn_cancellable_background_task(async move {
+				let mut interval = tokio::time::interval(held_payments::FALLBACK_TICK);
+				interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+				loop {
+					tokio::select! {
+						_ = stop_on_the_fly.changed() => return,
+						_ = interval.tick() => on_the_fly.expire(),
+					}
 				}
 			});
 		}
@@ -3988,6 +4017,77 @@ impl Node {
 	/// ([`APP_MESSAGES_FEATURE_BIT`]).
 	pub fn peer_has_app_messages(&self, peer: &PublicKey) -> bool {
 		self.app_messages.peer_supports(peer)
+	}
+}
+
+/// Blocknil patch (bLIP-36 2/8): what the bLIP-36 integration tests look at. Only with the
+/// `blip36-test-peer` feature, which no release build has.
+#[cfg(feature = "blip36-test-peer")]
+impl Node {
+	/// Whether `peer` is connected and its `init` set bLIP-36's bit (560 or 561).
+	pub fn blip36_test_peer_supports_on_the_fly(&self, peer: &PublicKey) -> bool {
+		self.on_the_fly.connection(peer).is_some()
+	}
+
+	/// Every bLIP-36 message this node received, in order (4/8).
+	pub fn blip36_test_peer_received(&self) -> Vec<on_the_fly::Blip36TestMessage> {
+		self.on_the_fly.test_received()
+	}
+
+	/// The parts of `customer`'s `payment_hash` in this node's bLIP-36 record: intercept id, offer
+	/// id, state (`Offered`, `Restored`, `Ending`, `Ended`) (4/8).
+	pub fn blip36_test_parts(
+		&self, customer: PublicKey, payment_hash: lightning::types::payment::PaymentHash,
+	) -> Vec<(lightning::ln::channelmanager::InterceptId, [u8; 32], String)> {
+		self.on_the_fly.test_parts(customer, payment_hash)
+	}
+
+	/// The parts of `customer`'s `payment_hash` in this node's bLIP-36 record as saved in its
+	/// store: intercept id, state (5/8).
+	pub async fn blip36_test_stored_parts(
+		&self, customer: PublicKey, payment_hash: lightning::types::payment::PaymentHash,
+	) -> Vec<(lightning::ln::channelmanager::InterceptId, String)> {
+		self.on_the_fly.test_stored_parts(customer, payment_hash).await
+	}
+
+	/// Sends `peer` a `will_fail_htlc` for its offer `id`, or with `malformed`
+	/// (`sha256_of_onion`, `failure_code`) a `will_fail_malformed_htlc`, as a buyer refusing an
+	/// offer would; whether it was queued (6/8).
+	pub fn blip36_test_send_will_fail(
+		&self, peer: PublicKey, id: [u8; 32],
+		payment_hash: lightning::types::payment::PaymentHash, reason: Vec<u8>,
+		malformed: Option<([u8; 32], u16)>,
+	) -> bool {
+		self.on_the_fly.test_send_will_fail(peer, id, payment_hash, reason, malformed)
+	}
+
+	/// What rust-lightning would forward for an intercepted HTLC (4/8).
+	pub fn blip36_test_next_hop(
+		&self, intercept_id: lightning::ln::channelmanager::InterceptId,
+	) -> Option<lightning::ln::channelmanager::InterceptedNextHop> {
+		self.channel_manager.intercepted_htlc_next_hop(intercept_id)
+	}
+
+	/// The intercept ids `held_payments` holds right now for `payment_hash` (8/8).
+	pub fn blip36_test_held(
+		&self, payment_hash: lightning::types::payment::PaymentHash,
+	) -> Vec<lightning::ln::channelmanager::InterceptId> {
+		self.held_payments.test_held(&payment_hash)
+	}
+
+	/// Holds this node's bLIP-36 record saves back before their write, or lets them go (4/8).
+	pub fn blip36_test_hold_saves(&self, hold: bool) {
+		self.on_the_fly.test_hold_saves(hold)
+	}
+
+	/// Has this node's bLIP-36 offers meet `fault` from now on, or none (4/8).
+	pub fn blip36_test_fault(&self, fault: Option<on_the_fly::Blip36TestFault>) {
+		self.on_the_fly.test_fault(fault)
+	}
+
+	/// How many bLIP-36 record saves are held back (4/8).
+	pub fn blip36_test_saves_waiting(&self) -> usize {
+		self.on_the_fly.test_saves_waiting()
 	}
 }
 

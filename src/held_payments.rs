@@ -53,6 +53,7 @@ use lightning::types::payment::PaymentHash;
 use lightning::util::persist::KVStore;
 
 use crate::logger::{log_debug, log_error, log_info, LdkLogger, Logger};
+use crate::on_the_fly::OnTheFly;
 use crate::types::{ChannelManager, DynStore};
 use crate::Error;
 
@@ -248,12 +249,47 @@ pub(crate) struct HeldPayments {
 	/// Blocknil patch (ldk3-held-fee-gate): held across taking a snapshot of `fee_gates` and
 	/// writing it, so an older snapshot never overwrites a newer one.
 	fee_gates_saving: tokio::sync::Mutex<()>,
+	/// Blocknil patch (bLIP-36 4/8): takes the parts that don't fit for a customer that speaks
+	/// bLIP-36, to offer them with `will_add_htlc` (see `process_for`).
+	on_the_fly: Arc<OnTheFly>,
 	channel_manager: Arc<ChannelManager>,
 	logger: Arc<Logger>,
 }
 
 pub(crate) fn now_secs() -> u64 {
 	SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default()
+}
+
+/// Blocknil patch (bLIP-36 4/8): what `process_for` does with a part no channel took, for a
+/// customer that speaks bLIP-36.
+#[derive(Debug, PartialEq, Eq)]
+enum OnTheFlyPath {
+	/// Offer it with `will_add_htlc`: online, and larger than the room. bLIP-36 "SHOULD send
+	/// `will_add_htlc` if it doesn't have enough channel balance to send `update_add_htlc`" (line
+	/// 139).
+	Offer,
+	/// Keep it held, unreported: it fits, but its forward failed (the customer disconnecting as
+	/// it ran; review of 4/8, item 2). The next pass forwards it, or offers it if it no longer
+	/// fits. Never reported short of room: the quote path never sees a bLIP-36 customer's parts
+	/// (design §6; re-check of 4/8, N1).
+	KeepHeld,
+}
+
+/// Blocknil patch (bLIP-36 4/8): `None` is today's path: the customer is offline (`room_msat`
+/// `None`, held for its return), or doesn't speak bLIP-36 or has it off (`takes` false). A
+/// bLIP-36 customer's part never goes through the quote path (asked about, gated or given a fee):
+/// the two paths never run side by side (no coexistence, Esra 2026-12-07; rule 4 of
+/// `specs-move-small-steps.md`).
+fn on_the_fly_path(room_msat: Option<u64>, forward_msat: u64, takes: bool) -> Option<OnTheFlyPath> {
+	let room_msat = room_msat?;
+	if !takes {
+		return None;
+	}
+	if room_msat < forward_msat {
+		Some(OnTheFlyPath::Offer)
+	} else {
+		Some(OnTheFlyPath::KeepHeld)
+	}
 }
 
 fn encode_fee_gates(gates: &HashMap<InterceptId, FeeGate>) -> Vec<u8> {
@@ -532,7 +568,8 @@ impl ForwardLedger {
 
 impl HeldPayments {
 	pub(crate) fn new(
-		channel_manager: Arc<ChannelManager>, kv_store: Arc<DynStore>, logger: Arc<Logger>,
+		channel_manager: Arc<ChannelManager>, kv_store: Arc<DynStore>, on_the_fly: Arc<OnTheFly>,
+		logger: Arc<Logger>,
 	) -> Self {
 		Self {
 			held: Mutex::new(Vec::new()),
@@ -546,6 +583,7 @@ impl HeldPayments {
 			reconnect_notify: tokio::sync::Notify::new(),
 			fee_gates: Mutex::new(HashMap::new()),
 			fee_gates_saving: tokio::sync::Mutex::new(()),
+			on_the_fly,
 			channel_manager,
 			logger,
 		}
@@ -848,6 +886,14 @@ impl HeldPayments {
 			.collect()
 	}
 
+	/// bLIP-36 8/8: the intercept ids held right now for `payment_hash`, for the tests to read
+	/// their expiry.
+	#[cfg(feature = "blip36-test-peer")]
+	pub(crate) fn test_held(&self, payment_hash: &PaymentHash) -> Vec<InterceptId> {
+		let held = self.held.lock().expect("lock");
+		held.iter().filter(|h| &h.payment_hash == payment_hash).map(|h| h.intercept_id).collect()
+	}
+
 	/// Holds that ended, newest first.
 	pub(crate) fn recent(&self) -> Vec<HoldRecord> {
 		self.ledger.recent()
@@ -945,6 +991,7 @@ impl HeldPayments {
 		let now = Instant::now();
 		let mut announce = Vec::new();
 		let mut short_of_room = Vec::new();
+		let mut offers = Vec::new();
 		{
 			let mut held = self.held.lock().expect("lock");
 			let mut keep = Vec::with_capacity(held.len());
@@ -1021,6 +1068,36 @@ impl HeldPayments {
 					.filter(|c| c.is_usable)
 					.map(|c| c.next_outbound_htlc_limit_msat)
 					.max();
+				// Blocknil patch (bLIP-36 4/8): a bLIP-36 customer's part, online, that no channel
+				// took (see `on_the_fly_path`). One to offer is taken out of `held` here, under its
+				// lock, so it is never both forwarded and offered, and never reported short of
+				// room; offered below, outside the lock.
+				let takes = room_msat.is_some() && self.on_the_fly.takes(&h.customer);
+				match on_the_fly_path(room_msat, forward_msat, takes) {
+					Some(OnTheFlyPath::Offer) => {
+						// Design §6 (review F11): the limit is set by balance, but also by the HTLC
+						// count and in-flight maximum, which no funding fixes; name both numbers.
+						for c in channels.iter().filter(|c| c.is_usable) {
+							log_info!(
+								self.logger,
+								"Offering a payment of {} msat to customer {} with will_add_htlc: channel {} can send {} msat now, holds {} msat",
+								h.amount_msat,
+								h.customer,
+								c.channel_id,
+								c.next_outbound_htlc_limit_msat,
+								c.outbound_capacity_msat
+							);
+						}
+						offers.push((h.intercept_id, h.payment_hash, h.customer, h.amount_msat));
+						continue;
+					},
+					Some(OnTheFlyPath::KeepHeld) => {
+						h.was_held = true;
+						keep.push(h);
+						continue;
+					},
+					None => {},
+				}
 				let deciding = self.on_short_of_room.read().expect("lock").is_some();
 				// Announced only to a handler: one set later still gets it (`set_on_held`).
 				let waking = self.on_held.read().expect("lock").is_some();
@@ -1062,6 +1139,10 @@ impl HeldPayments {
 				keep.push(h);
 			}
 			*held = keep;
+		}
+		// Blocknil patch (bLIP-36 4/8): outside the lock (the next hop is read and the record saved).
+		for (intercept_id, payment_hash, customer, amount_msat) in offers {
+			self.on_the_fly.offer(intercept_id, payment_hash, customer, amount_msat);
 		}
 		// Outside the lock: the LSP's answer comes back through `set_fee` or `refuse`.
 		if !short_of_room.is_empty() {
@@ -1110,6 +1191,18 @@ mod tests {
 	use std::sync::atomic::AtomicBool;
 
 	use super::*;
+
+	#[test]
+	fn a_blip36_customers_part_is_offered_only_when_larger_than_the_room() {
+		use OnTheFlyPath::*;
+		assert_eq!(on_the_fly_path(Some(49_999), 50_000, true), Some(Offer));
+		// It fits, but its forward failed: held, not offered and not reported (N1).
+		assert_eq!(on_the_fly_path(Some(50_000), 50_000, true), Some(KeepHeld));
+		assert_eq!(on_the_fly_path(Some(80_000), 50_000, true), Some(KeepHeld));
+		// Today's path: offline, or not bLIP-36.
+		assert_eq!(on_the_fly_path(None, 50_000, true), None);
+		assert_eq!(on_the_fly_path(Some(1), 50_000, false), None);
+	}
 
 	#[test]
 	fn a_forward_failed_back_as_its_client_went_offline_is_found() {

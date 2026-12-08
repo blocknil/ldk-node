@@ -172,6 +172,10 @@ pub const ADDRESS_POOL_SIZE: u32 = 16;
 // The number of concurrent requests made against the API provider.
 pub(crate) const BDK_CLIENT_CONCURRENCY: usize = 4;
 
+/// Blocknil patch (bLIP-36 4/8): bLIP-36's floor for `will_add_htlc_timeout` ("SHOULD set
+/// `will_add_htlc_timeout` to at least 90 seconds"), and our default (eclair's too).
+pub const MIN_WILL_ADD_HTLC_TIMEOUT_SECS: u64 = 90;
+
 // The timeout after which we abandon retrying failed payments.
 pub(crate) const LDK_PAYMENT_RETRY_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -283,6 +287,8 @@ impl Default for ForwardedPaymentTrackingMode {
 /// | `trust_own_splice_inputs_0conf`        | false                               |
 /// | `hold_private_forwards`                | false                               |
 /// | `splice_commitments_signed_events`     | false                               |
+/// | `on_the_fly_funding`                   | false                               |
+/// | `will_add_htlc_timeout_secs`           | 90                                  |
 ///
 /// See [`AnchorChannelsConfig`], [`RouteParametersConfig`], and
 /// [`ForwardedPaymentTrackingMode`] for more information regarding their respective default values.
@@ -441,6 +447,20 @@ pub struct Config {
 	///
 	/// [`Event::SpliceCommitmentsSigned`]: crate::Event::SpliceCommitmentsSigned
 	pub splice_commitments_signed_events: bool,
+	/// Blocknil patch (bLIP-36 2/8): as an LSP, take part in bLIP-36 on-the-fly funding: set its
+	/// feature bit (561, optional) in our `init`, and read its four messages (41041-41044).
+	/// Stage D of the bLIP-36 work (infra `docs/notes/blip36-stage-d-design.md`) is being built:
+	/// leave this off outside its tests.
+	pub on_the_fly_funding: bool,
+	/// Blocknil patch (bLIP-36 4/8): bLIP-36's `will_add_htlc_timeout`, in seconds: how long the
+	/// payments of one payment hash offered with `will_add_htlc` wait for the customer to fund
+	/// them, restarted by each part offered. bLIP-36 says it SHOULD be at least 90 s (greater than
+	/// the MPP timeout); a smaller value, or one too large for the clock (centuries), fails the
+	/// build with [`BuildError::InvalidWillAddHtlcTimeout`]. Checked every 5 s, so it fires up to
+	/// 5 s late.
+	///
+	/// [`BuildError::InvalidWillAddHtlcTimeout`]: crate::BuildError::InvalidWillAddHtlcTimeout
+	pub will_add_htlc_timeout_secs: u64,
 }
 
 /// Blocknil patch: the forwarding fee of [`Config::forwarding_fees`].
@@ -479,6 +499,8 @@ impl Default for Config {
 			trust_own_splice_inputs_0conf: false,
 			hold_private_forwards: false,
 			splice_commitments_signed_events: false,
+			on_the_fly_funding: false,
+			will_add_htlc_timeout_secs: MIN_WILL_ADD_HTLC_TIMEOUT_SECS,
 		}
 	}
 }

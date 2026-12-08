@@ -59,6 +59,7 @@ use crate::io::{
 };
 use crate::liquidity::LiquiditySource;
 use crate::logger::{log_debug, log_error, log_info, log_trace, LdkLogger, Logger};
+use crate::on_the_fly::OnTheFly;
 use crate::payment::asynchronous::om_mailbox::OnionMessageMailbox;
 use crate::payment::asynchronous::static_invoice_store::StaticInvoiceStore;
 use crate::payment::forwarding_store::{ForwardRecord, ForwardingStore};
@@ -816,6 +817,8 @@ where
 	external_funding: Arc<ExternalFunding>,
 	held_payments: Arc<HeldPayments>,
 	provider_fees: Arc<ProviderFees>,
+	/// Blocknil patch (bLIP-36 7/8): the restart rule for parts offered with `will_add_htlc`.
+	on_the_fly: Arc<OnTheFly>,
 }
 
 impl<L: Deref + Clone + Sync + Send + 'static> EventHandler<L>
@@ -835,7 +838,7 @@ where
 		runtime: Arc<Runtime>, logger: L, config: Arc<Config>,
 		pending_funding_fee_rates: Arc<Mutex<HashMap<u128, FeeRate>>>,
 		external_funding: Arc<ExternalFunding>, held_payments: Arc<HeldPayments>,
-		provider_fees: Arc<ProviderFees>,
+		provider_fees: Arc<ProviderFees>, on_the_fly: Arc<OnTheFly>,
 	) -> Self {
 		Self {
 			event_queue,
@@ -862,6 +865,7 @@ where
 			external_funding,
 			held_payments,
 			provider_fees,
+			on_the_fly,
 		}
 	}
 
@@ -2976,6 +2980,12 @@ where
 				payment_hash,
 				..
 			} => {
+				// Blocknil patch (bLIP-36 7/8): a part offered with `will_add_htlc` before a
+				// restart (or failed before a crash that lost the fail) is failed at once, before
+				// `held_payments` sees it (design §10).
+				if self.on_the_fly.intercepted(intercept_id) {
+					return Ok(());
+				}
 				// Blocknil patch: an HTLC to one of our clients' channels or hold SCIDs (not an
 				// LSPS2 intercept SCID) is a held payment (see `held_payments`).
 				match self.held_payments.next_hop(requested_next_hop_scid) {
@@ -3780,6 +3790,7 @@ mod tests {
 			Arc::clone(&node.external_funding),
 			Arc::clone(&node.held_payments),
 			Arc::clone(&node.provider_fees),
+			Arc::clone(&node.on_the_fly),
 		);
 		(node, event_handler)
 	}

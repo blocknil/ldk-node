@@ -1,0 +1,1523 @@
+// This file is Copyright its original authors, visible in version control history.
+//
+// This file is licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+// http://www.apache.org/licenses/LICENSE-2.0> or the MIT license <LICENSE-MIT or
+// http://opensource.org/licenses/MIT>, at your option. You may not use this file except in
+// accordance with one or both of these licenses.
+
+//! Blocknil patch: bLIP-36 on-the-fly funding, the provider's side (stage D of infra
+//! `docs/notes/specs-move-small-steps.md`; design: infra `docs/notes/blip36-stage-d-design.md`).
+//!
+//! A new module beside `held_payments`, not a regrouping of it: a customer whose node didn't set
+//! bLIP-36's feature bit is served by `held_payments` exactly as before.
+//!
+//! bLIP-36 2/8 (design §3): the feature bit in our `init`, which peers set it, and the one function
+//! that queues the four messages. Every message is queued under the connection it was made for,
+//! and goes nowhere else: not to a peer without the bit, not to a disconnected peer, not to a later
+//! connection of the same peer.
+//!
+//! bLIP-36 4/8 (design §6, §7): a held part that doesn't fit its customer's channel is offered with
+//! `will_add_htlc` instead of being reported short of room, and its hash's timer is (re)started.
+//! The order: read the next hop (outside every lock); add the part to its hash's one record;
+//! save the record; only then queue the message, on the connection noted when the part was added.
+//! A save that fails or a send refused (the customer went away meanwhile) fails the part back.
+//! Lock order: `held_payments`' `held`, then the records' lock, then this module's state lock.
+//! Both are held in two places: the offer's send, under the records' lock so that a part the timer
+//! ended can't be sent (review of 5/8, item 1); and a disconnect or a replacing connect, which
+//! moves the connection number in the same step that ends its offers (review of 7/8, L1). Nothing
+//! here takes `held`, and nothing takes the records' lock under the state lock.
+
+pub(crate) mod msgs;
+pub(crate) mod send_only;
+pub(crate) mod store;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
+
+use bitcoin::constants::ChainHash;
+use bitcoin::secp256k1::PublicKey;
+use lightning::ln::channelmanager::InterceptId;
+use lightning::ln::msgs::{DecodeError, ErrorAction, MessageSendEvent, WarningMessage};
+use lightning::ln::onion_utils::AttributionData;
+use lightning::ln::types::ChannelId;
+use lightning::types::payment::PaymentHash;
+use lightning::util::logger::Level;
+use lightning::util::ser::LengthLimitedRead;
+use lightning_types::features::InitFeatures;
+use msgs::{OnTheFlyMessage, WillAddHtlc};
+pub(crate) use send_only::SendOnly;
+use store::{
+	Key, LoadError, NotAdded, Origin, Part, PartState, Records, Run, EXPIRY_MARGIN_BLOCKS,
+};
+
+use crate::held_payments::now_secs;
+use crate::logger::{log_debug, log_error, log_info, log_warn, LdkLogger, Logger};
+use crate::runtime::Runtime;
+use crate::types::{ChannelManager, DynStore, PeerManager};
+
+/// The optional feature bit for bLIP-36 in `init` (the pair is 560/561). bLIP-36 names no bit;
+/// eclair uses this pair (`on_the_fly_funding`), and Esra chose it (Q8; recorded as a gap in the
+/// spec text in bitcoin-wallet `docs/specs.md`). Set in `init` only, never in the node
+/// announcement, as eclair does.
+pub(crate) const ON_THE_FLY_FUNDING_FEATURE_BIT: usize = 561;
+
+/// Whether `features` set bLIP-36's bit, optional (561) or required (560), as BOLT 9 reads a pair.
+fn sets_on_the_fly_bit(features: &InitFeatures) -> bool {
+	let flags = features.le_flags();
+	let even = ON_THE_FLY_FUNDING_FEATURE_BIT - 1;
+	[even, ON_THE_FLY_FUNDING_FEATURE_BIT]
+		.iter()
+		.any(|bit| flags.get(bit / 8).map_or(false, |byte| byte & (1 << (bit % 8)) != 0))
+}
+
+/// One connection of one peer: a number from one counter that is bumped when any peer connects
+/// and again when any peer disconnects, so no two connections ever share one, and a message made
+/// for a connection can't reach the next one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Connection(u64);
+
+/// Why [`OnTheFly::send`] didn't queue a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Refused {
+	/// `Config::on_the_fly_funding` is off.
+	Disabled,
+	/// The peer isn't connected.
+	NotConnected,
+	/// The peer's `init` set neither 560 nor 561.
+	NoFeatureBit,
+	/// The peer reconnected since the message was made: it is for a connection that is gone.
+	StaleConnection,
+}
+
+struct Peer {
+	connection: Connection,
+	supports: bool,
+}
+
+#[derive(Default)]
+struct State {
+	/// The last connection number given.
+	counter: u64,
+	peers: HashMap<PublicKey, Peer>,
+	/// What waits for the `PeerManager`, each with the connection it was made for.
+	pending: Vec<(PublicKey, Connection, OnTheFlyMessage)>,
+	/// bLIP-36 5/8: the `warning`s waiting for the `PeerManager` (through [`SendOnly`]), each with
+	/// the connection it was made for, under the same rules as `pending`: each as the action that
+	/// sends it, alone or closing the connection after it (6/8).
+	warnings: Vec<(PublicKey, Connection, ErrorAction)>,
+}
+
+impl State {
+	fn check(&self, peer: &PublicKey, connection: Connection) -> Result<(), Refused> {
+		let current = self.peers.get(peer).ok_or(Refused::NotConnected)?;
+		if !current.supports {
+			return Err(Refused::NoFeatureBit);
+		}
+		if current.connection != connection {
+			return Err(Refused::StaleConnection);
+		}
+		Ok(())
+	}
+}
+
+/// BOLT 4's BADONION bit, which `update_fail_malformed_htlc` (and so `will_fail_malformed_htlc`)
+/// must set.
+const BADONION: u16 = 0x8000;
+
+/// bLIP-36 6/8: the failure a customer gave for an offered part (design §9), kept to pass on
+/// upstream (see [`OnTheFly::fail_refused`]).
+enum CustomerFailure {
+	/// `will_fail_htlc`: its encrypted reason, and its attribution data if any.
+	#[allow(dead_code)] // Passed on once rust-lightning can (design §9).
+	Fail { reason: Vec<u8>, attribution_data: Option<AttributionData> },
+	/// `will_fail_malformed_htlc`.
+	Malformed {
+		#[allow(dead_code)] // Passed on once rust-lightning can (design §9).
+		sha256_of_onion: [u8; 32],
+		failure_code: u16,
+	},
+}
+
+/// Logged without the reason's bytes: a customer chooses them, up to 65,535 a message (review of
+/// 6/8, item 3).
+impl std::fmt::Debug for CustomerFailure {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Self::Fail { reason, attribution_data } => write!(
+				f,
+				"will_fail_htlc (a reason of {} bytes{})",
+				reason.len(),
+				if attribution_data.is_some() { ", attribution data" } else { "" }
+			),
+			Self::Malformed { failure_code, .. } => {
+				write!(f, "will_fail_malformed_htlc (failure_code={:#06x})", failure_code)
+			},
+		}
+	}
+}
+
+/// bLIP-36 4/8: what offering needs from the node, set once at build.
+pub(crate) struct Context {
+	pub(crate) channel_manager: Arc<ChannelManager>,
+	pub(crate) runtime: Arc<Runtime>,
+	/// The `chain_hash` of `will_add_htlc`: our network's.
+	pub(crate) chain_hash: ChainHash,
+	/// `Config::will_add_htlc_timeout_secs`.
+	pub(crate) timeout: Duration,
+}
+
+/// Blocknil patch: the provider's bLIP-36 state (see the module's doc).
+pub(crate) struct OnTheFly {
+	/// `Config::on_the_fly_funding`.
+	enabled: bool,
+	/// One lock over the peers and the queue: a check and the queueing it allows happen under it
+	/// together, so a disconnect can't come between them and leave a message for a gone
+	/// connection in the queue.
+	state: Mutex<State>,
+	/// bLIP-36 3/8: the held state per `(customer, payment_hash)`, and its store.
+	records: Records,
+	/// bLIP-36 3/8: this run, drawn at each build. A part made in an earlier run is acted on only
+	/// by its `HTLCIntercepted` (design §10).
+	run: Run,
+	/// bLIP-36 4/8: set at build.
+	context: OnceLock<Context>,
+	/// bLIP-36 4/8: set once the `PeerManager` is built; weak, as the `PeerManager` holds us.
+	peer_manager: OnceLock<Weak<PeerManager>>,
+	/// Test only (`blip36-test-peer`): every bLIP-36 message received, in order.
+	#[cfg(feature = "blip36-test-peer")]
+	test_received: Mutex<Vec<(PublicKey, OnTheFlyMessage)>>,
+	/// Test only (`blip36-test-peer`): the fault `offer` meets, if any.
+	#[cfg(feature = "blip36-test-peer")]
+	test_fault: Mutex<Option<Blip36TestFault>>,
+	logger: Arc<Logger>,
+}
+
+/// Test only (`blip36-test-peer`): a fault for `offer` to meet, so each of its fail-back paths is
+/// tested (review of 4/8, item 1).
+#[cfg(feature = "blip36-test-peer")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Blip36TestFault {
+	/// The record's save fails.
+	SaveFails,
+	/// The record refuses the part (as when it holds `MAX_PARTS_PER_RECORD`).
+	AddRefused,
+	/// The customer is gone by the time the part is offered.
+	CustomerGone,
+	/// Queued messages stay queued: the `PeerManager` drains nothing (7/8), so a disconnect
+	/// comes between the queueing and the drain.
+	KeepQueued,
+}
+
+/// Test only (`blip36-test-peer`): a bLIP-36 message a node received, as on the wire after its
+/// type.
+#[cfg(feature = "blip36-test-peer")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Blip36TestMessage {
+	/// Who sent it.
+	pub peer: PublicKey,
+	/// Its type: 41041-41044.
+	pub message_type: u16,
+	/// What follows the type.
+	pub body: Vec<u8>,
+}
+
+impl OnTheFly {
+	pub(crate) fn new(enabled: bool, store: Arc<DynStore>, logger: Arc<Logger>) -> Self {
+		let records = Records::new(store, Arc::clone(&logger));
+		Self {
+			enabled,
+			state: Mutex::new(State::default()),
+			records,
+			run: Run::random(),
+			context: OnceLock::new(),
+			peer_manager: OnceLock::new(),
+			#[cfg(feature = "blip36-test-peer")]
+			test_received: Mutex::new(Vec::new()),
+			#[cfg(feature = "blip36-test-peer")]
+			test_fault: Mutex::new(None),
+			logger,
+		}
+	}
+
+	/// bLIP-36 4/8: what offering needs, at build.
+	pub(crate) fn set_context(&self, context: Context) {
+		if self.context.set(context).is_err() {
+			debug_assert!(false, "set once");
+		}
+	}
+
+	/// bLIP-36 4/8: the `PeerManager`, once built.
+	pub(crate) fn set_peer_manager(&self, peer_manager: Weak<PeerManager>) {
+		if self.peer_manager.set(peer_manager).is_err() {
+			debug_assert!(false, "set once");
+		}
+	}
+
+	fn process_events(&self) {
+		if let Some(peer_manager) = self.peer_manager.get().and_then(Weak::upgrade) {
+			peer_manager.process_events();
+		}
+	}
+
+	/// bLIP-36 4/8: whether a held part for `customer` that doesn't fit their channel is ours to
+	/// offer: our config is on, and the customer is connected and set 560 or 561 (design §6).
+	pub(crate) fn takes(&self, customer: &PublicKey) -> bool {
+		self.enabled && self.connection(customer).is_some()
+	}
+
+	/// bLIP-36 4/8: offers a held part that doesn't fit with `will_add_htlc` (design §6). The part
+	/// is ours from here: `held_payments` has let it go. Called outside `held_payments`' lock.
+	pub(crate) fn offer(
+		self: &Arc<Self>, intercept_id: InterceptId, payment_hash: PaymentHash,
+		customer: PublicKey, amount_msat: u64,
+	) {
+		let context = match self.context.get() {
+			Some(context) => context,
+			None => {
+				debug_assert!(false, "the context is set at build");
+				return;
+			},
+		};
+		// 1. Outside every lock. `None`: rust-lightning no longer holds it (forwarded or failed
+		// since); nothing is recorded or sent.
+		let next_hop = match context.channel_manager.intercepted_htlc_next_hop(intercept_id) {
+			Some(next_hop) => next_hop,
+			None => {
+				log_debug!(
+					self.logger,
+					"A payment for customer {} to offer with will_add_htlc is no longer held",
+					customer
+				);
+				return;
+			},
+		};
+		// bLIP-36 8/8: a part already within the expiry margin is never offered; its hash's
+		// parts offered so far are failed with it (design §6 step 1, §8). It isn't recorded: if a
+		// crash loses its fail, its replayed `HTLCIntercepted` comes here again.
+		let height = context.channel_manager.current_best_block().height;
+		let key = (customer, payment_hash);
+		if let Some(ended) =
+			self.records.arriving_near_expiry(&key, next_hop.cltv_expiry, height, now_secs())
+		{
+			log_info!(
+				self.logger,
+				"A payment for customer {} expires at {}, within {} blocks of height {}: failing it and {} offered part(s) of its hash back",
+				customer,
+				next_hop.cltv_expiry,
+				EXPIRY_MARGIN_BLOCKS,
+				height,
+				ended.len()
+			);
+			self.fail_upstream(context, intercept_id);
+			for ended in &ended {
+				self.fail_upstream(context, *ended);
+			}
+			// Nothing is queued for the customer here (no `warning`, as on the tick), so the
+			// `PeerManager` needn't be woken (review of 8/8, F5).
+			if !ended.is_empty() {
+				let this = Arc::clone(self);
+				context.runtime.spawn_cancellable_background_task(async move {
+					let _ = this.records.save(&key).await;
+				});
+			}
+			return;
+		}
+		// 2. The connection it is made for, then the record. The customer may have left since
+		// `takes`: a part never offered is failed back rather than held again, so it is in one
+		// place only (design §6).
+		let connection = self.connection(&customer);
+		#[cfg(feature = "blip36-test-peer")]
+		let connection = connection.filter(|_| !self.test_fault_is(Blip36TestFault::CustomerGone));
+		let connection = match connection {
+			Some(connection) => connection,
+			None => {
+				log_info!(
+					self.logger,
+					"Customer {} left before a payment of {} msat could be offered; failing it back",
+					customer,
+					amount_msat
+				);
+				self.fail_upstream(context, intercept_id);
+				return;
+			},
+		};
+		let mut offer_id = [0u8; 32];
+		getrandom::fill(&mut offer_id).expect("getrandom failed");
+		let part = Part {
+			intercept_id,
+			offer_id,
+			amount_msat,
+			cltv_expiry: next_hop.cltv_expiry,
+			state: PartState::Offered,
+			origin: Some(Origin { run: self.run, connection }),
+		};
+		#[cfg(feature = "blip36-test-peer")]
+		let refuse = self.test_fault_is(Blip36TestFault::AddRefused);
+		#[cfg(not(feature = "blip36-test-peer"))]
+		let refuse = false;
+		let added = self.records.update(key, now_secs(), |r| {
+			if refuse {
+				return Err(NotAdded::Full);
+			}
+			r.add_offered(part)
+		});
+		if let Err(NotAdded::AlreadyThere { live: true }) = added {
+			// The same HTLC is already offered, or being ended, in this run: whatever acts on that
+			// part fails it, once. Failing it here would leave a `will_add_htlc` standing for an
+			// HTLC already failed (review of 4/8, item 3). Not reached today: rust-lightning
+			// raises one `HTLCIntercepted` per HTLC per run, and `process_for` takes a part once.
+			log_error!(
+				self.logger,
+				"A payment for customer {} is already offered; not offering it again",
+				customer
+			);
+			debug_assert!(false, "a part is offered once");
+			return;
+		}
+		if let Err(not_added) = added {
+			log_error!(
+				self.logger,
+				"Didn't offer a payment of {} msat for customer {} ({:?}); failing it back",
+				amount_msat,
+				customer,
+				not_added
+			);
+			self.fail_upstream(context, intercept_id);
+			return;
+		}
+		let message = OnTheFlyMessage::WillAddHtlc(WillAddHtlc {
+			chain_hash: context.chain_hash,
+			id: offer_id,
+			amount_msat,
+			payment_hash,
+			cltv_expiry: next_hop.cltv_expiry,
+			onion_routing_packet: next_hop.onion_packet,
+			blinding_point: next_hop.blinding_point,
+		});
+		// 3. and 4. On a task: saved before the message is queued, so a crash after the send
+		// always finds the part recorded as offered (design §5.2).
+		let this = Arc::clone(self);
+		let timeout = context.timeout;
+		context.runtime.spawn_cancellable_background_task(async move {
+			if this.records.save(&key).await.is_err() {
+				log_error!(
+					this.logger,
+					"Couldn't save the offer of a payment for customer {}; failing it back",
+					customer
+				);
+				this.end_part(&key, intercept_id).await;
+				return;
+			}
+			// Sent only while the part is still offered, checked and queued under the records'
+			// lock: its timer may have run out during a slow save (a VSS write retries for up to
+			// 180 s) and ended and failed it, and "MUST forget all `will_add_htlc` associated
+			// with that `payment_hash`" (bLIP-36 line 147; review of 5/8, item 1). The hash's
+			// timer starts there, at the send (re-check of 5/8, L2).
+			let sent = this.records.while_offered(&key, &intercept_id, timeout, || {
+				this.send(customer, connection, message)
+			});
+			match sent {
+				None => log_info!(
+					this.logger,
+					"A payment for customer {} ended while its offer was saved; not offered",
+					customer
+				),
+				Some(Ok(())) => {
+					log_info!(
+						this.logger,
+						"Offered a payment of {} msat to customer {} with will_add_htlc",
+						amount_msat,
+						customer
+					);
+					this.process_events();
+				},
+				// The customer left (and maybe came back) during the save: the part was never
+				// sent. Failed back now, unless the disconnect's own failing got to it first.
+				Some(Err(_)) => this.end_part(&key, intercept_id).await,
+			}
+		});
+	}
+
+	/// bLIP-36 5/8: on its own tick (every 5 s, so up to 5 s late, design §7), ends
+	/// every hash whose `will_add_htlc_timeout` timer ran out: each part offered is failed
+	/// upstream (`unknown_next_peer`, as eclair with no failure from downstream) and ended, the
+	/// record saved, and a `warning` sent to the customer if it is still on the connection the
+	/// last part was offered on: bLIP-36 "SHOULD send a `warning` to its peer" (line 148), with
+	/// eclair's text.
+	///
+	/// bLIP-36 8/8: on the same tick, ends every hash with a part offered within
+	/// [`EXPIRY_MARGIN_BLOCKS`] of its expiry (design §8), the same way without the `warning`:
+	/// the spec asks for none there (lines 170-173).
+	pub(crate) fn expire(self: &Arc<Self>) {
+		let context = match self.context.get() {
+			Some(context) => context,
+			None => return,
+		};
+		let now = now_secs();
+		let expired = self.records.expire(Instant::now(), now);
+		let height = context.channel_manager.current_best_block().height;
+		let near = self.records.near_expiry(height, now);
+		if expired.is_empty() && near.is_empty() {
+			return;
+		}
+		for ((customer, payment_hash), ended) in &near {
+			log_info!(
+				self.logger,
+				"Customer {}'s payment {} has a part within {} blocks of its expiry at height {}: failing {} part(s) back",
+				customer,
+				payment_hash,
+				EXPIRY_MARGIN_BLOCKS,
+				height,
+				ended.len()
+			);
+			for intercept_id in ended {
+				self.fail_upstream(context, *intercept_id);
+			}
+		}
+		for ((customer, payment_hash), ended, connection) in &expired {
+			log_info!(
+				self.logger,
+				"The will_add_htlc timeout ran out for customer {}'s payment {}: failing {} part(s) back",
+				customer,
+				payment_hash,
+				ended.len()
+			);
+			for intercept_id in ended {
+				self.fail_upstream(context, *intercept_id);
+			}
+			if let Some(connection) = connection {
+				let data = format!(
+					"on-the-fly funding proposal timed out for payment_hash={}",
+					payment_hash
+				);
+				self.send_warning(*customer, *connection, data, false);
+			}
+		}
+		self.process_events();
+		// Not saved, the parts stay offered in the store and read back as restored; their
+		// replayed `HTLCIntercepted` finds them in the record and fails them, never offering them
+		// again (4/8's `AlreadyThere { live: false }`; 7/8 fails them at start). Harmless (as
+		// `end_part`; review of 5/8, item 7).
+		let this = Arc::clone(self);
+		context.runtime.spawn_cancellable_background_task(async move {
+			let keys = expired.into_iter().map(|(key, _, _)| key);
+			for key in keys.chain(near.into_iter().map(|(key, _)| key)) {
+				let _ = this.records.save(&key).await;
+			}
+		});
+	}
+
+	/// Fails `intercept_id` back upstream with `unknown_next_peer`, as rust-lightning's
+	/// `fail_intercepted_htlc` does: the failure eclair uses when it has none from downstream
+	/// (`OnTheFlyFunding.scala` `createFailureCommands(None)`).
+	fn fail_upstream(&self, context: &Context, intercept_id: InterceptId) {
+		if let Err(e) = context.channel_manager.fail_intercepted_htlc(intercept_id) {
+			log_error!(self.logger, "Failed to fail back an on-the-fly funding part: {:?}", e);
+		}
+	}
+
+	/// Ends an offered part of this run: marks it ended (a tombstone), fails it upstream, and
+	/// saves the record. Nothing if the part isn't offered any more (another path ended it).
+	async fn end_part(&self, key: &Key, intercept_id: InterceptId) {
+		let ended = self.records.modify(key, now_secs(), |r| r.end_offered(&intercept_id));
+		if ended != Some(true) {
+			return;
+		}
+		if let Some(context) = self.context.get() {
+			self.fail_upstream(context, intercept_id);
+		}
+		// Not saved, the part stays offered in the store and is failed again after a restart
+		// (see `expire`): harmless.
+		let _ = self.records.save(key).await;
+	}
+
+	/// bLIP-36 3/8: reads the saved records at build, after the `ChannelManager` is read, whatever
+	/// the config, and cleans up what may be. Any error fails the build (design §5.2).
+	pub(crate) async fn load(
+		&self, now: u64, is_held: &(dyn Fn(&InterceptId) -> bool + Sync),
+	) -> Result<(), LoadError> {
+		self.records.load(now, is_held).await
+	}
+
+	/// Adds bit 561 to our `init`, with the config on.
+	pub(crate) fn add_init_feature(&self, features: &mut InitFeatures) {
+		if self.enabled {
+			features
+				.set_optional_custom_bit(ON_THE_FLY_FUNDING_FEATURE_BIT)
+				.expect("ON_THE_FLY_FUNDING_FEATURE_BIT is in the custom range");
+		}
+	}
+
+	/// Whether `message_type` is one of the four messages and we read them (the config is on).
+	/// With the config off LDK sees no reader for them, as before this patch: it ignores 41041 and
+	/// 41043 and, as BOLT 1 says for an unknown even type, closes the connection on 41042 or 41044.
+	/// Only a peer that saw our bit has a reason to send them.
+	pub(crate) fn reads(&self, message_type: u16) -> bool {
+		self.enabled
+			&& (msgs::WILL_ADD_HTLC_TYPE..=msgs::CANCEL_ON_THE_FLY_FUNDING_TYPE)
+				.contains(&message_type)
+	}
+
+	/// `CustomMessageReader::read` for the four messages. `Ok(None)` for any other type, or with
+	/// the config off.
+	pub(crate) fn read<RD: LengthLimitedRead>(
+		&self, message_type: u16, buffer: &mut RD,
+	) -> Result<Option<OnTheFlyMessage>, DecodeError> {
+		if !self.reads(message_type) {
+			return Ok(None);
+		}
+		msgs::read(message_type, buffer)
+	}
+
+	/// A message from `peer`. Dropped from a peer that didn't set the bit. bLIP-36 6/8 handles
+	/// `will_fail_htlc` and `will_fail_malformed_htlc`; the provider never takes `will_add_htlc` or
+	/// `cancel_on_the_fly_funding` (they are a provider's to send), so those are dropped.
+	pub(crate) fn received(self: &Arc<Self>, peer: PublicKey, msg: OnTheFlyMessage) {
+		#[cfg(feature = "blip36-test-peer")]
+		self.test_received.lock().expect("lock").push((peer, msg.clone()));
+		// The connection it came on: the `PeerManager` hands us a message on the peer's current
+		// connection, between its `peer_connected` and `peer_disconnected`.
+		let connection = match self.connection(&peer) {
+			Some(connection) => connection,
+			None => {
+				log_debug!(
+					self.logger,
+					"Dropped an on-the-fly funding message from {}, which didn't set its bit",
+					peer
+				);
+				return;
+			},
+		};
+		match msg {
+			OnTheFlyMessage::WillFailHtlc(msg) => {
+				let failure = CustomerFailure::Fail {
+					reason: msg.reason,
+					attribution_data: msg.attribution_data,
+				};
+				self.refused(peer, connection, msg.payment_hash, msg.id, failure);
+			},
+			OnTheFlyMessage::WillFailMalformedHtlc(msg) => {
+				let failure = CustomerFailure::Malformed {
+					sha256_of_onion: msg.sha256_of_onion,
+					failure_code: msg.failure_code,
+				};
+				self.refused(peer, connection, msg.payment_hash, msg.id, failure);
+			},
+			msg => log_debug!(
+				self.logger,
+				"Dropped an on-the-fly funding message from {}: {:?}",
+				peer,
+				msg
+			),
+		}
+	}
+
+	/// bLIP-36 6/8: the customer refused an offer: bLIP-36 has the receiving node "send
+	/// `will_fail_htlc` or `will_fail_malformed_htlc`" where it would have failed the HTLC, and
+	/// "forget this `will_add_htlc`" (lines 213-215). The part it names, offered in this run on
+	/// this connection, is failed upstream and ended; anything else is logged and ignored, without
+	/// the `warning` eclair sends there, which the spec doesn't ask for (design §9). Runs inside
+	/// the `PeerManager`: the save goes to a task.
+	fn refused(
+		self: &Arc<Self>, customer: PublicKey, connection: Connection, payment_hash: PaymentHash,
+		offer_id: [u8; 32], failure: CustomerFailure,
+	) {
+		let context = match self.context.get() {
+			Some(context) => context,
+			None => return,
+		};
+		let key = (customer, payment_hash);
+		let ended = self.records.end_refused(&key, now_secs(), &offer_id, self.run, connection);
+		let intercept_id = match ended {
+			Some(intercept_id) => intercept_id,
+			None => {
+				log_info!(
+					self.logger,
+					"Ignored a refusal from customer {} naming no payment offered to it on this connection: {:?}",
+					customer,
+					failure
+				);
+				return;
+			},
+		};
+		let payment_hash = crate::hex_utils::to_string(&payment_hash.0);
+		match failure {
+			// bLIP-36 defines it as "similar to `update_fail_malformed_htlc`" (line 115), for which
+			// BOLT 2 says, without BADONION: "MUST send a `warning` and close the connection, or
+			// send an `error` and fail the channel". There is no channel here: the customer is
+			// sent a `warning` and the connection is closed (review of 6/8, item 5). The part is
+			// failed at once: the customer has already forgotten it (design §9, review F6). Logged
+			// at warn: a customer can send this at will.
+			CustomerFailure::Malformed { failure_code, .. } if failure_code & BADONION == 0 => {
+				log_warn!(
+					self.logger,
+					"Customer {} refused payment {} as malformed without BADONION ({:#06x}); failing it back",
+					customer,
+					payment_hash,
+					failure_code
+				);
+				self.fail_upstream(context, intercept_id);
+				let data = format!(
+					"will_fail_malformed_htlc without BADONION (failure_code={:#06x}) for payment_hash={}",
+					failure_code, payment_hash
+				);
+				self.send_warning(customer, connection, data, true);
+			},
+			failure => {
+				log_info!(
+					self.logger,
+					"Customer {} refused a part of payment {}; failing it back",
+					customer,
+					payment_hash
+				);
+				self.fail_refused(context, intercept_id, failure);
+			},
+		}
+		let this = Arc::clone(self);
+		context.runtime.spawn_cancellable_background_task(async move {
+			// Not saved, the part stays offered in the store, and a restart fails it again:
+			// harmless (as `end_part`).
+			let _ = this.records.save(&key).await;
+		});
+	}
+
+	/// bLIP-36 6/8: fails upstream a part the customer refused, with its failure. **For now
+	/// always `unknown_next_peer`** (Esra, 2026-12-07: D6 without a rust-lightning change): only
+	/// rust-lightning can wrap the customer's encrypted reason with the incoming HTLC's shared
+	/// secret, as it does for an `update_fail_htlc` (design §9). A known gap, written in
+	/// `bitcoin-wallet` `docs/specs.md` ("what we lack", item 7): bLIP-36 doesn't say what the
+	/// sending node returns upstream, and BOLT 2 would pass the customer's failure on. Passing it
+	/// on later changes only this function.
+	fn fail_refused(&self, context: &Context, intercept_id: InterceptId, failure: CustomerFailure) {
+		log_debug!(self.logger, "Not passed on yet: the customer's failure {:?}", failure);
+		self.fail_upstream(context, intercept_id);
+	}
+
+	/// A new connection of `peer`, with the `init` it sent. One that replaces a connection LDK
+	/// didn't report as gone ends that connection's offers first, as a disconnect does (bLIP-36
+	/// 7/8; eclair does the same on a connection switch, `Peer.scala`:938-947).
+	pub(crate) fn peer_connected(self: &Arc<Self>, peer: PublicKey, features: &InitFeatures) {
+		let supports = sets_on_the_fly_bit(features);
+		self.end_offers(&peer, || {
+			let mut state = self.state.lock().expect("lock");
+			state.counter += 1;
+			let connection = Connection(state.counter);
+			// A connection LDK replaces without telling us of a disconnect: nothing queued for
+			// the old one may reach the new one.
+			state.pending.retain(|(to, _, _)| *to != peer);
+			state.warnings.retain(|(to, _, _)| *to != peer);
+			state.peers.insert(peer, Peer { connection, supports });
+		});
+	}
+
+	/// `peer` disconnected: ends its offers (bLIP-36 7/8), forgets it, and drops what is still
+	/// queued for it, so nothing reaches its next connection.
+	pub(crate) fn peer_disconnected(self: &Arc<Self>, peer: &PublicKey) {
+		self.end_offers(peer, || {
+			let mut state = self.state.lock().expect("lock");
+			state.counter += 1;
+			state.peers.remove(peer);
+			state.pending.retain(|(to, _, _)| to != peer);
+			state.warnings.retain(|(to, _, _)| to != peer);
+		});
+	}
+
+	/// bLIP-36 7/8: `customer`'s connection ended (design §10): in each of its records in B, every
+	/// part offered in this run becomes ending and the timer is cancelled, synchronously; a task
+	/// then fails them upstream (`unknown_next_peer`, as on expiry) and saves. No `warning`: there
+	/// is no connection. `move_connection` moves the customer's connection number under the
+	/// records' lock, in the same step (the lock order is records, then state): an offer added
+	/// before it is made ending here, and one added after it was made for the old connection,
+	/// which `send` refuses, so it ends the other way (`end_part`). No offer can be sent and timed
+	/// on the old connection in between (review of 7/8, L1). If the task can't run (`stop` is under
+	/// way), the parts stay ending and `start` fails them.
+	fn end_offers(self: &Arc<Self>, customer: &PublicKey, move_connection: impl FnOnce()) {
+		let ending = self.records.begin_ending(customer, now_secs(), move_connection);
+		if ending.is_empty() {
+			return;
+		}
+		log_info!(
+			self.logger,
+			"Customer {} disconnected: failing back the parts offered to it, in {} payment hash(es)",
+			customer,
+			ending.len()
+		);
+		let context = match self.context.get() {
+			Some(context) => context,
+			None => return,
+		};
+		let this = Arc::clone(self);
+		context.runtime.spawn_cancellable_background_task(async move {
+			let keys = this.finish_ending(ending);
+			for key in keys {
+				let _ = this.records.save(&key).await;
+			}
+		});
+	}
+
+	/// bLIP-36 7/8: marks each of `ending`'s parts ended and fails it upstream, if it is still
+	/// ending (another path may have ended it). The keys to save.
+	fn finish_ending(&self, ending: Vec<(Key, Vec<InterceptId>)>) -> Vec<Key> {
+		let context = self.context.get();
+		let mut keys = Vec::new();
+		for (key, parts) in ending {
+			for intercept_id in parts {
+				let ended =
+					self.records.modify(&key, now_secs(), |r| r.finish_ending(&intercept_id));
+				if ended == Some(true) {
+					if let Some(context) = context {
+						self.fail_upstream(context, intercept_id);
+					}
+				}
+			}
+			keys.push(key);
+		}
+		keys
+	}
+
+	/// bLIP-36 7/8: at `start`, before anything is served, fails every part still ending or
+	/// offered: a disconnect whose task `stop` aborted, `stop`'s own disconnects, which come after
+	/// the tasks are aborted (design §10, re-check N2), or an offer added after `stop`'s
+	/// disconnect, whose task `stop` refused to spawn (review of 7/8, L2): bLIP-36 "On
+	/// disconnection or restart: ... MUST fail all matching upstream HTLCs" (lines 196-200). An
+	/// offer still under way (an application thread can reach `offer` through the held-payment
+	/// handlers) is ended once either way: here if its part is already added, or else through its
+	/// connection, which `stop`'s disconnects made stale, so `send` refuses it (re-check of the
+	/// 7/8 fix, N3). ldk-node can start the same `Node` again without
+	/// rebuilding it, so no load or `HTLCIntercepted` replay would find them. The saves run on a
+	/// task.
+	pub(crate) fn start(self: &Arc<Self>) {
+		self.records.begin_ending_all(now_secs());
+		let ending = self.records.ending();
+		if ending.is_empty() {
+			return;
+		}
+		log_info!(
+			self.logger,
+			"Failing back the parts offered before the node stopped, in {} payment hash(es)",
+			ending.len()
+		);
+		let keys = self.finish_ending(ending);
+		let context = match self.context.get() {
+			Some(context) => context,
+			None => return,
+		};
+		let this = Arc::clone(self);
+		context.runtime.spawn_cancellable_background_task(async move {
+			for key in keys {
+				let _ = this.records.save(&key).await;
+			}
+		});
+	}
+
+	/// bLIP-36 7/8: rust-lightning raised `HTLCIntercepted` for `intercept_id`. If it is a part of
+	/// a record in B, or an ended part (design §10, "Restart"), it is failed at once
+	/// (`unknown_next_peer`) and saved, and `true` is returned: the caller then leaves it alone,
+	/// so it is never held, offered again, reported `ShortOfRoom` or woken for. Called before
+	/// `held_payments` looks at the HTLC, so a part whose customer's channel closed while we were
+	/// down still finds its record, and whatever the config: the restart rule covers what was
+	/// offered before. Rust-lightning doesn't raise it again for an HTLC whose `hold_htlc` flag is
+	/// set, which only its `RECONSTRUCT_HTLCS_FROM_CHANS` mode (off) leaves set on a released
+	/// part: switching that mode on is blocked on this (design §10, §11).
+	pub(crate) fn intercepted(self: &Arc<Self>, intercept_id: InterceptId) -> bool {
+		let key = match self.records.take_back(&intercept_id, now_secs()) {
+			Some(key) => key,
+			None => return false,
+		};
+		log_info!(
+			self.logger,
+			"Failing back a payment for customer {} offered with will_add_htlc before a restart",
+			key.0
+		);
+		let context = match self.context.get() {
+			Some(context) => context,
+			None => {
+				debug_assert!(false, "the context is set at build");
+				return true;
+			},
+		};
+		self.fail_upstream(context, intercept_id);
+		let this = Arc::clone(self);
+		context.runtime.spawn_cancellable_background_task(async move {
+			let _ = this.records.save(&key).await;
+		});
+		true
+	}
+
+	/// The connection `peer` is on now, if it is connected and set bLIP-36's bit: what a message
+	/// for it is made under.
+	pub(crate) fn connection(&self, peer: &PublicKey) -> Option<Connection> {
+		let state = self.state.lock().expect("lock");
+		state.peers.get(peer).filter(|p| p.supports).map(|p| p.connection)
+	}
+
+	/// The one function that queues the four messages: for `peer` on `connection` only. Refused
+	/// (and logged) with the config off, or unless `peer` is connected, set 560 or 561, and is
+	/// still on `connection`. `Ok` means queued, not delivered: a disconnect first drops it. The
+	/// caller then has the `PeerManager` process its events.
+	pub(crate) fn send(
+		&self, peer: PublicKey, connection: Connection, msg: OnTheFlyMessage,
+	) -> Result<(), Refused> {
+		let result = if self.enabled {
+			let mut state = self.state.lock().expect("lock");
+			let result = state.check(&peer, connection);
+			if result.is_ok() {
+				state.pending.push((peer, connection, msg));
+			}
+			result
+		} else {
+			Err(Refused::Disabled)
+		};
+		if let Err(refused) = result {
+			log_error!(
+				self.logger,
+				"Didn't send an on-the-fly funding message to {}: {:?}",
+				peer,
+				refused
+			);
+		}
+		result
+	}
+
+	/// bLIP-36 5/8: queues a `warning` for `peer` on `connection`, under the same check as
+	/// [`Self::send`]: never for a peer without the bit, a peer gone, or a later connection. With
+	/// `close`, the `PeerManager` closes the connection once it has sent it (6/8).
+	fn send_warning(&self, peer: PublicKey, connection: Connection, data: String, close: bool) {
+		let mut state = self.state.lock().expect("lock");
+		match state.check(&peer, connection) {
+			Ok(()) => {
+				// The connection, not a channel: all zero, as eclair's `Warning(String)`.
+				let msg = WarningMessage { channel_id: ChannelId::new_zero(), data };
+				let action = if close {
+					ErrorAction::DisconnectPeerWithWarning { msg }
+				} else {
+					ErrorAction::SendWarningMessage { msg, log_level: Level::Info }
+				};
+				state.warnings.push((peer, connection, action));
+			},
+			Err(refused) => {
+				log_debug!(self.logger, "Didn't send a warning to {}: {:?}", peer, refused);
+			},
+		}
+	}
+
+	/// bLIP-36 5/8: the `warning`s that go to the `PeerManager` now, each checked again against
+	/// its peer's connection as it leaves, as [`Self::take_pending`].
+	pub(crate) fn take_warnings(&self) -> Vec<MessageSendEvent> {
+		let mut state = self.state.lock().expect("lock");
+		let warnings = std::mem::take(&mut state.warnings);
+		warnings
+			.into_iter()
+			.filter(|(peer, connection, _)| state.check(peer, *connection).is_ok())
+			.map(|(node_id, _, action)| MessageSendEvent::HandleError { node_id, action })
+			.collect()
+	}
+
+	/// What goes to the `PeerManager` now, in the order it was queued. Each message is checked
+	/// again against its peer's connection as it leaves; a disconnect has already dropped it, so
+	/// this only guards that rule.
+	pub(crate) fn take_pending(&self) -> Vec<(PublicKey, OnTheFlyMessage)> {
+		#[cfg(feature = "blip36-test-peer")]
+		if self.test_fault_is(Blip36TestFault::KeepQueued) {
+			return Vec::new();
+		}
+		let mut state = self.state.lock().expect("lock");
+		let pending = std::mem::take(&mut state.pending);
+		pending
+			.into_iter()
+			.filter(|(peer, connection, _)| state.check(peer, *connection).is_ok())
+			.map(|(peer, _, msg)| (peer, msg))
+			.collect()
+	}
+}
+
+/// Test only (`blip36-test-peer`): what the regtest tests look at and steer.
+#[cfg(feature = "blip36-test-peer")]
+impl OnTheFly {
+	pub(crate) fn test_received(&self) -> Vec<Blip36TestMessage> {
+		use lightning::ln::wire::Type;
+		use lightning::util::ser::Writeable;
+		let received = self.test_received.lock().expect("lock");
+		received
+			.iter()
+			.map(|(peer, msg)| Blip36TestMessage {
+				peer: *peer,
+				message_type: msg.type_id(),
+				body: msg.encode(),
+			})
+			.collect()
+	}
+
+	/// The parts of `customer`'s `payment_hash`: intercept id, offer id, state.
+	pub(crate) fn test_parts(
+		&self, customer: PublicKey, payment_hash: PaymentHash,
+	) -> Vec<(InterceptId, [u8; 32], String)> {
+		let parts = self.records.test_parts(&(customer, payment_hash));
+		parts
+			.into_iter()
+			.map(|(id, offer_id, state)| (id, offer_id, format!("{:?}", state)))
+			.collect()
+	}
+
+	pub(crate) fn test_fault(&self, fault: Option<Blip36TestFault>) {
+		*self.test_fault.lock().expect("lock") = fault;
+		self.records.test_fail_saves(fault == Some(Blip36TestFault::SaveFails));
+	}
+
+	fn test_fault_is(&self, fault: Blip36TestFault) -> bool {
+		*self.test_fault.lock().expect("lock") == Some(fault)
+	}
+
+	/// The parts of `customer`'s `payment_hash` as saved: intercept id, state.
+	pub(crate) async fn test_stored_parts(
+		&self, customer: PublicKey, payment_hash: PaymentHash,
+	) -> Vec<(InterceptId, String)> {
+		let parts = self.records.test_stored_parts(&(customer, payment_hash)).await;
+		parts.into_iter().map(|(id, state)| (id, format!("{:?}", state))).collect()
+	}
+
+	/// Sends `peer` a `will_fail_htlc` (`malformed`: `None`) or a `will_fail_malformed_htlc`
+	/// (`Some((sha256_of_onion, failure_code))`) for offer `id`, as a buyer would; `false` if it
+	/// couldn't be queued (6/8).
+	pub(crate) fn test_send_will_fail(
+		&self, peer: PublicKey, id: [u8; 32], payment_hash: PaymentHash, reason: Vec<u8>,
+		malformed: Option<([u8; 32], u16)>,
+	) -> bool {
+		let msg = match malformed {
+			None => OnTheFlyMessage::WillFailHtlc(msgs::WillFailHtlc {
+				id,
+				payment_hash,
+				reason,
+				attribution_data: None,
+			}),
+			Some((sha256_of_onion, failure_code)) => {
+				OnTheFlyMessage::WillFailMalformedHtlc(msgs::WillFailMalformedHtlc {
+					id,
+					payment_hash,
+					sha256_of_onion,
+					failure_code,
+				})
+			},
+		};
+		let sent = match self.connection(&peer) {
+			Some(connection) => self.send(peer, connection, msg).is_ok(),
+			None => false,
+		};
+		self.process_events();
+		sent
+	}
+
+	pub(crate) fn test_hold_saves(&self, hold: bool) {
+		self.records.test_hold_saves(hold);
+	}
+
+	pub(crate) fn test_saves_waiting(&self) -> usize {
+		self.records.test_saves_waiting()
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use lightning::ln::types::ChannelId;
+	use lightning::util::ser::FixedLengthReader;
+
+	use super::msgs::{CancelOnTheFlyFunding, OnTheFlyMessage};
+	use super::*;
+
+	fn peer(byte: u8) -> PublicKey {
+		let secret = bitcoin::secp256k1::SecretKey::from_slice(&[byte; 32]).unwrap();
+		PublicKey::from_secret_key(&bitcoin::secp256k1::Secp256k1::new(), &secret)
+	}
+
+	fn logger() -> Arc<Logger> {
+		Arc::new(Logger::new_log_facade())
+	}
+
+	fn test_store() -> Arc<DynStore> {
+		use crate::io::test_utils::InMemoryStore;
+		Arc::new(crate::types::DynStoreWrapper(InMemoryStore::new()))
+	}
+
+	fn with_bit(bit: Option<usize>) -> InitFeatures {
+		let mut features = InitFeatures::empty();
+		if let Some(bit) = bit {
+			if bit % 2 == 0 {
+				features.set_required_custom_bit(bit).unwrap();
+			} else {
+				features.set_optional_custom_bit(bit).unwrap();
+			}
+		}
+		features
+	}
+
+	fn message(byte: u8) -> OnTheFlyMessage {
+		OnTheFlyMessage::CancelOnTheFlyFunding(CancelOnTheFlyFunding {
+			channel_id: ChannelId([byte; 32]),
+			payment_hashes: Vec::new(),
+			reason: Vec::new(),
+		})
+	}
+
+	fn has_bit(features: &InitFeatures, bit: usize) -> bool {
+		features.le_flags().get(bit / 8).map_or(false, |byte| byte & (1 << (bit % 8)) != 0)
+	}
+
+	#[test]
+	fn our_init_has_561_only_with_the_config_on() {
+		let mut features = InitFeatures::empty();
+		OnTheFly::new(false, test_store(), logger()).add_init_feature(&mut features);
+		assert!(!has_bit(&features, 560) && !has_bit(&features, 561));
+		OnTheFly::new(true, test_store(), logger()).add_init_feature(&mut features);
+		assert!(has_bit(&features, 561) && !has_bit(&features, 560));
+	}
+
+	#[test]
+	fn a_peer_supports_with_561_or_560_and_not_with_neither() {
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
+		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+		on_the_fly.peer_connected(peer(2), &with_bit(Some(560)));
+		on_the_fly.peer_connected(peer(3), &with_bit(None));
+		on_the_fly.peer_connected(peer(4), &with_bit(Some(563)));
+		assert!(on_the_fly.connection(&peer(1)).is_some());
+		assert!(on_the_fly.connection(&peer(2)).is_some());
+		assert!(on_the_fly.connection(&peer(3)).is_none());
+		assert!(on_the_fly.connection(&peer(4)).is_none());
+	}
+
+	#[test]
+	fn a_disconnect_forgets_the_peer() {
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
+		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+		let connection = on_the_fly.connection(&peer(1)).unwrap();
+		on_the_fly.peer_disconnected(&peer(1));
+		assert!(on_the_fly.connection(&peer(1)).is_none());
+		assert_eq!(on_the_fly.send(peer(1), connection, message(1)), Err(Refused::NotConnected));
+		assert!(on_the_fly.take_pending().is_empty());
+	}
+
+	/// bLIP-36 7/8, design §10: a disconnect, or a connection LDK replaces without one, makes
+	/// the customer's offered parts ending at once, inside the call (no task needed, so a
+	/// reconnect right after finds nothing offered); `start` then ends them. Another customer's
+	/// part is untouched.
+	#[test]
+	fn a_disconnect_or_a_replacing_connect_ends_that_customers_offers_at_once() {
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
+		let offer = |customer: u8, id: u8| {
+			let key = (peer(customer), PaymentHash([customer; 32]));
+			let connection = on_the_fly.connection(&peer(customer)).unwrap();
+			let part = Part {
+				intercept_id: InterceptId([id; 32]),
+				offer_id: [id; 32],
+				amount_msat: 1_000,
+				cltv_expiry: 800_000,
+				state: PartState::Offered,
+				origin: Some(Origin { run: on_the_fly.run, connection }),
+			};
+			on_the_fly.records.update(key, now_secs(), |r| r.add_offered(part)).unwrap();
+			key
+		};
+		let state = |key: Key| on_the_fly.records.get(&key).unwrap().parts[0].state;
+		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+		on_the_fly.peer_connected(peer(2), &with_bit(Some(561)));
+		let (mine, other) = (offer(1, 1), offer(2, 2));
+		on_the_fly.peer_disconnected(&peer(1));
+		assert_eq!(state(mine), PartState::Ending);
+		assert_eq!(state(other), PartState::Offered);
+		// A connection replaced without a disconnect: the same.
+		on_the_fly.peer_connected(peer(2), &with_bit(Some(561)));
+		assert_eq!(state(other), PartState::Ending);
+		// `start` ends them (no context here: nothing to fail upstream).
+		on_the_fly.start();
+		assert_eq!(state(mine), PartState::Ended);
+		assert_eq!(state(other), PartState::Ended);
+		assert!(on_the_fly.records.ending().is_empty());
+	}
+
+	/// Review of 7/8, L1: an offer made from inside a disconnect (or a replacing connect), at the
+	/// point where `end_offers` logs, after its parts were made ending. Whatever it does there,
+	/// no part may be left offered on a connection that is no longer the customer's: nothing would
+	/// end it before its 90 s timer. The offer reads the customer's connection as `offer` does,
+	/// then adds, sends and times its part.
+	#[cfg(not(feature = "uniffi"))]
+	#[test]
+	fn no_offer_is_left_on_a_connection_a_disconnect_or_a_replacing_connect_ended() {
+		use std::sync::{OnceLock, Weak};
+
+		use crate::logger::{LogRecord, LogWriter};
+
+		struct OfferInTheGap(OnceLock<Weak<OnTheFly>>);
+		impl LogWriter for OfferInTheGap {
+			fn log<'a>(&self, record: LogRecord<'a>) {
+				if !format!("{}", record.args).contains("disconnected: failing back") {
+					return;
+				}
+				let on_the_fly = self.0.get().unwrap().upgrade().unwrap();
+				let connection = match on_the_fly.connection(&peer(1)) {
+					Some(connection) => connection,
+					// Gone: `offer` would fail the part back, never offer it.
+					None => return,
+				};
+				let key = (peer(1), PaymentHash([2; 32]));
+				let part = Part {
+					intercept_id: InterceptId([2; 32]),
+					offer_id: [2; 32],
+					amount_msat: 1_000,
+					cltv_expiry: 800_000,
+					state: PartState::Offered,
+					origin: Some(Origin { run: on_the_fly.run, connection }),
+				};
+				on_the_fly.records.update(key, now_secs(), |r| r.add_offered(part)).unwrap();
+				let _ = on_the_fly.records.while_offered(
+					&key,
+					&InterceptId([2; 32]),
+					Duration::from_secs(90),
+					|| on_the_fly.send(peer(1), connection, message(2)),
+				);
+			}
+		}
+
+		for replacing in [false, true] {
+			let hook = Arc::new(OfferInTheGap(OnceLock::new()));
+			let logger =
+				Arc::new(Logger::new_custom_writer(Arc::clone(&hook) as Arc<dyn LogWriter>));
+			let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger));
+			hook.0.set(Arc::downgrade(&on_the_fly)).ok().unwrap();
+			on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+			let connection = on_the_fly.connection(&peer(1)).unwrap();
+			let first = Part {
+				intercept_id: InterceptId([1; 32]),
+				offer_id: [1; 32],
+				amount_msat: 1_000,
+				cltv_expiry: 800_000,
+				state: PartState::Offered,
+				origin: Some(Origin { run: on_the_fly.run, connection }),
+			};
+			let key = (peer(1), PaymentHash([1; 32]));
+			on_the_fly.records.update(key, now_secs(), |r| r.add_offered(first)).unwrap();
+
+			if replacing {
+				on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+			} else {
+				on_the_fly.peer_disconnected(&peer(1));
+			}
+
+			let now = on_the_fly.connection(&peer(1));
+			let left = on_the_fly.records.get(&(peer(1), PaymentHash([2; 32])));
+			for part in left.iter().flat_map(|record| &record.parts) {
+				if part.state == PartState::Offered {
+					assert_eq!(
+						part.origin.map(|origin| origin.connection),
+						now,
+						"replacing: {replacing}: offered on a connection that ended"
+					);
+				}
+			}
+		}
+	}
+
+	/// Re-check of the 7/8 fix, N1: the same property as the test above, with an offer and a
+	/// disconnect (or a replacing connect) really racing on two threads: no part is ever left
+	/// offered on a connection that is no longer the customer's. The test above can't see the
+	/// connection moving just after the records' lock is let go; this one can (157 violations in
+	/// 20,000 rounds in the re-check, against 0 in 1,000,000 with the fix).
+	#[test]
+	fn an_offer_racing_a_disconnect_is_never_left_on_an_ended_connection() {
+		use std::sync::Barrier;
+
+		let customer = peer(1);
+		let mut on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
+		let mut violations = 0;
+		for i in 0..20_000usize {
+			let replacing = i % 2 == 1;
+			if i % 256 == 0 {
+				on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
+			}
+			let on_the_fly = &on_the_fly;
+			on_the_fly.peer_connected(customer, &with_bit(Some(561)));
+			let mut hash = [0u8; 32];
+			hash[..8].copy_from_slice(&(i as u64).to_be_bytes());
+			let key = (customer, PaymentHash(hash));
+			let barrier = Barrier::new(2);
+			std::thread::scope(|scope| {
+				// As `offer`: the connection read first, then the add, then the send under the
+				// records' lock; a refused send ends the part (`end_part`).
+				scope.spawn(|| {
+					barrier.wait();
+					for _ in 0..(i % 64) {
+						std::hint::spin_loop();
+					}
+					let connection = match on_the_fly.connection(&customer) {
+						Some(connection) => connection,
+						None => return,
+					};
+					let part = Part {
+						intercept_id: InterceptId([2; 32]),
+						offer_id: [2; 32],
+						amount_msat: 1_000,
+						cltv_expiry: 800_000,
+						state: PartState::Offered,
+						origin: Some(Origin { run: on_the_fly.run, connection }),
+					};
+					on_the_fly.records.update(key, now_secs(), |r| r.add_offered(part)).unwrap();
+					let sent = on_the_fly.records.while_offered(
+						&key,
+						&InterceptId([2; 32]),
+						Duration::from_secs(90),
+						|| on_the_fly.send(customer, connection, message(2)),
+					);
+					if let Some(Err(_)) = sent {
+						on_the_fly
+							.records
+							.modify(&key, now_secs(), |r| r.end_offered(&InterceptId([2; 32])));
+					}
+				});
+				scope.spawn(|| {
+					barrier.wait();
+					for _ in 0..((i / 64) % 64) {
+						std::hint::spin_loop();
+					}
+					if replacing {
+						on_the_fly.peer_connected(customer, &with_bit(Some(561)));
+					} else {
+						on_the_fly.peer_disconnected(&customer);
+					}
+				});
+			});
+			let now = on_the_fly.connection(&customer);
+			let record = on_the_fly.records.get(&key);
+			if record.iter().flat_map(|record| &record.parts).any(|part| {
+				part.state == PartState::Offered && part.origin.map(|o| o.connection) != now
+			}) {
+				violations += 1;
+			}
+		}
+		assert_eq!(violations, 0, "parts left offered on an ended connection");
+	}
+
+	/// Review of 7/8, L2: a part added after `stop`'s disconnect (its `offer` read the connection
+	/// before), whose task `stop` refused to spawn, is left offered with no timer: `start` ends it
+	/// with the ending ones.
+	#[test]
+	fn start_ends_a_part_left_offered_as_the_node_stopped() {
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
+		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+		let connection = on_the_fly.connection(&peer(1)).unwrap();
+		on_the_fly.peer_disconnected(&peer(1));
+		let key = (peer(1), PaymentHash([1; 32]));
+		let part = Part {
+			intercept_id: InterceptId([1; 32]),
+			offer_id: [1; 32],
+			amount_msat: 1_000,
+			cltv_expiry: 800_000,
+			state: PartState::Offered,
+			origin: Some(Origin { run: on_the_fly.run, connection }),
+		};
+		on_the_fly.records.update(key, now_secs(), |r| r.add_offered(part)).unwrap();
+		on_the_fly.start();
+		assert_eq!(on_the_fly.records.get(&key).unwrap().parts[0].state, PartState::Ended);
+	}
+
+	#[test]
+	fn send_refuses_a_peer_without_the_bit_a_disconnected_one_and_a_stale_connection() {
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
+		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+		on_the_fly.peer_connected(peer(2), &with_bit(None));
+		let first = on_the_fly.connection(&peer(1)).unwrap();
+
+		// Peer 2 never set the bit: whatever connection number the caller has, nothing goes.
+		assert_eq!(on_the_fly.send(peer(2), first, message(2)), Err(Refused::NoFeatureBit));
+		// Never connected.
+		assert_eq!(on_the_fly.send(peer(3), first, message(3)), Err(Refused::NotConnected));
+		// Peer 1 reconnects: a message made for its first connection is refused on the second.
+		on_the_fly.peer_disconnected(&peer(1));
+		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+		let second = on_the_fly.connection(&peer(1)).unwrap();
+		assert_ne!(first, second);
+		assert_eq!(on_the_fly.send(peer(1), first, message(1)), Err(Refused::StaleConnection));
+		// Checked on what reaches the `PeerManager`: none of them.
+		assert!(on_the_fly.take_pending().is_empty());
+
+		// The current connection goes.
+		assert_eq!(on_the_fly.send(peer(1), second, message(4)), Ok(()));
+		assert_eq!(on_the_fly.take_pending(), vec![(peer(1), message(4))]);
+	}
+
+	#[test]
+	fn send_refuses_with_the_config_off() {
+		let on_the_fly = Arc::new(OnTheFly::new(false, test_store(), logger()));
+		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+		let connection = on_the_fly.connection(&peer(1)).unwrap();
+		assert_eq!(on_the_fly.send(peer(1), connection, message(1)), Err(Refused::Disabled));
+		assert!(on_the_fly.take_pending().is_empty());
+	}
+
+	#[test]
+	fn a_disconnect_drops_what_is_queued_for_that_peer_only() {
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
+		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+		on_the_fly.peer_connected(peer(2), &with_bit(Some(561)));
+		let one = on_the_fly.connection(&peer(1)).unwrap();
+		let two = on_the_fly.connection(&peer(2)).unwrap();
+		on_the_fly.send(peer(1), one, message(1)).unwrap();
+		on_the_fly.send(peer(2), two, message(2)).unwrap();
+		on_the_fly.send(peer(1), one, message(3)).unwrap();
+		on_the_fly.peer_disconnected(&peer(1));
+		// Back before the queue drained: the old messages must not reach the new connection.
+		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+		assert_eq!(on_the_fly.take_pending(), vec![(peer(2), message(2))]);
+	}
+
+	#[test]
+	fn a_reconnect_without_a_disconnect_drops_the_old_connections_queue() {
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
+		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+		let first = on_the_fly.connection(&peer(1)).unwrap();
+		on_the_fly.send(peer(1), first, message(1)).unwrap();
+		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+		assert!(on_the_fly.take_pending().is_empty());
+	}
+
+	fn queued_for(on_the_fly: &OnTheFly, to: PublicKey) -> usize {
+		on_the_fly.state.lock().unwrap().pending.iter().filter(|(peer, _, _)| *peer == to).count()
+	}
+
+	/// Each of the three queue guards on its own (review of 3/8, item 3): the drop on disconnect,
+	/// the drop on a replacing connect, and the check as the queue drains.
+	#[test]
+	fn a_disconnect_alone_empties_that_peers_queue() {
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
+		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+		on_the_fly.peer_connected(peer(2), &with_bit(Some(561)));
+		let one = on_the_fly.connection(&peer(1)).unwrap();
+		let two = on_the_fly.connection(&peer(2)).unwrap();
+		on_the_fly.send(peer(1), one, message(1)).unwrap();
+		on_the_fly.send(peer(2), two, message(2)).unwrap();
+		on_the_fly.peer_disconnected(&peer(1));
+		assert_eq!(queued_for(&on_the_fly, peer(1)), 0);
+		assert_eq!(queued_for(&on_the_fly, peer(2)), 1);
+	}
+
+	#[test]
+	fn a_replacing_connect_alone_empties_that_peers_queue() {
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
+		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+		let first = on_the_fly.connection(&peer(1)).unwrap();
+		on_the_fly.send(peer(1), first, message(1)).unwrap();
+		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+		assert_eq!(queued_for(&on_the_fly, peer(1)), 0);
+	}
+
+	fn warnings_for(on_the_fly: &OnTheFly, to: PublicKey) -> usize {
+		on_the_fly.state.lock().unwrap().warnings.iter().filter(|(p, _, _)| *p == to).count()
+	}
+
+	/// bLIP-36 5/8: the `warning` queue keeps the messages' rules, each guard on its own (review
+	/// of 5/8, item 2): queued only for a peer with the bit on the connection named, dropped on a
+	/// disconnect and on a replacing connect, checked again as it drains.
+	#[test]
+	fn a_warning_is_queued_only_for_its_peers_current_connection() {
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
+		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+		on_the_fly.peer_connected(peer(2), &with_bit(None));
+		let one = on_the_fly.connection(&peer(1)).unwrap();
+		on_the_fly.send_warning(peer(1), Connection(one.0 + 100), "stale".to_string(), false);
+		on_the_fly.send_warning(peer(2), one, "no bit".to_string(), false);
+		on_the_fly.send_warning(peer(3), one, "gone".to_string(), false);
+		assert_eq!(on_the_fly.state.lock().unwrap().warnings.len(), 0);
+		on_the_fly.send_warning(peer(1), one, "current".to_string(), false);
+		assert_eq!(warnings_for(&on_the_fly, peer(1)), 1);
+	}
+
+	#[test]
+	fn a_disconnect_alone_empties_that_peers_warnings() {
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
+		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+		on_the_fly.peer_connected(peer(2), &with_bit(Some(561)));
+		let one = on_the_fly.connection(&peer(1)).unwrap();
+		let two = on_the_fly.connection(&peer(2)).unwrap();
+		on_the_fly.send_warning(peer(1), one, "one".to_string(), false);
+		on_the_fly.send_warning(peer(2), two, "two".to_string(), false);
+		on_the_fly.peer_disconnected(&peer(1));
+		assert_eq!(warnings_for(&on_the_fly, peer(1)), 0);
+		assert_eq!(warnings_for(&on_the_fly, peer(2)), 1);
+	}
+
+	#[test]
+	fn a_replacing_connect_alone_empties_that_peers_warnings() {
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
+		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+		let first = on_the_fly.connection(&peer(1)).unwrap();
+		on_the_fly.send_warning(peer(1), first, "first".to_string(), false);
+		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+		assert_eq!(warnings_for(&on_the_fly, peer(1)), 0);
+	}
+
+	#[test]
+	fn the_drain_alone_drops_a_warning_for_a_gone_connection() {
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
+		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+		let current = on_the_fly.connection(&peer(1)).unwrap();
+		let warning = |data: &str| ErrorAction::SendWarningMessage {
+			msg: WarningMessage { channel_id: ChannelId::new_zero(), data: data.to_string() },
+			log_level: Level::Info,
+		};
+		{
+			// As if a guard above had missed them.
+			let mut state = on_the_fly.state.lock().unwrap();
+			state.warnings.push((peer(1), Connection(current.0 + 100), warning("stale")));
+			state.warnings.push((peer(3), current, warning("gone")));
+			state.warnings.push((peer(1), current, warning("current")));
+		}
+		let drained = on_the_fly.take_warnings();
+		assert_eq!(drained.len(), 1);
+		match &drained[0] {
+			MessageSendEvent::HandleError {
+				node_id,
+				action: ErrorAction::SendWarningMessage { msg, .. },
+			} => {
+				assert_eq!(*node_id, peer(1));
+				assert_eq!(msg.data, "current");
+				assert_eq!(msg.channel_id, ChannelId::new_zero(), "the connection, not a channel");
+			},
+			other => panic!("{other:?}"),
+		}
+		assert!(on_the_fly.state.lock().unwrap().warnings.is_empty());
+	}
+
+	#[test]
+	fn the_drain_alone_drops_a_message_for_a_gone_connection() {
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
+		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+		on_the_fly.peer_connected(peer(2), &with_bit(Some(561)));
+		let current = on_the_fly.connection(&peer(1)).unwrap();
+		{
+			// As if a guard above had missed them: one for a stale connection of a connected peer,
+			// one for a peer that is gone, one current.
+			let mut state = on_the_fly.state.lock().unwrap();
+			state.pending.push((peer(1), Connection(current.0 + 100), message(1)));
+			state.pending.push((peer(3), current, message(3)));
+			state.pending.push((peer(1), current, message(4)));
+		}
+		assert_eq!(on_the_fly.take_pending(), vec![(peer(1), message(4))]);
+	}
+
+	#[test]
+	fn the_four_types_are_read_only_with_the_config_on() {
+		// eclair's `cancel_on_the_fly_funding` vector with no hashes, after its type.
+		let mut body = vec![0xc1; 32];
+		body.extend([0, 0, 0, 4, 0xde, 0xad, 0xbe, 0xef]);
+		let read = |enabled: bool, message_type: u16| {
+			let mut bytes = &body[..];
+			let mut reader = FixedLengthReader::new(&mut bytes, body.len() as u64);
+			OnTheFly::new(enabled, test_store(), logger()).read(message_type, &mut reader)
+		};
+		assert!(matches!(
+			read(true, msgs::CANCEL_ON_THE_FLY_FUNDING_TYPE),
+			Ok(Some(OnTheFlyMessage::CancelOnTheFlyFunding(_)))
+		));
+		assert!(matches!(read(false, msgs::CANCEL_ON_THE_FLY_FUNDING_TYPE), Ok(None)));
+		assert!(matches!(read(true, 41045), Ok(None)));
+		assert!(matches!(read(true, 41040), Ok(None)));
+	}
+}

@@ -1,0 +1,1414 @@
+// This file is Copyright its original authors, visible in version control history.
+//
+// This file is licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+// http://www.apache.org/licenses/LICENSE-2.0> or the MIT license <LICENSE-MIT or
+// http://opensource.org/licenses/MIT>, at your option. You may not use this file except in
+// accordance with one or both of these licenses.
+
+//! Blocknil patch: bLIP-36 on-the-fly funding, the provider's side, between real nodes on regtest
+//! (stage D; infra `docs/notes/blip36-stage-d-design.md` §13). Needs the `blip36-test-peer`
+//! feature, which no release build has:
+//! `cargo test --features blip36-test-peer --test integration_tests_on_the_fly`.
+
+#![cfg(all(feature = "blip36-test-peer", not(feature = "uniffi")))]
+
+mod common;
+
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
+
+use bitcoin::hashes::{sha256, Hash, HashEngine};
+use bitcoin::Amount;
+use common::logging::{CollectingLogWriter, TestLogWriter};
+use common::{
+	generate_blocks_and_wait, open_channel_no_wait, premine_and_distribute_funds, random_config,
+	setup_bitcoind_and_electrsd, setup_builder, setup_node, TestChainSource, TestConfig, TestNode,
+	TestStoreType,
+};
+use electrsd::corepc_node::Node as BitcoinD;
+use electrsd::ElectrsD;
+use ldk_node::config::EsploraSyncConfig;
+use ldk_node::io::sqlite_store::{SqliteStore, KV_TABLE_NAME, SQLITE_DB_FILE_NAME};
+use ldk_node::{Blip36TestFault, BuildError, Builder, Event, Node, ShortOfRoom};
+use lightning::ln::channelmanager::InterceptId;
+use lightning::routing::router::RouteParametersConfig;
+use lightning::types::payment::PaymentHash;
+use lightning::util::persist::KVStore;
+use lightning::util::ser::Writeable;
+use lightning_invoice::{Bolt11Invoice, Bolt11InvoiceDescription, Description};
+
+/// A started node, with `Config::on_the_fly_funding` set to `on_the_fly`.
+fn node(electrsd: &ElectrsD, on_the_fly: bool) -> Arc<Node> {
+	let mut sync_config = EsploraSyncConfig::default();
+	sync_config.background_sync_config = None;
+	let esplora_url = format!("http://{}", electrsd.esplora_url.as_ref().unwrap());
+	let mut config = random_config();
+	config.node_config.on_the_fly_funding = on_the_fly;
+	setup_builder!(builder, config.node_config);
+	builder.set_chain_source_esplora(esplora_url, Some(sync_config));
+	let node = Arc::new(builder.build(config.node_entropy.into()).unwrap());
+	node.start().unwrap();
+	node
+}
+
+fn connect(from: &Node, to: &Node) {
+	let address = to.listening_addresses().unwrap().first().unwrap().clone();
+	from.connect(to.node_id(), address, false).unwrap();
+}
+
+/// Waits until `check` holds, for at most 30 s.
+async fn until(what: &str, check: impl Fn() -> bool) {
+	until_within(what, Duration::from_secs(30), check).await
+}
+
+async fn until_within(what: &str, within: Duration, check: impl Fn() -> bool) {
+	let deadline = tokio::time::Instant::now() + within;
+	while !check() {
+		assert!(tokio::time::Instant::now() < deadline, "timed out waiting for {}", what);
+		tokio::time::sleep(Duration::from_millis(50)).await;
+	}
+}
+
+/// bLIP-36 2/8: a node with `on_the_fly_funding` sets bit 561 in its `init`, and the node on the
+/// other side sees it; a node without it doesn't, and is seen without it. A disconnect forgets
+/// the peer, and a reconnect sees it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn bit_561_is_in_init_only_with_the_setting_and_is_seen_by_the_peer() {
+	let (_bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let provider = node(&electrsd, true);
+	let customer = node(&electrsd, true);
+	let plain = node(&electrsd, false);
+
+	connect(&customer, &provider);
+	until("the provider to see the customer's bit", || {
+		provider.blip36_test_peer_supports_on_the_fly(&customer.node_id())
+	})
+	.await;
+	assert!(customer.blip36_test_peer_supports_on_the_fly(&provider.node_id()));
+
+	// The plain node sets no bit, but sees the provider's: it is in `init` whatever the peer is.
+	connect(&plain, &provider);
+	until("the plain node to see the provider's bit", || {
+		plain.blip36_test_peer_supports_on_the_fly(&provider.node_id())
+	})
+	.await;
+	assert!(!provider.blip36_test_peer_supports_on_the_fly(&plain.node_id()));
+	assert!(provider.list_peers().iter().any(|p| p.node_id == plain.node_id() && p.is_connected));
+
+	customer.disconnect(provider.node_id()).unwrap();
+	until("the provider to forget the customer", || {
+		!provider.blip36_test_peer_supports_on_the_fly(&customer.node_id())
+	})
+	.await;
+	connect(&customer, &provider);
+	until("the provider to see the customer again", || {
+		provider.blip36_test_peer_supports_on_the_fly(&customer.node_id())
+	})
+	.await;
+
+	for node in [provider, customer, plain] {
+		node.stop().unwrap();
+	}
+}
+
+/// A bLIP-36 held record as bLIP-36 3/8 saves it (LDK's TLV format, length-prefixed): `customer`
+/// (0), `payment_hash` (2), `phase` (4), no parts (6), `created_at` (8).
+fn held_record(
+	customer: &[u8; 33], payment_hash: &[u8; 32], phase: u8, created_at: u64,
+) -> Vec<u8> {
+	let mut stream = vec![0, 33];
+	stream.extend(customer);
+	stream.extend([2, 32]);
+	stream.extend(payment_hash);
+	stream.extend([4, 1, phase, 6, 0, 8, 8]);
+	stream.extend(created_at.to_be_bytes());
+	let mut bytes = vec![stream.len() as u8];
+	bytes.extend(stream);
+	bytes
+}
+
+/// The record's store key: `hex(sha256(customer ‖ payment_hash))`.
+fn held_record_key(customer: &[u8; 33], payment_hash: &[u8; 32]) -> String {
+	let mut engine = sha256::Hash::engine();
+	engine.input(customer);
+	engine.input(payment_hash);
+	sha256::Hash::from_engine(engine).to_string()
+}
+
+/// bLIP-36 3/8: the records are read at build, whatever the setting. A record this build wrote
+/// (phase B) is read and the node starts; one it can't read, or one in a phase only a later build
+/// writes (C), fails the build, so no part it names is held and offered again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn an_unreadable_or_later_phase_held_record_fails_the_build() {
+	let (_bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let esplora_url = format!("http://{}", electrsd.esplora_url.as_ref().unwrap());
+	let customer = {
+		let secp = bitcoin::secp256k1::Secp256k1::new();
+		let secret = bitcoin::secp256k1::SecretKey::from_slice(&[1; 32]).unwrap();
+		bitcoin::secp256k1::PublicKey::from_secret_key(&secp, &secret).serialize()
+	};
+	let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+	let cases: [(&str, [u8; 32], Vec<u8>, bool); 3] = [
+		("phase B", [1; 32], held_record(&customer, &[1; 32], 1, now), true),
+		("phase C", [2; 32], held_record(&customer, &[2; 32], 2, now), false),
+		("unreadable", [3; 32], vec![0xff], false),
+	];
+	for (what, payment_hash, bytes, builds) in cases {
+		for on_the_fly in [false, true] {
+			let mut config = random_config();
+			config.node_config.on_the_fly_funding = on_the_fly;
+			let store = SqliteStore::new(
+				config.node_config.storage_dir_path.clone().into(),
+				Some(SQLITE_DB_FILE_NAME.to_string()),
+				Some(KV_TABLE_NAME.to_string()),
+			)
+			.unwrap();
+			let key = held_record_key(&customer, &payment_hash);
+			KVStore::write(&store, "blocknil_blip36", "held", &key, bytes.clone()).await.unwrap();
+			drop(store);
+
+			let mut sync_config = EsploraSyncConfig::default();
+			sync_config.background_sync_config = None;
+			setup_builder!(builder, config.node_config);
+			builder.set_chain_source_esplora(esplora_url.clone(), Some(sync_config));
+			let built = builder.build(config.node_entropy.into());
+			match (builds, built) {
+				(true, Ok(node)) => drop(node),
+				(false, Err(BuildError::ReadFailed)) => {},
+				(_, built) => panic!(
+					"{} (on_the_fly_funding {}): built {:?}",
+					what,
+					on_the_fly,
+					built.map(|_| "a node")
+				),
+			}
+		}
+	}
+}
+
+/// Waits for the first event matching `want`, handling (and printing) the others.
+async fn wait_for(node: &TestNode, what: &str, want: impl Fn(&Event) -> bool) -> Event {
+	wait_for_within(node, what, Duration::from_secs(60), want).await
+}
+
+/// [`wait_for`], giving up after `within`.
+async fn wait_for_within(
+	node: &TestNode, what: &str, within: Duration, want: impl Fn(&Event) -> bool,
+) -> Event {
+	let deadline = tokio::time::Instant::now() + within;
+	loop {
+		let event = tokio::time::timeout_at(deadline, node.next_event_async())
+			.await
+			.unwrap_or_else(|_| panic!("{} timed out waiting for {}", node.node_id(), what));
+		node.event_handled().unwrap();
+		if want(&event) {
+			println!("{} got {:?}", node.node_id(), event);
+			return event;
+		}
+		println!("{} skipping {:?} while waiting for {}", node.node_id(), event, what);
+	}
+}
+
+/// A payer with a channel of 1,000,000 sats to the provider; the provider with a channel of
+/// 100,000 sats to the customer, which it opened, so the customer can take a little under that.
+/// The provider holds its clients' payments; `on_the_fly_funding` is set on the provider and the
+/// customer as given.
+struct Setup {
+	_bitcoind: BitcoinD,
+	electrsd: ElectrsD,
+	payer: TestNode,
+	/// A second payer, with its own channel to the provider, for two parts of one hash (5/8).
+	second_payer: Option<TestNode>,
+	provider: TestNode,
+	/// To rebuild the provider on its store (7/8).
+	provider_config: TestConfig,
+	customer: TestNode,
+}
+
+async fn setup(provider_on_the_fly: bool, customer_on_the_fly: bool) -> Setup {
+	setup_with(provider_on_the_fly, customer_on_the_fly, false, None).await
+}
+
+/// [`setup`], with a second payer if `second_payer`, and the customer's log lines collected in
+/// `customer_logs` if given.
+async fn setup_with(
+	provider_on_the_fly: bool, customer_on_the_fly: bool, second_payer: bool,
+	customer_logs: Option<Arc<CollectingLogWriter>>,
+) -> Setup {
+	setup_timeout(provider_on_the_fly, customer_on_the_fly, second_payer, customer_logs, None).await
+}
+
+/// [`setup_with`], with the provider's `will_add_htlc_timeout_secs` if given (8/8: mining to an
+/// expiry outlasts the 90 s default).
+async fn setup_timeout(
+	provider_on_the_fly: bool, customer_on_the_fly: bool, second_payer: bool,
+	customer_logs: Option<Arc<CollectingLogWriter>>, timeout_secs: Option<u64>,
+) -> Setup {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::Esplora(&electrsd);
+	let payer = setup_node(&chain_source, random_config());
+	// The second payer sets bit 561 too, to play another bLIP-36 peer (6/8); paying is the same.
+	let second_payer = second_payer.then(|| {
+		let mut config = random_config();
+		config.node_config.on_the_fly_funding = true;
+		setup_node(&chain_source, config)
+	});
+	let mut provider_config = random_config();
+	// On SQLite, so it can be rebuilt on its store (7/8): rebuilt on the test store, its
+	// in-memory backend lists none of the provider's payments while its SQLite backend lists
+	// them, and the test store's own consistency check panics as the build reads the payments.
+	// The bLIP-36 records don't depend on a store's list order (a unit test in `store`).
+	provider_config.store_type = TestStoreType::Sqlite;
+	provider_config.node_config.hold_private_forwards = true;
+	provider_config.node_config.on_the_fly_funding = provider_on_the_fly;
+	if let Some(timeout_secs) = timeout_secs {
+		provider_config.node_config.will_add_htlc_timeout_secs = timeout_secs;
+	}
+	let provider = setup_node(&chain_source, provider_config.clone());
+	let mut customer_config = random_config();
+	customer_config.node_config.on_the_fly_funding = customer_on_the_fly;
+	customer_config.node_config.trusted_peers_0conf.push(provider.node_id());
+	if let Some(logs) = customer_logs {
+		customer_config.log_writer = TestLogWriter::Custom(logs);
+	}
+	let customer = setup_node(&chain_source, customer_config);
+
+	let mut addresses = vec![
+		payer.onchain_payment().new_address().unwrap(),
+		provider.onchain_payment().new_address().unwrap(),
+	];
+	if let Some(second_payer) = &second_payer {
+		addresses.push(second_payer.onchain_payment().new_address().unwrap());
+	}
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		addresses,
+		Amount::from_sat(2_000_000),
+	)
+	.await;
+	payer.sync_wallets().unwrap();
+	provider.sync_wallets().unwrap();
+	// The payers' channels first: the customer's is zero-conf, and its `ChannelReady` on the
+	// provider would come between another open's events.
+	let mut txids =
+		vec![open_channel_no_wait(&payer, &provider, 1_000_000, None, false).await.txid];
+	if let Some(second_payer) = &second_payer {
+		second_payer.sync_wallets().unwrap();
+		txids
+			.push(open_channel_no_wait(second_payer, &provider, 1_000_000, None, false).await.txid);
+	}
+	txids.push(open_channel_no_wait(&provider, &customer, 300_000, None, false).await.txid);
+	for txid in txids {
+		common::wait_for_tx(&electrsd.client, txid).await;
+	}
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	for node in [&payer, &provider, &customer].into_iter().chain(&second_payer) {
+		node.sync_wallets().unwrap();
+	}
+	let ready = |peer: bitcoin::secp256k1::PublicKey| {
+		move |e: &Event| {
+			matches!(e, Event::ChannelReady { counterparty_node_id, .. }
+				if *counterparty_node_id == Some(peer))
+		}
+	};
+	wait_for(&payer, "the payer's channel", ready(provider.node_id())).await;
+	wait_for(&customer, "the customer's channel", ready(provider.node_id())).await;
+	if let Some(second_payer) = &second_payer {
+		wait_for(second_payer, "the second payer's channel", ready(provider.node_id())).await;
+	}
+	for _ in 0..(2 + second_payer.iter().count()) {
+		wait_for(&provider, "a channel", |e| matches!(e, Event::ChannelReady { .. })).await;
+	}
+	common::wait_for_channel_ready_to_send(&payer, &provider, 900_000_000).await;
+	if let Some(second_payer) = &second_payer {
+		common::wait_for_channel_ready_to_send(second_payer, &provider, 900_000_000).await;
+	}
+	let s = Setup {
+		_bitcoind: bitcoind,
+		electrsd,
+		payer,
+		second_payer,
+		provider,
+		provider_config,
+		customer,
+	};
+	// About 50k sats of room left: a 150k-sat payment then has a route (the invoice's hint is
+	// sized by the channel) but doesn't fit (as in `integration_tests_held_payments`).
+	let room_msat = s
+		.provider
+		.list_channels()
+		.into_iter()
+		.filter(|c| c.counterparty.node_id == s.customer.node_id() && c.is_usable)
+		.map(|c| c.next_outbound_htlc_limit_msat)
+		.max()
+		.unwrap();
+	let fitting_msat = room_msat - 50_000_000;
+	s.pay(fitting_msat);
+	wait_for(
+		&s.customer,
+		"the payment that fits",
+		move |e| matches!(e, Event::PaymentReceived { amount_msat, .. } if *amount_msat == fitting_msat),
+	)
+	.await;
+	wait_for(&s.payer, "its success", |e| matches!(e, Event::PaymentSuccessful { .. })).await;
+	s
+}
+
+impl Setup {
+	fn stop(&self) {
+		for node in
+			[&self.payer, &self.provider, &self.customer].into_iter().chain(&self.second_payer)
+		{
+			let _ = node.stop();
+		}
+	}
+
+	/// A new invoice of the customer's for `amount_msat`.
+	fn invoice(&self, amount_msat: u64) -> Bolt11Invoice {
+		let description =
+			Bolt11InvoiceDescription::Direct(Description::new("on the fly".to_string()).unwrap());
+		self.customer.bolt11_payment().receive(amount_msat, &description, 3600).unwrap()
+	}
+
+	/// Has the payer pay the customer `amount_msat` with a new invoice; returns its hash.
+	fn pay(&self, amount_msat: u64) -> PaymentHash {
+		let invoice = self.invoice(amount_msat);
+		self.payer.bolt11_payment().send(&invoice, None).unwrap();
+		invoice.payment_hash()
+	}
+
+	/// The `will_add_htlc`s the customer received.
+	fn offers_received(&self) -> Vec<WillAddHtlc> {
+		let received = self.customer.blip36_test_peer_received();
+		received
+			.into_iter()
+			.filter(|m| m.message_type == 41041)
+			.map(|m| WillAddHtlc::parse(&m.body))
+			.collect()
+	}
+
+	fn parts(&self, payment_hash: PaymentHash) -> Vec<(InterceptId, [u8; 32], String)> {
+		self.provider.blip36_test_parts(self.customer.node_id(), payment_hash)
+	}
+}
+
+/// A `will_add_htlc` as received, read field by field (bLIP-36 lines 88-102).
+#[derive(Debug)]
+struct WillAddHtlc {
+	chain_hash: [u8; 32],
+	id: [u8; 32],
+	amount_msat: u64,
+	payment_hash: [u8; 32],
+	cltv_expiry: u32,
+	onion: Vec<u8>,
+	tlvs: Vec<u8>,
+}
+
+impl WillAddHtlc {
+	fn parse(body: &[u8]) -> Self {
+		let take = |from: usize, len: usize| body[from..from + len].to_vec();
+		Self {
+			chain_hash: take(0, 32).try_into().unwrap(),
+			id: take(32, 32).try_into().unwrap(),
+			amount_msat: u64::from_be_bytes(take(64, 8).try_into().unwrap()),
+			payment_hash: take(72, 32).try_into().unwrap(),
+			cltv_expiry: u32::from_be_bytes(take(104, 4).try_into().unwrap()),
+			onion: take(108, 1366),
+			tlvs: body[108 + 1366..].to_vec(),
+		}
+	}
+}
+
+/// Collects the provider's short-of-room reports.
+fn short_of_room_reports(provider: &TestNode) -> mpsc::Receiver<ShortOfRoom> {
+	let (tx, rx) = mpsc::channel();
+	let tx = Mutex::new(tx);
+	provider.set_short_of_room_handler(Arc::new(move |short| {
+		let _ = tx.lock().unwrap().send(short);
+	}));
+	rx
+}
+
+fn next_report(rx: &mpsc::Receiver<ShortOfRoom>, wait: Duration) -> Option<ShortOfRoom> {
+	tokio::task::block_in_place(|| rx.recv_timeout(wait).ok())
+}
+
+/// bLIP-36 4/8 (design §6): a part too large for a bLIP-36 customer's channel is offered with one
+/// `will_add_htlc` carrying exactly what rust-lightning would forward (amount, hash, expiry, onion,
+/// no blinding point outside a blinded path), under a random id that is not the intercept id, and
+/// is not reported short of room. A payment that fits, next to it, goes out at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_part_short_of_room_is_offered_with_will_add_htlc() {
+	let s = setup(true, true).await;
+	let reports = short_of_room_reports(&s.provider);
+	let payment_hash = s.pay(150_000_000);
+
+	until("the customer to receive a will_add_htlc", || !s.offers_received().is_empty()).await;
+	let offers = s.offers_received();
+	assert_eq!(offers.len(), 1, "{offers:?}");
+	let offer = &offers[0];
+	assert_eq!(offer.chain_hash, bitcoin::constants::ChainHash::REGTEST.to_bytes());
+	assert_eq!(offer.amount_msat, 150_000_000);
+	assert_eq!(offer.payment_hash, payment_hash.0);
+	assert!(offer.tlvs.is_empty(), "no blinding point outside a blinded path");
+
+	let parts = s.parts(payment_hash);
+	assert_eq!(parts.len(), 1, "{parts:?}");
+	let (intercept_id, offer_id, state) = &parts[0];
+	assert_eq!(offer_id, &offer.id);
+	assert_ne!(&intercept_id.0, offer_id, "the id is not the intercept id");
+	assert_eq!(state, "Offered");
+	let next_hop = s.provider.blip36_test_next_hop(*intercept_id).expect("still held");
+	assert_eq!(offer.cltv_expiry, next_hop.cltv_expiry);
+	assert_eq!(offer.onion, next_hop.onion_packet.encode());
+	assert!(next_hop.blinding_point.is_none());
+
+	assert!(next_report(&reports, Duration::from_secs(3)).is_none(), "not reported short of room");
+
+	// A payment that fits goes out at once, while the other stays offered.
+	s.pay(10_000_000);
+	wait_for(&s.customer, "the payment that fits", |e| {
+		matches!(e, Event::PaymentReceived { amount_msat: 10_000_000, .. })
+	})
+	.await;
+	assert_eq!(s.offers_received().len(), 1);
+	assert_eq!(s.parts(payment_hash)[0].2, "Offered");
+	s.stop();
+}
+
+/// bLIP-36 4/8: a customer that didn't set 561, or a provider with the setting off, gets today's
+/// path: the part is reported short of room, and no `will_add_htlc` is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_561_or_with_the_setting_off_a_part_is_reported_short_of_room() {
+	for (provider_on, customer_on) in [(true, false), (false, true)] {
+		let s = setup(provider_on, customer_on).await;
+		let reports = short_of_room_reports(&s.provider);
+		let payment_hash = s.pay(150_000_000);
+		let report = next_report(&reports, Duration::from_secs(30))
+			.unwrap_or_else(|| panic!("no report with ({provider_on}, {customer_on})"));
+		assert_eq!(report.payment_hash, payment_hash);
+		assert!(s.offers_received().is_empty());
+		assert!(s.parts(payment_hash).is_empty());
+		s.stop();
+	}
+}
+
+/// bLIP-36 4/8, the disconnect race (design §6, review F1): the customer disconnects and comes
+/// back while the record of an offer is being saved. The offer, made for the first connection, is
+/// never sent on the second: the part is failed back and ended. An offer made after the reconnect
+/// is received and stays offered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_offer_whose_customer_reconnects_during_its_save_is_failed_not_sent() {
+	let s = setup(true, true).await;
+	s.provider.blip36_test_hold_saves(true);
+	let first = s.pay(150_000_000);
+	until("the offer's save to be held", || s.provider.blip36_test_saves_waiting() == 1).await;
+	let parts = s.parts(first);
+	assert_eq!(parts.len(), 1, "{parts:?}");
+	let (first_part, first_offer_id, _) = parts[0].clone();
+
+	s.customer.disconnect(s.provider.node_id()).unwrap();
+	until("the provider to see the customer go", || {
+		!s.provider.blip36_test_peer_supports_on_the_fly(&s.customer.node_id())
+	})
+	.await;
+	let address = s.provider.listening_addresses().unwrap().first().unwrap().clone();
+	s.customer.connect(s.provider.node_id(), address, true).unwrap();
+	until("the provider to see the customer back", || {
+		s.provider.blip36_test_peer_supports_on_the_fly(&s.customer.node_id())
+	})
+	.await;
+	s.provider.blip36_test_hold_saves(false);
+
+	until("the first part to end", || {
+		s.parts(first).iter().any(|(id, _, state)| *id == first_part && state == "Ended")
+	})
+	.await;
+	assert!(s.provider.blip36_test_next_hop(first_part).is_none(), "failed back upstream");
+	// Nothing for that part ever reached the customer. (The payer may retry the hash: a retry is
+	// a new part, offered on the new connection.)
+	assert!(s.offers_received().iter().all(|o| o.id != first_offer_id));
+
+	let second = s.pay(120_000_000);
+	until("an offer after the reconnect", || {
+		s.offers_received().iter().any(|o| o.payment_hash == second.0)
+	})
+	.await;
+	let parts = s.parts(second);
+	assert_eq!(parts.len(), 1, "{parts:?}");
+	assert_eq!(parts[0].2, "Offered");
+	s.stop();
+}
+
+/// bLIP-36 4/8, design §6's fail-back rules (review of 4/8, item 1): a part taken from `held` to
+/// be offered, whose save fails, which the record refuses, or whose customer is gone by then, is
+/// failed back upstream at once and never offered. Without that it would be neither held, nor
+/// offered, nor failed: the payer's HTLC would sit until near its expiry. Here the payer's payment
+/// fails (after its retries, which meet the same fault), and nothing reaches the customer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_part_whose_offer_fails_is_failed_back_never_left_hanging() {
+	let s = setup(true, true).await;
+	for fault in
+		[Blip36TestFault::SaveFails, Blip36TestFault::AddRefused, Blip36TestFault::CustomerGone]
+	{
+		s.provider.blip36_test_fault(Some(fault));
+		let payment_hash = s.pay(150_000_000);
+		wait_for(
+			&s.payer,
+			&format!("the payment to fail with {fault:?}"),
+			|e| matches!(e, Event::PaymentFailed { payment_hash: Some(h), .. } if *h == payment_hash),
+		)
+		.await;
+		assert!(
+			s.offers_received().iter().all(|o| o.payment_hash != payment_hash.0),
+			"nothing offered with {fault:?}"
+		);
+		let parts = s.parts(payment_hash);
+		match fault {
+			// Recorded, then ended when its save failed.
+			Blip36TestFault::SaveFails => {
+				assert!(!parts.is_empty());
+				assert!(parts.iter().all(|(_, _, state)| state == "Ended"), "{parts:?}");
+			},
+			// Never recorded.
+			_ => assert!(parts.is_empty(), "{fault:?}: {parts:?}"),
+		}
+		assert!(s.provider.held_payments().is_empty(), "not put back on hold with {fault:?}");
+	}
+	// With the fault gone, a part is offered again.
+	s.provider.blip36_test_fault(None);
+	let payment_hash = s.pay(150_000_000);
+	until("an offer once the fault is gone", || {
+		s.offers_received().iter().any(|o| o.payment_hash == payment_hash.0)
+	})
+	.await;
+	s.stop();
+}
+
+/// bLIP-36 5/8, design §7: two parts of one hash, offered 40 s apart (two payers of one invoice).
+/// The second restarts the hash's timer: nothing is failed at the first part's 90 s. At the
+/// second's, both payer-side HTLCs are failed (each payer sees its payment fail), both parts are
+/// ended in memory and in the store, and the customer gets one `warning` naming the hash.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn when_the_hashs_timer_runs_out_every_part_fails_back_and_the_customer_is_warned() {
+	let logs = Arc::new(CollectingLogWriter::new());
+	let s = setup_with(true, true, true, Some(Arc::clone(&logs))).await;
+	let second_payer = s.second_payer.as_ref().unwrap();
+	let invoice = s.invoice(150_000_000);
+	let payment_hash = invoice.payment_hash();
+	s.payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("the first part offered", || s.parts(payment_hash).len() == 1).await;
+	let first_offered = tokio::time::Instant::now();
+	let first = s.parts(payment_hash)[0].0;
+
+	tokio::time::sleep(Duration::from_secs(40)).await;
+	// Before the send: the second part's deadline is set after this (review of 5/8, item 5).
+	let second_sent = tokio::time::Instant::now();
+	second_payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("the second part offered", || s.parts(payment_hash).len() == 2).await;
+	let second = s.parts(payment_hash).into_iter().find(|p| p.0 != first).unwrap().0;
+	// Recorded before it is sent (design §6): wait for the customer to have it.
+	until("the second offer received", || s.offers_received().len() == 2).await;
+
+	// Past the first part's 90 s and the 5 s tick: the timer was restarted, nothing is failed.
+	tokio::time::sleep_until(first_offered + Duration::from_secs(100)).await;
+	assert!(s.parts(payment_hash).iter().all(|(_, _, state)| state == "Offered"));
+	assert!(s.provider.blip36_test_next_hop(first).is_some(), "the first part is still held");
+
+	until_within("both parts to end", Duration::from_secs(45), || {
+		s.parts(payment_hash).iter().all(|(_, _, state)| state == "Ended")
+	})
+	.await;
+	let elapsed = second_sent.elapsed();
+	assert!(elapsed >= Duration::from_secs(90), "not before the second part's 90 s: {elapsed:?}");
+	for (payer, which) in [(&s.payer, "the first payer"), (second_payer, "the second payer")] {
+		wait_for(
+			payer,
+			&format!("{which}'s payment to fail"),
+			|e| matches!(e, Event::PaymentFailed { payment_hash: Some(h), .. } if *h == payment_hash),
+		)
+		.await;
+	}
+	for part in [first, second] {
+		assert!(s.provider.blip36_test_next_hop(part).is_none(), "failed back upstream");
+	}
+	let mut stored = Vec::new();
+	for _ in 0..100 {
+		stored = s.provider.blip36_test_stored_parts(s.customer.node_id(), payment_hash).await;
+		if stored.len() == 2 && stored.iter().all(|(_, state)| state == "Ended") {
+			break;
+		}
+		tokio::time::sleep(Duration::from_millis(100)).await;
+	}
+	assert_eq!(
+		stored,
+		vec![(first, "Ended".to_string()), (second, "Ended".to_string())],
+		"ended in the store"
+	);
+
+	let hash_hex: String = payment_hash.0.iter().map(|b| format!("{b:02x}")).collect();
+	let warning = format!("on-the-fly funding proposal timed out for payment_hash={hash_hex}");
+	assert!(logs.wait_for(&warning).await, "the customer got the warning");
+	// The customer's `PeerManager` logs each warning it gets once with this prefix (and once
+	// more at trace level, with the whole message).
+	let got = format!("Got warning message: {warning}");
+	assert_eq!(logs.count(&got), 1, "one warning per hash: {:#?}", logs.lines());
+	let zero = format!("channel_id: {}, data: \"{warning}\"", "0".repeat(64));
+	assert_eq!(logs.count(&zero), 1, "for the connection: channel_id all zero");
+	assert!(s.provider.held_payments().is_empty(), "not put back on hold");
+	assert_eq!(s.offers_received().len(), 2, "nothing offered again");
+	s.stop();
+}
+
+/// bLIP-36 5/8 (review of 5/8, item 1): a part whose offer is still being saved (a VSS write
+/// retries for up to 180 s) when its hash's timer runs out is never sent: the timer ends and fails
+/// it with the hash's other parts, and "MUST forget all `will_add_htlc` associated with that
+/// `payment_hash`" (bLIP-36 line 147). The timer runs from the first part's send; the second
+/// part's save is held back past it, then let go. (A first part has no timer running during its
+/// save: the timer starts at the send, re-check of 5/8, L2.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_part_whose_save_outlasts_the_hashs_timer_is_never_sent() {
+	let s = setup_with(true, true, true, None).await;
+	let second_payer = s.second_payer.as_ref().unwrap();
+	let invoice = s.invoice(150_000_000);
+	let payment_hash = invoice.payment_hash();
+	s.payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("the first offer", || s.offers_received().len() == 1).await;
+	let first = s.parts(payment_hash)[0].0;
+	s.provider.blip36_test_hold_saves(true);
+	second_payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("the second offer's save to be held", || s.provider.blip36_test_saves_waiting() == 1)
+		.await;
+	let (second, second_offer_id, _) =
+		s.parts(payment_hash).into_iter().find(|p| p.0 != first).unwrap();
+	until_within("the timer to end both parts", Duration::from_secs(110), || {
+		s.parts(payment_hash).iter().all(|(_, _, state)| state == "Ended")
+	})
+	.await;
+	// Marked ended, then failed upstream just after, outside the records' lock.
+	wait_for(&s.payer, "the first payment to fail", is_failed(payment_hash)).await;
+	wait_for(second_payer, "the second payment to fail", is_failed(payment_hash)).await;
+	assert!(s.provider.blip36_test_next_hop(second).is_none(), "failed back upstream");
+	s.provider.blip36_test_hold_saves(false);
+	until("the save to go", || s.provider.blip36_test_saves_waiting() == 0).await;
+	tokio::time::sleep(Duration::from_secs(5)).await;
+	assert!(
+		s.offers_received().iter().all(|o| o.id != second_offer_id),
+		"no will_add_htlc for an HTLC the timer failed"
+	);
+	assert_eq!(s.offers_received().len(), 1);
+	s.stop();
+}
+
+fn is_failed(payment_hash: PaymentHash) -> impl Fn(&Event) -> bool {
+	move |e| matches!(e, Event::PaymentFailed { payment_hash: Some(h), .. } if *h == payment_hash)
+}
+
+/// The offer the customer received for `intercept_id`'s part of `payment_hash`.
+fn offer_for(s: &Setup, payment_hash: PaymentHash, intercept_id: InterceptId) -> WillAddHtlc {
+	let parts = s.parts(payment_hash);
+	let (_, offer_id, _) = parts.iter().find(|p| p.0 == intercept_id).expect("a part");
+	s.offers_received().into_iter().find(|o| &o.id == offer_id).expect("its offer")
+}
+
+/// bLIP-36 6/8, design §9: the customer refuses one of two parts of a hash with
+/// `will_fail_htlc`. That part fails at its payer (with `unknown_next_peer` for now) and is
+/// ended, in memory and in the store; the other stays offered. Then the second: both ended. That
+/// the last one stops the timer is a unit test's (`Record::end_refused`): here 5/8's expiry,
+/// which skips a hash with nothing offered, would hide it (review of 6/8, item 4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_part_the_customer_refuses_fails_back_alone_and_is_saved_ended() {
+	let s = setup_with(true, true, true, None).await;
+	let second_payer = s.second_payer.as_ref().unwrap();
+	let invoice = s.invoice(150_000_000);
+	let payment_hash = invoice.payment_hash();
+	s.payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("the first offer", || s.offers_received().len() == 1).await;
+	let first = s.parts(payment_hash)[0].0;
+	second_payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("the second offer", || s.offers_received().len() == 2).await;
+	let second = s.parts(payment_hash).into_iter().find(|p| p.0 != first).unwrap().0;
+
+	let provider = s.provider.node_id();
+	let offer = offer_for(&s, payment_hash, first);
+	assert!(s.customer.blip36_test_send_will_fail(
+		provider,
+		offer.id,
+		payment_hash,
+		vec![1; 32],
+		None
+	));
+	wait_for(&s.payer, "the first payment to fail", is_failed(payment_hash)).await;
+	let state = |id: InterceptId| s.parts(payment_hash).into_iter().find(|p| p.0 == id).unwrap().2;
+	// Saved ended too (review of 6/8, item 1).
+	let stored = |id: InterceptId| {
+		let parts = tokio::task::block_in_place(|| {
+			tokio::runtime::Handle::current()
+				.block_on(s.provider.blip36_test_stored_parts(s.customer.node_id(), payment_hash))
+		});
+		parts.into_iter().find(|p| p.0 == id).map(|p| p.1)
+	};
+	assert_eq!(state(first), "Ended");
+	until("the first part to be saved ended", || stored(first).as_deref() == Some("Ended")).await;
+	assert_eq!(state(second), "Offered", "the other part stays offered");
+	assert!(s.provider.blip36_test_next_hop(first).is_none(), "failed back upstream");
+	assert!(s.provider.blip36_test_next_hop(second).is_some());
+
+	let offer = offer_for(&s, payment_hash, second);
+	assert!(s.customer.blip36_test_send_will_fail(
+		provider,
+		offer.id,
+		payment_hash,
+		vec![2; 32],
+		None
+	));
+	wait_for(second_payer, "the second payment to fail", is_failed(payment_hash)).await;
+	assert_eq!(state(second), "Ended");
+	until("the second part to be saved ended", || stored(second).as_deref() == Some("Ended")).await;
+	assert!(s.provider.blip36_test_next_hop(second).is_none());
+	assert_eq!(s.offers_received().len(), 2, "nothing offered again");
+	s.stop();
+}
+
+/// bLIP-36 6/8, design §9: refusals that name no part offered to this customer on this
+/// connection are ignored: from another peer, with an unknown id, with a hash that isn't the
+/// id's. `will_fail_malformed_htlc` with BADONION fails the part at its payer; without it, the part
+/// fails at once too, the customer is told why with a `warning`, and the connection is closed
+/// (BOLT 2's rule for `update_fail_malformed_htlc`; review of 6/8, item 5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn malformed_refusals_fail_the_part_and_stray_refusals_are_ignored() {
+	let logs = Arc::new(CollectingLogWriter::new());
+	let s = setup_with(true, true, true, Some(Arc::clone(&logs))).await;
+	let second_payer = s.second_payer.as_ref().unwrap();
+	let provider = s.provider.node_id();
+	let payment_hash = s.pay(150_000_000);
+	until("an offer", || s.offers_received().len() == 1).await;
+	let part = s.parts(payment_hash)[0].0;
+	let offer = offer_for(&s, payment_hash, part);
+
+	let other_hash = PaymentHash([7; 32]);
+	assert!(second_payer.blip36_test_send_will_fail(
+		provider,
+		offer.id,
+		payment_hash,
+		vec![1],
+		None
+	));
+	assert!(s.customer.blip36_test_send_will_fail(provider, [9; 32], payment_hash, vec![1], None));
+	assert!(s.customer.blip36_test_send_will_fail(provider, offer.id, other_hash, vec![1], None));
+	// Each is handled before what the customer sends next: send one that counts, then look.
+	until("the provider to read the three", || {
+		s.provider.blip36_test_peer_received().iter().filter(|m| m.message_type == 41042).count()
+			== 3
+	})
+	.await;
+	tokio::time::sleep(Duration::from_secs(1)).await;
+	assert_eq!(s.parts(payment_hash)[0].2, "Offered", "ignored");
+	assert!(s.provider.blip36_test_next_hop(part).is_some());
+
+	// With BADONION (invalid_onion_hmac: BADONION | PERM | 5).
+	let malformed = Some(([3; 32], 0xc005));
+	assert!(s.customer.blip36_test_send_will_fail(
+		provider,
+		offer.id,
+		payment_hash,
+		vec![],
+		malformed
+	));
+	wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
+	assert_eq!(s.parts(payment_hash)[0].2, "Ended");
+	assert!(s.provider.blip36_test_next_hop(part).is_none());
+	assert_eq!(logs.count("without BADONION"), 0);
+
+	// Without BADONION (PERM | 5): failed at once all the same, and a warning.
+	let payment_hash = s.pay(150_000_000);
+	until("a second offer", || s.offers_received().len() == 2).await;
+	let part = s.parts(payment_hash)[0].0;
+	let offer = offer_for(&s, payment_hash, part);
+	let malformed = Some(([3; 32], 0x4005));
+	assert!(s.customer.blip36_test_send_will_fail(
+		provider,
+		offer.id,
+		payment_hash,
+		vec![],
+		malformed
+	));
+	wait_for(&s.payer, "the second payment to fail", is_failed(payment_hash)).await;
+	assert_eq!(s.parts(payment_hash)[0].2, "Ended");
+	let hash_hex: String = payment_hash.0.iter().map(|b| format!("{b:02x}")).collect();
+	let warning = format!(
+		"Got warning message: will_fail_malformed_htlc without BADONION (failure_code=0x4005) for payment_hash={hash_hex}"
+	);
+	assert!(logs.wait_for(&warning).await, "the customer is told why: {:#?}", logs.lines());
+	until("the provider to close the connection", || {
+		!s.provider.blip36_test_peer_supports_on_the_fly(&s.customer.node_id())
+	})
+	.await;
+	s.stop();
+}
+
+/// bLIP-36 4/8: `will_add_htlc_timeout` "SHOULD be at least 90 seconds": a smaller setting fails
+/// the build, whatever `on_the_fly_funding` is. So does one too large to add to the clock (review
+/// of 4/8, item 7), which would panic at the first offer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_will_add_htlc_timeout_below_90_s_fails_the_build() {
+	let (_bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let esplora_url = format!("http://{}", electrsd.esplora_url.as_ref().unwrap());
+	for (secs, builds) in [(89, false), (90, true), (u64::MAX, false)] {
+		let mut config = random_config();
+		config.node_config.will_add_htlc_timeout_secs = secs;
+		setup_builder!(builder, config.node_config);
+		builder.set_chain_source_esplora(esplora_url.clone(), None);
+		match (builds, builder.build(config.node_entropy.into())) {
+			(true, Ok(_)) | (false, Err(BuildError::InvalidWillAddHtlcTimeout)) => {},
+			(_, built) => panic!("{secs} s: {:?}", built.map(|_| "a node")),
+		}
+	}
+}
+
+/// Whether `node` has a `PaymentFailed` for `payment_hash` waiting, without waiting for one.
+fn has_failed(node: &TestNode, payment_hash: PaymentHash) -> bool {
+	while let Some(event) = node.next_event() {
+		if is_failed(payment_hash)(&event) {
+			return true;
+		}
+		node.event_handled().unwrap();
+	}
+	false
+}
+
+/// Has each of `nodes` connect to `provider` again, until the provider sees it connected. A
+/// provider that starts dials its saved peers itself: when both sides dial at once, the two
+/// connections can close each other, and neither side dials again for 60 s
+/// (`PEER_RECONNECTION_INTERVAL`), so the dial is repeated until one holds (review of 7/8, S2).
+async fn reconnect(provider: &TestNode, nodes: &[&TestNode]) {
+	let address = provider.listening_addresses().unwrap()[0].clone();
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+	loop {
+		let connected = |node: &TestNode| {
+			provider.list_peers().iter().any(|p| p.node_id == node.node_id() && p.is_connected)
+		};
+		let away: Vec<_> = nodes.iter().filter(|node| !connected(node)).collect();
+		if away.is_empty() {
+			return;
+		}
+		assert!(tokio::time::Instant::now() < deadline, "timed out reconnecting to the provider");
+		for node in away {
+			let _ = node.connect(provider.node_id(), address.clone(), true);
+		}
+		// Long enough for crossed dials to have closed each other.
+		tokio::time::sleep(Duration::from_secs(2)).await;
+	}
+}
+
+/// bLIP-36 7/8, design §10: the customer disconnects with two parts of a hash offered. Both fail
+/// at their payers at once, well before the 90 s timer; both parts are ended, in memory and in
+/// the store; and nothing is offered again when the customer comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disconnect_fails_every_offered_part_at_once() {
+	let s = setup_with(true, true, true, None).await;
+	let second_payer = s.second_payer.as_ref().unwrap();
+	let invoice = s.invoice(150_000_000);
+	let payment_hash = invoice.payment_hash();
+	s.payer.bolt11_payment().send(&invoice, None).unwrap();
+	second_payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("both offers", || s.offers_received().len() == 2).await;
+
+	let disconnected = tokio::time::Instant::now();
+	s.customer.disconnect(s.provider.node_id()).unwrap();
+	wait_for(&s.payer, "the first payment to fail", is_failed(payment_hash)).await;
+	wait_for(second_payer, "the second payment to fail", is_failed(payment_hash)).await;
+	assert!(disconnected.elapsed() < Duration::from_secs(30), "at once, not at the timeout");
+	assert!(s.parts(payment_hash).iter().all(|(_, _, state)| state == "Ended"));
+	until("both ended in the store", || {
+		let stored = tokio::task::block_in_place(|| {
+			tokio::runtime::Handle::current()
+				.block_on(s.provider.blip36_test_stored_parts(s.customer.node_id(), payment_hash))
+		});
+		stored.len() == 2 && stored.iter().all(|(_, state)| state == "Ended")
+	})
+	.await;
+
+	reconnect(&s.provider, &[&s.payer, &s.customer]).await;
+	until("the customer to be back", || {
+		s.provider.blip36_test_peer_supports_on_the_fly(&s.customer.node_id())
+	})
+	.await;
+	tokio::time::sleep(Duration::from_secs(5)).await;
+	assert_eq!(s.offers_received().len(), 2, "nothing offered again");
+	s.stop();
+}
+
+/// bLIP-36 7/8, D4's review item 4: a `will_add_htlc` queued, but dropped by a disconnect before
+/// the `PeerManager` drained it. The part is failed at the payer, and the message never reaches
+/// the customer, then or after it comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_offer_a_disconnect_drops_before_it_left_is_failed_back() {
+	let s = setup(true, true).await;
+	s.provider.blip36_test_fault(Some(Blip36TestFault::KeepQueued));
+	let payment_hash = s.pay(150_000_000);
+	until("the part to be offered", || {
+		s.parts(payment_hash).iter().any(|(_, _, state)| state == "Offered")
+	})
+	.await;
+	// Queued under the fault: give it time to (not) leave.
+	tokio::time::sleep(Duration::from_secs(2)).await;
+	assert!(s.offers_received().is_empty());
+
+	s.customer.disconnect(s.provider.node_id()).unwrap();
+	wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
+	assert!(s.parts(payment_hash).iter().all(|(_, _, state)| state == "Ended"));
+	s.provider.blip36_test_fault(None);
+	reconnect(&s.provider, &[&s.payer, &s.customer]).await;
+	until("the customer to be back", || {
+		s.provider.blip36_test_peer_supports_on_the_fly(&s.customer.node_id())
+	})
+	.await;
+	tokio::time::sleep(Duration::from_secs(5)).await;
+	assert!(s.offers_received().is_empty(), "the dropped offer never reached the customer");
+	s.stop();
+}
+
+/// bLIP-36 7/8, design §10 (re-check N2, and D4's review item 4): `stop` and `start` on the same
+/// `Node`. One part is offered; another's save is still held back when `stop` aborts its task,
+/// so it is offered in memory only, never saved or sent. `stop`'s disconnects come after the
+/// tasks are aborted, so both parts are left ending; `start` fails both at once, well before 90 s,
+/// and nothing is offered again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_and_start_fail_the_parts_offered_before_the_stop() {
+	let s = setup_with(true, true, true, None).await;
+	let second_payer = s.second_payer.as_ref().unwrap();
+	let invoice = s.invoice(150_000_000);
+	let payment_hash = invoice.payment_hash();
+	s.payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("the first offer", || s.offers_received().len() == 1).await;
+	s.provider.blip36_test_hold_saves(true);
+	second_payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("the second offer's save to be held", || s.provider.blip36_test_saves_waiting() == 1)
+		.await;
+
+	s.provider.stop().unwrap();
+	let states: Vec<_> = s.parts(payment_hash).into_iter().map(|(_, _, state)| state).collect();
+	assert_eq!(states, vec!["Ending", "Ending"], "stop's disconnects, after its tasks");
+	tokio::time::sleep(Duration::from_secs(5)).await;
+	assert!(!has_failed(&s.payer, payment_hash), "stop fails nothing itself");
+	assert!(!has_failed(second_payer, payment_hash));
+
+	s.provider.blip36_test_hold_saves(false);
+	let started = tokio::time::Instant::now();
+	s.provider.start().unwrap();
+	assert!(s.parts(payment_hash).iter().all(|(_, _, state)| state == "Ended"), "at start");
+	reconnect(&s.provider, &[&s.payer, second_payer, &s.customer]).await;
+	wait_for(&s.payer, "the first payment to fail", is_failed(payment_hash)).await;
+	wait_for(second_payer, "the second payment to fail", is_failed(payment_hash)).await;
+	assert!(started.elapsed() < Duration::from_secs(30), "at start, not at the timeout");
+	// Saved ended by `start` (review of 7/8, L3): the second part's own save never ran.
+	until("both saved ended", || {
+		let stored = stored_parts(&s.provider, &s, payment_hash);
+		stored.len() == 2 && stored.iter().all(|(_, state)| state == "Ended")
+	})
+	.await;
+	tokio::time::sleep(Duration::from_secs(5)).await;
+	assert_eq!(s.offers_received().len(), 1, "nothing offered again");
+	s.stop();
+}
+
+/// bLIP-36 7/8, design §10 "Restart": the provider is rebuilt on its store with a part offered.
+/// The payer's HTLC isn't failed while the provider is down; at start rust-lightning hands it back
+/// and the restart rule fails it at once: never held, never offered again, never reported short
+/// of room, and saved ended. The customer stays away across the rebuild, so only the restart
+/// rule can fail it: with the customer back, 4/8's `AlreadyThere` would fail it too, and hide a
+/// missing rule (review of 7/8, S1). With `setting_on` false, the rebuilt provider has `on_the_fly_funding` off: the rule
+/// applies all the same (review F2 c).
+async fn a_rebuilt_provider_fails_the_parts_offered_before(setting_on: bool) {
+	let s = setup(true, true).await;
+	let payment_hash = s.pay(150_000_000);
+	until("the offer", || s.offers_received().len() == 1).await;
+	until("the offer to be saved", || {
+		let stored = tokio::task::block_in_place(|| {
+			tokio::runtime::Handle::current()
+				.block_on(s.provider.blip36_test_stored_parts(s.customer.node_id(), payment_hash))
+		});
+		stored.len() == 1
+	})
+	.await;
+
+	// The provider first: the customer's own disconnect would fail the part (7/8's disconnect
+	// rule), not the restart rule.
+	s.provider.stop().unwrap();
+	s.customer.stop().unwrap();
+	tokio::time::sleep(Duration::from_secs(5)).await;
+	assert!(!has_failed(&s.payer, payment_hash), "not failed while the provider is down");
+
+	let mut config = s.provider_config.clone();
+	config.node_config.on_the_fly_funding = setting_on;
+	let chain_source = TestChainSource::Esplora(&s.electrsd);
+	let provider = setup_node(&chain_source, config);
+	let reports = short_of_room_reports(&provider);
+	reconnect(&provider, &[&s.payer]).await;
+	wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
+	let parts = provider.blip36_test_parts(s.customer.node_id(), payment_hash);
+	assert_eq!(parts.len(), 1);
+	assert_eq!(parts[0].2, "Ended");
+	assert!(provider.held_payments().is_empty(), "never held");
+	assert!(next_report(&reports, Duration::from_secs(5)).is_none(), "never reported");
+	// Saved ended by the replay (review of 7/8, L3): it was saved offered before the stop.
+	until("the part to be saved ended", || {
+		stored_parts(&provider, &s, payment_hash).iter().all(|(_, state)| state == "Ended")
+	})
+	.await;
+	s.customer.start().unwrap();
+	reconnect(&provider, &[&s.customer]).await;
+	// Time for an offer to (not) reach the customer (re-check of the 7/8 fix, N4).
+	tokio::time::sleep(Duration::from_secs(5)).await;
+	assert_eq!(s.offers_received().len(), 1, "never offered again");
+	if setting_on {
+		// A `will_fail` for the old offer (review F2 b) names a part read at start: ignored. It
+		// comes after the replay here, which runs as the node starts: that it is ignored before
+		// the replay too is a unit test's (`end_refused` never matches a restored part).
+		let offer = s.offers_received().remove(0);
+		until("the customer to be back", || {
+			provider.blip36_test_peer_supports_on_the_fly(&s.customer.node_id())
+		})
+		.await;
+		assert!(s.customer.blip36_test_send_will_fail(
+			provider.node_id(),
+			offer.id,
+			payment_hash,
+			vec![1],
+			None
+		));
+		until("the provider to read it", || {
+			provider.blip36_test_peer_received().iter().any(|m| m.message_type == 41042)
+		})
+		.await;
+		assert!(provider.held_payments().is_empty(), "no ghost part");
+		assert_eq!(provider.blip36_test_parts(s.customer.node_id(), payment_hash).len(), 1);
+	}
+	provider.stop().unwrap();
+	s.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebuilt_provider_fails_the_parts_offered_before_the_restart() {
+	a_rebuilt_provider_fails_the_parts_offered_before(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebuilt_provider_with_the_setting_off_still_fails_them() {
+	a_rebuilt_provider_fails_the_parts_offered_before(false).await;
+}
+
+/// The provider's stored value under `key` (in the empty namespaces), read through a second
+/// connection to its SQLite store.
+fn read_provider_key(s: &Setup, key: &str) -> Vec<u8> {
+	let store = SqliteStore::new(
+		s.provider_config.node_config.storage_dir_path.clone().into(),
+		Some(SQLITE_DB_FILE_NAME.to_string()),
+		Some(KV_TABLE_NAME.to_string()),
+	)
+	.unwrap();
+	tokio::task::block_in_place(|| {
+		tokio::runtime::Handle::current().block_on(KVStore::read(&store, "", "", key))
+	})
+	.unwrap()
+}
+
+/// Writes `value` under `key` (in the empty namespaces) into the stopped provider's store.
+fn write_provider_key(s: &Setup, key: &str, value: Vec<u8>) {
+	let store = SqliteStore::new(
+		s.provider_config.node_config.storage_dir_path.clone().into(),
+		Some(SQLITE_DB_FILE_NAME.to_string()),
+		Some(KV_TABLE_NAME.to_string()),
+	)
+	.unwrap();
+	tokio::task::block_in_place(|| {
+		tokio::runtime::Handle::current().block_on(KVStore::write(&store, "", "", key, value))
+	})
+	.unwrap();
+}
+
+/// The provider rebuilt on its store, with the payer and the customer reconnected.
+async fn rebuild_provider(s: &Setup) -> TestNode {
+	let chain_source = TestChainSource::Esplora(&s.electrsd);
+	let provider = setup_node(&chain_source, s.provider_config.clone());
+	reconnect(&provider, &[&s.payer, &s.customer]).await;
+	provider
+}
+
+/// bLIP-36 7/8, design §10 (review F2 a): the lost-save window. A part is failed and our record
+/// saved with it ended, but the provider stops with a `ChannelManager` saved before the fail
+/// (the payer is away, so the fail sits in its channel's holding cell and no channel monitor
+/// moves past that copy). After the rebuild, rust-lightning hands the HTLC back; the ended part
+/// in its record (the tombstone, kept while rust-lightning holds the HTLC) fails it again:
+/// never held, never offered again, never reported. The customer stays away across the rebuild,
+/// so only that rule can fail it: with the customer back, 4/8's `AlreadyThere` would fail it
+/// too, and hide a missing rule (review of 7/8, S1).
+///
+/// The provider funds the customer's channel: an `update_fee` on it between the `manager` copy
+/// and the stop would leave that channel's monitor ahead of the copy, and LDK would close it.
+/// Not seen (review of 7/8, L4); the copy is read a few seconds before the stop to keep the
+/// window short.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_part_whose_fail_a_crash_lost_is_failed_again() {
+	let s = setup(true, true).await;
+	let payment_hash = s.pay(150_000_000);
+	until("the offer", || s.offers_received().len() == 1).await;
+	until("the offer to be saved", || stored_parts(&s.provider, &s, payment_hash).len() == 1).await;
+	// Saved since the HTLC was intercepted (the background processor saves it at once).
+	tokio::time::sleep(Duration::from_secs(3)).await;
+	let manager = read_provider_key(&s, "manager");
+
+	s.payer.stop().unwrap();
+	until("the provider to see the payer gone", || {
+		!s.provider.list_peers().iter().any(|p| p.node_id == s.payer.node_id() && p.is_connected)
+	})
+	.await;
+	s.customer.disconnect(s.provider.node_id()).unwrap();
+	until("the part to be saved ended", || {
+		stored_parts(&s.provider, &s, payment_hash).iter().all(|(_, state)| state == "Ended")
+	})
+	.await;
+	s.provider.stop().unwrap();
+	s.customer.stop().unwrap();
+	write_provider_key(&s, "manager", manager);
+
+	let chain_source = TestChainSource::Esplora(&s.electrsd);
+	let provider = setup_node(&chain_source, s.provider_config.clone());
+	let reports = short_of_room_reports(&provider);
+	tokio::time::sleep(Duration::from_secs(5)).await;
+	assert!(provider.held_payments().is_empty(), "never held, with the customer away");
+	assert!(next_report(&reports, Duration::from_secs(1)).is_none(), "never reported");
+	let parts = provider.blip36_test_parts(s.customer.node_id(), payment_hash);
+	assert_eq!(parts.len(), 1);
+	assert_eq!(parts[0].2, "Ended");
+
+	s.payer.start().unwrap();
+	reconnect(&provider, &[&s.payer]).await;
+	wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
+	assert_eq!(provider.list_channels().len(), 2, "no channel closed by the old manager");
+	s.customer.start().unwrap();
+	reconnect(&provider, &[&s.customer]).await;
+	tokio::time::sleep(Duration::from_secs(5)).await;
+	assert_eq!(s.offers_received().len(), 1, "never offered again");
+	provider.stop().unwrap();
+	s.stop();
+}
+
+/// bLIP-36 7/8, design §10 (re-check N1): a payer's retry of the same hash after a restart. The
+/// first part is failed by the restart rule; the retry's part is offered in the same record (one
+/// record per hash), beside the first part's tombstone. A second rebuild fails the retry's part
+/// in turn; nothing is held or offered twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retry_after_a_restart_is_offered_in_the_same_record_and_failed_at_the_next() {
+	let s = setup(true, true).await;
+	let invoice = s.invoice(150_000_000);
+	let payment_hash = invoice.payment_hash();
+	s.payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("the offer", || s.offers_received().len() == 1).await;
+	until("the offer to be saved", || stored_parts(&s.provider, &s, payment_hash).len() == 1).await;
+	s.provider.stop().unwrap();
+	let provider = rebuild_provider(&s).await;
+	wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
+
+	until("the customer to be back", || {
+		provider.blip36_test_peer_supports_on_the_fly(&s.customer.node_id())
+	})
+	.await;
+	s.payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("the retry's offer", || s.offers_received().len() == 2).await;
+	let parts = provider.blip36_test_parts(s.customer.node_id(), payment_hash);
+	let states: Vec<_> = parts.iter().map(|p| p.2.as_str()).collect();
+	assert_eq!(states, vec!["Ended", "Offered"], "one record: the tombstone and the retry");
+	until("the retry to be saved", || stored_parts(&provider, &s, payment_hash).len() == 2).await;
+
+	provider.stop().unwrap();
+	let provider = rebuild_provider(&s).await;
+	let reports = short_of_room_reports(&provider);
+	wait_for(&s.payer, "the retry to fail", is_failed(payment_hash)).await;
+	let parts = provider.blip36_test_parts(s.customer.node_id(), payment_hash);
+	assert!(parts.iter().all(|p| p.2 == "Ended"), "{parts:?}");
+	assert!(provider.held_payments().is_empty(), "never held");
+	assert!(next_report(&reports, Duration::from_secs(5)).is_none(), "never reported");
+	assert_eq!(s.offers_received().len(), 2, "nothing offered twice");
+	provider.stop().unwrap();
+	s.stop();
+}
+
+/// `provider`'s saved parts of the customer's `payment_hash`: intercept id, state.
+fn stored_parts(
+	provider: &TestNode, s: &Setup, payment_hash: PaymentHash,
+) -> Vec<(InterceptId, String)> {
+	tokio::task::block_in_place(|| {
+		tokio::runtime::Handle::current()
+			.block_on(provider.blip36_test_stored_parts(s.customer.node_id(), payment_hash))
+	})
+}
+
+/// How long the 8/8 tests that restart the customer wait for a part near its expiry to fail:
+/// generous, for a loaded machine, and far below the 3600 s hold and `will_add_htlc` timers they
+/// set, so a fail within it can only be the near-expiry rule's.
+const NEAR_EXPIRY_CEILING: Duration = Duration::from_secs(300);
+
+/// Mines to `height` and has the provider sync to it.
+async fn mine_to(s: &Setup, height: u32) {
+	let now = s.provider.status().current_best_block.height;
+	assert!(height >= now, "already at {now}, past {height}");
+	if height > now {
+		generate_blocks_and_wait(&s._bitcoind.client, &s.electrsd.client, (height - now) as usize)
+			.await;
+	}
+	s.provider.sync_wallets().unwrap();
+	assert_eq!(s.provider.status().current_best_block.height, height);
+}
+
+/// bLIP-36 8/8, design §8: two parts of a hash are offered. With the nearer one's expiry 41
+/// blocks out nothing happens; at 40 (one block before rust-lightning's own backstop), both
+/// parts fail at their payers, far before the timer, are ended in memory and in the store, and
+/// the customer gets no `warning`; nothing is offered again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_part_offered_40_blocks_from_its_expiry_fails_its_whole_hash() {
+	let logs = Arc::new(CollectingLogWriter::new());
+	let s = setup_timeout(true, true, true, Some(Arc::clone(&logs)), Some(3600)).await;
+	let second_payer = s.second_payer.as_ref().unwrap();
+	let invoice = s.invoice(150_000_000);
+	let payment_hash = invoice.payment_hash();
+	s.payer.bolt11_payment().send(&invoice, None).unwrap();
+	second_payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("both offers", || s.offers_received().len() == 2).await;
+	let nearest = s.offers_received().iter().map(|o| o.cltv_expiry).min().unwrap();
+
+	mine_to(&s, nearest - 41).await;
+	// Past a 5 s tick.
+	tokio::time::sleep(Duration::from_secs(7)).await;
+	assert!(s.parts(payment_hash).iter().all(|(_, _, state)| state == "Offered"), "41: not yet");
+	assert!(!has_failed(&s.payer, payment_hash));
+	assert!(!has_failed(second_payer, payment_hash));
+
+	mine_to(&s, nearest - 40).await;
+	let mined = tokio::time::Instant::now();
+	wait_for(&s.payer, "the first payment to fail", is_failed(payment_hash)).await;
+	wait_for(second_payer, "the second payment to fail", is_failed(payment_hash)).await;
+	assert!(mined.elapsed() < Duration::from_secs(30), "at the block, not at a timer");
+	let parts = s.parts(payment_hash);
+	assert_eq!(parts.len(), 2);
+	assert!(parts.iter().all(|(_, _, state)| state == "Ended"));
+	for (part, _, _) in &parts {
+		assert!(s.provider.blip36_test_next_hop(*part).is_none(), "failed back upstream");
+	}
+	until("both ended in the store", || {
+		let stored = stored_parts(&s.provider, &s, payment_hash);
+		stored.len() == 2 && stored.iter().all(|(_, state)| state == "Ended")
+	})
+	.await;
+	tokio::time::sleep(Duration::from_secs(6)).await;
+	assert_eq!(logs.count("Got warning message"), 0, "no warning: {:#?}", logs.lines());
+	assert_eq!(s.offers_received().len(), 2, "nothing offered again");
+	s.stop();
+}
+
+/// bLIP-36 8/8, design §6 step 1 and §8: a part held while the customer is offline, until its
+/// expiry is 40 blocks out (one block before rust-lightning's own backstop), is never offered
+/// when the customer comes back: it fails at its payer at once, and no record is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_part_arriving_40_blocks_from_its_expiry_is_never_offered() {
+	// The `will_add_htlc` timer, like the hold, outlasts the wait below.
+	let s = setup_timeout(true, true, false, None, Some(3600)).await;
+	// Mining to the expiry outlasts the 50 s default.
+	s.provider.set_hold_duration(Duration::from_secs(3600));
+	s.customer.stop().unwrap();
+	let payment_hash = s.pay(150_000_000);
+	until("the part to be held", || s.provider.blip36_test_held(payment_hash).len() == 1).await;
+	let part = s.provider.blip36_test_held(payment_hash)[0];
+	let cltv_expiry = s.provider.blip36_test_next_hop(part).unwrap().cltv_expiry;
+
+	mine_to(&s, cltv_expiry - 40).await;
+	assert!(s.provider.blip36_test_next_hop(part).is_some(), "rust-lightning still holds it");
+	s.customer.start().unwrap();
+	// The customer never saved the provider as a peer (the provider opened the channel), so it
+	// doesn't dial it: without this, the connection comes back only at the provider's next 60 s
+	// redial, which raced a 60 s wait (stage E). Nothing else fails the part before the 3600 s
+	// hold and timer, so a fail within the ceiling is still the near-expiry rule's.
+	reconnect(&s.provider, &[&s.customer]).await;
+	wait_for_within(&s.payer, "the payment to fail", NEAR_EXPIRY_CEILING, is_failed(payment_hash))
+		.await;
+	assert!(s.provider.blip36_test_next_hop(part).is_none(), "failed back upstream");
+	assert!(s.provider.blip36_test_peer_supports_on_the_fly(&s.customer.node_id()));
+	tokio::time::sleep(Duration::from_secs(6)).await;
+	assert!(s.offers_received().is_empty(), "never offered");
+	assert!(s.parts(payment_hash).is_empty(), "no record is made");
+	s.stop();
+}
+
+/// bLIP-36 8/8, design §6 step 1 and §8 (review of 8/8, F1): a part arriving within 40 blocks of
+/// its expiry fails, with it, the parts of its hash already offered. Held parts are released in
+/// the order they were held, so the far part is offered first and the near one arrives after it:
+/// - both are held while the customer is offline; payer A pays one block after payer B's view of
+///   the chain (B isn't synced: these nodes sync only when told), and B's route has no random
+///   CLTV offset (its `max_total_cltv_expiry_delta` is exactly the route's), so B's part expires
+///   below A's whatever A's offset;
+/// - mined to B's part 40 blocks out, A's is 41 out or more: offered, not near;
+/// - the customer is back: A's part is offered, B's arrives near, and both payers' payments fail
+///   at once, A's part ended in memory and in the store, B's never recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_part_arriving_near_its_expiry_fails_the_parts_of_its_hash_already_offered() {
+	let s = setup_timeout(true, true, true, None, Some(3600)).await;
+	let second_payer = s.second_payer.as_ref().unwrap();
+	// Mining to the expiry outlasts the 50 s default.
+	s.provider.set_hold_duration(Duration::from_secs(3600));
+	s.customer.stop().unwrap();
+	let invoice = s.invoice(150_000_000);
+	let payment_hash = invoice.payment_hash();
+
+	// B, on the chain as it is.
+	let route_delta: u32 = invoice
+		.route_hints()
+		.iter()
+		.flat_map(|hint| hint.0.iter())
+		.map(|hop| u32::from(hop.cltv_expiry_delta))
+		.sum();
+	let no_offset = RouteParametersConfig {
+		max_total_cltv_expiry_delta: route_delta + invoice.min_final_cltv_expiry_delta() as u32,
+		..Default::default()
+	};
+	// A, one block later: mined, and only the provider and A told.
+	let height = s.provider.status().current_best_block.height;
+	mine_to(&s, height + 1).await;
+	s.payer.sync_wallets().unwrap();
+	s.payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("A's part to be held", || s.provider.blip36_test_held(payment_hash).len() == 1).await;
+	second_payer.bolt11_payment().send(&invoice, Some(no_offset)).unwrap();
+	until("B's part to be held", || s.provider.blip36_test_held(payment_hash).len() == 2).await;
+	let held = s.provider.blip36_test_held(payment_hash);
+	let expiry = |part| s.provider.blip36_test_next_hop(part).unwrap().cltv_expiry;
+	let (a, b) = (held[0], held[1]);
+	assert!(expiry(a) > expiry(b), "A's part expires after B's: {} {}", expiry(a), expiry(b));
+
+	mine_to(&s, expiry(b) - 40).await;
+	s.customer.start().unwrap();
+	// As in the test above: the customer dials, and the ceiling is far below the 3600 s timers.
+	reconnect(&s.provider, &[&s.customer]).await;
+	let started = tokio::time::Instant::now();
+	wait_for_within(&s.payer, "A's payment to fail", NEAR_EXPIRY_CEILING, is_failed(payment_hash))
+		.await;
+	wait_for_within(
+		second_payer,
+		"B's payment to fail",
+		NEAR_EXPIRY_CEILING,
+		is_failed(payment_hash),
+	)
+	.await;
+	assert!(started.elapsed() < NEAR_EXPIRY_CEILING, "at once, not at a timer");
+	for part in [a, b] {
+		assert!(s.provider.blip36_test_next_hop(part).is_none(), "failed back upstream");
+	}
+	let parts = s.parts(payment_hash);
+	assert_eq!(parts.len(), 1, "only A's part was recorded: {parts:?}");
+	assert_eq!((parts[0].0, parts[0].2.as_str()), (a, "Ended"));
+	until("A's part saved ended", || {
+		stored_parts(&s.provider, &s, payment_hash) == vec![(a, "Ended".to_string())]
+	})
+	.await;
+	s.stop();
+}
