@@ -430,6 +430,9 @@ where
 		self.app_messages.connected_beside(&*lsps, their_node_id, msg, inbound)?;
 		// Blocknil patch (bLIP-36 2/8): a new connection number, once LSPS accepted the peer.
 		self.on_the_fly.peer_connected(their_node_id, &msg.features);
+		// Blocknil patch (bLIP-50 vendor methods): a peer that called our methods before gets
+		// our notifications at once. Last, once the peer is connected for sending.
+		self.liquidity_source.lsps_extension_peer_connected(&their_node_id);
 		Ok(())
 	}
 
@@ -442,6 +445,9 @@ where
 		self.liquidity_source.lsps2_service().client_disconnected(&their_node_id);
 		// Blocknil patch (bLIP-36 2/8): forgets the connection, and drops its queue.
 		self.on_the_fly.peer_disconnected(&their_node_id);
+		// Blocknil patch (bLIP-50 vendor methods): its unanswered requests and its notifications
+		// end with the connection.
+		self.liquidity_source.lsps_extension_peer_disconnected(&their_node_id);
 		let lsps = self.liquidity_source.liquidity_manager();
 		self.app_messages.disconnected_beside(&*lsps, their_node_id)
 	}

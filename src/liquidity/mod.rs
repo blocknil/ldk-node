@@ -64,6 +64,7 @@ use crate::liquidity::service::jit_wait::JitWaits;
 use crate::liquidity::service::lsps2::{LSPS2Service, LSPS2ServiceLiquiditySource};
 use crate::liquidity::service::lsps5::LSPS5ServiceLiquiditySource;
 use crate::logger::{log_debug, log_error, log_info, LdkLogger, Logger};
+use crate::lsps_extension::LspsExtension;
 use crate::runtime::Runtime;
 use crate::types::{Broadcaster, ChannelManager, DynStore, KeysManager, LiquidityManager, Wallet};
 use crate::{Config, Error};
@@ -283,7 +284,7 @@ where
 	lsps5_service: Option<LSPS5ServiceConfig>,
 	lsps5_client: bool,
 	// Blocknil patch (bLIP-50 vendor methods): see `crate::lsps_extension`.
-	extension_handler: Option<Arc<dyn LSPSExtensionHandler>>,
+	lsps_extension: Option<Arc<LspsExtension>>,
 	wallet: Arc<Wallet>,
 	channel_manager: Arc<ChannelManager>,
 	keys_manager: Arc<KeysManager>,
@@ -311,7 +312,7 @@ where
 			lsps2_service,
 			lsps5_service: None,
 			lsps5_client: false,
-			extension_handler: None,
+			lsps_extension: None,
 			wallet,
 			channel_manager,
 			keys_manager,
@@ -350,10 +351,10 @@ where
 		self
 	}
 
-	/// Blocknil patch (bLIP-50 vendor methods): hand the 37913 messages that aren't LSPS's to
-	/// `handler` (see `crate::lsps_extension`).
-	pub(crate) fn lsps_extension(&mut self, handler: Arc<dyn LSPSExtensionHandler>) -> &mut Self {
-		self.extension_handler = Some(handler);
+	/// Blocknil patch (bLIP-50 vendor methods): the node's own methods on 37913 (see
+	/// `crate::lsps_extension`).
+	pub(crate) fn lsps_extension(&mut self, lsps_extension: Arc<LspsExtension>) -> &mut Self {
+		self.lsps_extension = Some(lsps_extension);
 		self
 	}
 
@@ -444,10 +445,13 @@ where
 		)
 		.await
 		.map_err(|_| BuildError::ReadFailed)?;
-		// Blocknil patch (bLIP-50 vendor methods): see `crate::lsps_extension`.
-		let has_lsps_extension = self.extension_handler.is_some();
-		if let Some(handler) = self.extension_handler {
-			liquidity_manager.set_extension_handler(handler);
+		// Blocknil patch (bLIP-50 vendor methods): see `crate::lsps_extension`. Without the
+		// node's own handler, `lightning-liquidity` keeps its default for what isn't LSPS's.
+		let lsps_extension = self.lsps_extension;
+		let has_lsps_extension = lsps_extension.as_ref().map_or(false, |e| e.has_handler());
+		if let Some(lsps_extension) = lsps_extension.as_ref().filter(|e| e.has_handler()) {
+			liquidity_manager
+				.set_extension_handler(Arc::clone(lsps_extension) as Arc<dyn LSPSExtensionHandler>);
 		}
 		let liquidity_manager = Arc::new(liquidity_manager);
 
@@ -465,7 +469,6 @@ where
 		));
 
 		Ok(LiquiditySource {
-			has_lsps_extension,
 			lsp_nodes: Arc::clone(&lsp_nodes),
 			lsps1_client: Arc::new(LSPS1Client {
 				lsp_nodes: Arc::clone(&lsp_nodes),
@@ -520,6 +523,8 @@ where
 			discovery_done_tx,
 			discovery_done_rx,
 			liquidity_manager,
+			lsps_extension,
+			has_lsps_extension,
 			logger: self.logger,
 		})
 	}
@@ -529,9 +534,6 @@ pub(crate) struct LiquiditySource<L: Deref>
 where
 	L::Target: LdkLogger,
 {
-	// Blocknil patch (bLIP-50 vendor methods): whether `lightning-liquidity` has an extension
-	// handler (see `crate::lsps_extension`).
-	has_lsps_extension: bool,
 	lsp_nodes: Arc<RwLock<Vec<LspNode>>>,
 	lsps1_client: Arc<LSPS1Client<L>>,
 	lsps2_client: Arc<LSPS2Client<L>>,
@@ -542,6 +544,11 @@ where
 	discovery_done_tx: tokio::sync::watch::Sender<bool>,
 	discovery_done_rx: tokio::sync::watch::Receiver<bool>,
 	liquidity_manager: Arc<LiquidityManager>,
+	// Blocknil patch (bLIP-50 vendor methods): see `crate::lsps_extension`.
+	lsps_extension: Option<Arc<LspsExtension>>,
+	// Blocknil patch (bLIP-50 vendor methods): whether `lightning-liquidity` has an extension
+	// handler.
+	has_lsps_extension: bool,
 	logger: L,
 }
 
@@ -553,10 +560,49 @@ where
 		Arc::clone(&self.liquidity_manager)
 	}
 
+	/// Blocknil patch (bLIP-50 vendor methods): runs `queue`, which queues a notification of our
+	/// own methods to `peer`, if `peer` may get one (see `crate::lsps_extension`). Checked and
+	/// queued under one lock, so a reconnect in between can't let it through.
+	pub(crate) fn lsps_extension_notify(
+		&self, peer: &PublicKey, queue: impl FnOnce() -> Result<(), Error>,
+	) -> Result<(), Error> {
+		match &self.lsps_extension {
+			Some(lsps_extension) => lsps_extension.notify(peer, queue),
+			None => Err(Error::LspsNotificationNotEnabled),
+		}
+	}
+
+	/// Blocknil patch (bLIP-50 vendor methods): runs `queue`, which queues a response under `id`
+	/// to `peer`, if that request is waiting for an answer on `peer`'s current connection (see
+	/// `crate::lsps_extension`).
+	pub(crate) fn lsps_extension_respond(
+		&self, peer: &PublicKey, id: &str, queue: impl FnOnce() -> Result<(), Error>,
+	) -> Result<(), Error> {
+		match &self.lsps_extension {
+			Some(lsps_extension) => lsps_extension.respond(peer, id, queue),
+			None => Err(Error::ConnectionFailed),
+		}
+	}
+
+	/// Blocknil patch (bLIP-50 vendor methods): `peer` connected; a peer that called our
+	/// methods before may get our notifications at once.
+	pub(crate) fn lsps_extension_peer_connected(&self, peer: &PublicKey) {
+		if let Some(lsps_extension) = &self.lsps_extension {
+			lsps_extension.peer_connected(peer);
+		}
+	}
+
 	/// Blocknil patch (bLIP-50 vendor methods): whether the node has its own handler for
 	/// messages on 37913 that aren't LSPS's.
 	pub(crate) fn has_lsps_extension(&self) -> bool {
 		self.has_lsps_extension
+	}
+
+	/// Blocknil patch (bLIP-50 vendor methods): `peer`'s connection ended.
+	pub(crate) fn lsps_extension_peer_disconnected(&self, peer: &PublicKey) {
+		if let Some(lsps_extension) = &self.lsps_extension {
+			lsps_extension.peer_disconnected(peer);
+		}
 	}
 
 	pub(crate) fn lsps1_client(&self) -> Arc<LSPS1Client<L>> {

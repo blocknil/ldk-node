@@ -4124,15 +4124,21 @@ impl Node {
 	/// Sends `payload`, one JSON-RPC message of this node's own methods, to the connected `peer` on
 	/// LSPS0's transport (message type 37913).
 	///
-	/// Fails with [`Error::ConnectionFailed`] when `peer` isn't connected, and with
+	/// Fails with [`Error::ConnectionFailed`] when `peer` isn't connected, or for a response
+	/// whose request isn't waiting for an answer on `peer`'s current connection (one already
+	/// answered, one from a connection that has closed, an id `peer` didn't send), with
 	/// [`Error::InvalidAppMessage`] when `payload` isn't a JSON-RPC 2.0 request, response or
 	/// notification, names a method starting with `lsps` (LSPS's), has an `id` over 256 bytes or a
 	/// zero byte, is over 65533 bytes, or isn't read back the same by the peer's parser (a key with
 	/// an escape in it, data after the object), or when it is a request reusing the id of an LSPS
 	/// request still waiting for `peer`'s answer, or a request from a node with no
 	/// [`LspsExtensionHandler`] (its answer would reach `lightning-liquidity` as a response to an id
-	/// it didn't send, which ignores the peer's LSPS messages for the rest of the connection). A
-	/// request's `id` is not recorded: its response reaches the [`LspsExtensionHandler`], which
+	/// it didn't send, which ignores the peer's LSPS messages for the rest of the connection), and
+	/// with [`Error::LspsNotificationNotEnabled`] for a notification to a peer that hasn't called
+	/// one of our methods (bLIP-50: a new notification is enabled by a call; see
+	/// [`LspsExtensionHandler::knows_method`]).
+	///
+	/// A request's `id` is not recorded: its response reaches the [`LspsExtensionHandler`], which
 	/// matches it. Safe to call from the handler: it takes no `PeerManager` lock.
 	///
 	/// Which kinds a node sends is the caller's: under bLIP-50 a client sends requests, and an LSP
@@ -4151,16 +4157,39 @@ impl Node {
 		if !self.app_messages.is_connected(&peer) {
 			return Err(Error::ConnectionFailed);
 		}
-		if !self.liquidity_source.has_lsps_extension()
-			&& LspsExtensionMessageKind::of_outbound(&payload)
-				== Ok(LspsExtensionMessageKind::Request)
+		let kind = LspsExtensionMessageKind::of_outbound(&payload)
+			.map_err(|_| Error::InvalidAppMessage)?;
+		if kind == LspsExtensionMessageKind::Request && !self.liquidity_source.has_lsps_extension()
 		{
 			return Err(Error::InvalidAppMessage);
 		}
-		self.liquidity_source
-			.liquidity_manager()
-			.send_extension_message(&peer, payload)
-			.map_err(|_| Error::InvalidAppMessage)?;
+		// A response's id: `of_outbound` checked it is a string.
+		let response_id = match kind {
+			LspsExtensionMessageKind::Response => {
+				serde_json::from_str::<serde_json::Value>(&payload)
+					.ok()
+					.and_then(|response| response.get("id")?.as_str().map(String::from))
+			},
+			_ => None,
+		};
+		let liquidity_manager = self.liquidity_source.liquidity_manager();
+		let queue = move || {
+			liquidity_manager
+				.send_extension_message(&peer, payload)
+				.map(|_| ())
+				.map_err(|_| Error::InvalidAppMessage)
+		};
+		// Checked and queued under one lock, so a reconnect in between can't let it through.
+		match kind {
+			LspsExtensionMessageKind::Notification => {
+				self.liquidity_source.lsps_extension_notify(&peer, queue)?
+			},
+			LspsExtensionMessageKind::Response => {
+				let id = response_id.ok_or(Error::InvalidAppMessage)?;
+				self.liquidity_source.lsps_extension_respond(&peer, &id, queue)?
+			},
+			LspsExtensionMessageKind::Request => queue()?,
+		}
 		// Send it now rather than at the background processor's next round, on another thread as
 		// for app messages: the handler may call this while LDK holds the peer's lock.
 		let peer_manager = Arc::clone(&self.peer_manager);

@@ -157,6 +157,9 @@ pub enum Error {
 	/// Blocknil patch: an app message over 65533 bytes or with a zero byte, or an LSPS0 extension
 	/// message that isn't one we may send (see `Node::send_lsps_extension_message`).
 	InvalidAppMessage,
+	/// Blocknil patch (bLIP-50 vendor methods): a notification of our own methods to a peer that
+	/// hasn't called one of them.
+	LspsNotificationNotEnabled,
 	/// Blocknil patch (ldk3-quiescence-276): quiescence can't be proposed on this channel: the peer doesn't support it, or
 	/// the channel isn't usable (not ready yet, or closing).
 	QuiescenceUnsupported,
@@ -268,6 +271,9 @@ impl fmt::Display for Error {
 				write!(f, "The configured chain source is not supported.")
 			},
 			Self::InvalidPayerProof => write!(f, "The provided payer proof is invalid."),
+			Self::LspsNotificationNotEnabled => {
+				write!(f, "The peer hasn't called one of our methods yet.")
+			},
 			Self::InvalidAppMessage => {
 				write!(f, "The app message is over 65533 bytes or has a zero byte, or isn't a JSON-RPC message we may send on LSPS0's transport.")
 			},

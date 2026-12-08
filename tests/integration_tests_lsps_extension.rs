@@ -7,7 +7,8 @@
 
 //! Blocknil patch (bLIP-50 vendor methods): a node's own JSON-RPC methods on LSPS0's transport,
 //! between real nodes on regtest. A wallet's request reaches the provider's handler and its
-//! response and notification come back; an LSP without a handler answers -32601.
+//! response and notification come back; an LSP without a handler answers -32601. Notifications
+//! wait for the peer's first call; a peer with a channel is remembered across a restart.
 
 #![cfg(not(feature = "uniffi"))]
 
@@ -18,7 +19,11 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use bitcoin::secp256k1::PublicKey;
-use common::{random_config, setup_bitcoind_and_electrsd, setup_builder};
+use bitcoin::Amount;
+use common::{
+	generate_blocks_and_wait, open_channel_no_wait, premine_and_distribute_funds, random_config,
+	setup_bitcoind_and_electrsd, setup_builder, TestConfig,
+};
 use electrsd::ElectrsD;
 use ldk_node::config::EsploraSyncConfig;
 use ldk_node::liquidity::{LSPS2ServiceConfig, DEFAULT_OPENING_FEE_PARAMS_LIFETIME_SECS};
@@ -27,8 +32,10 @@ use tokio::sync::mpsc;
 
 type Seen = (PublicKey, LspsExtensionMessageKind, String);
 
-/// Records what it receives. As a provider (`node` set), it answers each request and then sends a
-/// notification, from inside the callback.
+/// Records what it receives. Its methods are `blocknil.*`. As a provider (`node` set), it sends
+/// its level-triggered `blocknil.config` notification whenever notifications are enabled, and
+/// answers each request from inside the callback: one of its methods with a result, any other with
+/// -32601. It leaves `blocknil.slow` for the test to answer.
 struct TestHandler {
 	node: OnceLock<Arc<Node>>,
 	seen: mpsc::UnboundedSender<Seen>,
@@ -36,20 +43,43 @@ struct TestHandler {
 	delay: Duration,
 }
 
+const CONFIG_NOTIFICATION: &str =
+	r#"{"jsonrpc":"2.0","method":"blocknil.config","params":{"n":1}}"#;
+
 impl LspsExtensionHandler for TestHandler {
+	fn knows_method(&self, method: &str) -> bool {
+		method.starts_with("blocknil.")
+	}
+
+	fn notifications_enabled(&self, peer: PublicKey) {
+		if let Some(node) = self.node.get() {
+			node.send_lsps_extension_message(peer, CONFIG_NOTIFICATION.to_string()).unwrap();
+		}
+	}
+
 	fn received(&self, peer: PublicKey, kind: LspsExtensionMessageKind, payload: String) {
 		if let (Some(node), LspsExtensionMessageKind::Request) = (self.node.get(), kind) {
 			std::thread::sleep(self.delay);
 			let request: serde_json::Value = serde_json::from_str(&payload).unwrap();
-			let response = serde_json::json!({
-				"jsonrpc": "2.0",
-				"id": request["id"],
-				"result": { "method": request["method"] },
-			});
-			node.send_lsps_extension_message(peer, response.to_string()).unwrap();
-			let notification =
-				r#"{"jsonrpc":"2.0","method":"blocknil.config","params":{"n":1}}"#.to_string();
-			node.send_lsps_extension_message(peer, notification).unwrap();
+			let method = request["method"].as_str().unwrap();
+			let response = if method == "blocknil.slow" {
+				None
+			} else if self.knows_method(method) {
+				Some(serde_json::json!({
+					"jsonrpc": "2.0",
+					"id": request["id"],
+					"result": { "method": method },
+				}))
+			} else {
+				Some(serde_json::json!({
+					"jsonrpc": "2.0",
+					"id": request["id"],
+					"error": { "code": -32601, "message": "Method not found" },
+				}))
+			};
+			if let Some(response) = response {
+				node.send_lsps_extension_message(peer, response.to_string()).unwrap();
+			}
 		}
 		let _ = self.seen.send((peer, kind, payload));
 	}
@@ -86,10 +116,17 @@ fn lsps2_service_config() -> LSPS2ServiceConfig {
 fn node(
 	electrsd: &ElectrsD, handler: Option<&Arc<TestHandler>>, provider: bool, lsp: bool,
 ) -> Arc<Node> {
+	node_with(electrsd, random_config(), handler, provider, lsp)
+}
+
+/// As [`node`], with `config`: the same storage and keys restart the same node.
+fn node_with(
+	electrsd: &ElectrsD, config: TestConfig, handler: Option<&Arc<TestHandler>>, provider: bool,
+	lsp: bool,
+) -> Arc<Node> {
 	let mut sync_config = EsploraSyncConfig::default();
 	sync_config.background_sync_config = None;
 	let esplora_url = format!("http://{}", electrsd.esplora_url.as_ref().unwrap());
-	let config = random_config();
 	setup_builder!(builder, config.node_config);
 	builder.set_chain_source_esplora(esplora_url, Some(sync_config));
 	if let Some(handler) = handler {
@@ -129,24 +166,73 @@ async fn connect(from: &Node, to: &Node) {
 	panic!("not connected");
 }
 
+/// Nothing arrives at `rx` for a while.
+async fn nothing_arrives(rx: &mut mpsc::UnboundedReceiver<Seen>) {
+	tokio::time::sleep(Duration::from_millis(1500)).await;
+	if let Ok(seen) = rx.try_recv() {
+		panic!("unexpected {:?}", seen);
+	}
+}
+
+async fn disconnect(from: &Node, to: &Node) {
+	from.disconnect(to.node_id()).unwrap();
+	for _ in 0..100 {
+		if !to.list_peers().iter().any(|p| p.node_id == from.node_id() && p.is_connected) {
+			return;
+		}
+		tokio::time::sleep(Duration::from_millis(100)).await;
+	}
+	panic!("still connected");
+}
+
+fn request(id: &str, method: &str) -> String {
+	format!(r#"{{"jsonrpc":"2.0","id":"{}","method":"{}","params":{{}}}}"#, id, method)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn lsps_extension_request_response_and_notification() {
-	let (_bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let (provider_handler, mut provider_seen) = handler();
 	let (wallet_handler, mut wallet_seen) = handler();
-	let provider = node(&electrsd, Some(&provider_handler), true, true);
+	let (visitor_handler, mut visitor_seen) = handler();
+	let provider_config = random_config();
+	let provider =
+		node_with(&electrsd, provider_config.clone(), Some(&provider_handler), true, true);
 	let wallet = node(&electrsd, Some(&wallet_handler), false, false);
 	let plain_lsp = node(&electrsd, None, false, true);
+	// A peer with no channel with the provider.
+	let visitor = node(&electrsd, Some(&visitor_handler), false, false);
 
-	let request = r#"{"jsonrpc":"2.0","id":"w-1","method":"blocknil.get_config","params":{}}"#;
+	let call = request("w-1", "blocknil.get_config");
 
 	// Not connected yet: nothing to send to.
 	assert_eq!(
-		wallet.send_lsps_extension_message(provider.node_id(), request.into()),
+		wallet.send_lsps_extension_message(provider.node_id(), call.clone()),
 		Err(NodeError::ConnectionFailed)
 	);
 
+	// A first-ever connection: the provider may not notify before the wallet calls one of its
+	// methods, and doesn't.
 	connect(&wallet, &provider).await;
+	let notification = r#"{"jsonrpc":"2.0","method":"blocknil.config","params":{"n":0}}"#;
+	assert_eq!(
+		provider.send_lsps_extension_message(wallet.node_id(), notification.into()),
+		Err(NodeError::LspsNotificationNotEnabled)
+	);
+	nothing_arrives(&mut wallet_seen).await;
+
+	// A request for a method the provider doesn't know is answered -32601 and enables nothing.
+	wallet.send_lsps_extension_message(provider.node_id(), request("w-x", "acme.get")).unwrap();
+	assert_eq!(next(&mut provider_seen).await.1, LspsExtensionMessageKind::Request);
+	let (_, kind, payload) = next(&mut wallet_seen).await;
+	assert_eq!(kind, LspsExtensionMessageKind::Response);
+	let response: serde_json::Value = serde_json::from_str(&payload).unwrap();
+	assert_eq!(response["error"]["code"], -32601);
+	assert_eq!(
+		provider.send_lsps_extension_message(wallet.node_id(), notification.into()),
+		Err(NodeError::LspsNotificationNotEnabled)
+	);
+	nothing_arrives(&mut wallet_seen).await;
 
 	// LSPS's names, and what isn't a JSON-RPC message, are refused.
 	for refused in [
@@ -160,19 +246,136 @@ async fn lsps_extension_request_response_and_notification() {
 		);
 	}
 
-	// The request reaches the provider's handler as sent; its response and notification come back.
-	wallet.send_lsps_extension_message(provider.node_id(), request.into()).unwrap();
+	// The call reaches the provider's handler as sent. It enables notifications first, so the
+	// level-triggered one comes before the response.
+	wallet.send_lsps_extension_message(provider.node_id(), call.clone()).unwrap();
 	assert_eq!(
 		next(&mut provider_seen).await,
-		(wallet.node_id(), LspsExtensionMessageKind::Request, request.to_string())
+		(wallet.node_id(), LspsExtensionMessageKind::Request, call.clone())
+	);
+	assert_eq!(
+		next(&mut wallet_seen).await,
+		(provider.node_id(), LspsExtensionMessageKind::Notification, CONFIG_NOTIFICATION.into())
 	);
 	let (from, kind, payload) = next(&mut wallet_seen).await;
 	assert_eq!((from, kind), (provider.node_id(), LspsExtensionMessageKind::Response));
 	let response: serde_json::Value = serde_json::from_str(&payload).unwrap();
 	assert_eq!(response["id"], "w-1");
 	assert_eq!(response["result"]["method"], "blocknil.get_config");
-	let (from, kind, _) = next(&mut wallet_seen).await;
-	assert_eq!((from, kind), (provider.node_id(), LspsExtensionMessageKind::Notification));
+	provider.send_lsps_extension_message(wallet.node_id(), notification.into()).unwrap();
+	assert_eq!(
+		next(&mut wallet_seen).await,
+		(provider.node_id(), LspsExtensionMessageKind::Notification, notification.to_string())
+	);
+
+	// A response goes only to a request waiting on this connection: answered once, and the
+	// late one, after a reconnect, is refused and never arrives.
+	for id in ["s-1", "s-2"] {
+		wallet
+			.send_lsps_extension_message(provider.node_id(), request(id, "blocknil.slow"))
+			.unwrap();
+		assert_eq!(next(&mut provider_seen).await.1, LspsExtensionMessageKind::Request);
+	}
+	let answer = |id: &str| format!(r#"{{"jsonrpc":"2.0","id":"{}","result":{{}}}}"#, id);
+	provider.send_lsps_extension_message(wallet.node_id(), answer("s-1")).unwrap();
+	assert_eq!(next(&mut wallet_seen).await.2, answer("s-1"));
+	assert_eq!(
+		provider.send_lsps_extension_message(wallet.node_id(), answer("s-1")),
+		Err(NodeError::ConnectionFailed)
+	);
+
+	// A reconnect: the wallet is remembered, so the level-triggered notification comes at once,
+	// with no call.
+	disconnect(&wallet, &provider).await;
+	connect(&wallet, &provider).await;
+	assert_eq!(
+		next(&mut wallet_seen).await,
+		(provider.node_id(), LspsExtensionMessageKind::Notification, CONFIG_NOTIFICATION.into())
+	);
+	assert_eq!(
+		provider.send_lsps_extension_message(wallet.node_id(), answer("s-2")),
+		Err(NodeError::ConnectionFailed)
+	);
+	nothing_arrives(&mut wallet_seen).await;
+
+	// The wallet called before it had a channel, so it is remembered in memory only. A channel it
+	// opened costs it nothing until its funding confirms, so a call before then saves nothing.
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![
+			provider.onchain_payment().new_address().unwrap(),
+			wallet.onchain_payment().new_address().unwrap(),
+			visitor.onchain_payment().new_address().unwrap(),
+		],
+		Amount::from_sat(2_000_000),
+	)
+	.await;
+	provider.sync_wallets().unwrap();
+	wallet.sync_wallets().unwrap();
+	visitor.sync_wallets().unwrap();
+	open_channel_no_wait(&wallet, &provider, 1_000_000, None, false).await;
+	wallet.send_lsps_extension_message(provider.node_id(), call.clone()).unwrap();
+	assert_eq!(next(&mut provider_seen).await.1, LspsExtensionMessageKind::Request);
+	// Already enabled on this connection: only the response comes.
+	assert_eq!(next(&mut wallet_seen).await.1, LspsExtensionMessageKind::Response);
+
+	// A peer without a channel calls too, and is enabled for the life of this process.
+	connect(&visitor, &provider).await;
+	visitor.send_lsps_extension_message(provider.node_id(), call.clone()).unwrap();
+	assert_eq!(next(&mut provider_seen).await.1, LspsExtensionMessageKind::Request);
+	assert_eq!(next(&mut visitor_seen).await.1, LspsExtensionMessageKind::Notification);
+	assert_eq!(next(&mut visitor_seen).await.1, LspsExtensionMessageKind::Response);
+
+	// A restart forgets both: neither was saved, so each waits for its call again.
+	provider.stop().unwrap();
+	drop(provider);
+	let (provider_handler, mut provider_seen) = handler();
+	let provider =
+		node_with(&electrsd, provider_config.clone(), Some(&provider_handler), true, true);
+	for (peer, seen) in [(&wallet, &mut wallet_seen), (&visitor, &mut visitor_seen)] {
+		connect(peer, &provider).await;
+		assert_eq!(
+			provider.send_lsps_extension_message(peer.node_id(), notification.into()),
+			Err(NodeError::LspsNotificationNotEnabled)
+		);
+		nothing_arrives(seen).await;
+	}
+
+	// Once the funding confirms, the wallet's call (which enables it on this connection) saves
+	// it.
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	provider.sync_wallets().unwrap();
+	wallet.send_lsps_extension_message(provider.node_id(), call.clone()).unwrap();
+	assert_eq!(next(&mut provider_seen).await.1, LspsExtensionMessageKind::Request);
+	assert_eq!(next(&mut wallet_seen).await.1, LspsExtensionMessageKind::Notification);
+	assert_eq!(next(&mut wallet_seen).await.1, LspsExtensionMessageKind::Response);
+
+	// A channel the provider opened counts at once, unconfirmed (as a JIT channel does): the
+	// visitor's call now saves it.
+	open_channel_no_wait(&provider, &visitor, 500_000, None, false).await;
+	visitor.send_lsps_extension_message(provider.node_id(), call.clone()).unwrap();
+	assert_eq!(next(&mut provider_seen).await.1, LspsExtensionMessageKind::Request);
+	assert_eq!(next(&mut visitor_seen).await.1, LspsExtensionMessageKind::Notification);
+	assert_eq!(next(&mut visitor_seen).await.1, LspsExtensionMessageKind::Response);
+
+	// A restart keeps the saved memory: the restarted provider notifies both at once, with no
+	// call.
+	provider.stop().unwrap();
+	drop(provider);
+	let (provider_handler, _provider_seen) = handler();
+	let provider = node_with(&electrsd, provider_config, Some(&provider_handler), true, true);
+	for (peer, seen) in [(&wallet, &mut wallet_seen), (&visitor, &mut visitor_seen)] {
+		connect(peer, &provider).await;
+		assert_eq!(
+			next(seen).await,
+			(
+				provider.node_id(),
+				LspsExtensionMessageKind::Notification,
+				CONFIG_NOTIFICATION.into()
+			)
+		);
+	}
 
 	// An LSP without a handler answers -32601 under the request's id (bLIP-50), and still hears us.
 	connect(&wallet, &plain_lsp).await;
@@ -189,16 +392,30 @@ async fn lsps_extension_request_response_and_notification() {
 		assert_eq!(response["error"]["code"], -32601);
 	}
 
-	// A node without a handler can't take an answer, so it may not send a request.
+	// A node without a handler can't take an answer, so it may not send a request; it never
+	// enables notifications, and has no request waiting to answer.
 	let request = r#"{"jsonrpc":"2.0","id":"l-1","method":"blocknil.get_config","params":{}}"#;
 	assert_eq!(
 		plain_lsp.send_lsps_extension_message(wallet.node_id(), request.into()),
 		Err(NodeError::InvalidAppMessage)
 	);
+	assert_eq!(
+		plain_lsp.send_lsps_extension_message(wallet.node_id(), notification.into()),
+		Err(NodeError::LspsNotificationNotEnabled)
+	);
+	assert_eq!(
+		plain_lsp.send_lsps_extension_message(
+			wallet.node_id(),
+			r#"{"jsonrpc":"2.0","id":"w-2","result":{}}"#.into()
+		),
+		Err(NodeError::ConnectionFailed)
+	);
+	nothing_arrives(&mut wallet_seen).await;
 
 	provider.stop().unwrap();
 	wallet.stop().unwrap();
 	plain_lsp.stop().unwrap();
+	visitor.stop().unwrap();
 }
 
 /// The handler sends while LDK's `PeerManager` holds its peer-map read lock. If sending took that
@@ -239,8 +456,9 @@ async fn lsps_extension_send_from_the_handler_while_a_peer_disconnects() {
 	}
 	let request = r#"{"jsonrpc":"2.0","id":"w-1","method":"blocknil.get_config","params":{}}"#;
 	wallet.send_lsps_extension_message(provider.node_id(), request.into()).unwrap();
-	let (_, kind, _) = next(&mut wallet_seen).await;
-	assert_eq!(kind, LspsExtensionMessageKind::Response);
+	// The level-triggered notification comes first, sent before the handler's slow work.
+	assert_eq!(next(&mut wallet_seen).await.1, LspsExtensionMessageKind::Notification);
+	assert_eq!(next(&mut wallet_seen).await.1, LspsExtensionMessageKind::Response);
 	answered.store(true, Ordering::SeqCst);
 	disconnecting.join().unwrap();
 
