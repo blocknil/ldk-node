@@ -55,13 +55,14 @@ pub(crate) const MAX_PARTS_PER_RECORD: usize = 64;
 /// MUST fail all matching upstream HTLCs. MUST forget all `will_add_htlc` associated with those
 /// `payment_hash`es" (lines 170-173) leaves "close" open. At `cltv_expiry <= height + 40` the
 /// customer's LDK refuses the part as a final HTLC anyway (`onion_payment.rs:432` at
-/// `847c8885e`), and it is one block before rust-lightning's own backstop fails an intercepted
-/// HTLC alone (`height >= cltv_expiry - HTLC_FAIL_BACK_BUFFER`, `channelmanager.rs:17425`), so
-/// the whole hash is failed and forgotten first.
+/// `cdd157cf`), and it is one block before rust-lightning's own backstop fails an intercepted
+/// HTLC alone (`height >= cltv_expiry - HTLC_FAIL_BACK_BUFFER`, `channelmanager.rs:17476` at
+/// `cdd157cf`), so the whole hash is failed and forgotten first.
 ///
 /// Applied from phase B on, as soon as a part is offered: lines 170-173 sit under the receipt of
-/// `open_channel2` or `splice_init`, after the provider answers, and the spec says nothing of a
-/// hash still in phase B. Failing it there too is our choice (design §8, §11 item 3).
+/// `open_channel2` (and reach `splice_init` through line 187, "similar requirements"), after the
+/// provider answers, and the spec says nothing of a hash still in phase B. Failing it there too
+/// is our choice (design §8, §11 item 3).
 pub(crate) const EXPIRY_MARGIN_BLOCKS: u32 = HTLC_FAIL_BACK_BUFFER + 1;
 
 /// bLIP-36 8/8: whether a part expiring at `cltv_expiry` is within [`EXPIRY_MARGIN_BLOCKS`] of
@@ -225,7 +226,7 @@ impl Record {
 	/// bLIP-36 5/8: if the hash's `will_add_htlc_timeout` timer has run out at `now`, ends every
 	/// part offered in this run and stops the timer: bLIP-36 "If the `will_add_htlc_timeout` timer
 	/// expires before signing a matching funding transaction: MUST fail all matching upstream
-	/// HTLCs. MUST forget all `will_add_htlc` associated with that `payment_hash`" (lines 145-147;
+	/// HTLCs. MUST forget all `will_add_htlc` associated with that `payment_hash`" (lines 146-148;
 	/// design §7). Returns the parts the caller fails upstream, once, and the connection the last
 	/// of them was offered on, for the `warning`. Only in phase B: stage F stops the timer at
 	/// signing. A restored, ending or ended part is left to its own path (§10).

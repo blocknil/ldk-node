@@ -270,8 +270,10 @@ impl OnTheFly {
 	/// is ours from here: `held_payments` has let it go. Called outside `held_payments`' lock.
 	///
 	/// An offered part is never relayed normally afterwards, even if room appears in the
-	/// customer's channel, as eclair does: it ends (timer, refusal, disconnect, margin, restart),
-	/// or from stage F a funding settles it. bLIP-36 is silent on it (design §6, §11 item 5).
+	/// customer's channel, as eclair does: it ends (timer, refusal, disconnect, margin, restart,
+	/// a failed save or a refused send before its `will_add_htlc` goes out, or rust-lightning's
+	/// own expiry backstop), or from stage F a funding settles it. bLIP-36 is silent on it
+	/// (design §6, §11 item 5).
 	pub(crate) fn offer(
 		self: &Arc<Self>, intercept_id: InterceptId, payment_hash: PaymentHash,
 		customer: PublicKey, amount_msat: u64,
@@ -416,7 +418,7 @@ impl OnTheFly {
 			// Sent only while the part is still offered, checked and queued under the records'
 			// lock: its timer may have run out during a slow save (a VSS write retries for up to
 			// 180 s) and ended and failed it, and "MUST forget all `will_add_htlc` associated
-			// with that `payment_hash`" (bLIP-36 line 147; review of 5/8, item 1). The hash's
+			// with that `payment_hash`" (bLIP-36 line 148; review of 5/8, item 1). The hash's
 			// timer starts there, at the send (re-check of 5/8, L2).
 			let sent = this.records.while_offered(&key, &intercept_id, timeout, || {
 				this.send(customer, connection, message)
@@ -447,7 +449,7 @@ impl OnTheFly {
 	/// every hash whose `will_add_htlc_timeout` timer ran out: each part offered is failed
 	/// upstream (`unknown_next_peer`, as eclair with no failure from downstream) and ended, the
 	/// record saved, and a `warning` sent to the customer if it is still on the connection the
-	/// last part was offered on: bLIP-36 "SHOULD send a `warning` to its peer" (line 148), with
+	/// last part was offered on: bLIP-36 "SHOULD send a `warning` to its peer" (line 149), with
 	/// eclair's text.
 	///
 	/// bLIP-36 8/8: on the same tick, ends every hash with a part offered within
@@ -1234,9 +1236,12 @@ mod tests {
 	///
 	/// Both orders must occur, or the test proves nothing (review of the 7/8 fix's race test, F2):
 	/// the offer's part added first, so the disconnect makes it ending; and the disconnect first,
-	/// so the part is refused, sent on the new connection, or never added. It logs to a writer
-	/// that drops every line: its thousands of disconnects would otherwise go to the `log` facade,
-	/// which another test of this binary may be capturing (F3).
+	/// so the part is refused, sent on the new connection, or never added. And the threads must
+	/// overlap: the offer reads the old connection, the disconnect moves it, then the offer adds
+	/// and its send is refused, so the part ends `Ended`. That is where the 7/8 L1 window lives
+	/// (review of 48ca62c0, finding 2). It logs to a writer that drops every line: its thousands
+	/// of disconnects would otherwise go to the `log` facade, which another test of this binary
+	/// may be capturing (F3).
 	#[test]
 	fn an_offer_racing_a_disconnect_is_never_left_on_an_ended_connection() {
 		use std::sync::Barrier;
@@ -1252,7 +1257,7 @@ mod tests {
 		let customer = peer(1);
 		let mut on_the_fly = Arc::new(OnTheFly::new(true, test_store(), quiet()));
 		let mut violations = 0;
-		let (mut offer_first, mut disconnect_first) = (0, 0);
+		let (mut offer_first, mut disconnect_first, mut overlapped) = (0, 0, 0);
 		for i in 0..20_000usize {
 			let replacing = i % 2 == 1;
 			if i % 256 == 0 {
@@ -1316,20 +1321,26 @@ mod tests {
 			}) {
 				violations += 1;
 			}
-			if record.iter().flat_map(|record| &record.parts).any(|p| p.state == PartState::Ending)
-			{
+			let parts = || record.iter().flat_map(|record| &record.parts);
+			if parts().any(|p| p.state == PartState::Ending) {
 				offer_first += 1;
 			} else {
 				disconnect_first += 1;
 			}
+			if parts().any(|p| p.state == PartState::Ended) {
+				overlapped += 1;
+			}
 		}
 		assert_eq!(violations, 0, "parts left offered on an ended connection");
-		// Each order came 682 to 19,318 times in 20,000 rounds in three quiet runs; a disconnect
-		// held back 300 µs, so that one order all but never occurs, left 5.
+		// In about 190 runs, loaded and not (review of 48ca62c0, finding 1), the rarer order
+		// came 141 to 10,828 times in 20,000 rounds and the overlap 15,695 to 18,780 times. Held
+		// back 300 µs, either thread left the rarer order 0 to 2 times and the overlap 0 to 10:
+		// the floors sit well below the first and well above the second.
 		assert!(
-			offer_first >= 100 && disconnect_first >= 100,
+			offer_first >= 20 && disconnect_first >= 20,
 			"both orders must occur: offer first {offer_first}, disconnect first {disconnect_first}"
 		);
+		assert!(overlapped >= 1_000, "the threads must overlap: {overlapped} of 20,000 rounds");
 	}
 
 	/// Review of 7/8, L2: a part added after `stop`'s disconnect (its `offer` read the connection
