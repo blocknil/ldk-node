@@ -1052,6 +1052,8 @@ async fn a_rebuilt_provider_fails_the_parts_offered_before(setting_on: bool) {
 	.await;
 	s.customer.start().unwrap();
 	reconnect(&provider, &[&s.customer]).await;
+	// Time for an offer to (not) reach the customer (re-check of the 7/8 fix, N4).
+	tokio::time::sleep(Duration::from_secs(5)).await;
 	assert_eq!(s.offers_received().len(), 1, "never offered again");
 	if setting_on {
 		// A `will_fail` for the old offer (review F2 b) names a part read at start: ignored. It

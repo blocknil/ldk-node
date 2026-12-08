@@ -22,9 +22,10 @@
 //! save the record; only then queue the message, on the connection noted when the part was added.
 //! A save that fails or a send refused (the customer went away meanwhile) fails the part back.
 //! Lock order: `held_payments`' `held`, then the records' lock, then this module's state lock.
-//! The only place both are held is the offer's send, under the records' lock so that a part the
-//! timer ended can't be sent (review of 5/8, item 1). Nothing here takes `held`, and nothing takes
-//! the records' lock under the state lock.
+//! Both are held in two places: the offer's send, under the records' lock so that a part the timer
+//! ended can't be sent (review of 5/8, item 1); and a disconnect or a replacing connect, which
+//! moves the connection number in the same step that ends its offers (review of 7/8, L1). Nothing
+//! here takes `held`, and nothing takes the records' lock under the state lock.
 
 pub(crate) mod msgs;
 pub(crate) mod send_only;
@@ -777,9 +778,12 @@ impl OnTheFly {
 	/// bLIP-36 7/8: at `start`, before anything is served, fails every part still ending or
 	/// offered: a disconnect whose task `stop` aborted, `stop`'s own disconnects, which come after
 	/// the tasks are aborted (design §10, re-check N2), or an offer added after `stop`'s
-	/// disconnect, whose task `stop` refused to spawn (review of 7/8, L2). No offer of this `Node`
-	/// can still be under way here: bLIP-36 "On disconnection or restart: ... MUST fail all
-	/// matching upstream HTLCs" (lines 196-200). ldk-node can start the same `Node` again without
+	/// disconnect, whose task `stop` refused to spawn (review of 7/8, L2): bLIP-36 "On
+	/// disconnection or restart: ... MUST fail all matching upstream HTLCs" (lines 196-200). An
+	/// offer still under way (an application thread can reach `offer` through the held-payment
+	/// handlers) is ended once either way: here if its part is already added, or else through its
+	/// connection, which `stop`'s disconnects made stale, so `send` refuses it (re-check of the
+	/// 7/8 fix, N3). ldk-node can start the same `Node` again without
 	/// rebuilding it, so no load or `HTLCIntercepted` replay would find them. The saves run on a
 	/// task.
 	pub(crate) fn start(self: &Arc<Self>) {
@@ -1209,6 +1213,85 @@ mod tests {
 				}
 			}
 		}
+	}
+
+	/// Re-check of the 7/8 fix, N1: the same property as the test above, with an offer and a
+	/// disconnect (or a replacing connect) really racing on two threads: no part is ever left
+	/// offered on a connection that is no longer the customer's. The test above can't see the
+	/// connection moving just after the records' lock is let go; this one can (157 violations in
+	/// 20,000 rounds in the re-check, against 0 in 1,000,000 with the fix).
+	#[test]
+	fn an_offer_racing_a_disconnect_is_never_left_on_an_ended_connection() {
+		use std::sync::Barrier;
+
+		let customer = peer(1);
+		let mut on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
+		let mut violations = 0;
+		for i in 0..20_000usize {
+			let replacing = i % 2 == 1;
+			if i % 256 == 0 {
+				on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
+			}
+			let on_the_fly = &on_the_fly;
+			on_the_fly.peer_connected(customer, &with_bit(Some(561)));
+			let mut hash = [0u8; 32];
+			hash[..8].copy_from_slice(&(i as u64).to_be_bytes());
+			let key = (customer, PaymentHash(hash));
+			let barrier = Barrier::new(2);
+			std::thread::scope(|scope| {
+				// As `offer`: the connection read first, then the add, then the send under the
+				// records' lock; a refused send ends the part (`end_part`).
+				scope.spawn(|| {
+					barrier.wait();
+					for _ in 0..(i % 64) {
+						std::hint::spin_loop();
+					}
+					let connection = match on_the_fly.connection(&customer) {
+						Some(connection) => connection,
+						None => return,
+					};
+					let part = Part {
+						intercept_id: InterceptId([2; 32]),
+						offer_id: [2; 32],
+						amount_msat: 1_000,
+						cltv_expiry: 800_000,
+						state: PartState::Offered,
+						origin: Some(Origin { run: on_the_fly.run, connection }),
+					};
+					on_the_fly.records.update(key, now_secs(), |r| r.add_offered(part)).unwrap();
+					let sent = on_the_fly.records.while_offered(
+						&key,
+						&InterceptId([2; 32]),
+						Duration::from_secs(90),
+						|| on_the_fly.send(customer, connection, message(2)),
+					);
+					if let Some(Err(_)) = sent {
+						on_the_fly
+							.records
+							.modify(&key, now_secs(), |r| r.end_offered(&InterceptId([2; 32])));
+					}
+				});
+				scope.spawn(|| {
+					barrier.wait();
+					for _ in 0..((i / 64) % 64) {
+						std::hint::spin_loop();
+					}
+					if replacing {
+						on_the_fly.peer_connected(customer, &with_bit(Some(561)));
+					} else {
+						on_the_fly.peer_disconnected(&customer);
+					}
+				});
+			});
+			let now = on_the_fly.connection(&customer);
+			let record = on_the_fly.records.get(&key);
+			if record.iter().flat_map(|record| &record.parts).any(|part| {
+				part.state == PartState::Offered && part.origin.map(|o| o.connection) != now
+			}) {
+				violations += 1;
+			}
+		}
+		assert_eq!(violations, 0, "parts left offered on an ended connection");
 	}
 
 	/// Review of 7/8, L2: a part added after `stop`'s disconnect (its `offer` read the connection
