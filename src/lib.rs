@@ -109,6 +109,7 @@ pub mod io;
 pub mod liquidity;
 mod lnurl_auth;
 pub mod logger;
+mod lsps_extension;
 // Blocknil patch: mempool-capped fee estimates for the bitcoind and Electrum chain sources.
 #[cfg(any(feature = "chain-bitcoind", feature = "chain-electrum"))]
 mod mempool_fee;
@@ -180,6 +181,7 @@ use lightning::ln::funding::{
 use lightning::ln::msgs::{BaseMessageHandler, SocketAddress};
 use lightning::ln::peer_handler::CustomMessageHandler;
 use lightning::routing::gossip::NodeAlias;
+pub use lsps_extension::{LspsExtensionHandler, LspsExtensionMessageKind};
 pub use message_handler::{
 	AppMessageHandler, APP_MESSAGES_FEATURE_BIT, APP_MESSAGE_TYPE, MAX_APP_MESSAGE_LEN,
 };
@@ -4095,6 +4097,57 @@ impl Node {
 	/// How many bLIP-36 record saves are held back (4/8).
 	pub fn blip36_test_saves_waiting(&self) -> usize {
 		self.on_the_fly.test_saves_waiting()
+	}
+}
+
+/// Blocknil patch (bLIP-50 vendor methods): this node's own JSON-RPC methods on LSPS0's transport
+/// (see [`LspsExtensionHandler`]).
+impl Node {
+	/// Sends `payload`, one JSON-RPC message of this node's own methods, to the connected `peer` on
+	/// LSPS0's transport (message type 37913).
+	///
+	/// Fails with [`Error::ConnectionFailed`] when `peer` isn't connected, and with
+	/// [`Error::InvalidAppMessage`] when `payload` isn't a JSON-RPC 2.0 request, response or
+	/// notification, names a method starting with `lsps` (LSPS's), has an `id` over 256 bytes or a
+	/// zero byte, is over 65533 bytes, or isn't read back the same by the peer's parser (a key with
+	/// an escape in it, data after the object), or when it is a request reusing the id of an LSPS
+	/// request still waiting for `peer`'s answer, or a request from a node with no
+	/// [`LspsExtensionHandler`] (its answer would reach `lightning-liquidity` as a response to an id
+	/// it didn't send, which ignores the peer's LSPS messages for the rest of the connection). A
+	/// request's `id` is not recorded: its response reaches the [`LspsExtensionHandler`], which
+	/// matches it. Safe to call from the handler: it takes no `PeerManager` lock.
+	///
+	/// Which kinds a node sends is the caller's: under bLIP-50 a client sends requests, and an LSP
+	/// sends responses and notifications.
+	///
+	/// A peer that doesn't know a request's method answers -32601 "Method not found" if it follows
+	/// bLIP-50; an older `lightning-liquidity` instead ignores our LSPS messages until we reconnect.
+	/// `Ok` means queued, not delivered. As for app messages, nothing bounds the queue: the caller
+	/// bounds what it sends.
+	pub fn send_lsps_extension_message(
+		&self, peer: PublicKey, payload: String,
+	) -> Result<(), Error> {
+		// Not `PeerManager::peer_by_node_id`: the handler runs under the `PeerManager`'s peer-map
+		// read lock, and taking it again while a connect or disconnect waits for the write lock
+		// deadlocks the `PeerManager`.
+		if !self.app_messages.is_connected(&peer) {
+			return Err(Error::ConnectionFailed);
+		}
+		if !self.liquidity_source.has_lsps_extension()
+			&& LspsExtensionMessageKind::of_outbound(&payload)
+				== Ok(LspsExtensionMessageKind::Request)
+		{
+			return Err(Error::InvalidAppMessage);
+		}
+		self.liquidity_source
+			.liquidity_manager()
+			.send_extension_message(&peer, payload)
+			.map_err(|_| Error::InvalidAppMessage)?;
+		// Send it now rather than at the background processor's next round, on another thread as
+		// for app messages: the handler may call this while LDK holds the peer's lock.
+		let peer_manager = Arc::clone(&self.peer_manager);
+		let _ = self.runtime.spawn_blocking(move || peer_manager.process_events());
+		Ok(())
 	}
 }
 
