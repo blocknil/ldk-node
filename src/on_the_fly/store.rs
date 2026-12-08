@@ -721,8 +721,10 @@ impl Records {
 	}
 
 	/// bLIP-36 7/8: runs [`Record::begin_ending`] on every record, whoever its customer, at
-	/// `start`, when no offer of this `Node` can still be under way (review of 7/8, L2). Each
-	/// record changed has its `changed_at` set to `now`.
+	/// `start` (review of 7/8, L2). An offer still under way (an application thread can reach
+	/// `offer` through the held-payment handlers) is ended once either way: here if its part is
+	/// already added, or else through its stale connection, which `send` refuses (re-check of the
+	/// 7/8 fix, N3). Each record changed has its `changed_at` set to `now`.
 	pub(crate) fn begin_ending_all(&self, now: u64) {
 		let mut state = self.state.lock().expect("lock");
 		for record in state.records.values_mut() {

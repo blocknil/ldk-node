@@ -23,9 +23,9 @@
 //! A save that fails or a send refused (the customer went away meanwhile) fails the part back.
 //! Lock order: `held_payments`' `held`, then the records' lock, then this module's state lock.
 //! Both are held in two places: the offer's send, under the records' lock so that a part the timer
-//! ended can't be sent (review of 5/8, item 1); and a disconnect or a replacing connect, which
-//! moves the connection number in the same step that ends its offers (review of 7/8, L1). Nothing
-//! here takes `held`, and nothing takes the records' lock under the state lock.
+//! ended can't be sent (review of 5/8, item 1); and a disconnect or a connect (replacing or not),
+//! which moves the connection number in the same step that ends its offers (review of 7/8, L1).
+//! Nothing here takes `held`, and nothing takes the records' lock under the state lock.
 
 pub(crate) mod msgs;
 pub(crate) mod send_only;
@@ -1221,17 +1221,32 @@ mod tests {
 	/// offered on a connection that is no longer the customer's. The test above can't see the
 	/// connection moving just after the records' lock is let go; this one can (157 violations in
 	/// 20,000 rounds in the re-check, against 0 in 1,000,000 with the fix).
+	///
+	/// Both orders must occur, or the test proves nothing (review of the 7/8 fix's race test, F2):
+	/// the offer's part added first, so the disconnect makes it ending; and the disconnect first,
+	/// so the part is refused, sent on the new connection, or never added. It logs to a writer
+	/// that drops every line: its thousands of disconnects would otherwise go to the `log` facade,
+	/// which another test of this binary may be capturing (F3).
 	#[test]
 	fn an_offer_racing_a_disconnect_is_never_left_on_an_ended_connection() {
 		use std::sync::Barrier;
 
+		use crate::logger::{LogRecord, LogWriter};
+
+		struct Discard;
+		impl LogWriter for Discard {
+			fn log(&self, _record: LogRecord) {}
+		}
+		let quiet = || Arc::new(Logger::new_custom_writer(Arc::new(Discard)));
+
 		let customer = peer(1);
-		let mut on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
+		let mut on_the_fly = Arc::new(OnTheFly::new(true, test_store(), quiet()));
 		let mut violations = 0;
+		let (mut offer_first, mut disconnect_first) = (0, 0);
 		for i in 0..20_000usize {
 			let replacing = i % 2 == 1;
 			if i % 256 == 0 {
-				on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
+				on_the_fly = Arc::new(OnTheFly::new(true, test_store(), quiet()));
 			}
 			let on_the_fly = &on_the_fly;
 			on_the_fly.peer_connected(customer, &with_bit(Some(561)));
@@ -1291,8 +1306,20 @@ mod tests {
 			}) {
 				violations += 1;
 			}
+			if record.iter().flat_map(|record| &record.parts).any(|p| p.state == PartState::Ending)
+			{
+				offer_first += 1;
+			} else {
+				disconnect_first += 1;
+			}
 		}
 		assert_eq!(violations, 0, "parts left offered on an ended connection");
+		// Each order came 682 to 19,318 times in 20,000 rounds in three quiet runs; a disconnect
+		// held back 300 µs, so that one order all but never occurs, left 5.
+		assert!(
+			offer_first >= 100 && disconnect_first >= 100,
+			"both orders must occur: offer first {offer_first}, disconnect first {disconnect_first}"
+		);
 	}
 
 	/// Review of 7/8, L2: a part added after `stop`'s disconnect (its `offer` read the connection
