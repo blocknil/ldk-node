@@ -34,9 +34,9 @@
 //!    once that write, or a newer one, is durable.** The background processor doesn't always
 //!    await a write before the next encode: a stop signal at the `break`s at `lib.rs:1185`,
 //!    `1204`, `1291` or `1308` drops a write still running and makes the final write. SQLite and
-//!    VSS take a version when `write` is called and skip stale ones
-//!    (`src/io/sqlite_store/mod.rs:700-714`, `src/io/vss_store.rs:741-760`), so the later write
-//!    still wins; [`ManagerWrites::complete`] keeps the highest number. A store without that
+//!    VSS take a version when `write` is called (`src/io/sqlite_store/mod.rs:132`,
+//!    `src/io/vss_store.rs:224`) and skip stale ones (`sqlite_store/mod.rs:700-714`,
+//!    `vss_store.rs:741-760`), so the later write still wins; [`ManagerWrites::complete`] keeps the highest number. A store without that
 //!    ordering, or a second `ChannelManager` writer, breaks the rule.
 //!
 //! "Durable" is what the store answers: VSS's server acknowledgement, SQLite's commit (on macOS
