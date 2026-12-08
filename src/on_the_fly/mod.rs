@@ -268,6 +268,10 @@ impl OnTheFly {
 
 	/// bLIP-36 4/8: offers a held part that doesn't fit with `will_add_htlc` (design §6). The part
 	/// is ours from here: `held_payments` has let it go. Called outside `held_payments`' lock.
+	///
+	/// An offered part is never relayed normally afterwards, even if room appears in the
+	/// customer's channel, as eclair does: it ends (timer, refusal, disconnect, margin, restart),
+	/// or from stage F a funding settles it. bLIP-36 is silent on it (design §6, §11 item 5).
 	pub(crate) fn offer(
 		self: &Arc<Self>, intercept_id: InterceptId, payment_hash: PaymentHash,
 		customer: PublicKey, amount_msat: u64,
@@ -511,6 +515,12 @@ impl OnTheFly {
 	/// Fails `intercept_id` back upstream with `unknown_next_peer`, as rust-lightning's
 	/// `fail_intercepted_htlc` does: the failure eclair uses when it has none from downstream
 	/// (`OnTheFlyFunding.scala` `createFailureCommands(None)`).
+	///
+	/// Inside a blinded path the payer gets `invalid_onion_blinding` instead, as BOLT 4 requires
+	/// of a node in a blinded route: rust-lightning keeps the incoming HTLC's `blinded_failure` and
+	/// swaps the reason when it fails it back (`channelmanager.rs:493` and
+	/// `get_htlc_forward_failure`, `15388-15409` at `cdd157cf`). eclair relays the customer's
+	/// failure there; we follow BOLT 4 (design §9, §11 item 7).
 	fn fail_upstream(&self, context: &Context, intercept_id: InterceptId) {
 		if let Err(e) = context.channel_manager.fail_intercepted_htlc(intercept_id) {
 			log_error!(self.logger, "Failed to fail back an on-the-fly funding part: {:?}", e);

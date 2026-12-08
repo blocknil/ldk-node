@@ -58,6 +58,10 @@ pub(crate) const MAX_PARTS_PER_RECORD: usize = 64;
 /// `847c8885e`), and it is one block before rust-lightning's own backstop fails an intercepted
 /// HTLC alone (`height >= cltv_expiry - HTLC_FAIL_BACK_BUFFER`, `channelmanager.rs:17425`), so
 /// the whole hash is failed and forgotten first.
+///
+/// Applied from phase B on, as soon as a part is offered: lines 170-173 sit under the receipt of
+/// `open_channel2` or `splice_init`, after the provider answers, and the spec says nothing of a
+/// hash still in phase B. Failing it there too is our choice (design §8, §11 item 3).
 pub(crate) const EXPIRY_MARGIN_BLOCKS: u32 = HTLC_FAIL_BACK_BUFFER + 1;
 
 /// bLIP-36 8/8: whether a part expiring at `cltv_expiry` is within [`EXPIRY_MARGIN_BLOCKS`] of
@@ -264,6 +268,12 @@ impl Record {
 	/// bLIP-36 8/8: as the timer's expiry ([`Self::expire`]), with no `warning`: in phase B, ends
 	/// every part offered in this run and stops the timer. Returns the parts the caller fails
 	/// upstream, once. A restored, ending or ended part is left to its own path (§10).
+	///
+	/// bLIP-36's "all matching upstream HTLCs" (lines 147, 172, 200) is read as the parts offered
+	/// for this `(customer, payment_hash)`, the parts of this record. Parts of the same hash still
+	/// on offline hold in `held_payments` were never offered and are left held: they may be a
+	/// payer's retry that should wake the phone (design §5.1, §11 item 6). [`Self::expire`],
+	/// [`Self::begin_ending`] and [`Self::take_back`] read it the same way.
 	fn end_all_offered(&mut self) -> Vec<InterceptId> {
 		if self.phase != Phase::Offered {
 			return Vec::new();
