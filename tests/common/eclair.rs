@@ -97,6 +97,19 @@ impl TestEclairNode {
 		})
 	}
 
+	/// The state eclair's `/peers` gives for `node_id` (such as `CONNECTED`), or `None` when eclair
+	/// doesn't list it.
+	pub(crate) async fn peer_state(
+		&self, node_id: &PublicKey,
+	) -> Result<Option<String>, TestFailure> {
+		let peers = self.post("/peers", &[]).await?;
+		let node_id = node_id.to_string();
+		Ok(peers.as_array().into_iter().flatten().find_map(|peer| {
+			(peer["nodeId"].as_str() == Some(node_id.as_str()))
+				.then(|| peer["state"].as_str().unwrap_or("").to_string())
+		}))
+	}
+
 	/// Poll /getsentinfo until the payment settles or fails. Surfaces Eclair-side
 	/// failure reasons rather than waiting for an opaque LDK event timeout.
 	async fn poll_payment_settlement(

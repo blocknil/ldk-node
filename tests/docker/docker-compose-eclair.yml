@@ -62,6 +62,8 @@ services:
     platform: linux/amd64
     volumes:
       - ${ECLAIR_RELEASE_DIR:?eclair-release.sh unpack}:/app/eclair-node:ro
+      # bLIP-36 and liquidity ads, as Blocknil's wallet harness configures them.
+      - ./eclair-blip36.conf:/data/eclair.conf:ro
     network_mode: host
     depends_on:
       bitcoin:

@@ -16,10 +16,10 @@ jobs:
         include:
           - name: standard
             eclair_extra_java_opts: ""
-            rustflags: "--cfg eclair_test"
+            rustflags: "--cfg buggy_electrum_sync --cfg eclair_test"
           - name: zero-fee-commitments
             eclair_extra_java_opts: "-Declair.features.zero_fee_commitments=optional"
-            rustflags: "--cfg eclair_test --cfg zero_fee_commitment_tests"
+            rustflags: "--cfg buggy_electrum_sync --cfg eclair_test --cfg zero_fee_commitment_tests"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -79,4 +79,4 @@ jobs:
 
       - name: Run Eclair integration tests
         run: |
-          RUSTFLAGS="${{ matrix.rustflags }}" cargo test --test integration_tests_eclair -- --show-output --test-threads=1
+          RUSTFLAGS="${{ matrix.rustflags }}" cargo test --features blip36-test-peer --test integration_tests_eclair -- --show-output --test-threads=1
