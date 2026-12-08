@@ -188,7 +188,14 @@ async fn an_unreadable_or_later_phase_held_record_fails_the_build() {
 
 /// Waits for the first event matching `want`, handling (and printing) the others.
 async fn wait_for(node: &TestNode, what: &str, want: impl Fn(&Event) -> bool) -> Event {
-	let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+	wait_for_within(node, what, Duration::from_secs(60), want).await
+}
+
+/// [`wait_for`], giving up after `within`.
+async fn wait_for_within(
+	node: &TestNode, what: &str, within: Duration, want: impl Fn(&Event) -> bool,
+) -> Event {
+	let deadline = tokio::time::Instant::now() + within;
 	loop {
 		let event = tokio::time::timeout_at(deadline, node.next_event_async())
 			.await
@@ -1239,6 +1246,11 @@ fn stored_parts(
 	})
 }
 
+/// How long the 8/8 tests that restart the customer wait for a part near its expiry to fail:
+/// generous, for a loaded machine, and far below the 3600 s hold and `will_add_htlc` timers they
+/// set, so a fail within it can only be the near-expiry rule's.
+const NEAR_EXPIRY_CEILING: Duration = Duration::from_secs(300);
+
 /// Mines to `height` and has the provider sync to it.
 async fn mine_to(s: &Setup, height: u32) {
 	let now = s.provider.status().current_best_block.height;
@@ -1301,7 +1313,8 @@ async fn a_part_offered_40_blocks_from_its_expiry_fails_its_whole_hash() {
 /// when the customer comes back: it fails at its payer at once, and no record is made.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_part_arriving_40_blocks_from_its_expiry_is_never_offered() {
-	let s = setup(true, true).await;
+	// The `will_add_htlc` timer, like the hold, outlasts the wait below.
+	let s = setup_timeout(true, true, false, None, Some(3600)).await;
 	// Mining to the expiry outlasts the 50 s default.
 	s.provider.set_hold_duration(Duration::from_secs(3600));
 	s.customer.stop().unwrap();
@@ -1313,7 +1326,13 @@ async fn a_part_arriving_40_blocks_from_its_expiry_is_never_offered() {
 	mine_to(&s, cltv_expiry - 40).await;
 	assert!(s.provider.blip36_test_next_hop(part).is_some(), "rust-lightning still holds it");
 	s.customer.start().unwrap();
-	wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
+	// The customer never saved the provider as a peer (the provider opened the channel), so it
+	// doesn't dial it: without this, the connection comes back only at the provider's next 60 s
+	// redial, which raced a 60 s wait (stage E). Nothing else fails the part before the 3600 s
+	// hold and timer, so a fail within the ceiling is still the near-expiry rule's.
+	reconnect(&s.provider, &[&s.customer]).await;
+	wait_for_within(&s.payer, "the payment to fail", NEAR_EXPIRY_CEILING, is_failed(payment_hash))
+		.await;
 	assert!(s.provider.blip36_test_next_hop(part).is_none(), "failed back upstream");
 	assert!(s.provider.blip36_test_peer_supports_on_the_fly(&s.customer.node_id()));
 	tokio::time::sleep(Duration::from_secs(6)).await;
@@ -1367,11 +1386,20 @@ async fn a_part_arriving_near_its_expiry_fails_the_parts_of_its_hash_already_off
 	assert!(expiry(a) > expiry(b), "A's part expires after B's: {} {}", expiry(a), expiry(b));
 
 	mine_to(&s, expiry(b) - 40).await;
-	let started = tokio::time::Instant::now();
 	s.customer.start().unwrap();
-	wait_for(&s.payer, "A's payment to fail", is_failed(payment_hash)).await;
-	wait_for(second_payer, "B's payment to fail", is_failed(payment_hash)).await;
-	assert!(started.elapsed() < Duration::from_secs(30), "at once, not at a timer");
+	// As in the test above: the customer dials, and the ceiling is far below the 3600 s timers.
+	reconnect(&s.provider, &[&s.customer]).await;
+	let started = tokio::time::Instant::now();
+	wait_for_within(&s.payer, "A's payment to fail", NEAR_EXPIRY_CEILING, is_failed(payment_hash))
+		.await;
+	wait_for_within(
+		second_payer,
+		"B's payment to fail",
+		NEAR_EXPIRY_CEILING,
+		is_failed(payment_hash),
+	)
+	.await;
+	assert!(started.elapsed() < NEAR_EXPIRY_CEILING, "at once, not at a timer");
 	for part in [a, b] {
 		assert!(s.provider.blip36_test_next_hop(part).is_none(), "failed back upstream");
 	}
