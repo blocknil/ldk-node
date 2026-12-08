@@ -569,7 +569,12 @@ mod tests {
 	}
 
 	fn init(features: InitFeatures) -> Init {
-		Init { features, networks: None, remote_network_address: None }
+		Init {
+			features,
+			networks: None,
+			remote_network_address: None,
+			option_will_fund: Default::default(),
+		}
 	}
 
 	fn has_bit(features: &InitFeatures, bit: usize) -> bool {

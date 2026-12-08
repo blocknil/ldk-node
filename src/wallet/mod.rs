@@ -4939,6 +4939,12 @@ impl NodeSigner for WalletKeysManager {
 	fn sign_message(&self, msg: &[u8]) -> Result<String, ()> {
 		self.inner.sign_message(msg)
 	}
+	fn sign_liquidity_ads_purchase(
+		&self, funding_rate: &lightning::ln::liquidity_ads::FundingRate,
+		funding_script: &bitcoin::Script,
+	) -> Result<bitcoin::secp256k1::ecdsa::Signature, ()> {
+		self.inner.sign_liquidity_ads_purchase(funding_rate, funding_script)
+	}
 }
 
 impl OutputSpender for WalletKeysManager {
