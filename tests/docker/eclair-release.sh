@@ -36,6 +36,8 @@ case "${1:-}" in
 			exit 1
 		fi
 		mkdir -p "$dir"
+		# A fresh unpack: no file left from an earlier or interrupted one.
+		rm -rf "$dir/eclair-node-${ECLAIR_VERSION}-${ECLAIR_COMMIT}"
 		unzip -q -o "$archive" -d "$dir"
 		rm -rf "$dir/eclair-node"
 		mv "$dir/eclair-node-${ECLAIR_VERSION}-${ECLAIR_COMMIT}" "$dir/eclair-node"

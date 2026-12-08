@@ -30,7 +30,10 @@ jobs:
           mkdir -p "$RUNNER_TEMP/pinned"
           cd "$RUNNER_TEMP/pinned"
           curl -fsSL -o eclair.zip "$("$GITHUB_WORKSPACE/tests/docker/eclair-release.sh" url)"
-          echo "ECLAIR_RELEASE_DIR=$("$GITHUB_WORKSPACE/tests/docker/eclair-release.sh" unpack eclair.zip "$PWD/eclair")" >> "$GITHUB_ENV"
+          # On its own line: a failed check inside `echo "$(…)"` wouldn't stop the step.
+          dir="$("$GITHUB_WORKSPACE/tests/docker/eclair-release.sh" unpack eclair.zip "$PWD/eclair")"
+          echo "ECLAIR_RELEASE_DIR=$dir" >> "$GITHUB_ENV"
+          # Core 32.1's pin is bitcoin-wallet versions.toml [bitcoin_core] linux_x86_64_sha256.
           curl -fsSL -o core.tar.gz https://bitcoincore.org/bin/bitcoin-core-32.1/bitcoin-32.1-x86_64-linux-gnu.tar.gz
           echo "61545c17c3120fb7412f896d248b11993af04ec8817aad3649c55b2afb044963  core.tar.gz" | sha256sum -c -
           tar -xzf core.tar.gz

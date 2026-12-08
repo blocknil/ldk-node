@@ -76,7 +76,9 @@ async fn test_splice_in() {
 /// bLIP-36 stage E (liquidity ads, lightning/bolts#1153): against the pinned eclair, configured
 /// with `tests/docker/eclair-blip36.conf`, our node reads the rate eclair sends in its `init`, with
 /// every field and payment type as eclair is configured, and eclair keeps the connection while our
-/// node sends its own rate in its `init`.
+/// node sends its own rate in its `init`: a rate eclair can't parse ends the connection, at
+/// `connect` or later. It doesn't notice our rate being absent (eclair shows a peer's rates
+/// nowhere): that our node sends it is checked by `integration_tests_on_the_fly`.
 #[cfg(feature = "blip36-test-peer")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_liquidity_ads_rates_in_init() {
