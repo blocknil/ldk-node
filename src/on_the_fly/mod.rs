@@ -27,6 +27,7 @@
 //! which moves the connection number in the same step that ends its offers (review of 7/8, L1).
 //! Nothing here takes `held`, and nothing takes the records' lock under the state lock.
 
+pub(crate) mod manager_writes;
 pub(crate) mod msgs;
 pub(crate) mod send_only;
 pub(crate) mod store;
@@ -362,12 +363,11 @@ impl OnTheFly {
 		let refuse = self.test_fault_is(Blip36TestFault::AddRefused);
 		#[cfg(not(feature = "blip36-test-peer"))]
 		let refuse = false;
-		let added = self.records.update(key, now_secs(), |r| {
-			if refuse {
-				return Err(NotAdded::Full);
-			}
-			r.add_offered(part)
-		});
+		let added = if refuse {
+			Err(NotAdded::Full)
+		} else {
+			self.records.add_offered(key, now_secs(), part)
+		};
 		if let Err(NotAdded::AlreadyThere { live: true }) = added {
 			// The same HTLC is already offered, or being ended, in this run: whatever acts on that
 			// part fails it, once. Failing it here would leave a `will_add_htlc` standing for an
@@ -523,10 +523,20 @@ impl OnTheFly {
 	/// swaps the reason when it fails it back (`channelmanager.rs:493` and
 	/// `get_htlc_forward_failure`, `15388-15409` at `cdd157cf`). eclair relays the customer's
 	/// failure there; we follow BOLT 4 (design §9, §11 item 7).
+	///
+	/// Then notes how many `ChannelManager` writes were called, read after the fail, so the
+	/// part's tombstone is kept until the fail is on disk (part cap, design §11 item 16).
 	fn fail_upstream(&self, context: &Context, intercept_id: InterceptId) {
 		if let Err(e) = context.channel_manager.fail_intercepted_htlc(intercept_id) {
 			log_error!(self.logger, "Failed to fail back an on-the-fly funding part: {:?}", e);
 		}
+		self.records.note_failed(&intercept_id, self.records.manager_writes().started());
+	}
+
+	/// Part cap: the `ChannelManager` writes, counted by the store the background processor
+	/// writes with ([`manager_writes::ManagerWriteCounter`]).
+	pub(crate) fn manager_writes(&self) -> Arc<manager_writes::ManagerWrites> {
+		self.records.manager_writes()
 	}
 
 	/// Ends an offered part of this run: marks it ended (a tombstone), fails it upstream, and
@@ -1022,6 +1032,14 @@ impl OnTheFly {
 
 	pub(crate) fn test_hold_saves(&self, hold: bool) {
 		self.records.test_hold_saves(hold);
+	}
+
+	pub(crate) fn test_set_max_parts(&self, max: usize) {
+		self.records.test_set_max_parts(max);
+	}
+
+	pub(crate) fn test_hold_manager_writes(&self, hold: bool) {
+		self.records.manager_writes().test_hold(hold);
 	}
 
 	pub(crate) fn test_saves_waiting(&self) -> usize {

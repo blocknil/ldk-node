@@ -1319,6 +1319,127 @@ async fn a_retry_after_a_restart_is_offered_in_the_same_record_and_failed_at_the
 	s.stop();
 }
 
+/// Has the customer refuse the offer of `intercept_id` with `will_fail_htlc`.
+fn refuse(s: &Setup, payment_hash: PaymentHash, intercept_id: InterceptId) {
+	let offer = offer_for(s, payment_hash, intercept_id);
+	assert!(s.customer.blip36_test_send_will_fail(
+		s.provider.node_id(),
+		offer.id,
+		payment_hash,
+		vec![1; 32],
+		None
+	));
+}
+
+/// Part cap (Esra, 2026-12-08; design §5.2, §11 item 16): the crash-before-persist case. The cap
+/// is 1 and no `ChannelManager` write is counted as completed, so the provider can't know the
+/// first part's fail is on disk. A retry from a second payer is offered past the cap (only live
+/// parts count) and the first part's tombstone is kept beside it. The provider then crashes
+/// with a `ChannelManager` from before that fail: rust-lightning raises the first part again and
+/// its tombstone fails it, never held, never offered twice.
+///
+/// The second payer's channel moved after the old `ChannelManager` copy, so the rebuild closes it
+/// (its monitor is ahead): not what this test looks at. The first payer is away from before the
+/// fail, so its channel's monitor stays at the copy (as `a_part_whose_fail_a_crash_lost_is_...`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tombstone_whose_fail_may_not_be_on_disk_is_kept_past_the_cap_and_fails_its_raise() {
+	let s = setup_with(true, true, true, None).await;
+	let second_payer = s.second_payer.as_ref().unwrap();
+	s.provider.blip36_test_set_max_parts(1);
+	s.provider.blip36_test_hold_manager_writes(true);
+	let invoice = s.invoice(150_000_000);
+	let payment_hash = invoice.payment_hash();
+	s.payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("the offer", || s.offers_received().len() == 1).await;
+	let first = s.parts(payment_hash)[0].0;
+	until("the offer to be saved", || stored_parts(&s.provider, &s, payment_hash).len() == 1).await;
+	tokio::time::sleep(Duration::from_secs(3)).await;
+	let manager = read_provider_key(&s, "manager");
+
+	s.payer.stop().unwrap();
+	until("the provider to see the payer gone", || {
+		!s.provider.list_peers().iter().any(|p| p.node_id == s.payer.node_id() && p.is_connected)
+	})
+	.await;
+	refuse(&s, payment_hash, first);
+	until("the first part to be saved ended", || {
+		stored_parts(&s.provider, &s, payment_hash) == vec![(first, "Ended".to_string())]
+	})
+	.await;
+
+	second_payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("the retry's offer", || s.offers_received().len() == 2).await;
+	let states: Vec<_> = s.parts(payment_hash).into_iter().map(|p| (p.0, p.2)).collect();
+	assert_eq!(states.len(), 2, "{states:?}");
+	assert_eq!(states[0], (first, "Ended".to_string()), "the tombstone kept past the cap");
+	assert_eq!(states[1].1, "Offered", "the retry offered: only live parts count");
+	until("the retry to be saved", || stored_parts(&s.provider, &s, payment_hash).len() == 2).await;
+
+	s.provider.stop().unwrap();
+	s.customer.stop().unwrap();
+	second_payer.stop().unwrap();
+	write_provider_key(&s, "manager", manager);
+	let chain_source = TestChainSource::Esplora(&s.electrsd);
+	let provider = setup_node(&chain_source, s.provider_config.clone());
+	let reports = short_of_room_reports(&provider);
+	tokio::time::sleep(Duration::from_secs(5)).await;
+	assert!(provider.held_payments().is_empty(), "never held");
+	assert!(next_report(&reports, Duration::from_secs(1)).is_none(), "never reported");
+	let parts = provider.blip36_test_parts(s.customer.node_id(), payment_hash);
+	assert_eq!(parts.iter().find(|p| p.0 == first).map(|p| p.2.as_str()), Some("Ended"));
+
+	s.payer.start().unwrap();
+	reconnect(&provider, &[&s.payer]).await;
+	wait_for(&s.payer, "the first payment to fail", is_failed(payment_hash)).await;
+	s.customer.start().unwrap();
+	reconnect(&provider, &[&s.customer]).await;
+	tokio::time::sleep(Duration::from_secs(5)).await;
+	assert_eq!(s.offers_received().len(), 2, "the first part never offered twice");
+	provider.stop().unwrap();
+	s.stop();
+}
+
+/// Part cap (Esra, 2026-12-08): a payer retrying one hash, each part refused by the customer, is
+/// offered every retry with the cap at 2: only live parts count. Once their fails are on disk the
+/// tombstones are dropped, so the record stays at the cap. The provider then crashes with the
+/// `ChannelManager` it had on disk: no dropped part is raised again, held or offered twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retrying_payer_is_offered_every_retry_and_dropped_tombstones_never_come_back() {
+	let s = setup(true, true).await;
+	s.provider.blip36_test_set_max_parts(2);
+	let invoice = s.invoice(150_000_000);
+	let payment_hash = invoice.payment_hash();
+	let retries = 5;
+	for retry in 1..=retries {
+		s.payer.bolt11_payment().send(&invoice, None).unwrap();
+		until("the offer", || s.offers_received().len() == retry).await;
+		let offered = s.parts(payment_hash).into_iter().find(|p| p.2 == "Offered").unwrap().0;
+		refuse(&s, payment_hash, offered);
+		wait_for(&s.payer, "the retry to fail", is_failed(payment_hash)).await;
+		// The `ChannelManager` writes that follow the fail, before the next retry.
+		tokio::time::sleep(Duration::from_secs(2)).await;
+	}
+	assert_eq!(s.offers_received().len(), retries, "every retry offered, none refused");
+	let parts = s.parts(payment_hash);
+	assert!(parts.len() <= 2, "tombstones on disk dropped: {parts:?}");
+	until("the record to be saved", || stored_parts(&s.provider, &s, payment_hash).len() <= 2)
+		.await;
+	tokio::time::sleep(Duration::from_secs(3)).await;
+	let manager = read_provider_key(&s, "manager");
+
+	s.provider.stop().unwrap();
+	write_provider_key(&s, "manager", manager);
+	let provider = rebuild_provider(&s).await;
+	let reports = short_of_room_reports(&provider);
+	tokio::time::sleep(Duration::from_secs(5)).await;
+	assert!(provider.held_payments().is_empty(), "nothing raised again is held");
+	assert!(next_report(&reports, Duration::from_secs(1)).is_none(), "never reported");
+	assert_eq!(s.offers_received().len(), retries, "nothing offered twice");
+	assert_eq!(provider.list_channels().len(), 2, "no channel closed");
+	provider.stop().unwrap();
+	s.stop();
+}
+
 /// `provider`'s saved parts of the customer's `payment_hash`: intercept id, state.
 fn stored_parts(
 	provider: &TestNode, s: &Setup, payment_hash: PaymentHash,
