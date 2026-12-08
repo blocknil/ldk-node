@@ -594,7 +594,6 @@ impl NodeBuilder {
 	/// Blocknil patch: upstream ldk-node leaves LSPS5 off.
 	///
 	/// [LSPS5]: https://github.com/lightning/blips/blob/master/blip-0055.md
-	#[cfg_attr(feature = "uniffi", allow(dead_code))]
 	pub fn set_liquidity_provider_lsps5(
 		&mut self, service_config: LSPS5ServiceConfig,
 	) -> &mut Self {
@@ -610,7 +609,6 @@ impl NodeBuilder {
 	/// Blocknil patch: upstream ldk-node leaves LSPS5 off.
 	///
 	/// [LSPS5]: https://github.com/lightning/blips/blob/master/blip-0055.md
-	#[cfg_attr(feature = "uniffi", allow(dead_code))]
 	pub fn set_liquidity_client_lsps5(&mut self) -> &mut Self {
 		let liquidity_source_config =
 			self.liquidity_source_config.get_or_insert(LiquiditySourceConfig::default());
@@ -1328,6 +1326,22 @@ impl ArcedNodeBuilder {
 	/// [LSPS2]: https://github.com/BitcoinAndLightningLayerSpecs/lsp/blob/main/LSPS2/README.md
 	pub fn enable_liquidity_provider(&self, lsps2_service_config: LSPS2ServiceConfig) {
 		self.inner.write().expect("lock").enable_liquidity_provider(lsps2_service_config);
+	}
+
+	/// Blocknil: [`NodeBuilder::set_runtime`] for Rust callers of a uniffi build (not exported:
+	/// a runtime handle isn't a uniffi type).
+	pub fn set_runtime(&self, runtime_handle: tokio::runtime::Handle) -> Result<(), BuildError> {
+		self.inner.write().expect("lock").set_runtime(runtime_handle).map(|_| ())
+	}
+
+	/// Blocknil: [`NodeBuilder::set_liquidity_provider_lsps5`] for Rust callers of a uniffi build.
+	pub fn set_liquidity_provider_lsps5(&self, service_config: LSPS5ServiceConfig) {
+		self.inner.write().expect("lock").set_liquidity_provider_lsps5(service_config);
+	}
+
+	/// Blocknil: [`NodeBuilder::set_liquidity_client_lsps5`] for Rust callers of a uniffi build.
+	pub fn set_liquidity_client_lsps5(&self) {
+		self.inner.write().expect("lock").set_liquidity_client_lsps5();
 	}
 }
 

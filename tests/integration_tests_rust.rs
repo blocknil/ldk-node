@@ -6905,7 +6905,7 @@ async fn splice_in_with_change_keeps_a_change_output_or_is_refused() {
 			&user_channel_id,
 			node_b.node_id(),
 			2_300_000 - 15_000,
-			Some(fee_rate)
+			Some(fee_rate.into())
 		),
 		Err(NodeError::InsufficientFunds)
 	);
@@ -6916,7 +6916,12 @@ async fn splice_in_with_change_keeps_a_change_output_or_is_refused() {
 	// change of.
 	let amount_sats = 300_000 - 12_000;
 	node_a
-		.splice_in_with_change(&user_channel_id, node_b.node_id(), amount_sats, Some(fee_rate))
+		.splice_in_with_change(
+			&user_channel_id,
+			node_b.node_id(),
+			amount_sats,
+			Some(fee_rate.into()),
+		)
 		.unwrap();
 	let txo = expect_splice_negotiated_event!(node_a, node_b.node_id());
 	wait_for_tx(&electrsd.client, txo.txid).await;
@@ -7884,7 +7889,9 @@ async fn paid_bolt12_invoice(
 		.expect("timed out waiting for PaymentSuccessful");
 	match event {
 		Event::PaymentSuccessful { payment_id: id, ref bolt12_invoice, .. } if id == payment_id => {
-			let invoice = bolt12_invoice.as_ref().unwrap().bolt12_invoice().unwrap().clone();
+			// LDK's invoice, which a uniffi build wraps (an `Arc` of its own type, which derefs to it).
+			let invoice = bolt12_invoice.as_ref().unwrap().bolt12_invoice().unwrap();
+			let invoice = lightning::offers::invoice::Bolt12Invoice::clone(&invoice);
 			node.event_handled().unwrap();
 			invoice
 		},
@@ -7928,6 +7935,19 @@ async fn bolt12_send_from_hrn_carries_the_name() {
 		tokio::time::sleep(Duration::from_millis(10)).await;
 	}
 
+	// `send_from_hrn` takes LDK's name, or in a uniffi build an `Arc` of the crate's own type.
+	#[cfg(feature = "uniffi")]
+	macro_rules! hrn_arg {
+		($hrn:expr) => {
+			Arc::new($hrn.into())
+		};
+	}
+	#[cfg(not(feature = "uniffi"))]
+	macro_rules! hrn_arg {
+		($hrn:expr) => {
+			$hrn
+		};
+	}
 	let hrn = lightning::onion_message::dns_resolution::HumanReadableName::from_encoded(
 		"alice@example.com",
 	)
@@ -7938,7 +7958,13 @@ async fn bolt12_send_from_hrn_carries_the_name() {
 	let fixed = node_b.bolt12_payment().receive(amount_msat, "fixed", None, None).unwrap();
 	let id = node_a
 		.bolt12_payment()
-		.send_from_hrn(&fixed, hrn.clone(), amount_msat, Some("for alice".to_string()), None)
+		.send_from_hrn(
+			&fixed,
+			hrn_arg!(hrn.clone()),
+			amount_msat,
+			Some("for alice".to_string()),
+			None,
+		)
 		.unwrap();
 	let invoice = paid_bolt12_invoice(&node_a, id).await;
 	expect_payment_received_event!(node_b, amount_msat);
@@ -7949,7 +7975,7 @@ async fn bolt12_send_from_hrn_carries_the_name() {
 	let variable = node_b.bolt12_payment().receive_variable_amount("variable", None).unwrap();
 	let id = node_a
 		.bolt12_payment()
-		.send_from_hrn(&variable, hrn.clone(), amount_msat, None, None)
+		.send_from_hrn(&variable, hrn_arg!(hrn.clone()), amount_msat, None, None)
 		.unwrap();
 	let invoice = paid_bolt12_invoice(&node_a, id).await;
 	expect_payment_received_event!(node_b, amount_msat);
@@ -7970,13 +7996,19 @@ async fn bolt12_send_from_hrn_carries_the_name() {
 
 	// Below the offer's own amount is refused, as `send_using_amount` refuses it.
 	assert_eq!(
-		node_a.bolt12_payment().send_from_hrn(&fixed, hrn.clone(), amount_msat - 1, None, None),
+		node_a.bolt12_payment().send_from_hrn(
+			&fixed,
+			hrn_arg!(hrn.clone()),
+			amount_msat - 1,
+			None,
+			None
+		),
 		Err(NodeError::InvalidAmount)
 	);
 
 	node_a.stop().unwrap();
 	assert_eq!(
-		node_a.bolt12_payment().send_from_hrn(&fixed, hrn, amount_msat, None, None),
+		node_a.bolt12_payment().send_from_hrn(&fixed, hrn_arg!(hrn), amount_msat, None, None),
 		Err(NodeError::NotRunning)
 	);
 	node_b.stop().unwrap();
