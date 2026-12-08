@@ -289,6 +289,7 @@ impl Default for ForwardedPaymentTrackingMode {
 /// | `splice_commitments_signed_events`     | false                               |
 /// | `on_the_fly_funding`                   | false                               |
 /// | `will_add_htlc_timeout_secs`           | 90                                  |
+/// | `on_the_fly_funding_rate`              | None                                |
 ///
 /// See [`AnchorChannelsConfig`], [`RouteParametersConfig`], and
 /// [`ForwardedPaymentTrackingMode`] for more information regarding their respective default values.
@@ -461,6 +462,37 @@ pub struct Config {
 	///
 	/// [`BuildError::InvalidWillAddHtlcTimeout`]: crate::BuildError::InvalidWillAddHtlcTimeout
 	pub will_add_htlc_timeout_secs: u64,
+	/// Blocknil patch (liquidity ads, for bLIP-36): the rate we sell inbound liquidity at in a
+	/// splice. With [`Config::on_the_fly_funding`] on, it goes to every peer in our `init`
+	/// (liquidity ads' `option_will_fund`, at TLVs 5 and 1339), with the two payment types bLIP-36
+	/// uses: `from_future_htlc` (128) and `from_channel_balance_for_future_htlc` (130). With the
+	/// setting off, or no rate, no rates are sent.
+	///
+	/// Read once, when the node is built: a change takes effect at the next start, so a peer is
+	/// never left holding rates we no longer offer.
+	pub on_the_fly_funding_rate: Option<LiquidityAdsRate>,
+}
+
+/// Blocknil patch (liquidity ads, for bLIP-36): the rate of [`Config::on_the_fly_funding_rate`],
+/// field for field liquidity ads' `funding_rate` (lightning/bolts#1153). The fee for `amount` sats
+/// bought at a feerate in sats per 1,000 weight units is `funding_fee_base_sat` + `amount` ×
+/// `funding_fee_basis` / 10,000 + `funding_weight` × the feerate / 1,000, plus
+/// `channel_creation_fee_sat` for a new channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct LiquidityAdsRate {
+	/// The smallest amount sold at this rate, in sats.
+	pub min_funding_amount_sat: u32,
+	/// The largest amount sold at this rate, in sats.
+	pub max_funding_amount_sat: u32,
+	/// The weight of the inputs and outputs we add to the transaction, which the buyer pays for.
+	pub funding_weight: u16,
+	/// The proportional fee, in basis points of the amount sold.
+	pub funding_fee_basis: u16,
+	/// The flat fee, in sats.
+	pub funding_fee_base_sat: u32,
+	/// The fee for opening a new channel, in sats; 0 for a splice.
+	pub channel_creation_fee_sat: u32,
 }
 
 /// Blocknil patch: the forwarding fee of [`Config::forwarding_fees`].
@@ -501,6 +533,7 @@ impl Default for Config {
 			splice_commitments_signed_events: false,
 			on_the_fly_funding: false,
 			will_add_htlc_timeout_secs: MIN_WILL_ADD_HTLC_TIMEOUT_SECS,
+			on_the_fly_funding_rate: None,
 		}
 	}
 }
