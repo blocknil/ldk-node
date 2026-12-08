@@ -154,7 +154,8 @@ pub enum Error {
 	ChainSourceNotSupported,
 	/// The provided payer proof is invalid.
 	InvalidPayerProof,
-	/// Blocknil patch: an app message over 65533 bytes or with a zero byte.
+	/// Blocknil patch: an app message over 65533 bytes or with a zero byte, or an LSPS0 extension
+	/// message that isn't one we may send (see `Node::send_lsps_extension_message`).
 	InvalidAppMessage,
 	/// Blocknil patch (ldk3-quiescence-276): quiescence can't be proposed on this channel: the peer doesn't support it, or
 	/// the channel isn't usable (not ready yet, or closing).
@@ -268,7 +269,7 @@ impl fmt::Display for Error {
 			},
 			Self::InvalidPayerProof => write!(f, "The provided payer proof is invalid."),
 			Self::InvalidAppMessage => {
-				write!(f, "The app message is over 65533 bytes or has a zero byte.")
+				write!(f, "The app message is over 65533 bytes or has a zero byte, or isn't a JSON-RPC message we may send on LSPS0's transport.")
 			},
 			Self::QuiescenceUnsupported => {
 				write!(

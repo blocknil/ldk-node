@@ -97,6 +97,7 @@ use crate::liquidity::client::lsps2::router::LSPS2Router;
 use crate::liquidity::{LSPS2ServiceConfig, LSPS5ServiceConfig, LiquiditySourceBuilder, LspConfig};
 use crate::lnurl_auth::LnurlAuth;
 use crate::logger::{log_error, LdkLogger, LogLevel, LogWriter, Logger};
+use crate::lsps_extension::{LspsExtension, LspsExtensionHandler};
 use crate::message_handler::{AppMessageHandler, AppMessages, NodeCustomMessageHandler};
 use crate::on_the_fly::OnTheFly;
 use crate::payment::asynchronous::om_mailbox::OnionMessageMailbox;
@@ -359,6 +360,8 @@ pub struct NodeBuilder {
 	probing_config: Option<ProbingConfig>,
 	/// Blocknil patch: see [`Self::set_app_message_handler`].
 	app_message_handler: Option<Arc<dyn AppMessageHandler>>,
+	/// Blocknil patch: see [`Self::set_lsps_extension_handler`].
+	lsps_extension_handler: Option<Arc<dyn LspsExtensionHandler>>,
 }
 
 #[cfg(not(feature = "uniffi"))]
@@ -391,6 +394,7 @@ impl NodeBuilder {
 			pathfinding_scores_sync_config,
 			probing_config,
 			app_message_handler: None,
+			lsps_extension_handler: None,
 		}
 	}
 
@@ -792,6 +796,21 @@ impl NodeBuilder {
 		self
 	}
 
+	/// Blocknil patch (bLIP-50 vendor methods): takes this node's own JSON-RPC methods on LSPS0's
+	/// transport with `handler` (see [`LspsExtensionHandler`]). Without one, a request for a method
+	/// that isn't LSPS's is answered -32601 "Method not found" when this node serves LSPS, and any
+	/// other message that isn't LSPS's makes the node ignore that peer's LSPS messages until it
+	/// reconnects. Without one, [`Node::send_lsps_extension_message`] sends responses and
+	/// notifications but refuses requests, whose answer the node couldn't take.
+	///
+	/// [`Node::send_lsps_extension_message`]: crate::Node::send_lsps_extension_message
+	pub fn set_lsps_extension_handler(
+		&mut self, handler: Arc<dyn LspsExtensionHandler>,
+	) -> &mut Self {
+		self.lsps_extension_handler = Some(handler);
+		self
+	}
+
 	/// Sets background probing config.
 	///
 	/// Use [`ProbingConfigBuilder`] to build the configuration:
@@ -1088,6 +1107,7 @@ impl NodeBuilder {
 			self.probing_config.as_ref(),
 			self.async_payments_role,
 			self.app_message_handler.clone(),
+			self.lsps_extension_handler.clone(),
 			seed_bytes,
 			runtime,
 			logger,
@@ -1728,7 +1748,8 @@ fn build_with_store_internal(
 	liquidity_source_config: Option<&LiquiditySourceConfig>,
 	pathfinding_scores_sync_config: Option<&PathfindingScoresSyncConfig>,
 	probing_config: Option<&ProbingConfig>, async_payments_role: Option<AsyncPaymentsRole>,
-	app_message_handler: Option<Arc<dyn AppMessageHandler>>, seed_bytes: [u8; 64],
+	app_message_handler: Option<Arc<dyn AppMessageHandler>>,
+	lsps_extension_handler: Option<Arc<dyn LspsExtensionHandler>>, seed_bytes: [u8; 64],
 	runtime: Arc<Runtime>, logger: Arc<Logger>, kv_store: Arc<DynStore>,
 ) -> Result<Node, BuildError> {
 	optionally_install_rustls_cryptoprovider();
@@ -2745,6 +2766,12 @@ fn build_with_store_internal(
 			if lsc.lsps5_client {
 				liquidity_source_builder.lsps5_client();
 			}
+		}
+
+		// Blocknil patch (bLIP-50 vendor methods): see `lsps_extension`.
+		if let Some(handler) = lsps_extension_handler {
+			liquidity_source_builder
+				.lsps_extension(Arc::new(LspsExtension::new(handler, Arc::clone(&logger))));
 		}
 
 		let liquidity_source = runtime

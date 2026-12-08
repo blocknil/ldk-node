@@ -215,6 +215,13 @@ impl AppMessages {
 		Ok(())
 	}
 
+	/// Whether `peer` is connected: its `peer_connected` was accepted, and it hasn't disconnected
+	/// since. Unlike `PeerManager::peer_by_node_id`, this takes no `PeerManager` lock, so it is safe
+	/// from a handler that runs under one.
+	pub(crate) fn is_connected(&self, peer: &PublicKey) -> bool {
+		self.connected.lock().expect("lock").contains_key(peer)
+	}
+
 	/// Whether `peer` is connected and its `Init` set [`APP_MESSAGES_FEATURE_BIT`] or its even
 	/// twin.
 	pub(crate) fn peer_supports(&self, peer: &PublicKey) -> bool {

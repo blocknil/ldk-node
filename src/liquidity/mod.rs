@@ -24,6 +24,7 @@ pub use client::lsps2::Lsps2FeeTerms;
 use lightning::ln::msgs::SocketAddress;
 use lightning_liquidity::events::LiquidityEvent;
 use lightning_liquidity::lsps0::event::LSPS0ClientEvent;
+use lightning_liquidity::lsps0::extension::LSPSExtensionHandler;
 use lightning_liquidity::lsps1::client::LSPS1ClientConfig as LdkLSPS1ClientConfig;
 use lightning_liquidity::lsps2::client::LSPS2ClientConfig as LdkLSPS2ClientConfig;
 use lightning_liquidity::lsps2::event::LSPS2ServiceEvent;
@@ -281,6 +282,8 @@ where
 	// Blocknil patch: LSPS5, both roles, off upstream.
 	lsps5_service: Option<LSPS5ServiceConfig>,
 	lsps5_client: bool,
+	// Blocknil patch (bLIP-50 vendor methods): see `crate::lsps_extension`.
+	extension_handler: Option<Arc<dyn LSPSExtensionHandler>>,
 	wallet: Arc<Wallet>,
 	channel_manager: Arc<ChannelManager>,
 	keys_manager: Arc<KeysManager>,
@@ -308,6 +311,7 @@ where
 			lsps2_service,
 			lsps5_service: None,
 			lsps5_client: false,
+			extension_handler: None,
 			wallet,
 			channel_manager,
 			keys_manager,
@@ -343,6 +347,13 @@ where
 	/// Blocknil patch: act as an LSPS5 client, registering a webhook with our LSP.
 	pub(crate) fn lsps5_client(&mut self) -> &mut Self {
 		self.lsps5_client = true;
+		self
+	}
+
+	/// Blocknil patch (bLIP-50 vendor methods): hand the 37913 messages that aren't LSPS's to
+	/// `handler` (see `crate::lsps_extension`).
+	pub(crate) fn lsps_extension(&mut self, handler: Arc<dyn LSPSExtensionHandler>) -> &mut Self {
+		self.extension_handler = Some(handler);
 		self
 	}
 
@@ -422,19 +433,23 @@ where
 			lsps5_client_config: self.lsps5_client.then(LdkLSPS5ClientConfig::default),
 		});
 
-		let liquidity_manager = Arc::new(
-			LiquidityManager::new(
-				Arc::clone(&self.keys_manager),
-				Arc::clone(&self.keys_manager),
-				Arc::clone(&self.channel_manager),
-				Arc::clone(&self.kv_store),
-				Arc::clone(&self.tx_broadcaster),
-				liquidity_service_config,
-				liquidity_client_config,
-			)
-			.await
-			.map_err(|_| BuildError::ReadFailed)?,
-		);
+		let mut liquidity_manager = LiquidityManager::new(
+			Arc::clone(&self.keys_manager),
+			Arc::clone(&self.keys_manager),
+			Arc::clone(&self.channel_manager),
+			Arc::clone(&self.kv_store),
+			Arc::clone(&self.tx_broadcaster),
+			liquidity_service_config,
+			liquidity_client_config,
+		)
+		.await
+		.map_err(|_| BuildError::ReadFailed)?;
+		// Blocknil patch (bLIP-50 vendor methods): see `crate::lsps_extension`.
+		let has_lsps_extension = self.extension_handler.is_some();
+		if let Some(handler) = self.extension_handler {
+			liquidity_manager.set_extension_handler(handler);
+		}
+		let liquidity_manager = Arc::new(liquidity_manager);
 
 		let lsp_nodes = Arc::new(RwLock::new(
 			self.lsp_nodes
@@ -450,6 +465,7 @@ where
 		));
 
 		Ok(LiquiditySource {
+			has_lsps_extension,
 			lsp_nodes: Arc::clone(&lsp_nodes),
 			lsps1_client: Arc::new(LSPS1Client {
 				lsp_nodes: Arc::clone(&lsp_nodes),
@@ -513,6 +529,9 @@ pub(crate) struct LiquiditySource<L: Deref>
 where
 	L::Target: LdkLogger,
 {
+	// Blocknil patch (bLIP-50 vendor methods): whether `lightning-liquidity` has an extension
+	// handler (see `crate::lsps_extension`).
+	has_lsps_extension: bool,
 	lsp_nodes: Arc<RwLock<Vec<LspNode>>>,
 	lsps1_client: Arc<LSPS1Client<L>>,
 	lsps2_client: Arc<LSPS2Client<L>>,
@@ -532,6 +551,12 @@ where
 {
 	pub(crate) fn liquidity_manager(&self) -> Arc<LiquidityManager> {
 		Arc::clone(&self.liquidity_manager)
+	}
+
+	/// Blocknil patch (bLIP-50 vendor methods): whether the node has its own handler for
+	/// messages on 37913 that aren't LSPS's.
+	pub(crate) fn has_lsps_extension(&self) -> bool {
+		self.has_lsps_extension
 	}
 
 	pub(crate) fn lsps1_client(&self) -> Arc<LSPS1Client<L>> {
