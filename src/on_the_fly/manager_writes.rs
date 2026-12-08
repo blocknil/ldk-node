@@ -17,13 +17,32 @@
 //! that write has happened; the store can.
 //!
 //! [`ManagerWriteCounter`] wraps the store the background processor writes with, and numbers its
-//! writes of the `ChannelManager` in the order they are called. The background processor encodes
-//! the `ChannelManager` just before it calls `write`, and awaits each write before it encodes the
-//! next (`lightning-background-processor` `lib.rs:1132-1157`, `1331-1333` and `1390-1399` at
-//! `cdd157cf`). So with `started` read just after a fail, the write numbered `started + 1` may
-//! hold a copy encoded before the fail, but the write numbered `started + 2` was encoded after
-//! `started + 1` was called, so after the fail: once it has completed, the fail is on disk
-//! ([`ManagerWrites::on_disk_since`]).
+//! writes of the `ChannelManager` in the order they are called. With `started` read just after a
+//! fail, the write numbered `started + 1` may carry a copy encoded before the fail, but the write
+//! numbered `started + 2` was encoded after `started + 1` was called, so after the fail: once it
+//! has completed, the fail is on disk ([`ManagerWrites::on_disk_since`]). That rests on three
+//! premises, at `cdd157cf` (review of the part cap, finding 1):
+//!
+//! 1. **One task makes every `ChannelManager` write, through this wrapper:** the background
+//!    processor (`lightning-background-processor` `lib.rs:1133-1146`, and its final write at
+//!    `1390-1397`). Nothing else in ldk-node writes the key; `builder.rs` only reads it.
+//! 2. **Each write is called right after its encode** (`encode()` is an argument of `write`), and
+//!    the encode can't interleave with our fail: `ChannelManager::write` takes
+//!    `total_consistency_lock` for writing (`channelmanager.rs:19207`), the fail holds it for
+//!    reading (`7958-7972`).
+//! 3. **The store never lets an earlier-called write land over a later one, and answers Ok only
+//!    once that write, or a newer one, is durable.** The background processor doesn't always
+//!    await a write before the next encode: a stop signal at the `break`s at `lib.rs:1185`,
+//!    `1204`, `1291` or `1308` drops a write still running and makes the final write. SQLite and
+//!    VSS take a version when `write` is called and skip stale ones
+//!    (`src/io/sqlite_store/mod.rs:700-714`, `src/io/vss_store.rs:741-760`), so the later write
+//!    still wins; [`ManagerWrites::complete`] keeps the highest number. A store without that
+//!    ordering, or a second `ChannelManager` writer, breaks the rule.
+//!
+//! "Durable" is what the store answers: VSS's server acknowledgement, SQLite's commit (on macOS
+//! without forcing the drive's cache). A power loss that rolls the `ChannelManager` key back past
+//! a dropped tombstone would raise the part again with no tombstone; such a rollback is already a
+//! stale-channel-state loss (review of the part cap, finding 8).
 //!
 //! **It runs on every node, whatever the setting:** every write, read, list and remove passes
 //! through unchanged, and a write of the `ChannelManager` key also bumps two counters. With
@@ -205,6 +224,17 @@ mod tests {
 			CHANNEL_MANAGER_PERSISTENCE_KEY,
 		);
 		assert_eq!(block_on(read).unwrap(), vec![3], "passed through");
+	}
+
+	/// Writes may complete out of order (a stop drops one still running and makes the final
+	/// write, finding 1): a lower number completing late never lowers what is counted (M13).
+	#[test]
+	fn a_write_completing_late_never_lowers_the_count() {
+		let writes = ManagerWrites::default();
+		let (first, second) = (writes.begin(), writes.begin());
+		writes.complete(second);
+		writes.complete(first);
+		assert!(writes.on_disk_since(0));
 	}
 
 	/// A write that fails counts as started, never as completed: the fail it was to carry isn't on

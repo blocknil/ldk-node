@@ -623,6 +623,19 @@ impl Records {
 		// Part cap (design §11 item 16): a tombstone of an earlier run whose HTLC rust-lightning
 		// doesn't hold now, as read from its disk, can never be raised again: dropped, in memory.
 		// The stored copy loses it at the record's next save; until then a load drops it again.
+		// Two premises (review of the part cap, findings 2 and 3):
+		// - rust-lightning's `RECONSTRUCT_HTLCS_FROM_CHANS` mode is off (`None` at `cdd157cf`,
+		//   `channelmanager.rs:18769`). With it on, `pending_intercepted_htlcs` is empty at read
+		//   (`21380-21382`), `is_held` is false for every tombstone, and a part whose fail a crash
+		//   lost would be held and offered a second time at the first restart (design §11 item
+		//   14);
+		// - we see `HTLCIntercepted` for an HTLC only after a `ChannelManager` holding it in
+		//   `pending_intercepted_htlcs` is on disk: forwards are processed on the background
+		//   processor, which writes the `ChannelManager` and awaits it before it handles events
+		//   at its next loop's top (`lightning-background-processor` `lib.rs:1034`, `1054-1056`,
+		//   `1331-1333`), or at start, from what was read off disk (`src/lib.rs:924`). Handling
+		//   events or processing forwards anywhere else would break it: a tombstone could exist
+		//   while the disk holds its HTLC only as an undecoded add.
 		let mut dropped = 0;
 		for record in records.values_mut() {
 			let before = record.parts.len();
@@ -1710,6 +1723,19 @@ mod tests {
 			"two writes after the fail: dropped"
 		);
 		assert!(!records.state.lock().unwrap().failed.contains_key(&InterceptId([1; 32])));
+	}
+
+	/// Part cap: a record's clean-up forgets its parts' noted fails too, so the map can't keep
+	/// entries for parts no record holds (review of the part cap, finding 6, M7).
+	#[test]
+	fn a_clean_up_forgets_the_noted_fails_of_the_records_it_removes() {
+		let records = Records::new(store(), logger());
+		let key = (customer(1), PaymentHash([1; 32]));
+		records.add_offered(key, NOW - RECORD_MIN_AGE_SECS, offered(1)).unwrap();
+		records.modify(&key, NOW - RECORD_MIN_AGE_SECS, |r| r.end_offered(&InterceptId([1; 32])));
+		records.note_failed(&InterceptId([1; 32]), 0);
+		assert_eq!(runtime().block_on(records.clean_up(NOW, &never_held)), 1);
+		assert!(records.state.lock().unwrap().failed.is_empty());
 	}
 
 	/// Part cap: only a part of a record is noted as failed.
