@@ -5718,6 +5718,36 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn liquidity_ads_purchases_are_signed_with_the_node_key() {
+		// Liquidity ads, for bLIP-36: a seller's `will_fund` is signed through this signer, and a
+		// buyer checks it against the seller's node id.
+		use lightning::ln::liquidity_ads::{FundingRate, WillFund};
+		use lightning::sign::{NodeSigner, Recipient};
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		let logger = Arc::new(Logger::new_log_facade());
+		let keys_manager = WalletKeysManager::new(&[7u8; 32], 42, 42, Arc::clone(&wallet), logger);
+		let funding_rate = FundingRate {
+			min_funding_amount_sat: 50_000,
+			max_funding_amount_sat: 2_000_000,
+			funding_weight: 668,
+			funding_fee_basis: 50,
+			funding_fee_base_sat: 0,
+			channel_creation_fee_sat: 0,
+		};
+		let funding_script = ScriptBuf::from(vec![0x00, 0x20, 0xaa, 0xbb]);
+		let signature =
+			keys_manager.sign_liquidity_ads_purchase(&funding_rate, &funding_script).unwrap();
+		let will_fund = WillFund {
+			funding_rate: funding_rate.clone(),
+			funding_script: funding_script.clone(),
+			signature,
+		};
+		let node_id = keys_manager.get_node_id(Recipient::Node).unwrap();
+		assert!(will_fund.verify(&Secp256k1::new(), &node_id, &funding_rate, &funding_script));
+	}
+
+	#[tokio::test]
 	async fn signer_provider_callbacks_fail_closed_when_pool_is_empty() {
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet = new_test_wallet(Arc::clone(&store), false).await;

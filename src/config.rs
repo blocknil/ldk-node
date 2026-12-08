@@ -475,8 +475,9 @@ pub struct Config {
 
 /// Blocknil patch (liquidity ads, for bLIP-36): the rate of [`Config::on_the_fly_funding_rate`],
 /// field for field liquidity ads' `funding_rate` (lightning/bolts#1153). The fee for `amount` sats
-/// bought at a feerate is `funding_fee_base_sat` + `amount` × `funding_fee_basis` / 10,000 +
-/// `funding_weight` × the feerate, plus `channel_creation_fee_sat` for a new channel.
+/// bought at a feerate in sats per 1,000 weight units is `funding_fee_base_sat` + `amount` ×
+/// `funding_fee_basis` / 10,000 + `funding_weight` × the feerate / 1,000, plus
+/// `channel_creation_fee_sat` for a new channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct LiquidityAdsRate {
