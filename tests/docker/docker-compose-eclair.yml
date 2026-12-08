@@ -8,9 +8,14 @@ services:
     image: blockstream/bitcoind:31.1
     platform: linux/amd64
     network_mode: host
+    # eclair 0.14.8 requires Bitcoin Core 32 or later, and there is no blockstream/bitcoind 32
+    # image here: the image only supplies the OS, and Core 32.1 runs from its release, unpacked at
+    # BITCOIN_CORE_DIR (verified against its SHA-256 by the workflow).
+    volumes:
+      - ${BITCOIN_CORE_DIR:?unpacked Bitcoin Core 32.1 release}:/opt/bitcoin:ro
     command:
       [
-        "bitcoind",
+        "/opt/bitcoin/bin/bitcoind",
         "-printtoconsole",
         "-regtest=1",
         "-rpcallowip=0.0.0.0/0",
@@ -24,7 +29,7 @@ services:
         "-zmqpubrawtx=tcp://0.0.0.0:28333"
       ]
     healthcheck:
-      test: ["CMD", "bitcoin-cli", "-regtest", "-rpcuser=user", "-rpcpassword=pass", "getblockchaininfo"]
+      test: ["CMD", "/opt/bitcoin/bin/bitcoin-cli", "-regtest", "-rpcuser=user", "-rpcpassword=pass", "getblockchaininfo"]
       interval: 5s
       timeout: 10s
       retries: 5
@@ -49,11 +54,16 @@ services:
       ]
 
   eclair:
-    build:
-      context: .
-      dockerfile: Dockerfile.eclair
-    image: ldk-node-eclair:local
+    # The eclair 0.14.8 release (eclair-release.sh pins and unpacks it) on ACINQ's own v0.14.4
+    # image, which supplies only the Java runtime: the release is mounted over its /app/eclair-node,
+    # so the image's eclair 0.14.4 never runs. ACINQ publishes no 0.14.8 image. Both pins are the
+    # ones bitcoin-wallet's versions.toml [eclair] holds.
+    image: docker.io/acinq/eclair:v0.14.4@sha256:18456af12310b2ba76ab8738aaed02e8b5c79a34e76f307c979616f007728490
     platform: linux/amd64
+    volumes:
+      - ${ECLAIR_RELEASE_DIR:?eclair-release.sh unpack}:/app/eclair-node:ro
+      # bLIP-36 and liquidity ads, as Blocknil's wallet harness configures them.
+      - ./eclair-blip36.conf:/data/eclair.conf:ro
     network_mode: host
     depends_on:
       bitcoin:

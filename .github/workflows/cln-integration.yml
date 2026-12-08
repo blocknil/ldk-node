@@ -49,6 +49,6 @@ jobs:
 
       - name: Run CLN integration tests
         run: CLN_SOCKET_PATH=$CLN_DATA_DIR/regtest/lightning-rpc
-          RUSTFLAGS="--cfg cln_test" cargo test --test integration_tests_cln -- --show-output --test-threads=1
+          RUSTFLAGS="--cfg buggy_electrum_sync --cfg cln_test" cargo test --test integration_tests_cln -- --show-output --test-threads=1
         env:
           CLN_DATA_DIR: ${{ env.CLN_DATA_DIR }}

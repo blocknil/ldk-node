@@ -242,7 +242,8 @@ pub(crate) async fn splice_in_scenario<E: ElectrumApi>(
 	node.splice_in(&user_ch, ext_node_id, 500_000, None).unwrap();
 	let splice_txo = expect_splice_negotiated_event!(node, ext_node_id);
 	wait_for_tx(electrs, splice_txo.txid).await;
-	generate_blocks_and_wait(bitcoind, electrs, 6).await;
+	// 8: eclair sends `splice_locked` only at its `min-depth-blocks`, 8 in 0.14.8's reference.conf.
+	generate_blocks_and_wait(bitcoind, electrs, 8).await;
 	sync_wallets_with_retry(node).await;
 	expect_channel_ready_event!(node, ext_node_id);
 

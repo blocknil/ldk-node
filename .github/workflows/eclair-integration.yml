@@ -16,13 +16,28 @@ jobs:
         include:
           - name: standard
             eclair_extra_java_opts: ""
-            rustflags: "--cfg eclair_test"
+            rustflags: "--cfg buggy_electrum_sync --cfg eclair_test"
           - name: zero-fee-commitments
             eclair_extra_java_opts: "-Declair.features.zero_fee_commitments=optional"
-            rustflags: "--cfg eclair_test --cfg zero_fee_commitment_tests"
+            rustflags: "--cfg buggy_electrum_sync --cfg eclair_test --cfg zero_fee_commitment_tests"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      # eclair 0.14.8 and the Bitcoin Core 32.1 it requires, by SHA-256 (docker-compose-eclair.yml).
+      - name: Fetch the pinned eclair release and Bitcoin Core 32.1
+        run: |
+          mkdir -p "$RUNNER_TEMP/pinned"
+          cd "$RUNNER_TEMP/pinned"
+          curl -fsSL -o eclair.zip "$("$GITHUB_WORKSPACE/tests/docker/eclair-release.sh" url)"
+          # On its own line: a failed check inside `echo "$(…)"` wouldn't stop the step.
+          dir="$("$GITHUB_WORKSPACE/tests/docker/eclair-release.sh" unpack eclair.zip "$PWD/eclair")"
+          echo "ECLAIR_RELEASE_DIR=$dir" >> "$GITHUB_ENV"
+          # Core 32.1's pin is bitcoin-wallet versions.toml [bitcoin_core] linux_x86_64_sha256.
+          curl -fsSL -o core.tar.gz https://bitcoincore.org/bin/bitcoin-core-32.1/bitcoin-32.1-x86_64-linux-gnu.tar.gz
+          echo "61545c17c3120fb7412f896d248b11993af04ec8817aad3649c55b2afb044963  core.tar.gz" | sha256sum -c -
+          tar -xzf core.tar.gz
+          echo "BITCOIN_CORE_DIR=$PWD/bitcoin-32.1" >> "$GITHUB_ENV"
 
       - name: Start bitcoind and electrs
         run: docker compose -p ldk-node -f tests/docker/docker-compose-eclair.yml up -d bitcoin electrs
@@ -30,7 +45,7 @@ jobs:
       - name: Wait for bitcoind to be healthy
         run: |
           for i in $(seq 1 30); do
-            if docker compose -p ldk-node -f tests/docker/docker-compose-eclair.yml exec bitcoin bitcoin-cli -regtest -rpcuser=user -rpcpassword=pass getblockchaininfo > /dev/null 2>&1; then
+            if docker compose -p ldk-node -f tests/docker/docker-compose-eclair.yml exec bitcoin /opt/bitcoin/bin/bitcoin-cli -regtest -rpcuser=user -rpcpassword=pass getblockchaininfo > /dev/null 2>&1; then
               echo "bitcoind is ready"
               exit 0
             fi
@@ -42,9 +57,9 @@ jobs:
 
       - name: Create wallets on bitcoind
         run: |
-          docker compose -p ldk-node -f tests/docker/docker-compose-eclair.yml exec bitcoin bitcoin-cli -regtest -rpcuser=user -rpcpassword=pass createwallet eclair
-          docker compose -p ldk-node -f tests/docker/docker-compose-eclair.yml exec bitcoin bitcoin-cli -regtest -rpcuser=user -rpcpassword=pass -rpcwallet=eclair getnewaddress
-          docker compose -p ldk-node -f tests/docker/docker-compose-eclair.yml exec bitcoin bitcoin-cli -regtest -rpcuser=user -rpcpassword=pass createwallet ldk_node_test
+          docker compose -p ldk-node -f tests/docker/docker-compose-eclair.yml exec bitcoin /opt/bitcoin/bin/bitcoin-cli -regtest -rpcuser=user -rpcpassword=pass createwallet eclair
+          docker compose -p ldk-node -f tests/docker/docker-compose-eclair.yml exec bitcoin /opt/bitcoin/bin/bitcoin-cli -regtest -rpcuser=user -rpcpassword=pass -rpcwallet=eclair getnewaddress
+          docker compose -p ldk-node -f tests/docker/docker-compose-eclair.yml exec bitcoin /opt/bitcoin/bin/bitcoin-cli -regtest -rpcuser=user -rpcpassword=pass createwallet ldk_node_test
 
       - name: Start Eclair
         env:
@@ -67,4 +82,4 @@ jobs:
 
       - name: Run Eclair integration tests
         run: |
-          RUSTFLAGS="${{ matrix.rustflags }}" cargo test --test integration_tests_eclair -- --show-output --test-threads=1
+          RUSTFLAGS="${{ matrix.rustflags }}" cargo test --features blip36-test-peer --test integration_tests_eclair -- --show-output --test-threads=1
