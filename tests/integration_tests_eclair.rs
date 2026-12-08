@@ -68,7 +68,6 @@ async fn test_disconnect_during_payment() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-#[ignore = "Eclair advertises splicing via custom bit 154 instead of BOLT bit 62/63; disjoint from LDK until Eclair migrates"]
 async fn test_splice_in() {
 	run_interop_scenario(setup_clients(), splice_in_scenario).await;
 }
