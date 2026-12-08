@@ -69,5 +69,5 @@ jobs:
         run: |
           cd ldk-node
           export TEST_VSS_BASE_URL="http://localhost:8080/vss"
-          RUSTFLAGS="--cfg vss_test" cargo test io::vss_store
-          RUSTFLAGS="--cfg vss_test --cfg cycle_tests" cargo test --test integration_tests_vss
+          RUSTFLAGS="--cfg buggy_electrum_sync --cfg vss_test" cargo test io::vss_store
+          RUSTFLAGS="--cfg buggy_electrum_sync --cfg vss_test --cfg cycle_tests" cargo test --test integration_tests_vss

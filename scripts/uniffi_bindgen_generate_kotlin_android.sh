@@ -14,6 +14,12 @@ case " ${RUSTFLAGS:-} " in
 	*" --cfg tokio_unstable "*|*" --cfg=tokio_unstable "*) RUSTFLAGS_WITH_TOKIO_UNSTABLE="${RUSTFLAGS:-}" ;;
 	*) RUSTFLAGS_WITH_TOKIO_UNSTABLE="${RUSTFLAGS:+$RUSTFLAGS }--cfg tokio_unstable" ;;
 esac
+# Blocknil: rust-lightning 0.3 builds its Electrum sync client only with this cfg, which
+# .cargo/config.toml sets and a RUSTFLAGS environment variable replaces (see that file).
+case " ${RUSTFLAGS_WITH_TOKIO_UNSTABLE} " in
+	*" --cfg buggy_electrum_sync "*|*" --cfg=buggy_electrum_sync "*) ;;
+	*) RUSTFLAGS_WITH_TOKIO_UNSTABLE="$RUSTFLAGS_WITH_TOKIO_UNSTABLE --cfg buggy_electrum_sync" ;;
+esac
 
 export_variable_if_not_present() {
   local name="$1"

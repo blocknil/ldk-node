@@ -767,6 +767,7 @@ impl NodeBuilder {
 	/// A claim-only caller also keeps the network graph and scorer out of memory and out of its
 	/// store by building with a store that answers `NotFound` for them and drops their writes
 	/// (see [`Self::build_with_store`]), and bounds its threads with [`Self::set_runtime`].
+	#[cfg_attr(feature = "uniffi", allow(dead_code))]
 	pub fn set_claim_only(&mut self, claim_only: bool) -> &mut Self {
 		self.config.claim_only = claim_only;
 		self
@@ -774,6 +775,7 @@ impl NodeBuilder {
 
 	/// Blocknil patch: sends the onion messages this node cannot hand to a connected peer through
 	/// its LSP. See [`Config::route_messages_via_lsp`].
+	#[cfg_attr(feature = "uniffi", allow(dead_code))]
 	pub fn set_route_messages_via_lsp(&mut self, route_messages_via_lsp: bool) -> &mut Self {
 		self.config.route_messages_via_lsp = route_messages_via_lsp;
 		self
@@ -784,6 +786,7 @@ impl NodeBuilder {
 	/// [`Node::send_app_message`] still sends.
 	///
 	/// [`Node::send_app_message`]: crate::Node::send_app_message
+	#[cfg_attr(feature = "uniffi", allow(dead_code))]
 	pub fn set_app_message_handler(&mut self, handler: Arc<dyn AppMessageHandler>) -> &mut Self {
 		self.app_message_handler = Some(handler);
 		self
@@ -1323,6 +1326,22 @@ impl ArcedNodeBuilder {
 	/// [LSPS2]: https://github.com/BitcoinAndLightningLayerSpecs/lsp/blob/main/LSPS2/README.md
 	pub fn enable_liquidity_provider(&self, lsps2_service_config: LSPS2ServiceConfig) {
 		self.inner.write().expect("lock").enable_liquidity_provider(lsps2_service_config);
+	}
+
+	/// Blocknil: [`NodeBuilder::set_runtime`] for Rust callers of a uniffi build (not exported:
+	/// a runtime handle isn't a uniffi type).
+	pub fn set_runtime(&self, runtime_handle: tokio::runtime::Handle) -> Result<(), BuildError> {
+		self.inner.write().expect("lock").set_runtime(runtime_handle).map(|_| ())
+	}
+
+	/// Blocknil: [`NodeBuilder::set_liquidity_provider_lsps5`] for Rust callers of a uniffi build.
+	pub fn set_liquidity_provider_lsps5(&self, service_config: LSPS5ServiceConfig) {
+		self.inner.write().expect("lock").set_liquidity_provider_lsps5(service_config);
+	}
+
+	/// Blocknil: [`NodeBuilder::set_liquidity_client_lsps5`] for Rust callers of a uniffi build.
+	pub fn set_liquidity_client_lsps5(&self) {
+		self.inner.write().expect("lock").set_liquidity_client_lsps5();
 	}
 }
 
@@ -3007,6 +3026,11 @@ pub(crate) fn optionally_install_rustls_cryptoprovider() {
 	INIT_CRYPTO.call_once(|| {
 		// Ensure we always install a `CryptoProvider` for `rustls` if it was somehow not previously installed by now.
 		if rustls::crypto::CryptoProvider::get_default().is_none() {
+			// Blocknil: rustls 0.23.48 deprecates the ring provider (it has no post-quantum key
+			// exchange). aws-lc-rs is already built in through rustls's default feature, but making
+			// it the default provider changes the TLS backend of every rustls connection, so ring
+			// stays until that is chosen on purpose.
+			#[allow(deprecated)]
 			let _ = rustls::crypto::ring::default_provider().install_default();
 		}
 

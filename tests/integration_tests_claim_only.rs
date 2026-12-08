@@ -190,7 +190,7 @@ async fn claim_only_start_claims_without_the_chain() {
 	}
 	let amount_msat = 50_000_000;
 	let description = Bolt11InvoiceDescription::Direct(Description::new("claim".into()).unwrap());
-	let invoice = wallet.bolt11_payment().receive(amount_msat, &description, 3600).unwrap();
+	let invoice = wallet.bolt11_payment().receive(amount_msat, &description.into(), 3600).unwrap();
 	let app_status = wallet.status();
 	wallet.stop().unwrap();
 	drop(wallet);
@@ -215,8 +215,9 @@ async fn claim_only_start_claims_without_the_chain() {
 		setup_builder!(builder, claim_config.node_config);
 		builder.set_chain_source_esplora("http://127.0.0.1:9".to_string(), None);
 		builder.set_runtime(extension_runtime.handle().clone()).unwrap();
-		let node =
-			builder.build_with_store(claim_config.node_entropy, claim_store.clone()).unwrap();
+		let node = builder
+			.build_with_store(claim_config.node_entropy.into(), claim_store.clone())
+			.unwrap();
 		node.start().unwrap();
 		node
 	};
@@ -272,8 +273,9 @@ async fn claim_only_start_claims_without_the_chain() {
 		setup_builder!(builder, claim_config.node_config);
 		builder.set_chain_source_electrum("tcp://127.0.0.1:9".to_string(), None);
 		builder.set_runtime(extension_runtime.handle().clone()).unwrap();
-		let node =
-			builder.build_with_store(claim_config.node_entropy, claim_store.clone()).unwrap();
+		let node = builder
+			.build_with_store(claim_config.node_entropy.into(), claim_store.clone())
+			.unwrap();
 		node.start().unwrap();
 		node
 	};
@@ -326,7 +328,7 @@ fn start_claim_only(
 		let address = lsp.listening_addresses().unwrap().first().unwrap().clone();
 		builder.add_liquidity_source(lsp.node_id(), address, None, false);
 	}
-	let node = builder.build_with_store(config.node_entropy, store).unwrap();
+	let node = builder.build_with_store(config.node_entropy.into(), store).unwrap();
 	node.start().unwrap();
 	node
 }
@@ -357,7 +359,7 @@ async fn claim_only_wallet_answers_a_bolt12_payer_through_its_provider() {
 		builder.add_liquidity_source(payer_lsp.node_id(), address, None, false);
 		let node = builder
 			.build_with_store(
-				payer_config.node_entropy,
+				payer_config.node_entropy.into(),
 				TestSyncStore::new(payer_config.node_config.storage_dir_path.clone().into()),
 			)
 			.unwrap();
@@ -437,7 +439,7 @@ fn start_wallet(
 	common::configure_chain_source(chain_source, &mut builder, config);
 	let address = lsp.listening_addresses().unwrap().first().unwrap().clone();
 	builder.add_liquidity_source(lsp.node_id(), address, None, false);
-	let node = builder.build_with_store(config.node_entropy, store).unwrap();
+	let node = builder.build_with_store(config.node_entropy.into(), store).unwrap();
 	node.start().unwrap();
 	node
 }
@@ -552,6 +554,10 @@ async fn async_payments_server_paths_start_at_the_server() {
 	expect_channel_ready_event!(provider, customer.node_id());
 
 	let paths = provider.bolt12_payment().blinded_paths_for_async_recipient(vec![1, 2, 3]).unwrap();
+	// A uniffi build gives the paths serialized.
+	#[cfg(feature = "uniffi")]
+	let paths: Vec<lightning::blinded_path::message::BlindedMessagePath> =
+		lightning::util::ser::Readable::read(&mut &paths[..]).unwrap();
 	assert!(!paths.is_empty());
 	for path in paths {
 		assert_eq!(*path.introduction_node(), IntroductionNode::NodeId(provider.node_id()));

@@ -682,7 +682,7 @@ async fn external_splice_fee_bump_is_paid_from_its_change() {
 		.bump_channel_funding_fee(
 			&user_channel_id,
 			node_b.node_id(),
-			Some(FeeRate::from_sat_per_kwu(2_500)),
+			Some(FeeRate::from_sat_per_kwu(2_500).into()),
 		)
 		.unwrap();
 	let second = expect_splice_negotiated_event!(node_a, node_b.node_id());
@@ -767,7 +767,7 @@ async fn channel_funded_by_a_wallet_outside_the_node_at_a_given_fee_rate() {
 			node_b.node_id(),
 			node_b_address,
 			500_000,
-			Some(fee_rate),
+			Some(fee_rate.into()),
 		)
 		.unwrap();
 	let funding_txo = expect_channel_pending_event!(node_a, node_b.node_id());
