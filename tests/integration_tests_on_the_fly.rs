@@ -31,6 +31,7 @@ use ldk_node::config::EsploraSyncConfig;
 use ldk_node::io::sqlite_store::{SqliteStore, KV_TABLE_NAME, SQLITE_DB_FILE_NAME};
 use ldk_node::{Blip36TestFault, BuildError, Builder, Event, Node, ShortOfRoom};
 use lightning::ln::channelmanager::InterceptId;
+use lightning::routing::router::RouteParametersConfig;
 use lightning::types::payment::PaymentHash;
 use lightning::util::persist::KVStore;
 use lightning::util::ser::Writeable;
@@ -1318,5 +1319,68 @@ async fn a_part_arriving_40_blocks_from_its_expiry_is_never_offered() {
 	tokio::time::sleep(Duration::from_secs(6)).await;
 	assert!(s.offers_received().is_empty(), "never offered");
 	assert!(s.parts(payment_hash).is_empty(), "no record is made");
+	s.stop();
+}
+
+/// bLIP-36 8/8, design §6 step 1 and §8 (review of 8/8, F1): a part arriving within 40 blocks of
+/// its expiry fails, with it, the parts of its hash already offered. Held parts are released in
+/// the order they were held, so the far part is offered first and the near one arrives after it:
+/// - both are held while the customer is offline; payer A pays one block after payer B's view of
+///   the chain (B isn't synced: these nodes sync only when told), and B's route has no random
+///   CLTV offset (its `max_total_cltv_expiry_delta` is exactly the route's), so B's part expires
+///   below A's whatever A's offset;
+/// - mined to B's part 40 blocks out, A's is 41 out or more: offered, not near;
+/// - the customer is back: A's part is offered, B's arrives near, and both payers' payments fail
+///   at once, A's part ended in memory and in the store, B's never recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_part_arriving_near_its_expiry_fails_the_parts_of_its_hash_already_offered() {
+	let s = setup_timeout(true, true, true, None, Some(3600)).await;
+	let second_payer = s.second_payer.as_ref().unwrap();
+	// Mining to the expiry outlasts the 50 s default.
+	s.provider.set_hold_duration(Duration::from_secs(3600));
+	s.customer.stop().unwrap();
+	let invoice = s.invoice(150_000_000);
+	let payment_hash = invoice.payment_hash();
+
+	// B, on the chain as it is.
+	let route_delta: u32 = invoice
+		.route_hints()
+		.iter()
+		.flat_map(|hint| hint.0.iter())
+		.map(|hop| u32::from(hop.cltv_expiry_delta))
+		.sum();
+	let no_offset = RouteParametersConfig {
+		max_total_cltv_expiry_delta: route_delta + invoice.min_final_cltv_expiry_delta() as u32,
+		..Default::default()
+	};
+	// A, one block later: mined, and only the provider and A told.
+	let height = s.provider.status().current_best_block.height;
+	mine_to(&s, height + 1).await;
+	s.payer.sync_wallets().unwrap();
+	s.payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("A's part to be held", || s.provider.blip36_test_held(payment_hash).len() == 1).await;
+	second_payer.bolt11_payment().send(&invoice, Some(no_offset)).unwrap();
+	until("B's part to be held", || s.provider.blip36_test_held(payment_hash).len() == 2).await;
+	let held = s.provider.blip36_test_held(payment_hash);
+	let expiry = |part| s.provider.blip36_test_next_hop(part).unwrap().cltv_expiry;
+	let (a, b) = (held[0], held[1]);
+	assert!(expiry(a) > expiry(b), "A's part expires after B's: {} {}", expiry(a), expiry(b));
+
+	mine_to(&s, expiry(b) - 40).await;
+	let started = tokio::time::Instant::now();
+	s.customer.start().unwrap();
+	wait_for(&s.payer, "A's payment to fail", is_failed(payment_hash)).await;
+	wait_for(second_payer, "B's payment to fail", is_failed(payment_hash)).await;
+	assert!(started.elapsed() < Duration::from_secs(30), "at once, not at a timer");
+	for part in [a, b] {
+		assert!(s.provider.blip36_test_next_hop(part).is_none(), "failed back upstream");
+	}
+	let parts = s.parts(payment_hash);
+	assert_eq!(parts.len(), 1, "only A's part was recorded: {parts:?}");
+	assert_eq!((parts[0].0, parts[0].2.as_str()), (a, "Ended"));
+	until("A's part saved ended", || {
+		stored_parts(&s.provider, &s, payment_hash) == vec![(a, "Ended".to_string())]
+	})
+	.await;
 	s.stop();
 }

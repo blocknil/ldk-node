@@ -313,8 +313,9 @@ impl OnTheFly {
 			for ended in &ended {
 				self.fail_upstream(context, *ended);
 			}
+			// Nothing is queued for the customer here (no `warning`, as on the tick), so the
+			// `PeerManager` needn't be woken (review of 8/8, F5).
 			if !ended.is_empty() {
-				self.process_events();
 				let this = Arc::clone(self);
 				context.runtime.spawn_cancellable_background_task(async move {
 					let _ = this.records.save(&key).await;
