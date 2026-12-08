@@ -111,6 +111,89 @@ async fn bit_561_is_in_init_only_with_the_setting_and_is_seen_by_the_peer() {
 	}
 }
 
+/// Liquidity ads, for bLIP-36: a node with `on_the_fly_funding` and a rate sends it in its `init`
+/// with payment types 128 and 130, and its peer reads it; a node with the setting off, or with no
+/// rate, sends none. Over a real connection, so both noise directions are used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn our_rate_is_in_init_only_with_the_setting_and_a_rate() {
+	use ldk_node::config::LiquidityAdsRate;
+	use ldk_node::lightning::ln::liquidity_ads::{
+		FundingRate, PaymentType, PaymentTypes, WillFundRates,
+	};
+	let (_bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let rate = LiquidityAdsRate {
+		min_funding_amount_sat: 50_000,
+		max_funding_amount_sat: 2_000_000,
+		funding_weight: 668,
+		funding_fee_basis: 50,
+		funding_fee_base_sat: 0,
+		channel_creation_fee_sat: 0,
+	};
+	let with_rate = |on_the_fly: bool, rate: Option<LiquidityAdsRate>| {
+		let mut sync_config = EsploraSyncConfig::default();
+		sync_config.background_sync_config = None;
+		let esplora_url = format!("http://{}", electrsd.esplora_url.as_ref().unwrap());
+		let mut config = random_config();
+		config.node_config.on_the_fly_funding = on_the_fly;
+		config.node_config.on_the_fly_funding_rate = rate;
+		setup_builder!(builder, config.node_config);
+		builder.set_chain_source_esplora(esplora_url, Some(sync_config));
+		let node = Arc::new(builder.build(config.node_entropy.into()).unwrap());
+		node.start().unwrap();
+		node
+	};
+	let seller = with_rate(true, Some(rate));
+	let no_setting = with_rate(false, Some(rate));
+	let no_rate = with_rate(true, None);
+	let buyer = with_rate(true, None);
+	let expected = WillFundRates {
+		funding_rates: vec![FundingRate {
+			min_funding_amount_sat: 50_000,
+			max_funding_amount_sat: 2_000_000,
+			funding_weight: 668,
+			funding_fee_basis: 50,
+			funding_fee_base_sat: 0,
+			channel_creation_fee_sat: 0,
+		}],
+		payment_types: PaymentTypes::new(&[
+			PaymentType::FromFutureHtlc,
+			PaymentType::FromChannelBalanceForFutureHtlc,
+		]),
+	};
+
+	// The buyer connects out to the seller, and the seller out to the node without the setting,
+	// so the seller's `init` goes out once on each side of the handshake.
+	connect(&buyer, &seller);
+	connect(&seller, &no_setting);
+	connect(&no_rate, &buyer);
+	until("the buyer to see the seller's bit", || {
+		buyer.blip36_test_peer_supports_on_the_fly(&seller.node_id())
+	})
+	.await;
+	assert_eq!(buyer.blip36_test_peer_will_fund_rates(&seller.node_id()), Some(expected.clone()));
+	until("the plain node to see the seller", || {
+		no_setting.list_peers().iter().any(|p| p.node_id == seller.node_id() && p.is_connected)
+	})
+	.await;
+	assert_eq!(no_setting.blip36_test_peer_will_fund_rates(&seller.node_id()), Some(expected));
+	// Neither the node with the setting off nor the one with no rate sends any.
+	until("the seller to see the plain node", || {
+		seller.list_peers().iter().any(|p| p.node_id == no_setting.node_id() && p.is_connected)
+	})
+	.await;
+	assert_eq!(seller.blip36_test_peer_will_fund_rates(&no_setting.node_id()), None);
+	until("the buyer to see the node with no rate", || {
+		buyer.blip36_test_peer_supports_on_the_fly(&no_rate.node_id())
+	})
+	.await;
+	assert_eq!(buyer.blip36_test_peer_will_fund_rates(&no_rate.node_id()), None);
+	assert_eq!(seller.blip36_test_peer_will_fund_rates(&buyer.node_id()), None);
+
+	for node in [seller, no_setting, no_rate, buyer] {
+		node.stop().unwrap();
+	}
+}
+
 /// A bLIP-36 held record as bLIP-36 3/8 saves it (LDK's TLV format, length-prefixed): `customer`
 /// (0), `payment_hash` (2), `phase` (4), no parts (6), `created_at` (8).
 fn held_record(

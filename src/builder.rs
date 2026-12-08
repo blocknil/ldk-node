@@ -2488,6 +2488,10 @@ fn build_with_store_internal(
 	};
 
 	let channel_manager = Arc::new(channel_manager);
+	// Blocknil patch (liquidity ads, for bLIP-36): our rates, sent in every `init`, are set before
+	// the `PeerManager` exists, so no peer ever gets other rates (rust-lightning asks for them
+	// before any peer connects).
+	channel_manager.set_will_fund_rates(will_fund_rates(&config));
 	let offers_message_handler = Arc::new(NodeOffersMessageHandler::new(
 		config.network,
 		cur_time.as_secs().try_into().map_err(|_| BuildError::InvalidSystemTime)?,
@@ -3076,6 +3080,50 @@ pub(crate) fn sanitize_alias(alias_str: &str) -> Result<NodeAlias, BuildError> {
 
 #[cfg(test)]
 mod tests {
+	#[test]
+	fn will_fund_rates_only_with_on_the_fly_funding_and_a_rate() {
+		use crate::config::{Config, LiquidityAdsRate};
+		use lightning::ln::liquidity_ads::{FundingRate, PaymentType, PaymentTypes};
+		let rate = LiquidityAdsRate {
+			min_funding_amount_sat: 50_000,
+			max_funding_amount_sat: 2_000_000,
+			funding_weight: 668,
+			funding_fee_basis: 50,
+			funding_fee_base_sat: 7,
+			channel_creation_fee_sat: 9,
+		};
+		let mut config = Config::default();
+		assert_eq!(super::will_fund_rates(&config), None, "the defaults send none");
+		config.on_the_fly_funding_rate = Some(rate);
+		assert_eq!(super::will_fund_rates(&config), None, "a rate without the setting");
+		config.on_the_fly_funding = true;
+		config.on_the_fly_funding_rate = None;
+		assert_eq!(super::will_fund_rates(&config), None, "the setting without a rate");
+
+		config.on_the_fly_funding_rate = Some(rate);
+		let rates = super::will_fund_rates(&config).unwrap();
+		assert_eq!(
+			rates.funding_rates,
+			vec![FundingRate {
+				min_funding_amount_sat: 50_000,
+				max_funding_amount_sat: 2_000_000,
+				funding_weight: 668,
+				funding_fee_basis: 50,
+				funding_fee_base_sat: 7,
+				channel_creation_fee_sat: 9,
+			}]
+		);
+		// Exactly bLIP-36's two types, 128 and 130.
+		assert_eq!(
+			rates.payment_types,
+			PaymentTypes::new(&[
+				PaymentType::FromFutureHtlc,
+				PaymentType::FromChannelBalanceForFutureHtlc,
+			])
+		);
+		assert!(!rates.payment_types.supports(PaymentType::FromChannelBalance));
+	}
+
 	use std::future::Future;
 	use std::sync::Arc;
 
@@ -3375,4 +3423,31 @@ mod tests {
 		builder.set_runtime(multi_thread_runtime.handle().clone()).unwrap();
 		assert!(builder.setup_runtime(&logger).is_ok(), "a multi-threaded runtime should be used");
 	}
+}
+
+/// Blocknil patch (liquidity ads, for bLIP-36): the rates we send in `init`, from
+/// [`Config::on_the_fly_funding_rate`], only with [`Config::on_the_fly_funding`] on.
+fn will_fund_rates(config: &Config) -> Option<lightning::ln::liquidity_ads::WillFundRates> {
+	use lightning::ln::liquidity_ads::{FundingRate, PaymentType, PaymentTypes, WillFundRates};
+	if !config.on_the_fly_funding {
+		return None;
+	}
+	let rate = config.on_the_fly_funding_rate?;
+	Some(WillFundRates {
+		funding_rates: vec![FundingRate {
+			min_funding_amount_sat: rate.min_funding_amount_sat,
+			max_funding_amount_sat: rate.max_funding_amount_sat,
+			funding_weight: rate.funding_weight,
+			funding_fee_basis: rate.funding_fee_basis,
+			funding_fee_base_sat: rate.funding_fee_base_sat,
+			channel_creation_fee_sat: rate.channel_creation_fee_sat,
+		}],
+		// The two bLIP-36 uses: the fee from the payment, and the fee from the channel's
+		// balance. Not 0 (a purchase paid with no payment, which bLIP-36 doesn't need), and not
+		// 129, which needs the preimage before the money is there.
+		payment_types: PaymentTypes::new(&[
+			PaymentType::FromFutureHtlc,
+			PaymentType::FromChannelBalanceForFutureHtlc,
+		]),
+	})
 }

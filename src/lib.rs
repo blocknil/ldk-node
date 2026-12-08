@@ -4029,6 +4029,13 @@ impl Node {
 		self.on_the_fly.connection(peer).is_some()
 	}
 
+	/// The liquidity ads rates `peer` sent in its `init`, while it is connected.
+	pub fn blip36_test_peer_will_fund_rates(
+		&self, peer: &PublicKey,
+	) -> Option<lightning::ln::liquidity_ads::WillFundRates> {
+		self.channel_manager.peer_will_fund_rates(peer)
+	}
+
 	/// Every bLIP-36 message this node received, in order (4/8).
 	pub fn blip36_test_peer_received(&self) -> Vec<on_the_fly::Blip36TestMessage> {
 		self.on_the_fly.test_received()
