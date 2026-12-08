@@ -1332,10 +1332,11 @@ mod tests {
 			}
 		}
 		assert_eq!(violations, 0, "parts left offered on an ended connection");
-		// In about 190 runs, loaded and not (review of 48ca62c0, finding 1), the rarer order
-		// came 141 to 10,828 times in 20,000 rounds and the overlap 15,695 to 18,780 times. Held
-		// back 300 µs, either thread left the rarer order 0 to 2 times and the overlap 0 to 10:
-		// the floors sit well below the first and well above the second.
+		// In the reviews' runs of 20,000 rounds, loaded and not (review of 48ca62c0, findings 1
+		// and 2, and its re-check), the rarer order came at least 141 times and the overlap 6,817
+		// to 18,812 times (123 runs). Held back 300 µs, either thread left the rarer order 0 to 4
+		// times and the overlap 0 to 10: the floors sit well below the first and well above the
+		// second.
 		assert!(
 			offer_first >= 20 && disconnect_first >= 20,
 			"both orders must occur: offer first {offer_first}, disconnect first {disconnect_first}"
