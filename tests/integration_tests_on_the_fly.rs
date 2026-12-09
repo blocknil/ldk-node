@@ -1878,7 +1878,8 @@ async fn a_request_not_funded_is_cancelled_and_its_hash_failed_or_kept_by_cause(
 
 /// bLIP-36 F8, lines 153-159 and 184-187: a request the provider funds is answered with
 /// `splice_ack` and its `will_fund`, the round is negotiated, and at signing (F8 never signs a
-/// sale: F9 does) it is cancelled and the hash failed; the channel keeps its funding.
+/// sale: F9 does) it is cancelled and the hash failed: nothing is broadcast, and the provider's
+/// coins are free again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_funded_request_is_negotiated_then_cancelled_at_signing_and_its_hash_failed() {
 	let (s, payment_hash, part, channel_id, floor) = offered_for_sale(Some(true)).await;
@@ -1891,6 +1892,7 @@ async fn a_funded_request_is_negotiated_then_cancelled_at_signing_and_its_hash_f
 			.channel_value_sats
 	};
 	let before = value(&s.provider);
+	let coins_before = s.provider.list_balances().spendable_onchain_balance_sats;
 
 	s.customer
 		.blip36_test_request_funding(&provider, &channel_id, payment_hash, 150_000, floor)
@@ -1904,5 +1906,12 @@ async fn a_funded_request_is_negotiated_then_cancelled_at_signing_and_its_hash_f
 	.await;
 	assert_eq!(cancels_received(&s), 0, "negotiated, not refused");
 	assert_eq!((value(&s.provider), value(&s.customer)), (before, before), "nothing spliced");
+	// Never signed: nothing broadcast, and the coins chosen for the sale are free again.
+	let mempool = s._bitcoind.client.get_raw_mempool().unwrap().into_model().unwrap();
+	assert!(mempool.0.is_empty(), "nothing broadcast: {:?}", mempool);
+	until("the provider's coins to be released", || {
+		s.provider.list_balances().spendable_onchain_balance_sats == coins_before
+	})
+	.await;
 	s.stop();
 }

@@ -1034,14 +1034,6 @@ where
 		Ok((payment_id, None))
 	}
 
-	/// Cancels a splice whose funding transaction this node will not sign, so that LDK releases
-	/// what it reserved for this node's contribution through `DiscardFunding` and surfaces the
-	/// failure through `SpliceNegotiationFailed`, which also takes back the round's record once
-	/// the round is gone from the channel's history.
-	///
-	/// A refusal means the splice is already beyond cancelling — LDK reset the round itself, or
-	/// the channel is gone — in which case those reports are on their way regardless and there is
-	/// nothing further to unwind.
 	/// Blocknil patch (bLIP-36 F8): whether the round being signed on the channel is one in
 	/// which we sell funds (`pending_splice_signing.sold`, kept by rust-lightning across a
 	/// restart).
@@ -1064,33 +1056,33 @@ where
 	async fn answer_funding_request(
 		&self, customer: PublicKey, channel_id: ChannelId, request_id: [u8; 32],
 		request: &lightning::ln::liquidity_ads::RequestFunds, funding_feerate_per_kw: u32,
+		their_contribution_sats: i64,
 	) {
 		use crate::on_the_fly::seller::{Decision, Reason};
-		let (payment_hash, added_sats) =
-			match self.on_the_fly.decide(customer, channel_id, request, funding_feerate_per_kw) {
-				Decision::Reject { payment_hashes, reason } => {
-					self.on_the_fly.reject(
-						customer,
-						channel_id,
-						request_id,
-						payment_hashes,
-						reason,
-					);
+		let (payment_hash, added_sats) = match self.on_the_fly.decide(
+			customer,
+			channel_id,
+			request,
+			funding_feerate_per_kw,
+			their_contribution_sats,
+		) {
+			Decision::Reject { payment_hashes, reason } => {
+				self.on_the_fly.reject(customer, channel_id, request_id, payment_hashes, reason);
+				return;
+			},
+			Decision::Accept { payment_hash, parts, added_sats, .. } => {
+				if !self.on_the_fly.begin_sale(
+					customer,
+					channel_id,
+					request_id,
+					payment_hash,
+					&parts,
+				) {
 					return;
-				},
-				Decision::Accept { payment_hash, parts, added_sats, .. } => {
-					if !self.on_the_fly.begin_sale(
-						customer,
-						channel_id,
-						request_id,
-						payment_hash,
-						&parts,
-					) {
-						return;
-					}
-					(payment_hash, added_sats)
-				},
-			};
+				}
+				(payment_hash, added_sats)
+			},
+		};
 		let abandon = |reason| {
 			self.on_the_fly.abandon(customer, channel_id, request_id, payment_hash, reason)
 		};
@@ -1170,6 +1162,14 @@ where
 		}
 	}
 
+	/// Cancels a splice whose funding transaction this node will not sign, so that LDK releases
+	/// what it reserved for this node's contribution through `DiscardFunding` and surfaces the
+	/// failure through `SpliceNegotiationFailed`, which also takes back the round's record once
+	/// the round is gone from the channel's history.
+	///
+	/// A refusal means the splice is already beyond cancelling — LDK reset the round itself, or
+	/// the channel is gone — in which case those reports are on their way regardless and there is
+	/// nothing further to unwind.
 	fn cancel_splice(&self, counterparty_node_id: PublicKey, channel_id: ChannelId) {
 		if let Err(e) =
 			self.channel_manager.cancel_funding_contributed(&channel_id, &counterparty_node_id)
@@ -3668,6 +3668,7 @@ where
 				request_id,
 				request,
 				funding_feerate_per_kw,
+				their_funding_contribution_satoshis,
 				..
 			} => {
 				self.answer_funding_request(
@@ -3676,6 +3677,7 @@ where
 					request_id,
 					&request,
 					funding_feerate_per_kw,
+					their_funding_contribution_satoshis,
 				)
 				.await;
 			},

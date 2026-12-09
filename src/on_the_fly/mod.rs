@@ -192,6 +192,8 @@ pub(crate) struct Context {
 	pub(crate) feerate_percents: (u16, u16),
 	/// bLIP-36 F8: our funding feerate estimate, which the bounds are taken from.
 	pub(crate) fee_estimator: Arc<crate::fee_estimator::OnchainFeeEstimator>,
+	/// bLIP-36 F8: the rates we advertise in `init` (none without a rate).
+	pub(crate) our_rates: Vec<lightning::ln::liquidity_ads::FundingRate>,
 }
 
 /// Blocknil patch: the provider's bLIP-36 state (see the module's doc).
@@ -1176,7 +1178,7 @@ impl OnTheFly {
 	/// hash's record, the channel and the chain; changes nothing.
 	pub(crate) fn decide(
 		&self, customer: PublicKey, channel_id: ChannelId, request: &RequestFunds,
-		funding_feerate_per_kw: u32,
+		funding_feerate_per_kw: u32, their_contribution_sats: i64,
 	) -> Decision {
 		let reject_all = |reason| Decision::Reject {
 			payment_hashes: match &request.payment_details {
@@ -1224,6 +1226,8 @@ impl OnTheFly {
 			channel_id,
 			request,
 			funding_feerate_per_kw,
+			our_rates: &context.our_rates,
+			their_contribution_sats,
 			hash,
 			height: manager.current_best_block().height,
 			customer_htlc_minimum_msat: channel

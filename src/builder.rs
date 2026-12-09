@@ -2717,6 +2717,7 @@ fn build_with_store_internal(
 			config.on_the_fly_funding_max_feerate_percent,
 		),
 		fee_estimator: Arc::clone(&fee_estimator),
+		our_rates: will_fund_rates(&config).map(|rates| rates.funding_rates).unwrap_or_default(),
 	});
 	// Blocknil patch (bLIP-36 3/8): bLIP-36's held records, after the `ChannelManager` is read so
 	// a part rust-lightning still holds is known, whatever the config. An unreadable record, or

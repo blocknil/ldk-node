@@ -98,6 +98,10 @@ pub(crate) struct Snapshot<'a> {
 	pub(crate) channel_id: ChannelId,
 	pub(crate) request: &'a RequestFunds,
 	pub(crate) funding_feerate_per_kw: u32,
+	/// The rates we advertise (item 1a).
+	pub(crate) our_rates: &'a [FundingRate],
+	/// What the customer adds to the splice itself (item 1b).
+	pub(crate) their_contribution_sats: i64,
 	pub(crate) hash: HashState,
 	pub(crate) height: u32,
 	/// The smallest HTLC the customer accepts from us on this channel, in msat.
@@ -119,6 +123,10 @@ pub(crate) struct Snapshot<'a> {
 pub(crate) enum Reason {
 	/// 1: not type 128 (the only type we advertise until G7).
 	PaymentType,
+	/// 1a: the rate isn't one we advertise, or `requested_sats` is outside its range.
+	Rate,
+	/// 1b: the customer adds or takes funds in the same splice.
+	TheirContribution,
 	/// 2: not exactly one hash (§10 S).
 	NotOneHash,
 	/// 3: the hash has no part offered to this customer on this connection.
@@ -166,6 +174,8 @@ impl Reason {
 	pub(crate) fn text(self) -> &'static str {
 		match self {
 			Reason::PaymentType => "unsupported payment type",
+			Reason::Rate => "unknown funding rate or amount out of its range",
+			Reason::TheirContribution => "funding with a contribution of yours is not supported",
 			Reason::NotOneHash => "only one payment_hash is supported",
 			Reason::NotOffered => "no matching will_add_htlc",
 			Reason::NotHeld => "matching htlc no longer held",
@@ -205,6 +215,22 @@ pub(crate) fn decide(s: &Snapshot) -> Decision {
 	if !is_128 {
 		return reject(Reason::PaymentType);
 	}
+	// 1a. One of our rates, field for field, and `requested_sats` within its range (liquidity
+	// ads: the seller funds at a rate it advertised). rust-lightning checks the rate only at the
+	// accept; every figure below, and the policy's, comes from it (review of F8, finding 1).
+	let rate: &FundingRate = &request.funding_rate;
+	if !s.our_rates.contains(rate)
+		|| request.requested_sats < rate.min_funding_amount_sat as u64
+		|| request.requested_sats > rate.max_funding_amount_sat as u64
+	{
+		return reject(Reason::Rate);
+	}
+	// 1b. The customer adds nothing to the splice: type 128 pays from the payment, and a
+	// purchase inside a splice-in or splice-out of the customer's is not sold in stage F
+	// (review of F8, finding 4).
+	if s.their_contribution_sats != 0 {
+		return reject(Reason::TheirContribution);
+	}
 	// 2. One hash (§10 S; eclair: "we only support funding a single payment_hash").
 	let payment_hash = match hashes.as_slice() {
 		[payment_hash] => *payment_hash,
@@ -233,7 +259,6 @@ pub(crate) fn decide(s: &Snapshot) -> Decision {
 	// 7. The parts can pay the fee (line 154): what each can carry above the customer's
 	// minimum, as eclair's `maxFees`. The fee is on `min(added, requested)`, which is
 	// `requested` (we never add less), so it doesn't depend on item 8's extra.
-	let rate: &FundingRate = &request.funding_rate;
 	let fee_msat = match fees(
 		rate,
 		s.funding_feerate_per_kw,
@@ -397,6 +422,8 @@ mod tests {
 			channel_id: ChannelId([2; 32]),
 			request,
 			funding_feerate_per_kw: FEERATE,
+			our_rates: Box::leak(Box::new([rate()])),
+			their_contribution_sats: 0,
 			hash,
 			height: 900,
 			customer_htlc_minimum_msat: 1_000,
@@ -409,6 +436,42 @@ mod tests {
 		};
 		change(&mut s);
 		decide(&s)
+	}
+
+	/// Items 1a and 1b (review of F8, findings 1 and 4): a rate that isn't ours to the field, a
+	/// request outside its range, or a contribution of the customer's is refused, keeping the
+	/// hash; the range's ends are taken.
+	#[test]
+	fn a_rate_not_ours_or_out_of_range_or_a_contribution_of_theirs_rejects_and_keeps() {
+		let mut other = rate();
+		other.funding_fee_basis = 0;
+		let with = |rate: FundingRate, requested_sats: u64| RequestFunds {
+			requested_sats,
+			funding_rate: rate,
+			payment_details: PaymentDetails::FromFutureHtlc { payment_hashes: vec![HASH] },
+		};
+		let r = with(other, 150_000);
+		assert_eq!(reason(decide_with(&r, two_parts(), |_| ())), Some(Reason::Rate));
+		let r = with(rate(), 1_000_001);
+		assert_eq!(reason(decide_with(&r, two_parts(), |_| ())), Some(Reason::Rate));
+		let mut high_min = rate();
+		high_min.min_funding_amount_sat = 150_001;
+		let r = with(high_min, 150_000);
+		let rates = [high_min];
+		assert_eq!(
+			reason(decide_with(&r, two_parts(), |s| s.our_rates = &rates)),
+			Some(Reason::Rate)
+		);
+		let r = with(rate(), 1_000_000);
+		assert_ne!(reason(decide_with(&r, two_parts(), |_| ())), Some(Reason::Rate));
+		let r = request_128(150_000);
+		for contribution in [-1, 1] {
+			assert_eq!(
+				reason(decide_with(&r, two_parts(), |s| s.their_contribution_sats = contribution)),
+				Some(Reason::TheirContribution)
+			);
+		}
+		assert!(!Reason::Rate.fails_the_hash() && !Reason::TheirContribution.fails_the_hash());
 	}
 
 	fn two_parts() -> HashState {
