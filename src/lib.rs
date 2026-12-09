@@ -4114,24 +4114,6 @@ impl Node {
 			.map_err(|e| format!("{:?}", e))
 	}
 
-	/// bLIP-36 F10: as a provider, stands in for F9's signing until it is built: `customer`'s
-	/// `payment_hash` is signed for `funding_txid` on `channel_id`, its live parts taking
-	/// `fees_msat` in order; with `locked`, its funding is locked and the relay is tried.
-	pub fn blip36_test_sign_purchase(
-		&self, customer: PublicKey, payment_hash: lightning::types::payment::PaymentHash,
-		channel_id: lightning::ln::types::ChannelId, funding_txid: bitcoin::Txid,
-		fees_msat: Vec<u64>, locked: bool,
-	) -> Result<(), String> {
-		self.runtime.block_on(self.on_the_fly.test_sign_purchase(
-			customer,
-			payment_hash,
-			channel_id,
-			funding_txid,
-			fees_msat,
-			locked,
-		))
-	}
-
 	/// bLIP-36 F10: as a wallet, the `funding_fee` (`fee_msat`, funding txid) each part of
 	/// `payment_hash` carried when it was last claimable, `None` for a part without one.
 	pub fn blip36_test_funding_fees(

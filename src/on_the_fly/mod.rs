@@ -642,6 +642,14 @@ impl OnTheFly {
 		// `end_part`; review of 5/8, item 7).
 		let this = Arc::clone(self);
 		context.runtime.spawn_cancellable_background_task(async move {
+			// bLIP-36 F9: a record in D or E whose parts all ended at the margin goes back to B,
+			// and a locked purchase it ends is ended too (F9 design §7). A purchase still
+			// signed is ended by its funding's fate (`check_sales`).
+			for (key, _) in &near {
+				if let (_, Some(outcome)) = this.records.end_unrelayed(key, now) {
+					this.end_purchase(key, &outcome).await;
+				}
+			}
 			let keys = expired.into_iter().map(|(key, _, _)| key);
 			for key in keys.chain(near.into_iter().map(|(key, _)| key)) {
 				let _ = this.records.save(&key).await;
@@ -1658,6 +1666,7 @@ impl OnTheFly {
 	/// never cancelled: our signature may have left the node.
 	pub(crate) async fn sign_sale(
 		self: &Arc<Self>, customer: PublicKey, channel_id: ChannelId,
+		unsigned_transaction: &bitcoin::Transaction,
 	) -> bool {
 		let context = match self.context.get() {
 			Some(context) => context,
@@ -1676,15 +1685,30 @@ impl OnTheFly {
 						txid,
 						funding_feerate_sat_per_1000_weight,
 						..
-					} => Some((sold.clone(), txid, funding_feerate_sat_per_1000_weight)),
+					} => Some((
+						sold.clone(),
+						txid,
+						funding_feerate_sat_per_1000_weight,
+						candidate.contribution.clone(),
+					)),
 					_ => None,
 				}
 			})
 		});
-		let (channel, (sold, txid, feerate)) = match (channel, being_signed) {
+		let (channel, (sold, txid, feerate, ours)) = match (channel, being_signed) {
 			(Some(channel), Some(signing)) => (channel, signing),
 			_ => return self.refuse_to_sign(&channel_id, "no round selling funds is being signed"),
 		};
+		// Stage F design §10 J (Esra, 2026-12-09, option a): the customer may pay only its share
+		// of the fee, out of its channel balance; funds of its own (an input, even netted by its
+		// own change, or an output) are refused. Its contribution's amount can't show an input
+		// netted by its change, so the transaction is read here: every input but the shared one,
+		// and every output but the new funding one, must be ours.
+		if unsigned_transaction.compute_txid() != txid
+			|| !seller::only_ours_and_shared(unsigned_transaction, ours.as_ref())
+		{
+			return self.refuse_to_sign(&channel_id, "the customer added inputs or outputs");
+		}
 		if self
 			.records
 			.funded(Some(&channel_id))
@@ -1779,8 +1803,7 @@ impl OnTheFly {
 		}
 		if self.records.save(&key).await.is_err() {
 			// Nothing signed yet: back to B with its parts ended, and the round cancelled.
-			let ended =
-				self.records.modify(&key, now_secs(), |r| r.end_unrelayed()).unwrap_or_default();
+			let (ended, _) = self.records.end_unrelayed(&key, now_secs());
 			self.fail_all(context, &ended);
 			let _ = self.records.save(&key).await;
 			self.purchases.end(&(customer, txid), purchases::PurchaseEnd::Void, None).await;
@@ -1799,6 +1822,19 @@ impl OnTheFly {
 			shares.len()
 		);
 		true
+	}
+
+	/// Ends the purchase a relay's `outcome` is for: paid if every fee share was collected,
+	/// unpaid otherwise. Only a locked purchase ends so; before the lock its funding's own
+	/// fate ends it ([`Self::check_sales`]).
+	pub(crate) async fn end_purchase(&self, key: &Key, outcome: &store::Outcome) {
+		let end = if outcome.paid() {
+			purchases::PurchaseEnd::Paid
+		} else {
+			purchases::PurchaseEnd::Unpaid
+		};
+		let purchase = (key.0, outcome.funding.funding_txid);
+		self.purchases.end(&purchase, end, Some(outcome.fee_collected_msat)).await;
 	}
 
 	fn has_open_purchases(&self) -> bool {
@@ -1882,6 +1918,19 @@ impl OnTheFly {
 			let now = now_secs();
 			match place {
 				Some(FundingPlace::Locked) => {
+					// The purchase first: the record's `locked` lets the relay go, and its
+					// outcome ends only a locked purchase. Not saved: tried again on the tick.
+					if purchase.state == purchases::PurchaseState::Signed {
+						if !self.purchases.lock(&purchase.key()).await {
+							continue;
+						}
+						log_info!(
+							self.logger,
+							"Customer {}'s purchase {} locked: its parts are to be relayed",
+							purchase.customer,
+							txid
+						);
+					}
 					if self.records.mark_funding(&key, &txid, now, |f| {
 						let changed = !f.locked || !f.exchanged;
 						f.locked = true;
@@ -1890,13 +1939,16 @@ impl OnTheFly {
 					}) {
 						let _ = self.records.save(&key).await;
 					}
-					if self.purchases.lock(&purchase.key()).await {
-						log_info!(
-							self.logger,
-							"Customer {}'s purchase {} locked: its parts are to be relayed",
-							purchase.customer,
-							txid
-						);
+					// Every part ended before the lock (their margin) and none was relayed: the
+					// funding locked with nothing to collect, and no relay outcome will come.
+					let nothing_relayed = self.records.get(&key).map_or(true, |r| {
+						!r.funding.is_some_and(|f| f.funding_txid == txid)
+							&& r.parts.iter().all(|p| p.relay.is_none())
+					});
+					if nothing_relayed {
+						self.purchases
+							.end(&purchase.key(), purchases::PurchaseEnd::Unpaid, Some(0))
+							.await;
 					}
 				},
 				Some(FundingPlace::Negotiated) => {
@@ -1916,10 +1968,10 @@ impl OnTheFly {
 						.get(&key)
 						.is_some_and(|r| r.funding.is_some_and(|f| f.funding_txid == txid));
 					if funded {
-						let ended = self
-							.records
-							.modify(&key, now, |r| r.end_unrelayed())
-							.unwrap_or_default();
+						let (ended, outcome) = self.records.end_unrelayed(&key, now);
+						if let Some(outcome) = outcome {
+							self.end_purchase(&key, &outcome).await;
+						}
 						if !ended.is_empty() {
 							log_info!(
 								self.logger,
@@ -2002,39 +2054,6 @@ impl OnTheFly {
 			.into_iter()
 			.map(|(id, offer_id, state)| (id, offer_id, format!("{:?}", state)))
 			.collect()
-	}
-
-	/// bLIP-36 F10: stands in for F9 until it is built. Moves `customer`'s `payment_hash` record
-	/// to phase D, signed for `funding_txid` on `channel_id`, its parts not ended taking
-	/// `fees_msat` in order, stops its timer, and saves it; with `locked`, the funding is locked,
-	/// and the relay is tried at once. Called again with `locked`, it locks a record in D.
-	pub(crate) async fn test_sign_purchase(
-		self: &Arc<Self>, customer: PublicKey, payment_hash: PaymentHash, channel_id: ChannelId,
-		funding_txid: bitcoin::Txid, fees_msat: Vec<u64>, locked: bool,
-	) -> Result<(), String> {
-		let key = (customer, payment_hash);
-		let set = self.records.modify(&key, now_secs(), |record| {
-			let live: Vec<&mut Part> =
-				record.parts.iter_mut().filter(|p| p.state != PartState::Ended).collect();
-			if live.len() != fees_msat.len() {
-				return Err(format!("{} live parts, {} fees", live.len(), fees_msat.len()));
-			}
-			for (part, fee_msat) in live.into_iter().zip(&fees_msat) {
-				part.fee_msat = Some(*fee_msat);
-			}
-			record.leave_negotiation();
-			record.phase = Phase::Signed;
-			record.deadline = None;
-			record.funding =
-				Some(store::Funding { channel_id, funding_txid, exchanged: true, locked });
-			Ok(())
-		});
-		set.ok_or("no record")??;
-		self.records.save(&key).await.map_err(|e| e.to_string())?;
-		if locked {
-			self.relay(Some(customer));
-		}
-		Ok(())
 	}
 
 	/// bLIP-36 F10: notes the `funding_fee` of each part of a claimable payment: rust-lightning

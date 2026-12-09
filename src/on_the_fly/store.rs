@@ -377,31 +377,6 @@ impl Record {
 		true
 	}
 
-	/// bLIP-36 F9: in D or E, ends every part not yet relayed and not already ended (the funding
-	/// won't happen, the channel closed, or a part neared its expiry). If no part was handed to
-	/// the relay, the record goes back to B without its funding or shares: a later attempt for
-	/// the hash is offered again. Returns the parts the caller fails upstream, once.
-	pub(crate) fn end_unrelayed(&mut self) -> Vec<InterceptId> {
-		if !matches!(self.phase, Phase::Signed | Phase::Relayed) {
-			return Vec::new();
-		}
-		let mut ended = Vec::new();
-		for part in self.parts.iter_mut().filter(|p| p.relay.is_none()) {
-			if part.state != PartState::Ended {
-				part.state = PartState::Ended;
-				ended.push(part.intercept_id);
-			}
-		}
-		if self.parts.iter().all(|p| p.relay.is_none()) {
-			self.phase = Phase::Offered;
-			self.funding = None;
-			for part in self.parts.iter_mut() {
-				part.fee_msat = None;
-			}
-		}
-		ended
-	}
-
 	/// bLIP-36 4/8: adds `part`, offered. A record in B holding only ended parts, or parts of an
 	/// earlier run, takes it as one more part (design §6). The hash's timer is (re)started only
 	/// when its `will_add_htlc` is sent ([`Records::while_offered`]). Drops no tombstone: see
@@ -488,7 +463,17 @@ impl Record {
 					&& p.relay.is_none()
 					&& near_its_expiry(p.cltv_expiry, height)
 			});
-			return if near { self.end_unrelayed() } else { Vec::new() };
+			if !near {
+				return Vec::new();
+			}
+			let mut ended = Vec::new();
+			for part in self.parts.iter_mut().filter(|p| p.relay.is_none()) {
+				if part.state != PartState::Ended {
+					part.state = PartState::Ended;
+					ended.push(part.intercept_id);
+				}
+			}
+			return ended;
 		}
 		let near = self
 			.parts
@@ -2237,12 +2222,14 @@ mod tests {
 		}
 		fn write_async(
 			&self, _: &str, _: &str, _: &str, _: Vec<u8>,
-		) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), io::Error>> + Send>> {
+		) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), io::Error>> + Send>>
+		{
 			failed()
 		}
 		fn remove_async(
 			&self, _: &str, _: &str, _: &str, _: bool,
-		) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), io::Error>> + Send>> {
+		) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), io::Error>> + Send>>
+		{
 			failed()
 		}
 		fn list_async(
@@ -2279,12 +2266,14 @@ mod tests {
 		}
 		fn write_async(
 			&self, p: &str, s: &str, k: &str, v: Vec<u8>,
-		) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), io::Error>> + Send>> {
+		) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), io::Error>> + Send>>
+		{
 			self.0.write_async(p, s, k, v)
 		}
 		fn remove_async(
 			&self, p: &str, s: &str, k: &str, lazy: bool,
-		) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), io::Error>> + Send>> {
+		) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), io::Error>> + Send>>
+		{
 			self.0.remove_async(p, s, k, lazy)
 		}
 		fn list_async(
@@ -3217,7 +3206,7 @@ mod tests {
 		assert!(records.get(&unknown).is_none(), "no record is made");
 	}
 
-	fn funding(channel: u8) -> Funding {
+	fn funding_on(channel: u8) -> Funding {
 		Funding {
 			channel_id: ChannelId([channel; 32]),
 			funding_txid: Txid::from_byte_array([9; 32]),
@@ -3248,36 +3237,35 @@ mod tests {
 		};
 		let shares = [(InterceptId([1; 32]), 700), (InterceptId([3; 32]), 0)];
 		let mut r = in_c();
-		assert!(!r.sign(funding(6), &shares), "another channel");
-		assert!(!r.sign(funding(5), &shares[..1]), "a share missing");
-		assert!(!r.sign(funding(5), &[shares[1], shares[0]]), "out of order");
+		assert!(!r.sign(funding_on(6), &shares), "another channel");
+		assert!(!r.sign(funding_on(5), &shares[..1]), "a share missing");
+		assert!(!r.sign(funding_on(5), &[shares[1], shares[0]]), "out of order");
 		assert_eq!(r, in_c());
-		assert!(r.sign(funding(5), &shares));
+		assert!(r.sign(funding_on(5), &shares));
 		assert_eq!(r.phase, Phase::Signed);
-		assert_eq!(r.funding, Some(funding(5)));
+		assert_eq!(r.funding, Some(funding_on(5)));
 		assert_eq!(
 			r.parts.iter().map(|p| p.fee_msat).collect::<Vec<_>>(),
 			vec![Some(700), None, Some(0)]
 		);
 		assert_eq!((r.deadline, r.negotiation, r.round_accepted), (None, None, false));
-		assert!(!r.sign(funding(5), &shares), "once");
+		assert!(!r.sign(funding_on(5), &shares), "once");
 		let mut b = in_c();
 		b.phase = Phase::Offered;
-		assert!(!b.sign(funding(5), &shares), "not from B");
+		assert!(!b.sign(funding_on(5), &shares), "not from B");
 	}
 
 	/// bLIP-36 F9: in D, the timer, a disconnect and a refusal end nothing (the parts are kept
-	/// until relayed, lines 169 and 184-187); `end_unrelayed` ends the parts not yet relayed, and
-	/// with none relayed the record goes back to B without its funding.
+	/// until relayed, lines 169 and 184-187).
 	#[test]
-	fn a_record_in_d_keeps_its_parts_until_ended_unrelayed_then_goes_back_to_b() {
+	fn a_record_in_d_keeps_its_parts_through_the_timer_a_disconnect_and_a_refusal() {
 		let in_d = || {
 			let mut r = record(
 				Phase::Signed,
 				vec![part(1, PartState::Offered), part(2, PartState::Restored)],
 				NOW,
 			);
-			r.funding = Some(funding(5));
+			r.funding = Some(funding_on(5));
 			r.parts[0].fee_msat = Some(10);
 			r.deadline = Some(Instant::now());
 			r
@@ -3287,17 +3275,6 @@ mod tests {
 		assert_eq!(r.begin_ending(), vec![]);
 		assert_eq!(r.end_refused(&[101; 32], Run([0; 16]), Connection(0)), None);
 		assert_eq!(r.parts, in_d().parts);
-		assert_eq!(r.end_unrelayed(), vec![InterceptId([1; 32]), InterceptId([2; 32])]);
-		assert_eq!(r.phase, Phase::Offered);
-		assert_eq!((r.funding, r.parts[0].fee_msat), (None, None));
-		assert_eq!(r.end_unrelayed(), vec![], "once");
-
-		// A part handed to the relay stays, and so does the funding.
-		let mut r = in_d();
-		r.parts[0].relay = Some(Relay::HandedOff { incoming_cltv_expiry: None });
-		assert_eq!(r.end_unrelayed(), vec![InterceptId([2; 32])]);
-		assert_eq!((r.phase, r.funding), (Phase::Signed, Some(funding(5))));
-		assert_eq!(r.parts[0].state, PartState::Offered);
 	}
 
 	/// bLIP-36 F9, lines 203-205: in D, a part not yet relayed near its expiry, restored ones
@@ -3309,9 +3286,9 @@ mod tests {
 			vec![part(1, PartState::Restored), part(2, PartState::Offered)],
 			NOW,
 		);
-		r.funding = Some(funding(5));
+		r.funding = Some(funding_on(5));
 		let height_near_1 = 800_001 - EXPIRY_MARGIN_BLOCKS;
-		r.parts[0].relay = Some(Relay::HandedOff { incoming_cltv_expiry: None });
+		r.parts[0].relay = Some(Relay::HandedOff { incoming_cltv_expiry: None, payer: None });
 		assert_eq!(r.near_expiry(height_near_1), vec![], "the near one is relayed");
 		r.parts[0].relay = None;
 		assert_eq!(r.near_expiry(height_near_1 - 1), vec![], "not yet near");
