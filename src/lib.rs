@@ -182,6 +182,7 @@ pub use lsps_extension::{LspsExtensionHandler, LspsExtensionMessageKind};
 pub use message_handler::{
 	AppMessageHandler, APP_MESSAGES_FEATURE_BIT, APP_MESSAGE_TYPE, MAX_APP_MESSAGE_LEN,
 };
+pub use on_the_fly::purchase::{OnTheFlyFundingPolicy, OnTheFlyFundingRequest};
 pub use on_the_fly::seller::{SellerPolicy, SellerPolicyRequest};
 /// Blocknil patch (bLIP-36 4/8): test only (`blip36-test-peer`).
 #[cfg(feature = "blip36-test-peer")]
@@ -4192,6 +4193,18 @@ impl Node {
 		self.on_the_fly.test_relay_state(customer, payment_hash)
 	}
 
+	/// Stage F 5/7: holds the wallet's asks for room (`true`), so the offers it gathers stay
+	/// open until its deadline, or lets them go.
+	pub fn blip36_test_hold_asks(&self, hold: bool) {
+		self.on_the_fly.test_hold_asks(hold);
+	}
+
+	/// Stage F 5/7: as a provider, waits `delay` before F8 cancels a sale at its signing step
+	/// (until F9 signs sales), so that the wallet's signing step runs first.
+	pub fn blip36_test_delay_sale_cancel(&self, delay: Option<Duration>) {
+		self.on_the_fly.set_test_sale_cancel_delay(delay);
+	}
+
 	/// Every bLIP-36 message this node received, in order (4/8).
 	pub fn blip36_test_peer_received(&self) -> Vec<on_the_fly::Blip36TestMessage> {
 		self.on_the_fly.test_received()
@@ -4530,6 +4543,16 @@ impl Node {
 	/// `accept_underpaying_htlcs`). `None` refuses every such fee again (the default).
 	pub fn set_fee_provider(&self, provider: Option<PublicKey>) {
 		self.provider_fees.set_fee_provider(provider);
+	}
+
+	/// Blocknil patch (bLIP-36 5/7, stage F's F12): the policy that answers yes or no before the
+	/// wallet asks its provider for room for a payment it was offered (`will_add_htlc`), shown
+	/// the amount, the room, the most the provider can keep and the wallet's on-chain share.
+	/// `None` (the default) answers no: every such payment is refused
+	/// (`temporary_node_failure`). Called on the node's background tick; keep it quick.
+	#[cfg(not(feature = "uniffi"))]
+	pub fn set_on_the_fly_funding_policy(&self, policy: Option<OnTheFlyFundingPolicy>) {
+		self.on_the_fly.set_policy(policy);
 	}
 
 	/// Our provider may keep up to `fee_msat` out of the payment `payment_hash` (all its parts

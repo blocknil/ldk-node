@@ -32,6 +32,7 @@ pub(crate) mod funding_fee;
 pub(crate) mod manager_writes;
 pub(crate) mod msgs;
 pub(crate) mod owed;
+pub mod purchase;
 pub(crate) mod relay;
 pub(crate) mod seller;
 pub(crate) mod send_only;
@@ -43,6 +44,7 @@ use std::time::{Duration, Instant};
 
 use bitcoin::constants::ChainHash;
 use bitcoin::secp256k1::PublicKey;
+use buyer::Offered as _;
 use lightning::ln::channelmanager::{InterceptId, OfferedHtlc};
 use lightning::ln::liquidity_ads::RequestFunds;
 use lightning::ln::msgs::{DecodeError, ErrorAction, MessageSendEvent, WarningMessage};
@@ -198,6 +200,54 @@ pub(crate) struct Context {
 	pub(crate) our_rates: Vec<lightning::ln::liquidity_ads::FundingRate>,
 }
 
+/// bLIP-36 5/7 (F12, design §10 J): the dust limit a wallet's balance must keep after it pays its
+/// share of the splice's fee: LDK's own (`MIN_CHAN_DUST_LIMIT_SATOSHIS`), as LDK sets its holder
+/// dust limit.
+const DUST_LIMIT_SATS: u64 = 354;
+
+/// What the wallet does at `FundingTransactionReadyForSigning` (F12 step 11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Signing {
+	/// Not a purchase of ours: the usual signing.
+	NotAPurchase,
+	/// A purchase whose fee owed is on record: sign.
+	Sign,
+	/// A purchase not to sign: cancel the round.
+	Cancel,
+}
+
+/// The payment hash a refusal names.
+fn answer_hash(answer: &OnTheFlyMessage) -> Option<PaymentHash> {
+	match answer {
+		OnTheFlyMessage::WillFailHtlc(m) => Some(m.payment_hash),
+		OnTheFlyMessage::WillFailMalformedHtlc(m) => Some(m.payment_hash),
+		_ => None,
+	}
+}
+
+/// How a failed negotiation ends our round (design §7 F12 step 9).
+fn reason_ended(reason: &lightning::events::NegotiationFailureReason) -> purchase::Ended {
+	use lightning::events::NegotiationFailureReason as R;
+	match reason {
+		R::CannotInitiateRbf => purchase::Ended::Busy,
+		R::PeerDisconnected => purchase::Ended::Gone,
+		_ => purchase::Ended::Over,
+	}
+}
+
+/// How a refused hand-in ends our round (design §7 F12 step 8). A contribution of ours already
+/// pending (another splice of ours) is waited for, as a splice pending is.
+fn contribution_ended(
+	error: &lightning::ln::channelmanager::SpliceContributionError,
+) -> purchase::Ended {
+	use lightning::ln::channelmanager::SpliceContributionError as E;
+	match error {
+		E::ContributionPending => purchase::Ended::Busy,
+		E::NegotiationFailed { reason } => reason_ended(reason),
+		E::ChannelUnavailable => purchase::Ended::Over,
+	}
+}
+
 /// Blocknil patch: the provider's bLIP-36 state (see the module's doc).
 pub(crate) struct OnTheFly {
 	/// `Config::on_the_fly_funding`.
@@ -222,11 +272,25 @@ pub(crate) struct OnTheFly {
 	/// bLIP-36 4/7: the wallet's provider (`Node::set_fee_provider`), set at build. Offers from
 	/// any other node are dropped (design §7).
 	fee_provider: OnceLock<Arc<RwLock<Option<PublicKey>>>>,
+	/// bLIP-36 5/7 (stage F, F12): the wallet's purchases, one per payment handed on.
+	rounds: purchase::Rounds,
+	/// bLIP-36 5/7: the application's yes or no before the wallet asks
+	/// (`Node::set_on_the_fly_funding_policy`). None: no.
+	policy: Mutex<Option<purchase::OnTheFlyFundingPolicy>>,
 	/// Test only (`blip36-test-peer`): every payment hash whose offers reached its total, in order.
 	#[cfg(feature = "blip36-test-peer")]
 	test_complete: Mutex<Vec<PaymentHash>>,
 	/// bLIP-36 F8: the provider's policy for a sale. None: nothing is sold.
 	seller_policy: RwLock<Option<SellerPolicy>>,
+	/// Test only (`blip36-test-peer`): F12 doesn't ask while set, so F11's tests see the offers
+	/// as gathered, and the wallet's deadline alone ends them.
+	#[cfg(feature = "blip36-test-peer")]
+	test_hold_asks: std::sync::atomic::AtomicBool,
+	/// Test only (`blip36-test-peer`): as a provider, how long F8 waits before it cancels a
+	/// sale at its signing step, so that F12's tests see the wallet's signing step first (until
+	/// F9 signs sales).
+	#[cfg(feature = "blip36-test-peer")]
+	test_sale_cancel_delay: Mutex<Option<Duration>>,
 	/// Test only (`blip36-test-peer`): every bLIP-36 message received, in order.
 	#[cfg(feature = "blip36-test-peer")]
 	test_received: Mutex<Vec<(PublicKey, OnTheFlyMessage)>>,
@@ -291,9 +355,15 @@ impl OnTheFly {
 			peer_manager: OnceLock::new(),
 			buyer: buyer::Buyer::new(),
 			fee_provider: OnceLock::new(),
+			rounds: purchase::Rounds::new(),
+			policy: Mutex::new(None),
 			#[cfg(feature = "blip36-test-peer")]
 			test_complete: Mutex::new(Vec::new()),
 			seller_policy: RwLock::new(None),
+			#[cfg(feature = "blip36-test-peer")]
+			test_hold_asks: std::sync::atomic::AtomicBool::new(false),
+			#[cfg(feature = "blip36-test-peer")]
+			test_sale_cancel_delay: Mutex::new(None),
 			#[cfg(feature = "blip36-test-peer")]
 			test_received: Mutex::new(Vec::new()),
 			#[cfg(feature = "blip36-test-peer")]
@@ -750,12 +820,7 @@ impl OnTheFly {
 				self.refused(peer, connection, msg.payment_hash, msg.id, failure);
 			},
 			OnTheFlyMessage::WillAddHtlc(msg) => self.will_add(peer, connection, msg),
-			msg => log_debug!(
-				self.logger,
-				"Dropped an on-the-fly funding message from {}: {:?}",
-				peer,
-				msg
-			),
+			OnTheFlyMessage::CancelOnTheFlyFunding(msg) => self.funding_cancelled(peer, msg),
 		}
 	}
 
@@ -828,15 +893,459 @@ impl OnTheFly {
 				payment_hash,
 				id
 			);
-			self.offers_complete(complete);
+			self.offers_complete(peer, complete);
 		}
 	}
 
-	/// bLIP-36 4/7: the offers of `payment_hash` and what LDK holds of it reached its total. F12
-	/// asks for the room here, once per payment; until then the offers wait for the deadline.
-	fn offers_complete(&self, _payment_hash: PaymentHash) {
+	/// bLIP-36 4/7: the offers of `payment_hash` and what LDK holds of it reached its total, once
+	/// per payment. F12 asks for the room on the next tick (within 5 s): not here, inside the
+	/// `PeerManager`, as the application's policy is called on the way.
+	fn offers_complete(&self, provider: PublicKey, payment_hash: PaymentHash) {
 		#[cfg(feature = "blip36-test-peer")]
-		self.test_complete.lock().expect("lock").push(_payment_hash);
+		self.test_complete.lock().expect("lock").push(payment_hash);
+		self.rounds.handed(payment_hash, provider);
+	}
+
+	/// bLIP-36 5/7 (F12): sets the application's policy, which answers yes or no before the
+	/// wallet asks its provider for room. None (the default) answers no.
+	pub(crate) fn set_policy(&self, policy: Option<purchase::OnTheFlyFundingPolicy>) {
+		*self.policy.lock().expect("lock") = policy;
+	}
+
+	/// bLIP-36 5/7 (F12): asks for every round that can ask now (one per provider at a time).
+	/// Runs on the tick and after the events that free a provider. Returns whether a message was
+	/// queued.
+	pub(crate) fn ask_ready(&self) -> bool {
+		#[cfg(feature = "blip36-test-peer")]
+		if self.test_hold_asks.load(std::sync::atomic::Ordering::Acquire) {
+			return false;
+		}
+		let mut sent = false;
+		for (payment_hash, provider) in self.rounds.to_ask() {
+			sent |= self.ask(payment_hash, provider);
+		}
+		sent
+	}
+
+	/// bLIP-36 5/7 (F12; design §7 F12 steps 1-8): asks `provider` for room for `payment_hash`,
+	/// or refuses its offers. Returns whether a message was queued.
+	fn ask(&self, payment_hash: PaymentHash, provider: PublicKey) -> bool {
+		use crate::fee_estimator::{ConfirmationTarget, FeeEstimator as _};
+		use lightning::ln::liquidity_ads::{PaymentDetails, RequestFunds};
+		let context = match self.context.get() {
+			Some(context) => context,
+			None => return false,
+		};
+		let cm = &context.channel_manager;
+		let hash = crate::hex_utils::to_string(&payment_hash.0);
+		let (_, offers) = match self.buyer.complete_offers(&payment_hash) {
+			Some(offers) => offers,
+			None => {
+				// Its offers ended (the deadline, a disconnect, a change of provider).
+				self.rounds.forget(&payment_hash);
+				return false;
+			},
+		};
+		// The channel with the provider: the largest usable one (the wallet has one).
+		let channel = cm
+			.list_channels_with_counterparty(&provider)
+			.into_iter()
+			.filter(|c| c.is_usable)
+			.max_by_key(|c| c.channel_value_satoshis);
+		let channel = match channel {
+			Some(channel) => channel,
+			None => {
+				log_info!(
+					self.logger,
+					"No usable channel with our provider to ask on for {}",
+					hash
+				);
+				self.rounds.refused(&payment_hash, purchase::Ended::Over);
+				return false;
+			},
+		};
+		let offers_msat: u64 = offers.iter().map(|(amount, _)| *amount).sum();
+		// What the offers can pay a fee from: each less the least HTLC the channel takes
+		// (F8 item 7: the provider rejects a fee the parts can't carry).
+		let htlc_minimum_msat = channel.inbound_htlc_minimum_msat.unwrap_or(0);
+		let fee_limit_msat: u64 =
+			offers.iter().map(|(amount, _)| amount.saturating_sub(htlc_minimum_msat)).sum();
+		// The reserve we ask of the provider: LDK's v2 reserve, 1% of the channel's value, or
+		// none on a channel where it is zero today (`splice_reserve_sat`).
+		let their_reserve_ppm =
+			if channel.counterparty.unspendable_punishment_reserve == 0 { 0 } else { 10_000 };
+		let estimate = context.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding);
+		let feerate = purchase::bid_feerate(estimate);
+		let feerate_per_kw = feerate.to_sat_per_kwu().min(u32::MAX as u64) as u32;
+		let rates = cm.peer_will_fund_rates(&provider);
+		let ask = match purchase::plan(
+			rates.as_ref(),
+			offers_msat,
+			channel.inbound_capacity_msat,
+			their_reserve_ppm,
+			fee_limit_msat,
+			feerate_per_kw,
+		) {
+			Ok(ask) => ask,
+			Err(no) => {
+				// bLIP-36 lines 216-217, and design §10 N: `temporary_node_failure`.
+				log_info!(self.logger, "Not asking our provider for room for {}: {:?}", hash, no);
+				return self.refuse_payment(&payment_hash, |o| o.busy_failure());
+			},
+		};
+		// Design §7 F12 step 5 (§10 U): the invoice must last 10 more minutes.
+		let expiry = offers.first().and_then(|(_, o)| o.payment_expiry_time());
+		if !purchase::invoice_lasts(expiry, now_secs()) {
+			log_info!(self.logger, "Not asking for room for {}: its invoice ends too soon", hash);
+			return self
+				.refuse_payment(&payment_hash, |o| cm.offered_htlc_payment_details_failure(o));
+		}
+		let template = match cm.splice_channel(&channel.channel_id, &provider) {
+			Ok(template) => template,
+			Err(e) => {
+				log_info!(self.logger, "Can't splice with our provider for {}: {:?}", hash, e);
+				self.rounds.refused(&payment_hash, purchase::Ended::Over);
+				return false;
+			},
+		};
+		// Design §10 J: a fee-only contribution when the balance pays our share of the splice's
+		// fee and leaves at least the dust limit; otherwise nothing.
+		let balance_sat = channel.outbound_capacity_msat / 1000;
+		let contribution = template
+			.clone()
+			.fee_only(feerate, feerate)
+			.ok()
+			.filter(|c| c.estimated_fee().to_sat().saturating_add(DUST_LIMIT_SATS) <= balance_sat)
+			.map_or_else(|| template.nothing(feerate), Ok);
+		let contribution = match contribution {
+			Ok(contribution) => contribution,
+			Err(e) => {
+				log_error!(self.logger, "No contribution to ask with for {}: {:?}", hash, e);
+				self.rounds.refused(&payment_hash, purchase::Ended::Over);
+				return false;
+			},
+		};
+		let request = purchase::OnTheFlyFundingRequest {
+			payment_hash,
+			amount_msat: offers_msat,
+			requested_sats: ask.requested_sats,
+			fee_msat: ask.fee_msat,
+			onchain_share_sat: contribution.estimated_fee().to_sat(),
+			feerate_per_kw,
+		};
+		// The policy is shown an ask once, and again only if it costs more than what it said
+		// yes to: a busy channel retries on every tick (review of F12, M3).
+		let cost_msat = ask.fee_msat.saturating_add(request.onchain_share_sat.saturating_mul(1000));
+		if self.rounds.approved(&payment_hash).map_or(true, |yes| cost_msat > yes) {
+			let policy = self.policy.lock().expect("lock").clone();
+			if !policy.map_or(false, |policy| policy(&request)) {
+				log_info!(self.logger, "The policy said no to asking for room for {}", hash);
+				return self.refuse_payment(&payment_hash, |o| o.busy_failure());
+			}
+			self.rounds.approve(&payment_hash, cost_msat);
+		}
+		let funds = RequestFunds {
+			requested_sats: ask.requested_sats,
+			funding_rate: ask.rate,
+			payment_details: PaymentDetails::FromFutureHtlc { payment_hashes: vec![payment_hash] },
+		};
+		let contribution = match contribution.with_funding_request(funds, ask.min_funding_sats) {
+			Ok(contribution) => contribution,
+			Err(e) => {
+				log_error!(self.logger, "The request for {} was refused: {:?}", hash, e);
+				self.rounds.refused(&payment_hash, purchase::Ended::Over);
+				return false;
+			},
+		};
+		// Locktime 0 (design §7 F12 step 7).
+		match cm.funding_contributed(&channel.channel_id, &provider, contribution, Some(0)) {
+			Ok(()) => {
+				log_info!(
+					self.logger,
+					"Asked our provider for {} sats of room for {} (fee up to {} msat)",
+					ask.requested_sats,
+					hash,
+					ask.fee_msat
+				);
+				self.rounds.asked(&payment_hash, channel.channel_id);
+			},
+			Err(e) => {
+				log_info!(self.logger, "Asking for room for {} was refused: {:?}", hash, e);
+				self.rounds.refused(&payment_hash, contribution_ended(&e));
+			},
+		}
+		false
+	}
+
+	/// bLIP-36 5/7 (F12, design §7 F12 step 11): at `FundingTransactionReadyForSigning` for
+	/// `funding_txid` on `channel_id`, whether the wallet signs.
+	///
+	/// - Not a round of this run, but a fee record exists for the txid and this payment (F13;
+	///   the event is raised again after a restart): sign again, never cancel (review B1). The
+	///   provider may hold our `commitment_signed`.
+	/// - The round being signed carries no request of ours paid with type 128: not a purchase;
+	///   the usual signing goes on.
+	/// - A purchase that is a round of this run, still asked, whose offers still make the
+	///   payment (the deadline not passed, `recheck_offered_htlcs` naming none, what LDK holds
+	///   plus the offers still the total; review H2), and whose fee, from what the seller adds,
+	///   fits in the offers: the record is saved (F13), then sign. The offers are closed: no
+	///   `will_fail_htlc` may follow. A save that fails cancels (F1's carry-over). A cancel
+	///   that lands while the record is saved cancels too: nothing of ours has left yet (the
+	///   fork holds our `commitment_signed`), and F13 removes the record once the round is gone.
+	/// - Offers that no longer make the payment: refused, then cancel.
+	/// - Any other purchase (cancelled, a restart before its record was saved): cancel.
+	///   Nothing of ours has left.
+	pub(crate) async fn signing(
+		&self, channel_id: &ChannelId, provider: &PublicKey, funding_txid: &bitcoin::Txid,
+	) -> Signing {
+		use lightning::ln::channel_state::SpliceCandidateStatus;
+		use lightning::ln::liquidity_ads::PaymentDetails;
+		let context = match self.context.get() {
+			Some(context) => context,
+			None => return Signing::NotAPurchase,
+		};
+		let cm = &context.channel_manager;
+		let channel = match cm
+			.list_channels_with_counterparty(provider)
+			.into_iter()
+			.find(|c| c.channel_id == *channel_id)
+		{
+			Some(channel) => channel,
+			None => return Signing::NotAPurchase,
+		};
+		// The round being signed, and our contribution to it.
+		let candidate = channel.splice_details.as_ref().and_then(|details| {
+			details.candidates.iter().find_map(|c| match &c.status {
+				// Only a round we started: a purchase is never merged into the provider's
+				// (review of F12, N2).
+				SpliceCandidateStatus::AwaitingSignatures {
+					txid,
+					new_channel_value_satoshis,
+					is_initiator: true,
+					..
+				} if txid == funding_txid => c
+					.contribution
+					.clone()
+					.map(|contribution| (contribution, *new_channel_value_satoshis)),
+				_ => None,
+			})
+		});
+		let (contribution, new_value_sat) = match candidate {
+			Some(candidate) => candidate,
+			None => return Signing::NotAPurchase,
+		};
+		let request = match contribution.funding_request() {
+			Some(request) => request.clone(),
+			None => return Signing::NotAPurchase,
+		};
+		let payment_hash = match &request.payment_details {
+			PaymentDetails::FromFutureHtlc { payment_hashes } if payment_hashes.len() == 1 => {
+				payment_hashes[0]
+			},
+			// Only type 128, one hash, is asked for in stage F (§10 K, S); G7 adds 130 here.
+			_ => return Signing::NotAPurchase,
+		};
+		let hash = crate::hex_utils::to_string(&payment_hash.0);
+		// One lock each: the round is now Signing, the offers left alone by the deadline, until
+		// the step ends (review of F12, M1).
+		if !self.rounds.begin_signing(&payment_hash, channel_id, provider) {
+			// No round of this run asked for it: the event raised again after a restart, for a
+			// round whose fee for this very payment is on record (F13). Sign again, never
+			// cancel: the provider may hold our commitment_signed (review B1). A record for the
+			// txid alone is not enough: a later round can have the same txid, for another
+			// payment or a retry of this one (locktime 0, same coins), and a round of this run
+			// goes through the steps below (review of F12, the regtest's second payment).
+			if self.owed.for_txid(funding_txid).iter().any(|o| o.payment_hash == payment_hash) {
+				log_info!(
+					self.logger,
+					"Signing {} again: its fee owed for {} is on record",
+					funding_txid,
+					hash
+				);
+				return Signing::Sign;
+			}
+			log_info!(
+				self.logger,
+				"Cancelling the purchase for {} in {}: not a request of this run still asked",
+				hash,
+				funding_txid
+			);
+			return Signing::Cancel;
+		}
+		let (amounts, max_cltv_expiry) = match self.buyer.begin_signing(&**cm, &payment_hash) {
+			Some(offers) => offers,
+			None => {
+				// Nothing signed yet: the offers are refused now rather than asked for again
+				// (review of F12, M2).
+				log_info!(
+					self.logger,
+					"Cancelling the purchase for {}: its offers no longer make the payment",
+					hash
+				);
+				if self.refuse_payment(&payment_hash, |o| o.busy_failure()) {
+					self.process_events();
+				}
+				return Signing::Cancel;
+			},
+		};
+		let htlc_minimum_msat = channel.inbound_htlc_minimum_msat.unwrap_or(0);
+		let limit_msat: u64 = amounts.iter().map(|a| a.saturating_sub(htlc_minimum_msat)).sum();
+		let (seller_sat, fee_msat) = match purchase::purchase_fee(
+			&request.funding_rate,
+			contribution.feerate().to_sat_per_kwu().min(u32::MAX as u64) as u32,
+			request.requested_sats,
+			new_value_sat,
+			channel.channel_value_satoshis,
+			contribution.net_value().to_sat(),
+			limit_msat,
+		) {
+			Ok(fee) => fee,
+			Err(no) => {
+				log_warn!(self.logger, "Cancelling the purchase for {}: {:?}", hash, no);
+				self.buyer.end_signing(&payment_hash);
+				return Signing::Cancel;
+			},
+		};
+		if let Err(e) = self
+			.owed
+			.save_provisional(
+				payment_hash,
+				*funding_txid,
+				*channel_id,
+				*provider,
+				fee_msat,
+				max_cltv_expiry,
+				now_secs(),
+			)
+			.await
+		{
+			log_error!(self.logger, "Cancelling the purchase for {}: its record: {}", hash, e);
+			self.buyer.end_signing(&payment_hash);
+			return Signing::Cancel;
+		}
+		// Cancelled or forgotten while the record was saved: nothing of ours has left yet (the
+		// fork holds our commitment_signed until we sign), so cancel; F13 removes the record
+		// once the round is gone.
+		if !self.rounds.signed(&payment_hash, *funding_txid, max_cltv_expiry) {
+			log_info!(
+				self.logger,
+				"Cancelling the purchase for {}: cancelled while its record was saved",
+				hash
+			);
+			self.buyer.end_signing(&payment_hash);
+			return Signing::Cancel;
+		}
+		self.buyer.close(&payment_hash);
+		log_info!(
+			self.logger,
+			"Signing the purchase for {} in {}: {} sats added, fee {} msat",
+			hash,
+			funding_txid,
+			seller_sat,
+			fee_msat
+		);
+		Signing::Sign
+	}
+
+	/// Refuses every open offer of `payment_hash` with `failure`, forgets its round, and sends
+	/// the answers. Only before the wallet signed (F12 keeps to it: a signed round is never
+	/// asked for again). Returns whether a message was queued.
+	fn refuse_payment(
+		&self, payment_hash: &PaymentHash,
+		failure: impl Fn(&OfferedHtlc) -> lightning::ln::channelmanager::OfferedHtlcFailure,
+	) -> bool {
+		self.rounds.forget(payment_hash);
+		let mut sent = false;
+		for (provider, connection, answer) in self.buyer.refuse_all(payment_hash, failure) {
+			log_info!(self.logger, "Refused an offer from {}: {}", provider, describe(&answer));
+			let _ = self.send(provider, connection, answer);
+			sent = true;
+		}
+		sent
+	}
+
+	/// Takes back our request on `channel_id` (`cancel_funding_contributed`), if it is still
+	/// ours to take back.
+	fn take_back(&self, channel_id: &ChannelId, provider: &PublicKey) {
+		if let Some(context) = self.context.get() {
+			if let Err(e) = context.channel_manager.cancel_funding_contributed(channel_id, provider)
+			{
+				log_debug!(self.logger, "Nothing to take back on {}: {:?}", channel_id, e);
+			}
+		}
+	}
+
+	/// bLIP-36 5/7 (F12, design §7 F12 step 9): a splice negotiation on `channel_id` failed.
+	pub(crate) fn splice_failed(
+		&self, channel_id: &ChannelId, reason: &lightning::events::NegotiationFailureReason,
+	) {
+		use lightning::ln::channel_state::SpliceCandidateStatus;
+		// The txids on the channel that can still confirm: a round signed for one of them is
+		// kept (review of F12, B2).
+		let live_txids: Vec<bitcoin::Txid> = self
+			.context
+			.get()
+			.and_then(|context| {
+				context
+					.channel_manager
+					.list_channels()
+					.into_iter()
+					.find(|c| c.channel_id == *channel_id)
+			})
+			.map(|c| {
+				// The channel's funding counts too: a purchase whose splice locked is kept until
+				// it is claimed (re-check of F12, m1).
+				let funding = c.funding_txo.map(|o| o.txid);
+				let candidates = c.splice_details.into_iter().flat_map(|details| {
+					details.candidates.into_iter().filter_map(|c| match c.status {
+						SpliceCandidateStatus::AwaitingSignatures { txid, .. }
+						| SpliceCandidateStatus::Negotiated { txid, .. } => Some(txid),
+						_ => None,
+					})
+				});
+				funding.into_iter().chain(candidates).collect()
+			})
+			.unwrap_or_default();
+		if let Some(payment_hash) =
+			self.rounds.negotiation_failed(channel_id, reason_ended(reason), &live_txids)
+		{
+			log_info!(
+				self.logger,
+				"Our request for room for {} ended: {:?}",
+				crate::hex_utils::to_string(&payment_hash.0),
+				reason
+			);
+			if self.ask_ready() {
+				self.process_events();
+			}
+		}
+	}
+
+	/// bLIP-36 5/7 (F12): `payment_hash` was claimed: its purchase is over, and the next one
+	/// with the same provider may ask.
+	pub(crate) fn payment_claimed(&self, payment_hash: &PaymentHash) {
+		if self.rounds.forget(payment_hash).is_some() && self.ask_ready() {
+			self.process_events();
+		}
+	}
+
+	/// bLIP-36 5/7 (F12, design §7 F12 step 10; bLIP-36 lines 233-234): our provider cancelled
+	/// the attempt. Our round there, asked and not signed, is taken back; its offers stay until
+	/// the deadline, and the wallet may ask once more.
+	fn funding_cancelled(&self, peer: PublicKey, msg: msgs::CancelOnTheFlyFunding) {
+		let ours = self.fee_provider.get().and_then(|p| *p.read().expect("lock"));
+		if ours != Some(peer) {
+			log_debug!(self.logger, "Dropped cancel_on_the_fly_funding from {}", peer);
+			return;
+		}
+		if let Some(payment_hash) = self.rounds.cancelled(&msg.channel_id, &msg.payment_hashes) {
+			log_info!(
+				self.logger,
+				"Our provider cancelled the funding for {}; taking our request back",
+				crate::hex_utils::to_string(&payment_hash.0)
+			);
+			self.take_back(&msg.channel_id, &peer);
+		}
 	}
 
 	/// bLIP-36 4/7: on the on-the-fly tick, forgets what a node that is no longer our provider
@@ -875,7 +1384,9 @@ impl OnTheFly {
 					"The offers of payment {} and the parts held reached its total",
 					crate::hex_utils::to_string(&payment_hash.0)
 				);
-				self.offers_complete(payment_hash);
+				if let Some(provider) = ours {
+					self.offers_complete(provider, payment_hash);
+				}
 			}
 		}
 		for (provider, connection, answer) in self.buyer.expire(Instant::now()) {
@@ -885,9 +1396,33 @@ impl OnTheFly {
 				provider,
 				describe(&answer)
 			);
+			// F12: a round still asked when its deadline ran out is taken back.
+			if let Some(payment_hash) = answer_hash(&answer) {
+				if let Some(purchase::Phase::Asked(channel_id)) = self.rounds.forget(&payment_hash)
+				{
+					self.take_back(&channel_id, &provider);
+				}
+			}
 			let _ = self.send(provider, connection, answer);
 			sent = true;
 		}
+		// F12: rounds of a node no longer our provider are forgotten, a request taken back.
+		for (node, channel_id) in self.rounds.keep_provider(ours) {
+			self.take_back(&channel_id, &node);
+		}
+		// F12: a signed purchase whose HTLCs can no longer come frees its provider (review of
+		// F12, B2).
+		if let Some(context) = self.context.get() {
+			let height = context.channel_manager.current_best_block().height;
+			for payment_hash in self.rounds.signed_expired(height) {
+				log_info!(
+					self.logger,
+					"The signed purchase for {} is over: its HTLCs can no longer come",
+					crate::hex_utils::to_string(&payment_hash.0)
+				);
+			}
+		}
+		sent |= self.ask_ready();
 		if sent {
 			self.process_events();
 		}
@@ -984,6 +1519,9 @@ impl OnTheFly {
 		// bLIP-36 4/7: what we gathered from this peer as our provider is gone with the old
 		// connection (bLIP-36 lines 196-200: it fails the offers).
 		self.buyer.peer_gone(&peer);
+		// bLIP-36 5/7 (F12): and so are our rounds with it not yet signed. LDK ends a
+		// negotiation itself on a disconnect, so nothing is taken back here.
+		let _ = self.rounds.provider_gone(&peer);
 		self.end_offers(&peer, || {
 			let mut state = self.state.lock().expect("lock");
 			state.counter += 1;
@@ -1003,6 +1541,8 @@ impl OnTheFly {
 	pub(crate) fn peer_disconnected(self: &Arc<Self>, peer: &PublicKey) {
 		// bLIP-36 4/7: the offers we gathered from it, as our provider, are gone.
 		self.buyer.peer_gone(peer);
+		// bLIP-36 5/7 (F12): as at a new connection.
+		let _ = self.rounds.provider_gone(peer);
 		self.end_offers(peer, || {
 			let mut state = self.state.lock().expect("lock");
 			state.counter += 1;
@@ -1642,6 +2182,19 @@ impl OnTheFly {
 		self.buyer.set_deadline(deadline);
 	}
 
+	/// bLIP-36 5/7: holds F12's asks (`true`) or lets them go.
+	pub(crate) fn test_hold_asks(&self, hold: bool) {
+		self.test_hold_asks.store(hold, std::sync::atomic::Ordering::Release);
+	}
+
+	pub(crate) fn set_test_sale_cancel_delay(&self, delay: Option<Duration>) {
+		*self.test_sale_cancel_delay.lock().expect("lock") = delay;
+	}
+
+	pub(crate) fn test_sale_cancel_delay(&self) -> Option<Duration> {
+		*self.test_sale_cancel_delay.lock().expect("lock")
+	}
+
 	pub(crate) fn test_received(&self) -> Vec<Blip36TestMessage> {
 		use lightning::ln::wire::Type;
 		use lightning::util::ser::Writeable;
@@ -1755,6 +2308,7 @@ impl OnTheFly {
 	pub(crate) fn test_fault(&self, fault: Option<Blip36TestFault>) {
 		*self.test_fault.lock().expect("lock") = fault;
 		self.records.test_fail_saves(fault == Some(Blip36TestFault::SaveFails));
+		self.owed.test_fail_saves(fault == Some(Blip36TestFault::SaveFails));
 	}
 
 	fn test_fault_is(&self, fault: Blip36TestFault) -> bool {
