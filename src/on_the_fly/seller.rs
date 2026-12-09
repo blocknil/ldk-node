@@ -48,6 +48,20 @@ pub struct SellerPolicyRequest {
 	pub unpaid_purchases: u64,
 }
 
+/// The weight a splice's initiator pays for when it adds no inputs or outputs of its own: the
+/// transaction's common fields, the new funding output (P2WSH) and the input spending the old
+/// funding output, with the 2-of-2 witness. As rust-lightning counts it for an initiator's
+/// contribution (`funding.rs`, `estimate_transaction_fee`, at rust-lightning `6a656105`): 42 +
+/// 172 + 160 + 4 + 222. Exact to those weights: a buyer whose estimate runs higher is refused.
+pub(crate) const INITIATOR_FEE_SHARE_WEIGHT: u64 = 600;
+
+/// The most a customer that initiates the splice and adds nothing of its own pays toward its fee
+/// at `funding_feerate_per_kw`: [`INITIATOR_FEE_SHARE_WEIGHT`] at that feerate, rounded up (152
+/// sats at 253 sat/kw).
+pub(crate) fn initiator_fee_share_sats(funding_feerate_per_kw: u32) -> u64 {
+	(INITIATOR_FEE_SHARE_WEIGHT * funding_feerate_per_kw as u64 + 999) / 1000
+}
+
 /// The provider's policy: `true` to sell. With none set, nothing is sold.
 pub type SellerPolicy = Arc<dyn Fn(&SellerPolicyRequest) -> bool + Send + Sync>;
 
@@ -225,10 +239,18 @@ pub(crate) fn decide(s: &Snapshot) -> Decision {
 	{
 		return reject(Reason::Rate);
 	}
-	// 1b. The customer adds nothing to the splice: type 128 pays from the payment, and a
-	// purchase inside a splice-in or splice-out of the customer's is not sold in stage F
-	// (review of F8, finding 4).
-	if s.their_contribution_sats != 0 {
+	// 1b. The customer adds no funds of its own: type 128 pays from the payment, and a purchase
+	// inside a splice-in or splice-out of the customer's is not sold in stage F (review of F8,
+	// finding 4). It may pay its share of the on-chain fee as the splice's initiator, a negative
+	// contribution of at most that share at the round's feerate (stage F design §10 J; Esra,
+	// 2026-12-09, option a). Any output of its own would take at least the dust limit more.
+	// Paying less than 95% of the share fails the round later, at `tx_complete`, on the fee
+	// check of the initiator's side (BOLT 2's tolerance as rust-lightning applies it), after our
+	// coins are in it: refused here instead (review of the F8 fix, finding 1).
+	let share_sats = initiator_fee_share_sats(s.funding_feerate_per_kw) as i64;
+	let least_sats = share_sats * 95 / 100;
+	let pays = s.their_contribution_sats;
+	if pays != 0 && !(-share_sats..=-least_sats).contains(&pays) {
 		return reject(Reason::TheirContribution);
 	}
 	// 2. One hash (§10 S; eclair: "we only support funding a single payment_hash").
@@ -464,13 +486,29 @@ mod tests {
 		);
 		let r = with(rate(), 1_000_000);
 		assert_ne!(reason(decide_with(&r, two_parts(), |_| ())), Some(Reason::Rate));
+		// §10 J: none, or a negative contribution from 95% of the initiator's fee share at the
+		// round's feerate up to the share, is not refused for it; one sat past either end, or
+		// any funds added, are.
 		let r = request_128(150_000);
-		for contribution in [-1, 1] {
-			assert_eq!(
-				reason(decide_with(&r, two_parts(), |s| s.their_contribution_sats = contribution)),
-				Some(Reason::TheirContribution)
-			);
+		for feerate in [253, 1_000, 2_501] {
+			let share = initiator_fee_share_sats(feerate) as i64;
+			let with = |contribution| {
+				reason(decide_with(&r, two_parts(), |s| {
+					s.funding_feerate_per_kw = feerate;
+					s.their_contribution_sats = contribution;
+				}))
+			};
+			let least = share * 95 / 100;
+			for contribution in [0, -least, -share] {
+				assert_ne!(with(contribution), Some(Reason::TheirContribution), "{}", contribution);
+			}
+			for contribution in [-share - 1, -least + 1, -1, 1, i64::MIN, i64::MAX] {
+				assert_eq!(with(contribution), Some(Reason::TheirContribution), "{}", contribution);
+			}
 		}
+		assert_eq!(initiator_fee_share_sats(253), 152, "§10 J's figure");
+		assert_eq!(initiator_fee_share_sats(1_000), 600);
+		assert_eq!(initiator_fee_share_sats(0), 0);
 		assert!(!Reason::Rate.fails_the_hash() && !Reason::TheirContribution.fails_the_hash());
 	}
 
