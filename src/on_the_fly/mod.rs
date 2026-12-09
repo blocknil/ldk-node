@@ -31,6 +31,7 @@ pub(crate) mod buyer;
 pub(crate) mod manager_writes;
 pub(crate) mod msgs;
 pub(crate) mod owed;
+pub(crate) mod seller;
 pub(crate) mod send_only;
 pub(crate) mod store;
 
@@ -41,6 +42,7 @@ use std::time::{Duration, Instant};
 use bitcoin::constants::ChainHash;
 use bitcoin::secp256k1::PublicKey;
 use lightning::ln::channelmanager::{InterceptId, OfferedHtlc};
+use lightning::ln::liquidity_ads::RequestFunds;
 use lightning::ln::msgs::{DecodeError, ErrorAction, MessageSendEvent, WarningMessage};
 use lightning::ln::onion_utils::AttributionData;
 use lightning::ln::types::ChannelId;
@@ -48,10 +50,12 @@ use lightning::types::payment::PaymentHash;
 use lightning::util::logger::Level;
 use lightning::util::ser::LengthLimitedRead;
 use lightning_types::features::InitFeatures;
-use msgs::{OnTheFlyMessage, WillAddHtlc};
+use msgs::{CancelOnTheFlyFunding, OnTheFlyMessage, WillAddHtlc};
+use seller::{Decision, HashState, OfferedPart, Reason, SellerPolicy, Snapshot};
 pub(crate) use send_only::SendOnly;
 use store::{
-	Key, LoadError, NotAdded, Origin, Part, PartState, Records, Run, EXPIRY_MARGIN_BLOCKS,
+	Key, LoadError, Negotiation, NotAdded, Origin, Part, PartState, Phase, Records, Run,
+	EXPIRY_MARGIN_BLOCKS,
 };
 
 use crate::held_payments::now_secs;
@@ -183,6 +187,11 @@ pub(crate) struct Context {
 	pub(crate) chain_hash: ChainHash,
 	/// `Config::will_add_htlc_timeout_secs`.
 	pub(crate) timeout: Duration,
+	/// bLIP-36 F8: our feerate bounds for a sale, as percents of our funding estimate
+	/// (`Config::on_the_fly_funding_min_feerate_percent` and `_max_`).
+	pub(crate) feerate_percents: (u16, u16),
+	/// bLIP-36 F8: our funding feerate estimate, which the bounds are taken from.
+	pub(crate) fee_estimator: Arc<crate::fee_estimator::OnchainFeeEstimator>,
 }
 
 /// Blocknil patch: the provider's bLIP-36 state (see the module's doc).
@@ -212,6 +221,8 @@ pub(crate) struct OnTheFly {
 	/// Test only (`blip36-test-peer`): every payment hash whose offers reached its total, in order.
 	#[cfg(feature = "blip36-test-peer")]
 	test_complete: Mutex<Vec<PaymentHash>>,
+	/// bLIP-36 F8: the provider's policy for a sale. None: nothing is sold.
+	seller_policy: RwLock<Option<SellerPolicy>>,
 	/// Test only (`blip36-test-peer`): every bLIP-36 message received, in order.
 	#[cfg(feature = "blip36-test-peer")]
 	test_received: Mutex<Vec<(PublicKey, OnTheFlyMessage)>>,
@@ -266,6 +277,7 @@ impl OnTheFly {
 			fee_provider: OnceLock::new(),
 			#[cfg(feature = "blip36-test-peer")]
 			test_complete: Mutex::new(Vec::new()),
+			seller_policy: RwLock::new(None),
 			#[cfg(feature = "blip36-test-peer")]
 			test_received: Mutex::new(Vec::new()),
 			#[cfg(feature = "blip36-test-peer")]
@@ -347,6 +359,8 @@ impl OnTheFly {
 		if let Some(ended) =
 			self.records.arriving_near_expiry(&key, next_hop.cltv_expiry, height, now_secs())
 		{
+			// bLIP-36 F8: a hash in C ends here too (lines 170-171): its round is cancelled.
+			self.cancel_left_rounds();
 			log_info!(
 				self.logger,
 				"A payment for customer {} expires at {}, within {} blocks of height {}: failing it and {} offered part(s) of its hash back",
@@ -504,6 +518,9 @@ impl OnTheFly {
 		let expired = self.records.expire(Instant::now(), now);
 		let height = context.channel_manager.current_best_block().height;
 		let near = self.records.near_expiry(height, now);
+		// bLIP-36 F8: a hash in C that the timer or the margin ended has its round cancelled
+		// first, then is failed as in B (stage F design §F8; lines 164-172).
+		self.cancel_left_rounds();
 		if expired.is_empty() && near.is_empty() {
 			return;
 		}
@@ -817,6 +834,8 @@ impl OnTheFly {
 		};
 		let key = (customer, payment_hash);
 		let ended = self.records.end_refused(&key, now_secs(), &offer_id, self.run, connection);
+		// bLIP-36 F8: a refusal in C cancels the round; the hash goes back to B (line 226).
+		self.cancel_left_rounds();
 		let intercept_id = match ended {
 			Some(intercept_id) => intercept_id,
 			None => {
@@ -927,6 +946,8 @@ impl OnTheFly {
 	/// way), the parts stay ending and `start` fails them.
 	fn end_offers(self: &Arc<Self>, customer: &PublicKey, move_connection: impl FnOnce()) {
 		let ending = self.records.begin_ending(customer, now_secs(), move_connection);
+		// bLIP-36 F8: a disconnect in C cancels the round (line 196), then fails the hash.
+		self.cancel_left_rounds();
 		if ending.is_empty() {
 			return;
 		}
@@ -982,6 +1003,7 @@ impl OnTheFly {
 	/// task.
 	pub(crate) fn start(self: &Arc<Self>) {
 		self.records.begin_ending_all(now_secs());
+		self.cancel_left_rounds();
 		let ending = self.records.ending();
 		if ending.is_empty() {
 			return;
@@ -1122,6 +1144,386 @@ impl OnTheFly {
 			.filter(|(peer, connection, _)| state.check(peer, *connection).is_ok())
 			.map(|(peer, _, msg)| (peer, msg))
 			.collect()
+	}
+}
+
+/// bLIP-36 F8 (stage F design §F8): the provider's answer to a funding request.
+impl OnTheFly {
+	/// Sets the provider's policy for a sale (stage F design §F8 item 11).
+	pub(crate) fn set_seller_policy(&self, policy: SellerPolicy) {
+		*self.seller_policy.write().expect("lock") = Some(policy);
+	}
+
+	/// Our feerate bounds for a sale, per 1000 weight units (stage F design §10 D): the floor is
+	/// our funding estimate times the min percent, never below 253 (the relay minimum); the
+	/// ceiling is the estimate times the max percent.
+	pub(crate) fn feerate_bounds(&self) -> Option<(u32, u32)> {
+		use crate::fee_estimator::FeeEstimator as _;
+		use lightning::chain::chaininterface::FEERATE_FLOOR_SATS_PER_KW;
+		let context = self.context.get()?;
+		let estimate = crate::fee_estimator::ConfirmationTarget::ChannelFunding;
+		let estimate = context.fee_estimator.estimate_fee_rate(estimate).to_sat_per_kwu();
+		let (min_percent, max_percent) = context.feerate_percents;
+		let scale = |percent: u16| {
+			u32::try_from(estimate.saturating_mul(percent as u64) / 100).unwrap_or(u32::MAX)
+		};
+		let floor = scale(min_percent).max(FEERATE_FLOOR_SATS_PER_KW);
+		Some((floor, scale(max_percent).max(floor)))
+	}
+
+	/// Decides on a request rust-lightning raised (`SpliceFundingRequested`), with every
+	/// check of stage F design §F8 but the coins (the caller builds the contribution). Reads the
+	/// hash's record, the channel and the chain; changes nothing.
+	pub(crate) fn decide(
+		&self, customer: PublicKey, channel_id: ChannelId, request: &RequestFunds,
+		funding_feerate_per_kw: u32,
+	) -> Decision {
+		let reject_all = |reason| Decision::Reject {
+			payment_hashes: match &request.payment_details {
+				lightning::ln::liquidity_ads::PaymentDetails::FromFutureHtlc { payment_hashes } => {
+					payment_hashes.clone()
+				},
+				_ => Vec::new(),
+			},
+			reason,
+		};
+		let (context, (min_feerate, max_feerate)) =
+			match (self.context.get(), self.feerate_bounds()) {
+				(Some(context), Some(bounds)) => (context, bounds),
+				_ => return reject_all(Reason::Policy),
+			};
+		let manager = &context.channel_manager;
+		let channel = match manager
+			.list_channels_with_counterparty(&customer)
+			.into_iter()
+			.find(|c| c.channel_id == channel_id)
+		{
+			Some(channel) => channel,
+			None => return reject_all(Reason::Busy),
+		};
+		let hash = match &request.payment_details {
+			lightning::ln::liquidity_ads::PaymentDetails::FromFutureHtlc { payment_hashes }
+				if payment_hashes.len() == 1 =>
+			{
+				self.hash_state(&(customer, payment_hashes[0]))
+			},
+			_ => HashState::NotOffered,
+		};
+		let amounts: Vec<u64> = match &hash {
+			HashState::Offered { parts, .. } => parts.iter().map(|p| p.amount_msat).collect(),
+			_ => Vec::new(),
+		};
+		let fits_after = |added_sats: u64| {
+			self.fits_after_splice_in(&channel_id, &customer, added_sats, &amounts)
+		};
+		let policy = self.seller_policy.read().expect("lock").clone();
+		let channel_busy = self.records.negotiating_on(&channel_id)
+			|| channel.splice_details.as_ref().is_some_and(|d| !d.candidates.is_empty());
+		seller::decide(&Snapshot {
+			customer,
+			channel_id,
+			request,
+			funding_feerate_per_kw,
+			hash,
+			height: manager.current_best_block().height,
+			customer_htlc_minimum_msat: channel
+				.counterparty
+				.outbound_htlc_minimum_msat
+				.unwrap_or(channel.next_outbound_htlc_minimum_msat),
+			fits_after: &fits_after,
+			channel_busy,
+			min_feerate_per_kw: min_feerate,
+			max_feerate_per_kw: max_feerate,
+			purchases: seller::purchase_counts(&customer),
+			policy: policy.as_ref(),
+		})
+	}
+
+	/// Item 3: the hash's parts offered in this run on the customer's current connection, each
+	/// with whether rust-lightning still holds it (item 4) and the timer (item 5).
+	fn hash_state(&self, key: &Key) -> HashState {
+		let (context, connection) = match (self.context.get(), self.connection(&key.0)) {
+			(Some(context), Some(connection)) => (context, connection),
+			_ => return HashState::NotOffered,
+		};
+		let record = match self.records.get(key) {
+			Some(record) => record,
+			None => return HashState::NotOffered,
+		};
+		if record.phase != Phase::Offered {
+			return HashState::Purchasing;
+		}
+		let origin = Some(Origin { run: self.run, connection });
+		let parts: Vec<OfferedPart> = record
+			.parts
+			.iter()
+			.filter(|p| p.state == PartState::Offered && p.origin == origin)
+			.map(|p| OfferedPart {
+				intercept_id: p.intercept_id,
+				amount_msat: p.amount_msat,
+				cltv_expiry: p.cltv_expiry,
+				held: context.channel_manager.is_intercepted_htlc_pending(p.intercept_id),
+			})
+			.collect();
+		if parts.is_empty() {
+			return HashState::NotOffered;
+		}
+		let timer_ran_out = record.deadline.is_some_and(|deadline| deadline <= Instant::now());
+		HashState::Offered { parts, timer_ran_out }
+	}
+
+	/// Item 8: whether every one of `amounts_msat` fits the channel once we add `added_sats`.
+	fn fits_after_splice_in(
+		&self, channel_id: &ChannelId, customer: &PublicKey, added_sats: u64, amounts_msat: &[u64],
+	) -> bool {
+		let context = match self.context.get() {
+			Some(context) => context,
+			None => return false,
+		};
+		match context.channel_manager.outbound_htlcs_fit_after_splice_in(
+			channel_id,
+			customer,
+			added_sats,
+			amounts_msat,
+		) {
+			Ok(fits) => fits,
+			Err(e) => {
+				log_error!(self.logger, "Couldn't check the room after a splice-in: {:?}", e);
+				false
+			},
+		}
+	}
+
+	/// The accept's first step (stage F design §F8, "Accept"): the record moves to phase C,
+	/// only if its offered parts are still `parts`, the ones the answer was checked against. If
+	/// not (the tick, a refusal or a disconnect ended one since; a new part can't join a hash
+	/// being decided, as the event handler runs one event at a time and `offer` runs outside
+	/// it), the request is rejected and the hash kept. Whether it moved. The caller then builds
+	/// our contribution and calls [`Self::accept`], or [`Self::abandon`].
+	pub(crate) fn begin_sale(
+		self: &Arc<Self>, customer: PublicKey, channel_id: ChannelId, request_id: [u8; 32],
+		payment_hash: PaymentHash, parts: &[InterceptId],
+	) -> bool {
+		let key = (customer, payment_hash);
+		if self.records.begin_negotiation(&key, parts, Negotiation { channel_id, request_id }) {
+			return true;
+		}
+		self.reject(customer, channel_id, request_id, vec![payment_hash], Reason::Busy);
+		false
+	}
+
+	/// The sale can't go on before rust-lightning was asked (our coins can't cover it): the
+	/// record goes back to B and the request is rejected, the hash kept (§10 G).
+	pub(crate) fn abandon(
+		self: &Arc<Self>, customer: PublicKey, channel_id: ChannelId, request_id: [u8; 32],
+		payment_hash: PaymentHash, reason: Reason,
+	) {
+		self.records.end_negotiation(&channel_id, Some(&request_id));
+		self.reject(customer, channel_id, request_id, vec![payment_hash], reason);
+	}
+
+	/// The accept: rust-lightning answers with `splice_ack` and a signed `will_fund`, under the
+	/// records' lock and only while the record is still in C for this request, so a hash that
+	/// ended while our coins were chosen is never funded (its round would be left behind). A
+	/// refusal rejects and keeps the hash; LDK hands the contribution's coins back in
+	/// `DiscardFunding`. Returns the contribution if LDK never saw it, for the caller to give
+	/// its coins back to the wallet.
+	pub(crate) fn accept(
+		self: &Arc<Self>, customer: PublicKey, channel_id: ChannelId, request_id: [u8; 32],
+		payment_hash: PaymentHash, contribution: lightning::ln::funding::FundingContribution,
+	) -> Option<lightning::ln::funding::FundingContribution> {
+		let context = match self.context.get() {
+			Some(context) => context,
+			None => return Some(contribution),
+		};
+		let mut contribution = Some(contribution);
+		let key = (customer, payment_hash);
+		let negotiation = Negotiation { channel_id, request_id };
+		let accepted = self.records.while_negotiating(&key, &negotiation, || {
+			context.channel_manager.accept_splice_funding_request(
+				&channel_id,
+				&customer,
+				&request_id,
+				contribution.take().expect("taken once"),
+			)
+		});
+		match accepted {
+			Some(Ok(())) => {
+				log_info!(
+					self.logger,
+					"Accepted customer {}'s funding request for payment {} on channel {}",
+					customer,
+					payment_hash,
+					channel_id
+				);
+				None
+			},
+			Some(Err(e)) => {
+				log_error!(
+					self.logger,
+					"rust-lightning refused our accept of customer {}'s funding request: {:?}",
+					customer,
+					e
+				);
+				self.abandon(customer, channel_id, request_id, payment_hash, Reason::Busy);
+				None
+			},
+			None => {
+				// The hash ended meanwhile, and its record left C: nothing was sent. The
+				// contribution was never handed to LDK, so its coins are the caller's to release.
+				log_info!(
+					self.logger,
+					"Customer {}'s payment {} ended while its funding was prepared; rejecting",
+					customer,
+					payment_hash
+				);
+				self.reject(customer, channel_id, request_id, vec![payment_hash], Reason::Busy);
+				contribution
+			},
+		}
+	}
+
+	/// The rejection (stage F design §F8, "Reject"): rust-lightning is told, the customer gets
+	/// `cancel_on_the_fly_funding` on its current connection, and for the hash's reasons (class
+	/// L1) its offered parts are failed upstream, ended and saved, its timer stopped. For the
+	/// others (L2) the hash stays offered.
+	pub(crate) fn reject(
+		self: &Arc<Self>, customer: PublicKey, channel_id: ChannelId, request_id: [u8; 32],
+		payment_hashes: Vec<PaymentHash>, reason: Reason,
+	) {
+		let context = match self.context.get() {
+			Some(context) => context,
+			None => return,
+		};
+		log_info!(
+			self.logger,
+			"Rejecting customer {}'s funding request on channel {}: {:?}",
+			customer,
+			channel_id,
+			reason
+		);
+		if let Err(e) = context.channel_manager.reject_splice_funding_request(
+			&channel_id,
+			&customer,
+			&request_id,
+		) {
+			// The request is gone (a disconnect): the cancel below goes nowhere either.
+			log_debug!(self.logger, "rust-lightning refused our rejection: {:?}", e);
+		}
+		if let Some(connection) = self.connection(&customer) {
+			let message = OnTheFlyMessage::CancelOnTheFlyFunding(CancelOnTheFlyFunding {
+				channel_id,
+				payment_hashes: payment_hashes.clone(),
+				reason: reason.text().as_bytes().to_vec(),
+			});
+			if self.send(customer, connection, message).is_ok() {
+				self.process_events();
+			}
+		}
+		if !reason.fails_the_hash() {
+			return;
+		}
+		for payment_hash in payment_hashes {
+			let key = (customer, payment_hash);
+			let ended = self.records.modify(&key, now_secs(), |record| {
+				if record.phase != Phase::Offered {
+					return Vec::new();
+				}
+				record.deadline = None;
+				let ids: Vec<InterceptId> = record
+					.parts
+					.iter()
+					.filter(|p| p.state == PartState::Offered)
+					.map(|p| p.intercept_id)
+					.collect();
+				ids.into_iter().filter(|id| record.end_offered(id)).collect()
+			});
+			let ended = ended.unwrap_or_default();
+			if ended.is_empty() {
+				continue;
+			}
+			for intercept_id in ended {
+				self.fail_upstream(context, intercept_id);
+			}
+			let this = Arc::clone(self);
+			context.runtime.spawn_cancellable_background_task(async move {
+				let _ = this.records.save(&key).await;
+			});
+		}
+	}
+
+	/// Cancels the rounds of records that left phase C because their hash ended (the timer, the
+	/// margin, a refusal, a disconnect): "a round is never left behind" (stage F design §F8).
+	/// `cancel_funding_contributed` has no connection check; the customer learns at the
+	/// reconnect if it is gone.
+	pub(crate) fn cancel_left_rounds(&self) {
+		let context = match self.context.get() {
+			Some(context) => context,
+			None => return,
+		};
+		for ((customer, payment_hash), negotiation) in self.records.take_cancels() {
+			log_info!(
+				self.logger,
+				"Cancelling the funding round on channel {} for customer {}'s payment {}",
+				negotiation.channel_id,
+				customer,
+				payment_hash
+			);
+			if let Err(e) = context
+				.channel_manager
+				.cancel_funding_contributed(&negotiation.channel_id, &customer)
+			{
+				log_debug!(self.logger, "No round to cancel: {:?}", e);
+			}
+		}
+	}
+
+	/// `SpliceNegotiationFailed` on `channel_id`, or `SpliceFundingRequestCancelled` for
+	/// `request_id`: the record in C goes back to B, its timer as it was (eclair: a proposal stays
+	/// proposed).
+	pub(crate) fn negotiation_ended(&self, channel_id: &ChannelId, request_id: Option<&[u8; 32]>) {
+		if let Some(key) = self.records.end_negotiation(channel_id, request_id) {
+			log_info!(
+				self.logger,
+				"The funding round for customer {}'s payment {} ended; the payment stays offered",
+				key.0,
+				key.1
+			);
+		}
+	}
+
+	/// The round on `channel_id` can't go on: we never sign a sale in F8, or the channel
+	/// closed. Its hash is failed as in B, and the round cancelled if `cancel`. Whether a
+	/// record was in C there.
+	pub(crate) fn fail_round(self: &Arc<Self>, channel_id: &ChannelId, cancel: bool) -> bool {
+		let context = match self.context.get() {
+			Some(context) => context,
+			None => return false,
+		};
+		let (key, ended, _) = match self.records.fail_negotiation(channel_id, now_secs()) {
+			Some(failed) => failed,
+			None => return false,
+		};
+		log_info!(
+			self.logger,
+			"Failing customer {}'s payment {}: its funding round on channel {} can't go on",
+			key.0,
+			key.1,
+			channel_id
+		);
+		if cancel {
+			if let Err(e) = context.channel_manager.cancel_funding_contributed(channel_id, &key.0) {
+				log_debug!(self.logger, "No round to cancel: {:?}", e);
+			}
+		}
+		for intercept_id in ended {
+			self.fail_upstream(context, intercept_id);
+		}
+		let this = Arc::clone(self);
+		context.runtime.spawn_cancellable_background_task(async move {
+			let _ = this.records.save(&key).await;
+		});
+		true
 	}
 }
 

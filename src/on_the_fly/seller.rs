@@ -1,0 +1,630 @@
+// This file is Copyright its original authors, visible in version control history.
+//
+// This file is licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+// http://www.apache.org/licenses/LICENSE-2.0> or the MIT license <LICENSE-MIT or
+// http://opensource.org/licenses/MIT>, at your option. You may not use this file except in
+// accordance with one or both of these licenses.
+
+//! Blocknil patch (bLIP-36 F8): the provider's answer to a funding request (infra
+//! `docs/notes/blip36-stage-f-design.md` §F8 and `blip36-stage-f-f8-design.md`).
+//!
+//! [`decide`] is the whole decision, over a [`Snapshot`] the caller reads first, so each check is
+//! tested at its edge without a node. It reads nothing and changes nothing; the caller applies
+//! the answer.
+
+use std::sync::Arc;
+
+use bitcoin::secp256k1::PublicKey;
+use lightning::ln::channelmanager::InterceptId;
+use lightning::ln::liquidity_ads::{fees, FundingRate, PaymentDetails, RequestFunds};
+use lightning::ln::types::ChannelId;
+use lightning::types::payment::PaymentHash;
+
+use super::store::near_its_expiry;
+
+/// What the provider's policy is shown before a sale (stage F design §F8 item 11; stage H's
+/// H9 sets the policy). Every figure is the one the sale would have.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SellerPolicyRequest {
+	/// The buyer.
+	pub customer: PublicKey,
+	/// The channel the splice is on.
+	pub channel_id: ChannelId,
+	/// The one payment the funds are for.
+	pub payment_hash: PaymentHash,
+	/// What the customer asks to buy, in sats.
+	pub requested_sats: u64,
+	/// The sum of the payment's parts we hold, in msat.
+	pub parts_msat: u64,
+	/// What we would add to the channel, in sats: at least `requested_sats`, more when the
+	/// parts need it to fit (liquidity ads lets a seller add more than asked).
+	pub added_sats: u64,
+	/// The fee the customer would pay, in msat, taken from the parts when they are relayed.
+	pub fee_msat: u64,
+	/// The splice's feerate, set by the customer, per 1000 weight units.
+	pub funding_feerate_per_kw: u32,
+	/// The customer's purchases that ended unpaid. Zero until stage F's F9 builds the purchase
+	/// records.
+	pub unpaid_purchases: u64,
+}
+
+/// The provider's policy: `true` to sell. With none set, nothing is sold.
+pub type SellerPolicy = Arc<dyn Fn(&SellerPolicyRequest) -> bool + Send + Sync>;
+
+/// A customer's purchases, counted from F9's purchase records (stage F design §F8 item 11).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PurchaseCounts {
+	/// Not final: `signed` or `locked`.
+	pub(crate) open: u64,
+	/// Ended `unpaid`.
+	pub(crate) unpaid: u64,
+}
+
+/// bLIP-36 F8: the purchase counts of `customer`. **Zero until F9** (F8 design §4): F9 writes a
+/// purchase record at its phase D save, before our signature, and F8 never signs a sale (it
+/// cancels the round at the signing step), so no purchase can exist yet. F9 replaces this with
+/// a read of its records; the check on it in [`decide`] is already built.
+pub(crate) fn purchase_counts(_customer: &PublicKey) -> PurchaseCounts {
+	PurchaseCounts::default()
+}
+
+/// One part the answer is checked against: offered in this run, on the customer's current
+/// connection (stage F design §F8 item 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OfferedPart {
+	pub(crate) intercept_id: InterceptId,
+	pub(crate) amount_msat: u64,
+	pub(crate) cltv_expiry: u32,
+	/// Whether rust-lightning still holds it (`is_intercepted_htlc_pending`).
+	pub(crate) held: bool,
+}
+
+/// Where the hash is, as the request finds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HashState {
+	/// No record for (customer, hash), or none with a part offered in this run on this
+	/// connection.
+	NotOffered,
+	/// In B, with these parts; `timer_ran_out` if its deadline has passed (the tick, every 5 s,
+	/// hasn't ended it yet).
+	Offered { parts: Vec<OfferedPart>, timer_ran_out: bool },
+	/// In C or later: a purchase for it is under way.
+	Purchasing,
+}
+
+/// What [`decide`] reads.
+pub(crate) struct Snapshot<'a> {
+	pub(crate) customer: PublicKey,
+	pub(crate) channel_id: ChannelId,
+	pub(crate) request: &'a RequestFunds,
+	pub(crate) funding_feerate_per_kw: u32,
+	pub(crate) hash: HashState,
+	pub(crate) height: u32,
+	/// The smallest HTLC the customer accepts from us on this channel, in msat.
+	pub(crate) customer_htlc_minimum_msat: u64,
+	/// Whether the parts all fit the channel once we add this many sats (item 8). Asked only
+	/// with amounts in the rate's range.
+	pub(crate) fits_after: &'a dyn Fn(u64) -> bool,
+	/// A purchase of ours is in C on this channel, or a splice is pending on it (item 9).
+	pub(crate) channel_busy: bool,
+	/// Our feerate bounds, per 1000 weight units (item 10).
+	pub(crate) min_feerate_per_kw: u32,
+	pub(crate) max_feerate_per_kw: u32,
+	pub(crate) purchases: PurchaseCounts,
+	pub(crate) policy: Option<&'a SellerPolicy>,
+}
+
+/// Why a request was rejected: the item of stage F design §F8 that said no.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reason {
+	/// 1: not type 128 (the only type we advertise until G7).
+	PaymentType,
+	/// 2: not exactly one hash (§10 S).
+	NotOneHash,
+	/// 3: the hash has no part offered to this customer on this connection.
+	NotOffered,
+	/// 4: a part is no longer held by rust-lightning.
+	NotHeld,
+	/// 5: a part is within the expiry margin, or the timer ran out.
+	Expiring,
+	/// 6: `requested_sats` is less than the parts' total (lines 154-155).
+	RequestTooSmall,
+	/// 7: the parts can't pay the fee (line 154).
+	CantPayFee,
+	/// 8: adding funds doesn't let the parts fit (the HTLC count, dust), or would need more
+	/// than the rate sells.
+	NotCured,
+	/// 9: a purchase or a splice is under way on the channel, or for the hash.
+	Busy,
+	/// 10: the feerate is outside our bounds (§10 D).
+	Feerate,
+	/// 11: the customer has a purchase open.
+	OpenPurchase,
+	/// 11: the policy said no, or none is set.
+	Policy,
+	/// Accept: our confirmed coins can't cover what we would add (§10 G).
+	NoCoins,
+}
+
+impl Reason {
+	/// Whether the hash's offered parts are failed with the rejection (class L1, §10 L): the
+	/// hash or its amounts are wrong, and asking again can't cure it. Lines 153-159 require it
+	/// for items 6 and 7. Otherwise (L2) the hash stays offered, its timer running.
+	pub(crate) fn fails_the_hash(self) -> bool {
+		matches!(
+			self,
+			Reason::NotOffered
+				| Reason::NotHeld
+				| Reason::Expiring
+				| Reason::RequestTooSmall
+				| Reason::CantPayFee
+				| Reason::NotCured
+		)
+	}
+
+	/// The `reason` of `cancel_on_the_fly_funding`: short ASCII, as eclair sends.
+	pub(crate) fn text(self) -> &'static str {
+		match self {
+			Reason::PaymentType => "unsupported payment type",
+			Reason::NotOneHash => "only one payment_hash is supported",
+			Reason::NotOffered => "no matching will_add_htlc",
+			Reason::NotHeld => "matching htlc no longer held",
+			Reason::Expiring => "matching htlc too close to expiry",
+			Reason::RequestTooSmall => "requested amount smaller than the htlcs",
+			Reason::CantPayFee => "htlcs cannot pay the liquidity fees",
+			Reason::NotCured => "funding would not let the htlcs be relayed",
+			Reason::Busy => "another funding attempt is in progress",
+			Reason::Feerate => "feerate out of bounds",
+			Reason::OpenPurchase => "a previous funding is not settled",
+			Reason::Policy => "funding rejected by policy",
+			Reason::NoCoins => "not enough funds to provide liquidity",
+		}
+	}
+}
+
+/// The answer: sell `added_sats` against `parts`, for `fee_msat`; or reject.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Decision {
+	Accept { payment_hash: PaymentHash, parts: Vec<InterceptId>, added_sats: u64, fee_msat: u64 },
+	Reject { payment_hashes: Vec<PaymentHash>, reason: Reason },
+}
+
+/// The checks of stage F design §F8, in its order. The policy is asked last, and only if every
+/// other check passed.
+pub(crate) fn decide(s: &Snapshot) -> Decision {
+	let request = s.request;
+	let (hashes, is_128) = match &request.payment_details {
+		PaymentDetails::FromFutureHtlc { payment_hashes } => (payment_hashes.clone(), true),
+		PaymentDetails::FromChannelBalanceForFutureHtlc { payment_hashes } => {
+			(payment_hashes.clone(), false)
+		},
+		_ => (Vec::new(), false),
+	};
+	let reject = |reason| Decision::Reject { payment_hashes: hashes.clone(), reason };
+	// 1. Type 128 only (stage F design §F8 item 1; §10 K and Q). G7 adds 130.
+	if !is_128 {
+		return reject(Reason::PaymentType);
+	}
+	// 2. One hash (§10 S; eclair: "we only support funding a single payment_hash").
+	let payment_hash = match hashes.as_slice() {
+		[payment_hash] => *payment_hash,
+		_ => return reject(Reason::NotOneHash),
+	};
+	// 3. Offered to this customer on this connection, in B.
+	let (parts, timer_ran_out) = match &s.hash {
+		HashState::NotOffered => return reject(Reason::NotOffered),
+		HashState::Purchasing => return reject(Reason::Busy),
+		HashState::Offered { parts, timer_ran_out } if !parts.is_empty() => (parts, *timer_ran_out),
+		HashState::Offered { .. } => return reject(Reason::NotOffered),
+	};
+	// 4. Every part still held: LDK's own backstop can fail one up to 5 s before our tick.
+	if parts.iter().any(|p| !p.held) {
+		return reject(Reason::NotHeld);
+	}
+	// 5. The margin (lines 170-173) and the timer (lines 146-148).
+	if timer_ran_out || parts.iter().any(|p| near_its_expiry(p.cltv_expiry, s.height)) {
+		return reject(Reason::Expiring);
+	}
+	let parts_msat: u64 = parts.iter().map(|p| p.amount_msat).sum();
+	// 6. `request_funding` no smaller than the parts' total (lines 154-155).
+	if request.requested_sats.saturating_mul(1000) < parts_msat {
+		return reject(Reason::RequestTooSmall);
+	}
+	// 7. The parts can pay the fee (line 154): what each can carry above the customer's
+	// minimum, as eclair's `maxFees`. The fee is on `min(added, requested)`, which is
+	// `requested` (we never add less), so it doesn't depend on item 8's extra.
+	let rate: &FundingRate = &request.funding_rate;
+	let fee_msat = match fees(
+		rate,
+		s.funding_feerate_per_kw,
+		request.requested_sats,
+		request.requested_sats,
+		false,
+	) {
+		Ok(fees) => fees.total_sat().saturating_mul(1000),
+		Err(()) => return reject(Reason::CantPayFee),
+	};
+	let payable_msat: u64 =
+		parts.iter().map(|p| p.amount_msat.saturating_sub(s.customer_htlc_minimum_msat)).sum();
+	if fee_msat > payable_msat {
+		return reject(Reason::CantPayFee);
+	}
+	// 8. Adding funds lets the parts fit (stage D §11 item 12): `requested`, or more.
+	let added_sats = match added_for_room(
+		request.requested_sats,
+		parts_msat,
+		rate.max_funding_amount_sat as u64,
+		s.fits_after,
+	) {
+		Some(added_sats) => added_sats,
+		None => return reject(Reason::NotCured),
+	};
+	// 9. Nothing else under way on the channel.
+	if s.channel_busy {
+		return reject(Reason::Busy);
+	}
+	// 10. The feerate within our bounds (§10 D).
+	if s.funding_feerate_per_kw < s.min_feerate_per_kw
+		|| s.funding_feerate_per_kw > s.max_feerate_per_kw
+	{
+		return reject(Reason::Feerate);
+	}
+	// 11. One open purchase per customer (ldk-node's own limit), then the policy; none: no.
+	if s.purchases.open > 0 {
+		return reject(Reason::OpenPurchase);
+	}
+	let policy_request = SellerPolicyRequest {
+		customer: s.customer,
+		channel_id: s.channel_id,
+		payment_hash,
+		requested_sats: request.requested_sats,
+		parts_msat,
+		added_sats,
+		fee_msat,
+		funding_feerate_per_kw: s.funding_feerate_per_kw,
+		unpaid_purchases: s.purchases.unpaid,
+	};
+	if !s.policy.map_or(false, |policy| policy(&policy_request)) {
+		return reject(Reason::Policy);
+	}
+	Decision::Accept {
+		payment_hash,
+		parts: parts.iter().map(|p| p.intercept_id).collect(),
+		added_sats,
+		fee_msat,
+	}
+}
+
+/// Item 8: the least we add, from `requested_sats` up, for the parts to fit, never more than
+/// `requested_sats` plus the parts' total in sats (rounded up) nor than the rate's maximum.
+/// `None` if no amount in that range fits. Liquidity ads lets the seller add more than asked;
+/// the buyer pays only for what it asked (the fee is on `min(added, requested)`).
+///
+/// The search assumes that more funds never make the parts fit less, which holds for every
+/// limit coins touch (the balance after our reserve and the commitment fee, and on a private
+/// channel the in-flight maximum, raised to the channel's value at the lock).
+pub(crate) fn added_for_room(
+	requested_sats: u64, parts_msat: u64, max_funding_sat: u64, fits_after: &dyn Fn(u64) -> bool,
+) -> Option<u64> {
+	let most = requested_sats.saturating_add(parts_msat.div_ceil(1000)).min(max_funding_sat);
+	if requested_sats > most {
+		return None;
+	}
+	if fits_after(requested_sats) {
+		return Some(requested_sats);
+	}
+	if !fits_after(most) {
+		return None;
+	}
+	// `lo` doesn't fit, `hi` does.
+	let (mut lo, mut hi) = (requested_sats, most);
+	while hi - lo > 1 {
+		let mid = lo + (hi - lo) / 2;
+		if fits_after(mid) {
+			hi = mid;
+		} else {
+			lo = mid;
+		}
+	}
+	Some(hi)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use bitcoin::secp256k1::{Secp256k1, SecretKey};
+	use std::cell::Cell;
+
+	fn customer() -> PublicKey {
+		PublicKey::from_secret_key(&Secp256k1::new(), &SecretKey::from_slice(&[7; 32]).unwrap())
+	}
+
+	fn rate() -> FundingRate {
+		FundingRate {
+			min_funding_amount_sat: 1,
+			max_funding_amount_sat: 1_000_000,
+			funding_weight: 400,
+			funding_fee_basis: 100,
+			funding_fee_base_sat: 100,
+			channel_creation_fee_sat: 0,
+		}
+	}
+
+	const HASH: PaymentHash = PaymentHash([1; 32]);
+	const FEERATE: u32 = 1_000;
+	// 100 + 150_000 * 100 / 10_000 + 400 * 1_000 / 1_000 = 2_000 sat.
+	const FEE_MSAT: u64 = 2_000_000;
+
+	fn request(requested_sats: u64, details: PaymentDetails) -> RequestFunds {
+		RequestFunds { requested_sats, funding_rate: rate(), payment_details: details }
+	}
+
+	fn request_128(requested_sats: u64) -> RequestFunds {
+		request(requested_sats, PaymentDetails::FromFutureHtlc { payment_hashes: vec![HASH] })
+	}
+
+	fn part(id: u8, amount_msat: u64) -> OfferedPart {
+		OfferedPart {
+			intercept_id: InterceptId([id; 32]),
+			amount_msat,
+			cltv_expiry: 1_000,
+			held: true,
+		}
+	}
+
+	fn offered(parts: Vec<OfferedPart>) -> HashState {
+		HashState::Offered { parts, timer_ran_out: false }
+	}
+
+	fn yes() -> SellerPolicy {
+		Arc::new(|_: &SellerPolicyRequest| true)
+	}
+
+	/// A snapshot that is accepted: two parts of 75,000 sats, 150,000 requested, height 900
+	/// (the parts expire at 1,000), every limit open.
+	fn always_fits(_: u64) -> bool {
+		true
+	}
+
+	fn decide_with<'a>(
+		request: &'a RequestFunds, hash: HashState, change: impl FnOnce(&mut Snapshot<'a>),
+	) -> Decision {
+		// Leaked so that a test's own closures, which live for the call, can replace them.
+		let policy: &'static SellerPolicy = Box::leak(Box::new(yes()));
+		let fits = &always_fits;
+		let mut s = Snapshot {
+			customer: customer(),
+			channel_id: ChannelId([2; 32]),
+			request,
+			funding_feerate_per_kw: FEERATE,
+			hash,
+			height: 900,
+			customer_htlc_minimum_msat: 1_000,
+			fits_after: fits,
+			channel_busy: false,
+			min_feerate_per_kw: 500,
+			max_feerate_per_kw: 1_500,
+			purchases: PurchaseCounts::default(),
+			policy: Some(policy),
+		};
+		change(&mut s);
+		decide(&s)
+	}
+
+	fn two_parts() -> HashState {
+		offered(vec![part(1, 75_000_000), part(2, 75_000_000)])
+	}
+
+	fn reason(decision: Decision) -> Option<Reason> {
+		match decision {
+			Decision::Reject { reason, .. } => Some(reason),
+			Decision::Accept { .. } => None,
+		}
+	}
+
+	#[test]
+	fn a_valid_request_is_accepted_for_the_amount_requested_and_its_fee() {
+		let decision = decide_with(&request_128(150_000), two_parts(), |_| {});
+		assert_eq!(
+			decision,
+			Decision::Accept {
+				payment_hash: HASH,
+				parts: vec![InterceptId([1; 32]), InterceptId([2; 32])],
+				added_sats: 150_000,
+				fee_msat: FEE_MSAT,
+			}
+		);
+	}
+
+	#[test]
+	fn only_type_128_and_one_hash_are_sold_and_the_hash_is_kept() {
+		let t130 = request(
+			150_000,
+			PaymentDetails::FromChannelBalanceForFutureHtlc { payment_hashes: vec![HASH] },
+		);
+		assert_eq!(reason(decide_with(&t130, two_parts(), |_| {})), Some(Reason::PaymentType));
+		let t0 = request(150_000, PaymentDetails::FromChannelBalance);
+		assert_eq!(reason(decide_with(&t0, two_parts(), |_| {})), Some(Reason::PaymentType));
+		let two = request(
+			150_000,
+			PaymentDetails::FromFutureHtlc { payment_hashes: vec![HASH, PaymentHash([3; 32])] },
+		);
+		assert_eq!(reason(decide_with(&two, two_parts(), |_| {})), Some(Reason::NotOneHash));
+		assert!(!Reason::PaymentType.fails_the_hash());
+		assert!(!Reason::NotOneHash.fails_the_hash());
+	}
+
+	#[test]
+	fn the_hash_must_be_offered_held_and_away_from_its_expiry() {
+		let r = request_128(150_000);
+		assert_eq!(
+			reason(decide_with(&r, HashState::NotOffered, |_| {})),
+			Some(Reason::NotOffered)
+		);
+		assert_eq!(reason(decide_with(&r, offered(vec![]), |_| {})), Some(Reason::NotOffered));
+		assert_eq!(reason(decide_with(&r, HashState::Purchasing, |_| {})), Some(Reason::Busy));
+		let mut gone = part(2, 75_000_000);
+		gone.held = false;
+		let backstop = offered(vec![part(1, 75_000_000), gone]);
+		assert_eq!(reason(decide_with(&r, backstop, |_| {})), Some(Reason::NotHeld));
+		let timer = HashState::Offered {
+			parts: vec![part(1, 75_000_000), part(2, 75_000_000)],
+			timer_ran_out: true,
+		};
+		assert_eq!(reason(decide_with(&r, timer, |_| {})), Some(Reason::Expiring));
+		// The margin is 40 blocks: at 960 the parts (at 1,000) are within it, at 959 not.
+		assert_eq!(
+			reason(decide_with(&r, two_parts(), |s| s.height = 960)),
+			Some(Reason::Expiring)
+		);
+		assert_eq!(reason(decide_with(&r, two_parts(), |s| s.height = 959)), None);
+		for reason in [Reason::NotOffered, Reason::NotHeld, Reason::Expiring] {
+			assert!(reason.fails_the_hash());
+		}
+	}
+
+	#[test]
+	fn the_request_must_cover_the_parts_to_the_msat() {
+		let parts = offered(vec![part(1, 75_000_000), part(2, 75_000_001)]);
+		assert_eq!(
+			reason(decide_with(&request_128(150_000), parts.clone(), |_| {})),
+			Some(Reason::RequestTooSmall)
+		);
+		assert_eq!(reason(decide_with(&request_128(150_001), parts, |_| {})), None);
+		assert!(Reason::RequestTooSmall.fails_the_hash());
+	}
+
+	#[test]
+	fn the_parts_must_pay_the_fee_above_the_customers_minimum_to_the_msat() {
+		// Two parts carry 150,000,000 msat; above a minimum of m each, 150,000,000 − 2m.
+		// The fee is 2,000,000 msat: it fits while 2m ≤ 148,000,000.
+		let r = request_128(150_000);
+		assert_eq!(
+			reason(decide_with(&r, two_parts(), |s| s.customer_htlc_minimum_msat = 74_000_000)),
+			None
+		);
+		assert_eq!(
+			reason(decide_with(&r, two_parts(), |s| s.customer_htlc_minimum_msat = 74_000_001)),
+			Some(Reason::CantPayFee)
+		);
+		assert!(Reason::CantPayFee.fails_the_hash());
+	}
+
+	#[test]
+	fn the_least_extra_that_lets_the_parts_fit_is_added_and_none_that_doesnt_cure_it() {
+		let r = request_128(150_000);
+		// Fits from 150,500 sats on: that is what is added; the fee stays on 150,000.
+		let fits = |added: u64| added >= 150_500;
+		let decision = decide_with(&r, two_parts(), |s| s.fits_after = &fits);
+		assert_eq!(
+			decision,
+			Decision::Accept {
+				payment_hash: HASH,
+				parts: vec![InterceptId([1; 32]), InterceptId([2; 32])],
+				added_sats: 150_500,
+				fee_msat: FEE_MSAT,
+			}
+		);
+		// Never fits (the HTLC count): rejected, the hash failed.
+		let never = |_: u64| false;
+		let decision = decide_with(&r, two_parts(), |s| s.fits_after = &never);
+		assert_eq!(reason(decision), Some(Reason::NotCured));
+		assert!(Reason::NotCured.fails_the_hash());
+	}
+
+	#[test]
+	fn the_extra_is_found_at_its_edge_and_bounded() {
+		let calls = Cell::new(0);
+		for edge in [100_001, 100_002, 123_457, 249_999, 250_000] {
+			let fits = |added: u64| {
+				calls.set(calls.get() + 1);
+				added >= edge
+			};
+			assert_eq!(added_for_room(100_000, 150_000_000, 1_000_000, &fits), Some(edge));
+		}
+		assert!(calls.get() < 5 * 25, "a bisection, not a scan");
+		// The most is the request plus the parts in sats, rounded up.
+		assert_eq!(
+			added_for_room(100_000, 150_000_001, 1_000_000, &|a| a >= 250_001),
+			Some(250_001)
+		);
+		assert_eq!(added_for_room(100_000, 150_000_000, 1_000_000, &|a| a >= 250_001), None);
+		// And the rate's maximum.
+		assert_eq!(added_for_room(100_000, 150_000_000, 200_000, &|a| a >= 200_000), Some(200_000));
+		assert_eq!(added_for_room(100_000, 150_000_000, 200_000, &|a| a >= 200_001), None);
+		assert_eq!(added_for_room(300_000, 1, 200_000, &|_| true), None);
+	}
+
+	#[test]
+	fn a_busy_channel_or_a_feerate_out_of_bounds_keeps_the_hash() {
+		let r = request_128(150_000);
+		assert_eq!(
+			reason(decide_with(&r, two_parts(), |s| s.channel_busy = true)),
+			Some(Reason::Busy)
+		);
+		for (feerate, want) in [
+			(499, Some(Reason::Feerate)),
+			(500, None),
+			(1_500, None),
+			(1_501, Some(Reason::Feerate)),
+		] {
+			let r = request_128(150_000);
+			assert_eq!(
+				reason(decide_with(&r, two_parts(), |s| s.funding_feerate_per_kw = feerate)),
+				want
+			);
+		}
+		assert!(!Reason::Busy.fails_the_hash());
+		assert!(!Reason::Feerate.fails_the_hash());
+	}
+
+	#[test]
+	fn an_open_purchase_or_no_policy_or_a_no_rejects_and_the_policy_sees_the_sale() {
+		let r = request_128(150_000);
+		let open = PurchaseCounts { open: 1, unpaid: 0 };
+		assert_eq!(
+			reason(decide_with(&r, two_parts(), |s| s.purchases = open)),
+			Some(Reason::OpenPurchase)
+		);
+		assert_eq!(reason(decide_with(&r, two_parts(), |s| s.policy = None)), Some(Reason::Policy));
+		let no: SellerPolicy = Arc::new(|_: &SellerPolicyRequest| false);
+		assert_eq!(
+			reason(decide_with(&r, two_parts(), |s| s.policy = Some(&no))),
+			Some(Reason::Policy)
+		);
+		let seen = Arc::new(std::sync::Mutex::new(None));
+		let seen_by_policy = Arc::clone(&seen);
+		let record: SellerPolicy = Arc::new(move |req: &SellerPolicyRequest| {
+			*seen_by_policy.lock().unwrap() = Some(req.clone());
+			true
+		});
+		let fits = |added: u64| added >= 150_010;
+		let unpaid = PurchaseCounts { open: 0, unpaid: 3 };
+		decide_with(&r, two_parts(), |s| {
+			s.policy = Some(&record);
+			s.fits_after = &fits;
+			s.purchases = unpaid;
+		});
+		assert_eq!(
+			seen.lock().unwrap().clone(),
+			Some(SellerPolicyRequest {
+				customer: customer(),
+				channel_id: ChannelId([2; 32]),
+				payment_hash: HASH,
+				requested_sats: 150_000,
+				parts_msat: 150_000_000,
+				added_sats: 150_010,
+				fee_msat: FEE_MSAT,
+				funding_feerate_per_kw: FEERATE,
+				unpaid_purchases: 3,
+			})
+		);
+		assert!(!Reason::OpenPurchase.fails_the_hash());
+		assert!(!Reason::Policy.fails_the_hash());
+	}
+
+	#[test]
+	fn purchase_counts_are_empty_until_f9() {
+		assert_eq!(purchase_counts(&customer()), PurchaseCounts::default());
+	}
+}

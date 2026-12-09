@@ -1042,6 +1042,134 @@ where
 	/// A refusal means the splice is already beyond cancelling — LDK reset the round itself, or
 	/// the channel is gone — in which case those reports are on their way regardless and there is
 	/// nothing further to unwind.
+	/// Blocknil patch (bLIP-36 F8): whether the round being signed on the channel is one in
+	/// which we sell funds (`pending_splice_signing.sold`, kept by rust-lightning across a
+	/// restart).
+	fn sells_in_round_being_signed(
+		&self, counterparty_node_id: &PublicKey, channel_id: &ChannelId,
+	) -> bool {
+		self.channel_manager
+			.list_channels_with_counterparty(counterparty_node_id)
+			.iter()
+			.find(|c| &c.channel_id == channel_id)
+			.and_then(|c| c.pending_splice_signing.as_ref())
+			.is_some_and(|signing| signing.sold.is_some())
+	}
+
+	/// Blocknil patch (bLIP-36 F8): answers a funding request (stage F design §F8). The checks
+	/// are `OnTheFly::decide`'s; the coins are ours, chosen here as `splice_in_with_change`
+	/// chooses them (confirmed coins, a change output kept, the anchor reserve left), at our
+	/// feerate floor with our ceiling as the maximum: rust-lightning takes the contribution's
+	/// feerate as the lowest it accepts from the customer.
+	async fn answer_funding_request(
+		&self, customer: PublicKey, channel_id: ChannelId, request_id: [u8; 32],
+		request: &lightning::ln::liquidity_ads::RequestFunds, funding_feerate_per_kw: u32,
+	) {
+		use crate::on_the_fly::seller::{Decision, Reason};
+		let (payment_hash, added_sats) =
+			match self.on_the_fly.decide(customer, channel_id, request, funding_feerate_per_kw) {
+				Decision::Reject { payment_hashes, reason } => {
+					self.on_the_fly.reject(
+						customer,
+						channel_id,
+						request_id,
+						payment_hashes,
+						reason,
+					);
+					return;
+				},
+				Decision::Accept { payment_hash, parts, added_sats, .. } => {
+					if !self.on_the_fly.begin_sale(
+						customer,
+						channel_id,
+						request_id,
+						payment_hash,
+						&parts,
+					) {
+						return;
+					}
+					(payment_hash, added_sats)
+				},
+			};
+		let abandon = |reason| {
+			self.on_the_fly.abandon(customer, channel_id, request_id, payment_hash, reason)
+		};
+		let (floor, ceiling) = match self.on_the_fly.feerate_bounds() {
+			Some(bounds) => bounds,
+			None => return abandon(Reason::Policy),
+		};
+		let template = match self.channel_manager.splice_channel(&channel_id, &customer) {
+			Ok(template) => template,
+			Err(e) => {
+				log_error!(
+					self.logger,
+					"Can't splice channel {} to sell funds: {:?}",
+					channel_id,
+					e
+				);
+				return abandon(Reason::Busy);
+			},
+		};
+		// Read before coin selection, which locks the coins it picks (as `splice_in_inner`).
+		let anchor_reserve_sats =
+			crate::total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
+		let available_sats =
+			self.wallet.get_confirmed_unlocked_amount_sats().saturating_sub(anchor_reserve_sats);
+		if available_sats < added_sats {
+			log_error!(
+				self.logger,
+				"Not enough confirmed funds to sell {} sats on channel {}: {} sats",
+				added_sats,
+				channel_id,
+				available_sats,
+			);
+			return abandon(Reason::NoCoins);
+		}
+		let contribution = match template
+			.splice_in(
+				bitcoin::Amount::from_sat(added_sats),
+				FeeRate::from_sat_per_kwu(floor as u64),
+				FeeRate::from_sat_per_kwu(ceiling as u64),
+				crate::wallet::ChangeKeepingWallet(Arc::clone(&self.wallet)),
+			)
+			.await
+		{
+			Ok(contribution) => contribution,
+			Err(e) => {
+				log_error!(self.logger, "No coins to sell {} sats: {}", added_sats, e);
+				return abandon(Reason::NoCoins);
+			},
+		};
+		// The fee may rise to the ceiling, paid from the change: what we may spend at most must
+		// leave the anchor reserve (as `check_sufficient_onchain_funds_for_contribution`).
+		if crate::max_wallet_spend_sats(&contribution) > available_sats {
+			log_error!(
+				self.logger,
+				"Selling {} sats on channel {} would take the anchor reserve",
+				added_sats,
+				channel_id,
+			);
+			self.release_contribution(contribution).await;
+			return abandon(Reason::NoCoins);
+		}
+		if let Some(unused) =
+			self.on_the_fly.accept(customer, channel_id, request_id, payment_hash, contribution)
+		{
+			self.release_contribution(unused).await;
+		}
+	}
+
+	/// Gives back to the wallet the coins a contribution LDK never saw locked.
+	async fn release_contribution(
+		&self, contribution: lightning::ln::funding::FundingContribution,
+	) {
+		let inputs = contribution.reserved_inputs().map(|input| input.outpoint()).collect();
+		let outputs = contribution.reserved_outputs().cloned().collect();
+		if let Err(e) = self.wallet.release_inputs_and_outputs(inputs, outputs).await {
+			log_error!(self.logger, "Failed to release a dropped contribution's coins: {}", e);
+		}
+	}
+
 	fn cancel_splice(&self, counterparty_node_id: PublicKey, channel_id: ChannelId) {
 		if let Err(e) =
 			self.channel_manager.cancel_funding_contributed(&channel_id, &counterparty_node_id)
@@ -2778,6 +2906,9 @@ where
 				..
 			} => {
 				log_info!(self.logger, "Channel {} closed due to: {}", channel_id, reason);
+				// Blocknil patch (bLIP-36 F8): a sale in C on the channel can't go on; its hash is
+				// failed as in B. No round is left to cancel.
+				self.on_the_fly.fail_round(&channel_id, false);
 
 				// Clean up any funding fee-rate override still pending if the channel went
 				// away before the funding transaction was generated.
@@ -3257,6 +3388,26 @@ where
 					}
 				}
 			},
+			// Blocknil patch (bLIP-36 F8): a round in which we sell funds is never signed until F9
+			// builds the signing step (its decision, its save, then the signature): signed here, a
+			// purchase would have nothing recorded and no relay (stage F design §6, "the provider
+			// never signs a purchase whose hash is not in phase C"). It is cancelled, and its hash
+			// failed (F8 design §7). bLIP-36 is off on every released build until the switch.
+			LdkEvent::FundingTransactionReadyForSigning {
+				channel_id,
+				counterparty_node_id,
+				..
+			} if self.sells_in_round_being_signed(&counterparty_node_id, &channel_id) => {
+				log_error!(
+					self.logger,
+					"Not signing the funding round on channel {}: it sells funds, which this build \
+					never signs (bLIP-36 F9)",
+					channel_id,
+				);
+				if !self.on_the_fly.fail_round(&channel_id, true) {
+					self.cancel_splice(counterparty_node_id, channel_id);
+				}
+			},
 			LdkEvent::FundingTransactionReadyForSigning {
 				channel_id,
 				counterparty_node_id,
@@ -3424,6 +3575,9 @@ where
 					channel_id,
 					counterparty_node_id,
 				);
+				// Blocknil patch (bLIP-36 F8): a sale's round failed without its hash ending: the
+				// hash goes back to B, its timer as it was (stage F design §F8, "In phase C").
+				self.on_the_fly.negotiation_ended(&channel_id, None);
 
 				// A round this node signed was recorded when signing; if the failed round was
 				// among them, it can no longer be broadcast, so take its record back. The
@@ -3507,17 +3661,29 @@ where
 			// LDK Node has no seller yet (bLIP-36 stage F), so the request is left unanswered: LDK
 			// ends it at the quiescence timeout (two timer ticks), as the event's documentation
 			// says, and raises `SpliceFundingRequestCancelled`.
-			LdkEvent::SpliceFundingRequested { channel_id, counterparty_node_id, .. } => {
-				log_info!(
-					self.logger,
-					"Not answering the funding request of counterparty {} on channel {}: this \
-					node does not sell liquidity yet",
+			// Blocknil patch (bLIP-36 F8): the provider's answer (stage F design §F8).
+			LdkEvent::SpliceFundingRequested {
+				channel_id,
+				counterparty_node_id,
+				request_id,
+				request,
+				funding_feerate_per_kw,
+				..
+			} => {
+				self.answer_funding_request(
 					counterparty_node_id,
 					channel_id,
-				);
+					request_id,
+					&request,
+					funding_feerate_per_kw,
+				)
+				.await;
 			},
 			LdkEvent::SpliceFundingRequestCancelled {
-				channel_id, counterparty_node_id, ..
+				channel_id,
+				counterparty_node_id,
+				request_id,
+				..
 			} => {
 				log_debug!(
 					self.logger,
@@ -3525,6 +3691,9 @@ where
 					counterparty_node_id,
 					channel_id,
 				);
+				// Blocknil patch (bLIP-36 F8): a request we hadn't answered; if a record is in C
+				// for it, it goes back to B.
+				self.on_the_fly.negotiation_ended(&channel_id, Some(&request_id));
 			},
 		}
 		Ok(())

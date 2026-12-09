@@ -290,6 +290,8 @@ impl Default for ForwardedPaymentTrackingMode {
 /// | `on_the_fly_funding`                   | false                               |
 /// | `will_add_htlc_timeout_secs`           | 90                                  |
 /// | `on_the_fly_funding_rate`              | None                                |
+/// | `on_the_fly_funding_min_feerate_percent` | 100                               |
+/// | `on_the_fly_funding_max_feerate_percent` | 300                               |
 ///
 /// See [`AnchorChannelsConfig`], [`RouteParametersConfig`], and
 /// [`ForwardedPaymentTrackingMode`] for more information regarding their respective default values.
@@ -464,13 +466,28 @@ pub struct Config {
 	pub will_add_htlc_timeout_secs: u64,
 	/// Blocknil patch (liquidity ads, for bLIP-36): the rate we sell inbound liquidity at in a
 	/// splice. With [`Config::on_the_fly_funding`] on, it goes to every peer in our `init`
-	/// (liquidity ads' `option_will_fund`, at TLVs 5 and 1339), with the two payment types bLIP-36
-	/// uses: `from_future_htlc` (128) and `from_channel_balance_for_future_htlc` (130). With the
-	/// setting off, or no rate, no rates are sent.
+	/// (liquidity ads' `option_will_fund`, at TLVs 5 and 1339), with the payment type bLIP-36's
+	/// stage F sells: `from_future_htlc` (128) only. Stage G's G7 adds
+	/// `from_channel_balance_for_future_htlc` (130) with its own checks; a type we list and then
+	/// reject is not supported (stage F design §F8 item 1). With the setting off, or no rate, no
+	/// rates are sent.
 	///
 	/// Read once, when the node is built: a change takes effect at the next start, so a peer is
 	/// never left holding rates we no longer offer.
 	pub on_the_fly_funding_rate: Option<LiquidityAdsRate>,
+	/// Blocknil patch (bLIP-36 F8): the lowest feerate we sell at, in a splice the customer
+	/// starts, as a percent of our own funding feerate estimate; never below the relay minimum.
+	/// A customer's feerate below it is rejected, the payment kept offered (infra stage F design
+	/// §10 D: not below our estimate, as a locked purchase splice is a loss window until it
+	/// confirms).
+	pub on_the_fly_funding_min_feerate_percent: u16,
+	/// Blocknil patch (bLIP-36 F8): the highest feerate we sell at, as a percent of our funding
+	/// feerate estimate: we pay our share of the splice at the customer's feerate, and are paid
+	/// back only if the payment is claimed (stage F design §10 D). Below the min percent, the
+	/// build fails with [`BuildError::InvalidOnTheFlyFundingFeerates`].
+	///
+	/// [`BuildError::InvalidOnTheFlyFundingFeerates`]: crate::BuildError::InvalidOnTheFlyFundingFeerates
+	pub on_the_fly_funding_max_feerate_percent: u16,
 }
 
 /// Blocknil patch (liquidity ads, for bLIP-36): the rate of [`Config::on_the_fly_funding_rate`],
@@ -534,6 +551,8 @@ impl Default for Config {
 			on_the_fly_funding: false,
 			will_add_htlc_timeout_secs: MIN_WILL_ADD_HTLC_TIMEOUT_SECS,
 			on_the_fly_funding_rate: None,
+			on_the_fly_funding_min_feerate_percent: 100,
+			on_the_fly_funding_max_feerate_percent: 300,
 		}
 	}
 }
