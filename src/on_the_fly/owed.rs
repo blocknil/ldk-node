@@ -450,8 +450,6 @@ impl OwedRecords {
 	/// signs. An `Err` means it is not on disk, and the wallet must cancel the round. A record that
 	/// exists already is kept as it is, whatever its state: the signing step is raised again after
 	/// a restart, and a record is never moved back.
-	// Called by F12 (signing) and F14 (claim), not yet merged; only test builds call it now.
-	#[cfg_attr(not(feature = "blip36-test-peer"), allow(dead_code))]
 	pub(crate) async fn save_provisional(
 		&self, payment_hash: PaymentHash, funding_txid: Txid, channel_id: ChannelId,
 		counterparty_node_id: PublicKey, fee_msat: u64, max_cltv_expiry: u32, now: u64,
@@ -611,8 +609,6 @@ impl OwedRecords {
 
 	/// F12 step 11: the records saved for `funding_txid`. One exists: the wallet signs again and
 	/// never cancels (design §7, review B1).
-	// Called by F12 (signing) and F14 (claim), not yet merged; only test builds call it now.
-	#[cfg_attr(not(feature = "blip36-test-peer"), allow(dead_code))]
 	pub(crate) fn for_txid(&self, funding_txid: &Txid) -> Vec<Owed> {
 		let records = self.records.lock().expect("lock");
 		records.values().filter(|o| &o.funding_txid == funding_txid).cloned().collect()
