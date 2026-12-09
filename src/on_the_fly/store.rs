@@ -1243,7 +1243,9 @@ impl Records {
 		self.state.lock().expect("lock").relaying.remove(key);
 	}
 
-	/// bLIP-36 F10: sets the relay of `key`'s part `intercept_id`. Whether it was there.
+	/// bLIP-36 F10: sets the relay of `key`'s part `intercept_id`, if it has none yet and isn't
+	/// ended: an outcome noted during a slow save is never overwritten (re-check N3). Whether it
+	/// was set.
 	pub(crate) fn set_relay(&self, key: &Key, intercept_id: &InterceptId, relay: Relay) -> bool {
 		let mut state = self.state.lock().expect("lock");
 		let part = state
@@ -1251,11 +1253,28 @@ impl Records {
 			.get_mut(key)
 			.and_then(|r| r.parts.iter_mut().find(|p| &p.intercept_id == intercept_id));
 		match part {
-			Some(part) => {
+			Some(part) if part.relay.is_none() && part.state != PartState::Ended => {
 				part.relay = Some(relay);
 				true
 			},
-			None => false,
+			_ => false,
+		}
+	}
+
+	/// bLIP-36 F10: the relay of `key` stopped before any part went out: the record goes back to
+	/// D (re-check N2). Whether it did.
+	pub(crate) fn unbegin_relay(&self, key: &Key, now: u64) -> bool {
+		let mut state = self.state.lock().expect("lock");
+		match state.records.get_mut(key) {
+			Some(record)
+				if record.phase == Phase::Relayed
+					&& record.parts.iter().all(|p| p.relay.is_none()) =>
+			{
+				record.phase = Phase::Signed;
+				record.changed_at = now;
+				true
+			},
+			_ => false,
 		}
 	}
 
@@ -1976,6 +1995,27 @@ mod tests {
 		assert!(!record.removable(old, &|_| false), "funded: kept");
 		record.funding = None;
 		assert!(record.removable(old, &|_| false));
+	}
+
+	#[test]
+	fn a_relay_stopped_before_any_hand_off_goes_back_to_d_and_an_outcome_is_never_overwritten() {
+		let key = (customer(1), PaymentHash([1; 32]));
+		let mut record = purchase(true);
+		record.phase = Phase::Relayed;
+		let (first, second) = (record.parts[0].intercept_id, record.parts[1].intercept_id);
+		let records = records_with(key, record);
+		assert!(records.unbegin_relay(&key, NOW), "nothing out: back to D");
+		assert_eq!(records.get(&key).unwrap().phase, Phase::Signed);
+		assert!(!records.unbegin_relay(&key, NOW), "already D");
+		records.state.lock().unwrap().records.get_mut(&key).unwrap().phase = Phase::Relayed;
+		let handed = Relay::HandedOff { incoming_cltv_expiry: Some(900), payer: None };
+		assert!(records.set_relay(&key, &first, handed));
+		assert!(!records.unbegin_relay(&key, NOW), "a part is out: stays E");
+		// A part resolved during the save keeps its outcome.
+		records.resolve(&second, Relay::Failed { seen: true }, NOW);
+		assert!(!records.set_relay(&key, &second, handed));
+		let parts = &records.get(&key).unwrap().parts;
+		assert_ne!(parts[1].relay, Some(handed), "not overwritten");
 	}
 
 	#[test]

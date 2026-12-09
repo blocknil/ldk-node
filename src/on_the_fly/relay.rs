@@ -93,6 +93,27 @@ enum Check {
 	BadShare,
 }
 
+/// bLIP-36 F10 (review F10, finding 2 and re-check N1): the parts' fee shares, before anything
+/// goes out. A share that is missing, or leaves 0 or less than the customer's own
+/// `htlc_minimum_msat` (`fixed_minimum`) to forward, never gets better: the hash is failed. One
+/// below rust-lightning's current minimum only (`now_minimum`, raised for a while near the dust
+/// exposure cap) waits for the next trigger.
+fn check_shares(parts: &[&Part], fixed_minimum: u64, now_minimum: u64) -> Option<Check> {
+	let forwards: Option<Vec<u64>> =
+		parts.iter().map(|p| p.fee_msat.and_then(|fee| p.amount_msat.checked_sub(fee))).collect();
+	let forwards = match forwards {
+		Some(forwards) => forwards,
+		None => return Some(Check::BadShare),
+	};
+	if forwards.iter().any(|f| *f == 0 || *f < fixed_minimum) {
+		return Some(Check::BadShare);
+	}
+	if forwards.iter().any(|f| *f < now_minimum) {
+		return Some(Check::Wait(Wait::DoesNotFit));
+	}
+	None
+}
+
 impl OnTheFly {
 	/// bLIP-36 F10 (S20; stage F design §F10, review B3): whether `customer` has a purchase
 	/// whose parts aren't all handed off yet, signed (D) or relaying (E). While it does,
@@ -174,13 +195,15 @@ impl OnTheFly {
 		else {
 			return Check::Wait(Wait::ChannelNotUsable);
 		};
-		// Every part's share is set and leaves at least the customer's HTLC minimum (and 1 msat)
-		// to forward: checked before anything goes out, so a bad share can't split the hash.
-		let minimum = channel.next_outbound_htlc_minimum_msat.max(1);
-		let share_ok =
-			|p: &Part| p.fee_msat.is_some_and(|fee| p.amount_msat.saturating_sub(fee) >= minimum);
-		if !parts.iter().all(share_ok) {
-			return Check::BadShare;
+		// The shares of the parts still to go (in E, one no longer held went out before a crash),
+		// checked before anything goes out, so a bad share can't split the hash.
+		let to_go: Vec<&Part> =
+			parts.iter().filter(|p| cm.is_intercepted_htlc_pending(p.intercept_id)).collect();
+		let fixed_minimum = channel.counterparty.outbound_htlc_minimum_msat.unwrap_or(0);
+		if let Some(check) =
+			check_shares(&to_go, fixed_minimum, channel.next_outbound_htlc_minimum_msat)
+		{
+			return check;
 		}
 		let height = cm.current_best_block().height;
 		if parts.iter().any(|p| near_its_expiry(p.cltv_expiry, height)) {
@@ -232,6 +255,11 @@ impl OnTheFly {
 					key.1,
 					why
 				);
+				// Nothing went out: back to D, where a part rust-lightning fails meanwhile fails
+				// the whole hash (all or none; re-check N2).
+				if self.records.unbegin_relay(&key, now_secs()) {
+					self.save_soon(key);
+				}
 				return;
 			},
 			Check::PartGone | Check::BadShare => {
@@ -465,6 +493,37 @@ const BACKSTOP_NO_INCOMING: u32 = 144;
 mod tests {
 	use super::*;
 	use bitcoin::secp256k1::{Secp256k1, SecretKey};
+
+	fn part(amount_msat: u64, fee_msat: Option<u64>) -> Part {
+		Part {
+			intercept_id: InterceptId([1; 32]),
+			offer_id: [2; 32],
+			amount_msat,
+			cltv_expiry: 1000,
+			state: super::super::store::PartState::Restored,
+			origin: None,
+			fee_msat,
+			relay: None,
+		}
+	}
+
+	#[test]
+	fn a_bad_share_fails_the_hash_and_a_raised_minimum_only_waits() {
+		let shares = |parts: &[Part], fixed: u64, now: u64| {
+			let parts: Vec<&Part> = parts.iter().collect();
+			check_shares(&parts, fixed, now)
+		};
+		let good = part(10_000, Some(1_000));
+		assert!(shares(&[good.clone(), part(5_000, Some(0))], 1, 1).is_none(), "both go");
+		for bad in [part(10_000, None), part(10_000, Some(10_000)), part(10_000, Some(10_001))] {
+			assert!(matches!(shares(&[good.clone(), bad], 1, 1), Some(Check::BadShare)));
+		}
+		// Below the customer's own minimum: never better.
+		assert!(matches!(shares(&[good.clone()], 9_001, 9_001), Some(Check::BadShare)));
+		// Below only rust-lightning's current, raised minimum: waits.
+		assert!(matches!(shares(&[good.clone()], 1, 9_001), Some(Check::Wait(Wait::DoesNotFit))));
+		assert!(shares(&[good], 9_000, 9_000).is_none(), "at the minimum goes");
+	}
 
 	#[test]
 	fn the_intercept_id_is_the_sha256_of_the_htlc_id_the_channel_and_the_node() {
