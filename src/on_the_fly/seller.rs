@@ -119,23 +119,37 @@ pub(crate) fn owed_from_parts_msat(payment_type: PaymentType, fee_msat: u64) -> 
 	}
 }
 
-/// bLIP-36 G7 (stage G design §10 G7): whether a sale's fee is paid in its splice (130), so its
-/// purchase is paid once the splice locks, whatever the relay collects.
+/// bLIP-36 G7 (stage G design §10 G7): whether a sale's fee is paid in its splice (130).
 pub(crate) fn paid_in_splice(request: &RequestFunds) -> bool {
 	matches!(request.payment_details, PaymentDetails::FromChannelBalanceForFutureHtlc { .. })
 }
 
-/// How a locked purchase of `request` ends, and the fee collected it records: with 128 what the
-/// relay collected, paid if it covers the fee owed (`relay_paid`); with 130 (G7, stage G design
-/// §10 G7: "once locked it is paid") paid, with the fee paid in the splice, whatever the relay
-/// collected (0 by design).
+/// bLIP-36 G7 (infra `blip36-stage-h-design.md` §2: "for type 130 it is collected at the lock"):
+/// the fee a purchase of `request` has collected once its splice locks: with 130 the fee paid in
+/// the splice; with 128 none yet (the relay collects it).
+pub(crate) fn fee_collected_at_lock(
+	request: &RequestFunds, funding_feerate_per_kw: u32,
+) -> Option<u64> {
+	if paid_in_splice(request) {
+		fee_owed_msat(request, funding_feerate_per_kw)
+	} else {
+		None
+	}
+}
+
+/// How a locked purchase of `request` ends once its parts ended, and the fee collected it
+/// records. With 128, as its relay did: paid if what it collected covers the fee owed
+/// (`relay_paid`), else unpaid. With 130 (G7; stage H §2, stage F §F8 item 11): delivered if every
+/// part settled (`all_settled`), else not delivered (#371), with the fee paid in the splice
+/// either way, whatever the relay collected (0 by design).
 pub(crate) fn purchase_end(
 	request: &RequestFunds, funding_feerate_per_kw: u32, relay_paid: bool,
-	relay_collected_msat: u64,
+	relay_collected_msat: u64, all_settled: bool,
 ) -> (super::purchases::PurchaseEnd, Option<u64>) {
 	use super::purchases::PurchaseEnd;
 	if paid_in_splice(request) {
-		(PurchaseEnd::Paid, fee_owed_msat(request, funding_feerate_per_kw))
+		let end = if all_settled { PurchaseEnd::Delivered } else { PurchaseEnd::NotDelivered };
+		(end, fee_collected_at_lock(request, funding_feerate_per_kw))
 	} else if relay_paid {
 		(PurchaseEnd::Paid, Some(relay_collected_msat))
 	} else {
@@ -786,17 +800,21 @@ mod tests {
 		assert!(!paid_in_splice(&request_128(150_000)));
 	}
 
-	/// G7: a locked 130 ends paid with the fee paid in the splice, whatever the relay collected;
-	/// a 128 ends as its relay did, with what it collected.
+	/// G7 (stage H §2): a 130 has its fee at the lock and ends delivered when every part settled,
+	/// else not delivered, with the fee paid in the splice whatever the relay collected; a 128 has
+	/// none at the lock and ends as its relay did, with what it collected.
 	#[test]
-	fn a_locked_130_ends_paid_with_the_fee_paid_in_the_splice() {
-		use super::super::purchases::PurchaseEnd::{Paid, Unpaid};
-		let t130 = request_130(150_000);
-		assert_eq!(purchase_end(&t130, FEERATE, true, 0), (Paid, Some(FEE_MSAT)));
-		assert_eq!(purchase_end(&t130, FEERATE, false, 0), (Paid, Some(FEE_MSAT)));
-		let t128 = request_128(150_000);
-		assert_eq!(purchase_end(&t128, FEERATE, true, FEE_MSAT), (Paid, Some(FEE_MSAT)));
-		assert_eq!(purchase_end(&t128, FEERATE, false, 1_000), (Unpaid, Some(1_000)));
+	fn a_130_has_its_fee_at_the_lock_and_ends_delivered_or_not() {
+		use super::super::purchases::PurchaseEnd::{Delivered, NotDelivered, Paid, Unpaid};
+		let (t128, t130) = (request_128(150_000), request_130(150_000));
+		assert_eq!(fee_collected_at_lock(&t130, FEERATE), Some(FEE_MSAT));
+		assert_eq!(fee_collected_at_lock(&t128, FEERATE), None);
+		assert_eq!(purchase_end(&t130, FEERATE, true, 0, true), (Delivered, Some(FEE_MSAT)));
+		assert_eq!(purchase_end(&t130, FEERATE, true, 0, false), (NotDelivered, Some(FEE_MSAT)));
+		assert_eq!(purchase_end(&t130, FEERATE, false, 0, false), (NotDelivered, Some(FEE_MSAT)));
+		assert_eq!(purchase_end(&t128, FEERATE, true, FEE_MSAT, true), (Paid, Some(FEE_MSAT)));
+		assert_eq!(purchase_end(&t128, FEERATE, true, FEE_MSAT, false), (Paid, Some(FEE_MSAT)));
+		assert_eq!(purchase_end(&t128, FEERATE, false, 1_000, true), (Unpaid, Some(1_000)));
 	}
 
 	#[test]

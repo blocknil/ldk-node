@@ -2035,6 +2035,7 @@ async fn an_open_purchase_refuses_the_customers_next_request() {
 		.blip36_test_request_funding(&provider, &channel_id, second, second_msat / 1000, floor)
 		.unwrap();
 	until("the cancel", || cancels_received(&s) == 1).await;
+	assert!(cancelled_for(&s, "a previous funding is not settled"), "{:?}", cancel_reasons(&s));
 	s.customer.blip36_test_end_request(&provider, &channel_id).unwrap();
 	assert_eq!(s.provider.blip36_test_purchases().len(), 1, "no second purchase");
 
@@ -2564,12 +2565,13 @@ async fn a_customer_away_at_the_lock_is_relayed_to_after_the_reconnect() {
 	s.stop();
 }
 
-/// G7 with F9 and F10 (stage G design §10 G7, "once locked it is paid"): a 130 purchase is paid
-/// at the lock, before any relay: its customer is away when the funding confirms, so nothing is
-/// relayed, and the purchase is paid all the same, with the fee paid in the splice as collected.
-/// Back, the customer gets the part whole, with `funding_fee { 0, txid }`.
+/// G7 with F9 and F10 (stage H §2: "for type 130 it is collected at the lock … The record stays
+/// open (`locked`) until the parts end"): a 130's customer is away when the funding confirms, so
+/// nothing is relayed; the purchase locks with the fee paid in the splice as collected, and stays
+/// open. Back, the customer gets the part whole, with `funding_fee { 0, txid }`, and the purchase
+/// ends delivered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_130_purchase_is_paid_at_the_lock_before_any_relay() {
+async fn a_130_purchase_has_its_fee_at_the_lock_and_stays_open_until_delivered() {
 	// This customer can pay from its balance, so its 130 is sold (G7, item 8a).
 	let s = selling_setup(false, sale_rate()).await;
 	let payment_hash = s.pay(150_000_000);
@@ -2585,22 +2587,68 @@ async fn a_130_purchase_is_paid_at_the_lock_before_any_relay() {
 	generate_blocks_and_wait(&s._bitcoind.client, &s.electrsd.client, 6).await;
 	s.provider.sync_wallets().unwrap();
 	let away_since = tokio::time::Instant::now();
-	while purchase_state(&s.provider, txid) != "Paid" {
-		assert!(away_since.elapsed() < Duration::from_secs(60), "not paid at the lock");
+	while purchase_state(&s.provider, txid) != "Locked" {
+		assert!(away_since.elapsed() < Duration::from_secs(60), "never locked");
 		assert!(!connected(), "the customer came back at {:?}", away_since.elapsed());
 		tokio::time::sleep(Duration::from_millis(50)).await;
 	}
-	let (phase, funded, parts) = relay_state(&s, payment_hash);
-	assert_eq!((phase.as_str(), funded), ("Signed", true), "in D, funded, not relayed");
-	assert_eq!(parts[0].2, "None", "nothing handed off: paid at the lock, not by the relay");
 	let collected = s.provider.blip36_test_purchase_fee_collected(txid);
 	assert!(collected.is_some_and(|fee| fee > 0), "the fee paid in the splice: {collected:?}");
+	// Open while its part isn't delivered: a few ticks later, still locked, nothing handed off.
+	tokio::time::sleep(Duration::from_secs(12)).await;
+	assert!(!connected(), "the customer came back");
+	assert_eq!(purchase_state(&s.provider, txid), "Locked", "open until the part ends");
+	let (phase, funded, parts) = relay_state(&s, payment_hash);
+	assert_eq!((phase.as_str(), funded), ("Signed", true), "in D, funded, not relayed");
+	assert_eq!(parts[0].2, "None", "nothing handed off while away");
 
 	s.customer.start().unwrap();
 	reconnect(&s.provider, &[&s.customer]).await;
 	s.customer.sync_wallets().unwrap();
 	wait_for(&s.customer, "the relayed part, whole", is_received_amount(150_000_000)).await;
 	assert_eq!(s.customer.blip36_test_funding_fees(&payment_hash), Some(vec![Some((0, txid))]));
+	until("the purchase delivered", || purchase_state(&s.provider, txid) == "Delivered").await;
+	assert_eq!(s.provider.blip36_test_purchase_fee_collected(txid), collected, "kept");
+	s.stop();
+}
+
+/// G7 (stage H §2, #371): a 130 whose part the customer fails ends not delivered, its fee (paid in
+/// the splice) collected all the same; the payment fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_130_whose_part_is_failed_ends_not_delivered_with_its_fee() {
+	// This customer can pay from its balance, so its 130 is sold (G7, item 8a).
+	let s = selling_setup(false, sale_rate()).await;
+	// Taken with `receive_for_hash`, so the customer holds the part and fails it.
+	let preimage = PaymentPreimage([8; 32]);
+	let payment_hash = PaymentHash(sha256::Hash::hash(&preimage.0).to_byte_array());
+	let description =
+		Bolt11InvoiceDescription::Direct(Description::new("failed".to_string()).unwrap());
+	let invoice = s
+		.customer
+		.bolt11_payment()
+		.receive_for_hash(150_000_000, &description, 3600, payment_hash)
+		.unwrap();
+	s.payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("the part offered", || s.parts(payment_hash).len() == 1).await;
+	let (txid, fee_owed_msat) = buy_with(&s, payment_hash, 150_000, true).await;
+	assert_eq!(fee_owed_msat, 0);
+	owe(&s, payment_hash, txid, 0);
+	lock_purchase(&s, &s.provider, txid).await;
+	let collected = s.provider.blip36_test_purchase_fee_collected(txid);
+	assert!(collected.is_some_and(|fee| fee > 0), "the fee paid in the splice: {collected:?}");
+	let claimable = wait_for(&s.customer, "the part claimable", |e| {
+		matches!(e, Event::PaymentClaimable { .. })
+	})
+	.await;
+	let payment_id = match claimable {
+		Event::PaymentClaimable { payment_id, .. } => payment_id,
+		_ => unreachable!(),
+	};
+	assert_eq!(purchase_state(&s.provider, txid), "Locked", "open until the part ends");
+	s.customer.bolt11_payment().fail_for_id(payment_id).unwrap();
+	wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
+	until("the purchase not delivered", || purchase_state(&s.provider, txid) == "NotDelivered")
+		.await;
 	assert_eq!(s.provider.blip36_test_purchase_fee_collected(txid), collected, "kept");
 	s.stop();
 }
@@ -2995,7 +3043,8 @@ async fn the_wallet_asks_at_its_providers_rate_and_signs_only_once_its_record_is
 		|e| matches!(e, Event::PaymentSuccessful { payment_hash: h, .. } if *h == second),
 	)
 	.await;
-	until("the purchase paid", || purchase_state(&s.provider, txid) == "Paid").await;
+	// A 130 (G7): delivered once its part settled (stage H §2).
+	until("the purchase delivered", || purchase_state(&s.provider, txid) == "Delivered").await;
 	// The second round went through F12's save-then-sign too (review of F9 r4, L3).
 	assert!(logs.contains(&format!("Signing the purchase for {}", second)), "{:#?}", logs.lines());
 	// Past the wallet's deadline: offers signed for are never refused (bLIP-36 line 226).
@@ -3044,13 +3093,13 @@ async fn the_wallet_asks_at_its_providers_rate_and_signs_only_once_its_record_is
 	s.stop();
 }
 
-/// G7 end to end (stage G design §10 G7): a wallet that can pay from its balance buys with 130;
-/// the provider signs the sale with every part's share 0 and nothing owed from the parts; once
-/// the splice locks the purchase is paid, the fee collected being the one paid in the splice;
-/// the part is relayed whole with `funding_fee { 0, txid }` (bLIP-36 lines 191, 219-221,
-/// 251-253), and the payment succeeds.
+/// G7 end to end (stage G design §10 G7, stage H §2): a wallet that can pay from its balance buys
+/// with 130; the provider signs the sale with every part's share 0 and nothing owed from the
+/// parts; once the splice locks the fee paid in it is collected; the part is relayed whole with
+/// `funding_fee { 0, txid }` (bLIP-36 lines 191, 219-221, 251-253), the payment succeeds, and the
+/// purchase ends delivered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_130_sale_is_signed_owing_nothing_from_the_parts_and_paid_at_the_lock() {
+async fn a_130_sale_is_signed_owing_nothing_from_the_parts_and_delivered() {
 	let logs = Arc::new(CollectingLogWriter::new());
 	let (s, sold, _) = wallet_and_seller(true, Arc::clone(&logs)).await;
 	let payment_hash = s.pay(150_000_000);
@@ -3074,11 +3123,10 @@ async fn a_130_sale_is_signed_owing_nothing_from_the_parts_and_paid_at_the_lock(
 	);
 	common::wait_for_tx(&s.electrsd.client, txid).await;
 	lock_purchase(&s, &s.provider, txid).await;
-	until("the purchase paid", || purchase_state(&s.provider, txid) == "Paid").await;
 	assert_eq!(
 		s.provider.blip36_test_purchase_fee_collected(txid),
 		Some(sold[0].fee_msat),
-		"the fee paid in the splice"
+		"the fee paid in the splice, collected at the lock"
 	);
 	wait_for(&s.customer, "the relayed part", is_received_amount(150_000_000)).await;
 	assert_eq!(s.customer.blip36_test_funding_fees(&payment_hash), Some(vec![Some((0, txid))]));
@@ -3088,7 +3136,8 @@ async fn a_130_sale_is_signed_owing_nothing_from_the_parts_and_paid_at_the_lock(
 		|e| matches!(e, Event::PaymentSuccessful { payment_hash: h, .. } if *h == payment_hash),
 	)
 	.await;
-	assert_eq!(purchase_state(&s.provider, txid), "Paid");
+	until("the purchase delivered", || purchase_state(&s.provider, txid) == "Delivered").await;
+	assert_eq!(s.provider.blip36_test_purchase_fee_collected(txid), Some(sold[0].fee_msat));
 	s.stop();
 }
 
@@ -3152,7 +3201,7 @@ fn cancelled_for(s: &Setup, reason: &str) -> bool {
 
 /// G7, bLIP-36 lines 184 and 219: a customer with the balance to pay asking with 128 is
 /// refused ("SHOULD reject `from_future_htlc`"), its payment kept offered; asking again with
-/// 130, it is sold: signed with nothing owed from the part, and paid once it locks (G7 with F9).
+/// 130, it is sold: signed with nothing owed from the part, and delivered (G7 with F9).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_customer_that_can_pay_is_refused_128_and_sold_130() {
 	let (s, payment_hash, part, channel_id, floor) = offered_for_sale(Some(true)).await;
@@ -3194,7 +3243,7 @@ async fn a_customer_that_can_pay_is_refused_128_and_sold_130() {
 	.await;
 	// Sold (G7 with F9): signed with nothing owed from the part, paid once the splice locks,
 	// and the part relayed with `funding_fee { 0, txid }`.
-	let txid = sold_and_paid(&s, payment_hash, Some(0)).await;
+	let txid = sold_and_paid(&s, payment_hash, Some(0), "Delivered").await;
 	assert_eq!(s.customer.blip36_test_funding_fees(&payment_hash), Some(vec![Some((0, txid))]));
 	assert_eq!(cancels_received(&s), 1, "the 130 sold, not refused");
 	s.stop();
@@ -3202,7 +3251,8 @@ async fn a_customer_that_can_pay_is_refused_128_and_sold_130() {
 
 /// G7 with F9 and F12: waits for the one purchase the wallet's own ask bought (its fee owed from
 /// the parts, if `from_parts`, else nothing), locks it, and waits for the payment and the
-/// purchase paid. The wallet saved its own record of the fee (F13) before it signed.
+/// purchase's end: paid (128), or delivered (130, stage H §2). The wallet saved its own record of
+/// the fee (F13) before it signed.
 async fn paid_with_the_wallets_own_record(s: &Setup, payment_hash: PaymentHash, from_parts: bool) {
 	until("the purchase signed", || {
 		s.provider.blip36_test_purchases().iter().any(|p| p.3 == "Signed")
@@ -3219,15 +3269,16 @@ async fn paid_with_the_wallets_own_record(s: &Setup, payment_hash: PaymentHash, 
 		|e| matches!(e, Event::PaymentSuccessful { payment_hash: h, .. } if *h == payment_hash),
 	)
 	.await;
-	until("the purchase paid", || purchase_state(&s.provider, txid) == "Paid").await;
+	let end = if from_parts { "Paid" } else { "Delivered" };
+	until("the purchase's end", || purchase_state(&s.provider, txid) == end).await;
 }
 
 /// G7 with F9: waits for the one purchase signed, checks what it owes from the parts (exactly
 /// `fee_owed_msat` if given, else more than 0), records that fee on the wallet (F13's record,
-/// which F14 checks at the claim), locks it, and waits for the payment and the purchase paid.
-/// Its funding txid.
+/// which F14 checks at the claim), locks it, and waits for the payment and the purchase's `end`
+/// ("Paid" for 128, "Delivered" for 130). Its funding txid.
 async fn sold_and_paid(
-	s: &Setup, payment_hash: PaymentHash, fee_owed_msat: Option<u64>,
+	s: &Setup, payment_hash: PaymentHash, fee_owed_msat: Option<u64>, end: &str,
 ) -> bitcoin::Txid {
 	until("the purchase signed", || {
 		s.provider.blip36_test_purchases().iter().any(|p| p.3 == "Signed")
@@ -3248,7 +3299,7 @@ async fn sold_and_paid(
 		|e| matches!(e, Event::PaymentSuccessful { payment_hash: h, .. } if *h == payment_hash),
 	)
 	.await;
-	until("the purchase paid", || purchase_state(&s.provider, txid) == "Paid").await;
+	until("the purchase's end", || purchase_state(&s.provider, txid) == end).await;
 	txid
 }
 
@@ -3353,7 +3404,7 @@ async fn a_customer_that_cannot_pay_is_refused_130_and_sold_128() {
 	})
 	.await;
 	// Sold (F9): the parts owe the fee.
-	sold_and_paid(&s, payment_hash, None).await;
+	sold_and_paid(&s, payment_hash, None, "Paid").await;
 	assert_eq!(cancels_received(&s), 1, "the 128 sold, not refused");
 	s.stop();
 }

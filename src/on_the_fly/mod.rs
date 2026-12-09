@@ -2712,25 +2712,20 @@ impl OnTheFly {
 		let open = self.purchases.open().into_iter().find(|p| p.key() == purchase);
 		let ended = match open {
 			Some(p) => {
+				// G7: a 130 is delivered only if every part settled (stage H §2).
+				let all_settled = outcome.failed == 0 && outcome.failed_unseen == 0;
 				let (end, fee_collected_msat) = seller::purchase_end(
 					&p.request,
 					p.funding_feerate_per_kw,
 					outcome.paid(),
 					outcome.fee_collected_msat,
+					all_settled,
 				);
 				self.purchases.end(&purchase, end, fee_collected_msat).await
 			},
 			None => false,
 		};
 		ended || self.purchases.state(&purchase) != Some(purchases::PurchaseState::Locked)
-	}
-
-	/// bLIP-36 G7: ends a locked 130 purchase paid, with the fee paid in its splice as collected
-	/// ([`seller::purchase_end`]). Whether it ended here.
-	async fn end_paid_in_splice(&self, purchase: &purchases::Purchase) -> bool {
-		let (end, fee_collected_msat) =
-			seller::purchase_end(&purchase.request, purchase.funding_feerate_per_kw, true, 0);
-		self.purchases.end(&purchase.key(), end, fee_collected_msat).await
 	}
 
 	/// A record left D or E with `outcome` (F10's relay, or the margin): its purchase is ended,
@@ -2846,7 +2841,13 @@ impl OnTheFly {
 					// The purchase first: the record's `locked` lets the relay go, and its
 					// outcome ends only a locked purchase. Not saved: tried again on the tick.
 					if purchase.state == purchases::PurchaseState::Signed {
-						if !self.purchases.lock(&purchase.key()).await {
+						// G7: a 130's fee was paid in its splice, so it is collected now; the
+						// purchase stays open until its parts end (stage H §2).
+						let fee_collected_msat = seller::fee_collected_at_lock(
+							&purchase.request,
+							purchase.funding_feerate_per_kw,
+						);
+						if !self.purchases.lock(&purchase.key(), fee_collected_msat).await {
 							continue;
 						}
 						log_info!(
@@ -2855,12 +2856,6 @@ impl OnTheFly {
 							purchase.customer,
 							txid
 						);
-					}
-					// G7: a 130's fee was paid in its splice, so the lock pays it (stage G design
-					// §10 G7: "once locked it is paid"), before the relay can end it: what the
-					// relay collects is 0 by design. Tried again on the tick if the write fails.
-					if seller::paid_in_splice(&purchase.request) {
-						self.end_paid_in_splice(&purchase).await;
 					}
 					if self.records.mark_funding(&key, &txid, now, |f| {
 						let changed = !f.locked || !f.exchanged;
@@ -2875,7 +2870,7 @@ impl OnTheFly {
 					// waits for the record's `locked`, set only after the purchase's lock: the
 					// funding locked with nothing to collect. A purchase locked earlier is ended
 					// only by its outcome (review of F9, finding 1).
-					// A 130 is paid all the same (G7: its fee was paid in the splice).
+					// A 130 ends not delivered, its fee collected all the same (G7).
 					let ended_before = purchase.state == purchases::PurchaseState::Signed
 						&& !self
 							.records
@@ -2887,6 +2882,7 @@ impl OnTheFly {
 							purchase.funding_feerate_per_kw,
 							false,
 							0,
+							false,
 						);
 						self.purchases.end(&purchase.key(), end, fee_collected_msat).await;
 					}
@@ -2899,12 +2895,8 @@ impl OnTheFly {
 					}
 				},
 				Some(FundingPlace::BeingSigned) => {},
-				// A later splice moved the channel's funding on: the lock is a saved fact. A 130
-				// whose end at the lock wasn't written is paid now (G7).
+				// A later splice moved the channel's funding on: the lock is a saved fact.
 				Some(FundingPlace::Gone) if purchase.state == purchases::PurchaseState::Locked => {
-					if seller::paid_in_splice(&purchase.request) {
-						self.end_paid_in_splice(&purchase).await;
-					}
 				},
 				Some(FundingPlace::Gone) | None => {
 					let funded = self

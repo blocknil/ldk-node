@@ -14,7 +14,10 @@
 //!
 //! **Its states.** [`PurchaseState::Signed`] at the save; [`PurchaseState::Locked`] once the
 //! channel runs on the funding; then one final state, saved once: `Paid` or `Unpaid` after the
-//! lock (the relay's outcome), `Void` before it (the funding never happened).
+//! lock (the relay's outcome), `Void` before it (the funding never happened). A type-130 purchase
+//! (bLIP-36 G7) ends `Delivered` or `NotDelivered` instead: its fee was paid in the splice, so it
+//! is collected at the lock, and it stays open while its parts are delivered (infra
+//! `blip36-stage-h-design.md` §2; stage F §F8 item 11).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -64,11 +67,20 @@ pub(crate) enum PurchaseState {
 	Unpaid,
 	/// Final: the funding never happened (aborted, or the channel closed before the lock).
 	Void,
+	/// Final, type 130 (G7): every part settled. Its fee was collected at the lock.
+	Delivered,
+	/// Final, type 130 (G7; #371): the parts ended without all being settled (failed at the
+	/// margin, failed by the wallet, the channel closed after the lock). Its fee was collected
+	/// at the lock all the same.
+	NotDelivered,
 }
 
 impl PurchaseState {
 	fn is_final(self) -> bool {
-		matches!(self, Self::Paid | Self::Unpaid | Self::Void)
+		matches!(
+			self,
+			Self::Paid | Self::Unpaid | Self::Void | Self::Delivered | Self::NotDelivered
+		)
 	}
 }
 
@@ -78,6 +90,8 @@ impl_writeable_tlv_based_enum!(PurchaseState,
 	(4, Paid) => {},
 	(6, Unpaid) => {},
 	(8, Void) => {},
+	(10, Delivered) => {},
+	(12, NotDelivered) => {},
 );
 
 /// How a purchase ends ([`Purchases::end`]).
@@ -91,6 +105,10 @@ pub(crate) enum PurchaseEnd {
 	Unpaid,
 	/// Before the lock: the funding never happened.
 	Void,
+	/// After the lock, type 130 (G7): every part settled.
+	Delivered,
+	/// After the lock, type 130 (G7): not every part settled.
+	NotDelivered,
 }
 
 /// One funding sold to a customer.
@@ -105,9 +123,11 @@ pub(crate) struct Purchase {
 	pub(crate) funding_feerate_per_kw: u32,
 	/// What we add to the channel for it (at least the amount requested).
 	pub(crate) sold_sats: u64,
-	/// The fee the customer owes, split across the parts at the signing step.
+	/// The fee the customer owes from the payment's parts, split across them at the signing
+	/// step: 0 for type 130 (G7), whose fee is paid in the splice.
 	pub(crate) fee_owed_msat: u64,
-	/// What the relay collected, set with the final state after the lock.
+	/// The fee collected: for type 128 what the relay collected, set with the final state after
+	/// the lock; for type 130 (G7) the fee paid in the splice, set at the lock.
 	pub(crate) fee_collected_msat: Option<u64>,
 	pub(crate) state: PurchaseState,
 }
@@ -277,19 +297,24 @@ impl Purchases {
 		true
 	}
 
-	/// The channel runs on the purchase's funding: `Signed` becomes `Locked`. Whether it moved.
-	pub(crate) async fn lock(&self, key: &PurchaseKey) -> bool {
+	/// The channel runs on the purchase's funding: `Signed` becomes `Locked`, with
+	/// `fee_collected_msat` if given (type 130, G7: the fee paid in the splice). Whether it moved.
+	pub(crate) async fn lock(&self, key: &PurchaseKey, fee_collected_msat: Option<u64>) -> bool {
 		self.change(key, |p| {
 			let moves = p.state == PurchaseState::Signed;
 			if moves {
 				p.state = PurchaseState::Locked;
+				if fee_collected_msat.is_some() {
+					p.fee_collected_msat = fee_collected_msat;
+				}
 			}
 			moves
 		})
 		.await
 	}
 
-	/// Ends the purchase at `key`, once: `Paid` or `Unpaid` from `Locked`, `Void` from `Signed`.
+	/// Ends the purchase at `key`, once: `Paid` or `Unpaid` (128), `Delivered` or `NotDelivered`
+	/// (130, G7) from `Locked`, `Void` from `Signed`.
 	/// Any other move is refused (a final state is never changed). Whether it ended here.
 	pub(crate) async fn end(
 		&self, key: &PurchaseKey, end: PurchaseEnd, fee_collected_msat: Option<u64>,
@@ -299,6 +324,10 @@ impl Purchases {
 				let state = match (p.state, end) {
 					(PurchaseState::Locked, PurchaseEnd::Paid) => PurchaseState::Paid,
 					(PurchaseState::Locked, PurchaseEnd::Unpaid) => PurchaseState::Unpaid,
+					(PurchaseState::Locked, PurchaseEnd::Delivered) => PurchaseState::Delivered,
+					(PurchaseState::Locked, PurchaseEnd::NotDelivered) => {
+						PurchaseState::NotDelivered
+					},
 					(PurchaseState::Signed, PurchaseEnd::Void) => PurchaseState::Void,
 					_ => return false,
 				};
@@ -338,7 +367,10 @@ impl Purchases {
 			match purchase.state {
 				PurchaseState::Signed | PurchaseState::Locked => counts.open += 1,
 				PurchaseState::Unpaid => counts.unpaid += 1,
-				PurchaseState::Paid | PurchaseState::Void => {},
+				PurchaseState::Paid
+				| PurchaseState::Void
+				| PurchaseState::Delivered
+				| PurchaseState::NotDelivered => {},
 			}
 		}
 		counts
@@ -443,7 +475,7 @@ mod tests {
 			let first = purchases(&store);
 			let p = purchase(1, 7);
 			rt.block_on(first.save_signed(p.clone())).unwrap();
-			assert!(rt.block_on(first.lock(&p.key())));
+			assert!(rt.block_on(first.lock(&p.key(), None)));
 			assert!(rt.block_on(first.end(&p.key(), PurchaseEnd::Paid, Some(2_600_000))));
 			let second = purchases(&store);
 			rt.block_on(second.load()).unwrap();
@@ -452,6 +484,40 @@ mod tests {
 				read,
 				Purchase { state: PurchaseState::Paid, fee_collected_msat: Some(2_600_000), ..p }
 			);
+		});
+	}
+
+	/// G7, type 130 (stage H §2): the fee paid in the splice is recorded at the lock, the purchase
+	/// stays open (counted as open) until it ends `Delivered` or `NotDelivered`, both final, never
+	/// counted as unpaid, and read back as saved.
+	#[test]
+	fn a_130_purchase_has_its_fee_at_the_lock_and_ends_delivered_or_not() {
+		within(|| {
+			let rt = runtime();
+			let store = store();
+			let ps = purchases(&store);
+			let (d, n) = (purchase(1, 7), purchase(1, 8));
+			for p in [&d, &n] {
+				rt.block_on(ps.save_signed(p.clone())).unwrap();
+				assert!(
+					!rt.block_on(ps.end(&p.key(), PurchaseEnd::Delivered, Some(5))),
+					"locked first"
+				);
+				assert!(rt.block_on(ps.lock(&p.key(), Some(5))));
+				assert_eq!(ps.get(&p.key()).unwrap().fee_collected_msat, Some(5), "at the lock");
+			}
+			let customer = d.customer;
+			assert_eq!(ps.counts(&customer), PurchaseCounts { open: 2, unpaid: 0 });
+			assert!(rt.block_on(ps.end(&d.key(), PurchaseEnd::Delivered, Some(5))));
+			assert!(rt.block_on(ps.end(&n.key(), PurchaseEnd::NotDelivered, Some(5))));
+			assert!(!rt.block_on(ps.end(&d.key(), PurchaseEnd::NotDelivered, Some(5))), "final");
+			assert_eq!(ps.get(&d.key()).unwrap().state, PurchaseState::Delivered);
+			assert_eq!(ps.get(&n.key()).unwrap().state, PurchaseState::NotDelivered);
+			assert_eq!(ps.counts(&customer), PurchaseCounts { open: 0, unpaid: 0 });
+			assert!(ps.open().is_empty());
+			let read = purchases(&store);
+			rt.block_on(read.load()).unwrap();
+			assert_eq!(read.test_all(), ps.test_all());
 		});
 	}
 
@@ -468,8 +534,8 @@ mod tests {
 			rt.block_on(ps.save_signed(p.clone())).unwrap();
 			assert!(!rt.block_on(ps.end(&key, PurchaseEnd::Paid, None)), "not before the lock");
 			assert!(!rt.block_on(ps.end(&key, PurchaseEnd::Unpaid, None)), "not before the lock");
-			assert!(rt.block_on(ps.lock(&key)));
-			assert!(!rt.block_on(ps.lock(&key)), "once");
+			assert!(rt.block_on(ps.lock(&key, None)));
+			assert!(!rt.block_on(ps.lock(&key, None)), "once");
 			assert!(!rt.block_on(ps.end(&key, PurchaseEnd::Void, None)), "never after the lock");
 			assert!(rt.block_on(ps.end(&key, PurchaseEnd::Unpaid, Some(0))));
 			assert!(!rt.block_on(ps.end(&key, PurchaseEnd::Paid, Some(1))), "final once");
@@ -478,7 +544,7 @@ mod tests {
 			let v = purchase(1, 8);
 			rt.block_on(ps.save_signed(v.clone())).unwrap();
 			assert!(rt.block_on(ps.end(&v.key(), PurchaseEnd::Void, None)));
-			assert!(!rt.block_on(ps.lock(&v.key())), "a void one never locks");
+			assert!(!rt.block_on(ps.lock(&v.key(), None)), "a void one never locks");
 
 			let mut again = purchase(1, 8);
 			again.state = PurchaseState::Signed;
@@ -520,7 +586,7 @@ mod tests {
 			ps.test_fail_saves(false);
 			rt.block_on(ps.save_signed(p.clone())).unwrap();
 			ps.test_fail_saves(true);
-			assert!(!rt.block_on(ps.lock(&p.key())));
+			assert!(!rt.block_on(ps.lock(&p.key(), None)));
 			assert_eq!(ps.get(&p.key()).unwrap().state, PurchaseState::Signed);
 		});
 	}
@@ -536,13 +602,13 @@ mod tests {
 				let p = purchase(1, txid);
 				rt.block_on(ps.save_signed(p.clone())).unwrap();
 				match moves {
-					1 => assert!(rt.block_on(ps.lock(&p.key()))),
+					1 => assert!(rt.block_on(ps.lock(&p.key(), None))),
 					2 => {
-						assert!(rt.block_on(ps.lock(&p.key())));
+						assert!(rt.block_on(ps.lock(&p.key(), None)));
 						assert!(rt.block_on(ps.end(&p.key(), PurchaseEnd::Unpaid, None)));
 					},
 					3 => {
-						assert!(rt.block_on(ps.lock(&p.key())));
+						assert!(rt.block_on(ps.lock(&p.key(), None)));
 						assert!(rt.block_on(ps.end(&p.key(), PurchaseEnd::Paid, Some(1))));
 					},
 					4 => assert!(rt.block_on(ps.end(&p.key(), PurchaseEnd::Void, None))),

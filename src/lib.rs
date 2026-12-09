@@ -4323,7 +4323,8 @@ impl Node {
 	}
 
 	/// bLIP-36 F9: this provider's purchases, by funding txid: customer, funding txid, the fee
-	/// owed in msat, and the state (`Signed`, `Locked`, `Paid`, `Unpaid`, `Void`).
+	/// owed in msat, and the state (`Signed`, `Locked`, `Paid`, `Unpaid`, `Void`; for type 130,
+	/// G7, `Delivered` and `NotDelivered`).
 	pub fn blip36_test_purchases(&self) -> Vec<(PublicKey, bitcoin::Txid, u64, String)> {
 		self.on_the_fly
 			.test_purchases()
@@ -4332,7 +4333,8 @@ impl Node {
 			.collect()
 	}
 
-	/// bLIP-36 G7: the fee collected for the purchase of `funding_txid`, in msat, once final.
+	/// bLIP-36 G7: the fee collected for the purchase of `funding_txid`, in msat: for type 128
+	/// once final, for type 130 from the lock.
 	pub fn blip36_test_purchase_fee_collected(&self, funding_txid: bitcoin::Txid) -> Option<u64> {
 		self.on_the_fly
 			.test_purchases()
