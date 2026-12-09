@@ -4322,6 +4322,33 @@ impl Node {
 		self.on_the_fly.test_hold_signing.hold(hold)
 	}
 
+	/// bLIP-36 F9 (checkpoint item 5): holds this provider's sales right after their purchase is
+	/// saved, before their record's save in D, or lets them go. Event handling waits meanwhile.
+	pub fn blip36_test_hold_sales_after_purchase_save(&self, hold: bool) {
+		self.on_the_fly.test_hold_after_purchase_save.hold(hold)
+	}
+
+	/// bLIP-36 F9 (checkpoint item 5): how many sales wait after their purchase's save.
+	pub fn blip36_test_sales_held_after_purchase_save(&self) -> usize {
+		self.on_the_fly.test_hold_after_purchase_save.waiting()
+	}
+
+	/// bLIP-36 F9 (checkpoint item 3): the next signing step of a sale that says to sign has its
+	/// event replayed instead, once, as a failed write after it or a restart would.
+	pub fn blip36_test_replay_next_sale(&self) {
+		self.on_the_fly.test_replay_next_sale.store(true, std::sync::atomic::Ordering::Release)
+	}
+
+	/// bLIP-36 F9 (checkpoint item 5): makes the offered part `intercept_id` of `customer`'s
+	/// record for `payment_hash` a part of an earlier run, as a crash can leave one that
+	/// rust-lightning didn't hand back. Whether there was such a part.
+	pub fn blip36_test_mark_restored(
+		&self, customer: PublicKey, payment_hash: lightning::types::payment::PaymentHash,
+		intercept_id: InterceptId,
+	) -> bool {
+		self.on_the_fly.test_mark_restored((customer, payment_hash), intercept_id)
+	}
+
 	/// bLIP-36 F9: this provider's purchases, by funding txid: customer, funding txid, the fee
 	/// owed in msat, and the state (`Signed`, `Locked`, `Paid`, `Unpaid`, `Void`; for type 130,
 	/// G7, `Delivered` and `NotDelivered`).

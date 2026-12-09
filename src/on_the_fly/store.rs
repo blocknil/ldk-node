@@ -182,6 +182,11 @@ pub(crate) struct Part {
 	pub(crate) fee_msat: Option<u64>,
 	/// bLIP-36 F10: where its relay is, once it was handed to rust-lightning. `None` before.
 	pub(crate) relay: Option<Relay>,
+	/// bLIP-36 F9: the funding this part was sold in, set with its share at the phase D save and
+	/// cleared when its record goes back to B ([`Record::back_to_b`]). A purchase's outcome
+	/// counts only its own parts, never the tombstones of an earlier round of the same hash
+	/// (F9 checkpoint item 2, N2; Esra, 2026-12-10). `None` outside D and E.
+	pub(crate) sold_in: Option<Txid>,
 }
 
 /// bLIP-36 F10: a part handed to rust-lightning's forwarding after the lock, and its outcome
@@ -315,6 +320,15 @@ impl Outcome {
 	}
 }
 
+/// bLIP-36 F10: what [`Records::resolve`] did with an outcome for a part of a record in D or E.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Resolved {
+	/// Taken: the record of this key, and its purchase's outcome if it is now done.
+	Taken(Key, Option<Outcome>),
+	/// The part already had its outcome (a replayed event): nothing changed.
+	Again(Key),
+}
+
 /// Why [`Record::add_offered`] didn't take a part.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NotAdded {
@@ -389,6 +403,7 @@ impl Record {
 		for (intercept_id, fee_msat) in shares {
 			if let Some(part) = self.parts.iter_mut().find(|p| &p.intercept_id == intercept_id) {
 				part.fee_msat = Some(*fee_msat);
+				part.sold_in = Some(funding.funding_txid);
 			}
 		}
 		self.phase = Phase::Signed;
@@ -644,11 +659,27 @@ impl Record {
 			.collect()
 	}
 
-	/// bLIP-36 F10: if every part of a record in D or E has ended or has an outcome, what the purchase
-	/// came to, and the record goes back to phase B, empty of live parts, its parts kept as
-	/// tombstones (stage F design §F9, "When every part of a record is ended or settled"), so a
-	/// payer's retry of the hash is offered again.
+	/// bLIP-36 F10: if every part of a record in D or E has ended or has an outcome, what the
+	/// purchase came to ([`Self::outcome`]), and every part is marked ended (a tombstone).
+	///
+	/// The record keeps its funding, in D or E, until its purchase's end is saved: only then does
+	/// [`Self::back_to_b`] return it to B (stage F design §F9, "When every part of a record is
+	/// ended or settled"), so a payer's retry of the hash is offered again. Until then a save of
+	/// the record writes the outcome with it, and a restart finds it and ends the purchase (F9
+	/// checkpoint item 1, option a; Esra, 2026-12-10): a record saved in B before its purchase's
+	/// end could leave a locked purchase that nothing ends.
 	pub(crate) fn finish_if_done(&mut self) -> Option<Outcome> {
+		let outcome = self.outcome()?;
+		for part in &mut self.parts {
+			part.state = PartState::Ended;
+		}
+		Some(outcome)
+	}
+
+	/// bLIP-36 F10: what the purchase of a record in D or E came to, once every part has ended
+	/// or has an outcome; `None` before, or outside D and E. Only the parts sold in its funding
+	/// count (`sold_in`): a tombstone of an earlier round of the hash is no part of it (N2).
+	pub(crate) fn outcome(&self) -> Option<Outcome> {
 		let funding = self.funding?;
 		if !self
 			.parts
@@ -665,7 +696,7 @@ impl Record {
 			failed: 0,
 			failed_unseen: 0,
 		};
-		for part in &mut self.parts {
+		for part in self.parts.iter().filter(|p| p.sold_in == Some(funding.funding_txid)) {
 			outcome.fee_owed_msat += part.fee_msat.unwrap_or(0);
 			match part.relay {
 				Some(Relay::Settled { skimmed_msat }) => {
@@ -675,11 +706,26 @@ impl Record {
 				Some(Relay::Failed { seen: false }) => outcome.failed_unseen += 1,
 				_ => outcome.failed += 1,
 			}
+		}
+		Some(outcome)
+	}
+
+	/// bLIP-36 F9: back to phase B, empty of live parts, once the purchase of `funding_txid` has
+	/// its end saved (or needs none): only a record paying for that funding with an outcome.
+	/// Its parts stay as tombstones, no longer sold in any funding. Whether it moved.
+	pub(crate) fn back_to_b(&mut self, funding_txid: &Txid) -> bool {
+		if !self.funding.is_some_and(|f| &f.funding_txid == funding_txid)
+			|| self.outcome().is_none()
+		{
+			return false;
+		}
+		for part in &mut self.parts {
 			part.state = PartState::Ended;
+			part.sold_in = None;
 		}
 		self.phase = Phase::Offered;
 		self.funding = None;
-		Some(outcome)
+		true
 	}
 
 	/// Whether it may be cleaned up at `now` (design §5.2): it last changed at least
@@ -715,6 +761,7 @@ struct SavedPart {
 	ended: bool,
 	fee_msat: Option<u64>,
 	relay: Option<Relay>,
+	sold_in: Option<Txid>,
 }
 
 impl_writeable_tlv_based!(SavedPart, {
@@ -726,6 +773,8 @@ impl_writeable_tlv_based!(SavedPart, {
 	// bLIP-36 F9, F10: odd, so stage D's reader skips them.
 	(9, fee_msat, option),
 	(11, relay, upgradable_option),
+	// bLIP-36 F9 (checkpoint item 2): odd.
+	(13, sold_in, option),
 });
 
 /// A record as saved, in LDK's TLV format, so later stages add odd fields without breaking this
@@ -771,6 +820,7 @@ fn encode(key: &Key, record: &Record) -> Vec<u8> {
 				ended: part.state == PartState::Ended,
 				fee_msat: part.fee_msat,
 				relay: part.relay,
+				sold_in: part.sold_in,
 			})
 			.collect(),
 		changed_at: record.changed_at,
@@ -796,6 +846,7 @@ fn decode(mut bytes: &[u8]) -> Result<(Key, Record), DecodeError> {
 			origin: None,
 			fee_msat: part.fee_msat,
 			relay: part.relay,
+			sold_in: part.sold_in,
 		})
 		.collect();
 	Ok((
@@ -970,10 +1021,18 @@ impl Records {
 		//   `1331-1333`), or at start, from what was read off disk (`src/lib.rs:924`). Handling
 		//   events or processing forwards anywhere else would break it: a tombstone could exist
 		//   while the disk holds its HTLC only as an undecoded add.
+		// bLIP-36 F9: a tombstone sold in its record's funding is kept: its purchase's outcome
+		// counts it (F9 checkpoint items 1 and 2). It is dropped at a later load, once its record
+		// is back in B.
 		let mut dropped = 0;
 		for record in records.values_mut() {
 			let before = record.parts.len();
-			record.parts.retain(|p| p.state != PartState::Ended || is_held(&p.intercept_id));
+			let sold_in = record.funding.map(|f| f.funding_txid);
+			record.parts.retain(|p| {
+				p.state != PartState::Ended
+					|| is_held(&p.intercept_id)
+					|| (sold_in.is_some() && p.sold_in == sold_in)
+			});
 			dropped += before - record.parts.len();
 		}
 		self.state.lock().expect("lock").records = records;
@@ -1426,11 +1485,11 @@ impl Records {
 	/// bLIP-36 F10: records the outcome of the part `intercept_id`, matched by identity only
 	/// (stage H decision 3), once: a part already settled is never credited again, so a replayed
 	/// `PaymentForwarded` changes nothing. Taken by a part handed off, or by one of a record in E
-	/// with no relay noted (it went out before a crash lost the note). The key of the record changed, if any, and the purchase's outcome if it is now done (the
-	/// record is then back in phase B).
+	/// with no relay noted (it went out before a crash lost the note). `None` if no record in D
+	/// or E has the part; otherwise its record's key, and whether the outcome was taken here.
 	pub(crate) fn resolve(
 		&self, intercept_id: &InterceptId, outcome: Relay, now: u64,
-	) -> Option<(Key, Option<Outcome>)> {
+	) -> Option<Resolved> {
 		debug_assert!(outcome.resolved());
 		let mut state = self.state.lock().expect("lock");
 		let (key, record) = state.records.iter_mut().find(|(_, record)| {
@@ -1444,12 +1503,25 @@ impl Records {
 			_ => false,
 		};
 		if !takes {
-			return None;
+			return Some(Resolved::Again(*key));
 		}
 		part.relay = Some(outcome);
 		record.changed_at = now;
 		let done = record.finish_if_done();
-		Some((*key, done))
+		Some(Resolved::Taken(*key, done))
+	}
+
+	/// bLIP-36 F9: the records whose purchase has an outcome ([`Record::outcome`]), its end not
+	/// yet saved: they are still in D or E (F9 checkpoint item 1).
+	pub(crate) fn outcomes(&self) -> Vec<(Key, Outcome)> {
+		let state = self.state.lock().expect("lock");
+		state.records.iter().filter_map(|(key, r)| Some((*key, r.outcome()?))).collect()
+	}
+
+	/// bLIP-36 F9: [`Record::back_to_b`] on the record of `key`. Whether it moved (the caller
+	/// saves it).
+	pub(crate) fn back_to_b(&self, key: &Key, funding_txid: &Txid, now: u64) -> bool {
+		self.modify(key, now, |r| r.back_to_b(funding_txid)).unwrap_or(false)
 	}
 
 	/// bLIP-36 F8: the rounds to cancel, of records that left C because their hash ended.
@@ -1797,6 +1869,7 @@ mod tests {
 			origin: None,
 			fee_msat: None,
 			relay: None,
+			sold_in: None,
 		}
 	}
 
@@ -1996,6 +2069,9 @@ mod tests {
 		record.parts[0].fee_msat = Some(100);
 		record.parts[1].fee_msat = Some(200);
 		record.funding = Some(funding(locked));
+		for part in &mut record.parts {
+			part.sold_in = Some(funding(locked).funding_txid);
+		}
 		record
 	}
 
@@ -2154,22 +2230,44 @@ mod tests {
 		let records = records_with(key, record);
 		let settled = Relay::Settled { skimmed_msat: 100 };
 		assert_eq!(records.resolve(&InterceptId([9; 32]), settled, NOW), None, "not a part");
-		assert_eq!(records.resolve(&InterceptId([1; 32]), settled, NOW), Some((key, None)));
+		assert_eq!(
+			records.resolve(&InterceptId([1; 32]), settled, NOW),
+			Some(Resolved::Taken(key, None))
+		);
 		let again = Relay::Settled { skimmed_msat: 999 };
-		assert_eq!(records.resolve(&InterceptId([1; 32]), again, NOW), None, "credited once");
-		let (_, done) =
-			records.resolve(&InterceptId([2; 32]), Relay::Failed { seen: true }, NOW).unwrap();
+		assert_eq!(
+			records.resolve(&InterceptId([1; 32]), again, NOW),
+			Some(Resolved::Again(key)),
+			"credited once"
+		);
+		let Some(Resolved::Taken(_, done)) =
+			records.resolve(&InterceptId([2; 32]), Relay::Failed { seen: true }, NOW)
+		else {
+			panic!("taken")
+		};
 		let outcome = done.expect("every part has an outcome");
 		assert!(!outcome.paid());
 		assert_eq!((outcome.fee_owed_msat, outcome.fee_collected_msat), (300, 100));
 		assert_eq!((outcome.settled, outcome.failed, outcome.failed_unseen), (1, 1, 0));
 		assert!(outcome.claimed(), "a part settled: claimed, though another failed");
+		// Kept in E with its funding until the purchase's end is saved (F9 checkpoint item 1).
+		let record = records.get(&key).unwrap();
+		assert_eq!((record.phase, record.funding.is_some()), (Phase::Relayed, true));
+		assert!(record.parts.iter().all(|p| p.state == PartState::Ended));
+		assert!(!records.holds_room(&customer(1)));
+		assert_eq!(records.outcomes(), vec![(key, outcome)]);
+		// A replayed event changes nothing; its record is saved again.
+		assert_eq!(
+			records.resolve(&InterceptId([2; 32]), settled, NOW),
+			Some(Resolved::Again(key))
+		);
+		assert!(records.back_to_b(&key, &outcome.funding.funding_txid, NOW));
 		let record = records.get(&key).unwrap();
 		assert_eq!(record.phase, Phase::Offered, "back in B");
 		assert_eq!(record.funding, None);
-		assert!(record.parts.iter().all(|p| p.state == PartState::Ended));
-		assert!(!records.holds_room(&customer(1)));
-		// A replayed event once the purchase is over changes nothing.
+		assert!(record.parts.iter().all(|p| p.state == PartState::Ended && p.sold_in.is_none()));
+		assert!(records.outcomes().is_empty());
+		// Once the purchase is over, a replayed event finds no purchase.
 		assert_eq!(records.resolve(&InterceptId([2; 32]), settled, NOW), None);
 	}
 
@@ -2181,15 +2279,19 @@ mod tests {
 		record.phase = Phase::Relayed;
 		let records = records_with(key, record);
 		records.resolve(&InterceptId([1; 32]), Relay::Settled { skimmed_msat: 100 }, NOW).unwrap();
-		let (_, done) = records
-			.resolve(&InterceptId([2; 32]), Relay::Settled { skimmed_msat: 200 }, NOW)
-			.unwrap();
-		let outcome = done.unwrap();
+		let Some(Resolved::Taken(_, Some(outcome))) =
+			records.resolve(&InterceptId([2; 32]), Relay::Settled { skimmed_msat: 200 }, NOW)
+		else {
+			panic!("done")
+		};
 		assert!(outcome.paid());
 		assert_eq!(outcome.fee_collected_msat, 300);
 		// In D (no relay started) a part with no relay takes no outcome.
 		let records = records_with(key, purchase(true));
-		assert_eq!(records.resolve(&InterceptId([1; 32]), Relay::Failed { seen: true }, NOW), None);
+		assert_eq!(
+			records.resolve(&InterceptId([1; 32]), Relay::Failed { seen: true }, NOW),
+			Some(Resolved::Again(key))
+		);
 	}
 
 	#[test]
@@ -2202,7 +2304,68 @@ mod tests {
 		assert!(!outcome.paid());
 		assert!(!outcome.claimed(), "nothing settled");
 		assert_eq!((outcome.fee_collected_msat, outcome.failed), (0, 2));
+		assert_eq!(records.get(&key).unwrap().phase, Phase::Signed, "in D until its end is saved");
+		assert!(records.back_to_b(&key, &outcome.funding.funding_txid, NOW));
 		assert_eq!(records.get(&key).unwrap().phase, Phase::Offered);
+	}
+
+	/// F9 checkpoint item 1 (Esra, 2026-12-10, option a): a purchase's outcome stays on its
+	/// record, in D or E with its funding, until [`Record::back_to_b`]: a save in the meantime
+	/// writes it so, and a load reads it back with the same outcome, for a restart to end the
+	/// purchase. Only the funding it pays for moves it back to B.
+	#[test]
+	fn an_outcome_stays_on_its_record_in_the_store_until_back_to_b() {
+		let key = (customer(1), PaymentHash([1; 32]));
+		let store = store();
+		let records = Records::new(Arc::clone(&store), logger());
+		let mut record = purchase(true);
+		record.parts[0].relay = Some(Relay::HandedOff { incoming_cltv_expiry: None, payer: None });
+		records.state.lock().unwrap().records.insert(key, record);
+		let Some(Resolved::Taken(_, None)) =
+			records.resolve(&InterceptId([1; 32]), Relay::Settled { skimmed_msat: 100 }, NOW)
+		else {
+			panic!("taken")
+		};
+		assert!(records.outcomes().is_empty(), "a part still out");
+		let (_, Some(outcome)) = records.end_unrelayed(&key, NOW) else { panic!("done") };
+		runtime().block_on(records.save(&key)).unwrap();
+
+		let loaded = Records::new(Arc::clone(&store), logger());
+		runtime().block_on(loaded.load(NOW, &never_held)).unwrap();
+		let record = loaded.get(&key).unwrap();
+		assert_eq!((record.phase, record.funding), (Phase::Signed, Some(funding(true))));
+		assert_eq!(loaded.outcomes(), vec![(key, outcome)], "found again after a restart");
+		assert!(!loaded.back_to_b(&key, &Txid::from_byte_array([9; 32]), NOW), "another funding");
+		assert!(loaded.back_to_b(&key, &outcome.funding.funding_txid, NOW));
+		assert!(loaded.outcomes().is_empty());
+		assert!(!loaded.back_to_b(&key, &outcome.funding.funding_txid, NOW), "once");
+	}
+
+	/// F9 checkpoint item 2 (N2; Esra, 2026-12-10): a hash bought for a second time keeps the
+	/// first round's parts as tombstones, one settled with a skim and a share. The second
+	/// purchase's outcome counts only its own part: its share owed, nothing collected.
+	#[test]
+	fn an_outcome_counts_only_the_parts_sold_in_its_funding() {
+		let key = (customer(1), PaymentHash([1; 32]));
+		let mut record = purchase(true);
+		record.parts[0].relay = Some(Relay::Settled { skimmed_msat: 100 });
+		record.parts[1].relay = Some(Relay::Failed { seen: true });
+		assert!(record.finish_if_done().is_some());
+		assert!(record.back_to_b(&funding(true).funding_txid));
+		// The second round: one part, sold in another funding.
+		let mut retry = part(3, PartState::Offered);
+		retry.origin = None;
+		record.parts.push(retry);
+		let second = Funding { funding_txid: Txid::from_byte_array([9; 32]), ..funding(false) };
+		record.phase = Phase::Signed;
+		record.funding = Some(second);
+		record.parts[2].fee_msat = Some(50);
+		record.parts[2].sold_in = Some(second.funding_txid);
+		record.parts[2].state = PartState::Ended;
+		let outcome = record.outcome().unwrap();
+		assert_eq!((outcome.fee_owed_msat, outcome.fee_collected_msat), (50, 0));
+		assert_eq!((outcome.settled, outcome.failed, outcome.failed_unseen), (0, 1, 0));
+		assert!(!outcome.paid());
 	}
 
 	/// bLIP-36 F9, F10: a record in D or E with its funding, its parts' shares and their relay

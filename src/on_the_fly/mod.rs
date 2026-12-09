@@ -287,9 +287,10 @@ pub(crate) struct OnTheFly {
 	/// bLIP-36 F9: one check of the sales at a time ([`Self::check_sales`]), and no check while a
 	/// sale is being saved for signing ([`Self::sign_sale`]).
 	sales_check: tokio::sync::Mutex<()>,
-	/// bLIP-36 F9: what records that left D or E came to, kept until their purchases' ends are
-	/// saved ([`Self::ended`]); in memory only.
-	ending: Mutex<Vec<(Key, store::Outcome)>>,
+	/// bLIP-36 F9: the purchases seen locked whose lock couldn't be saved (F9 checkpoint item
+	/// 4): their funding is not voided if it is no longer the channel's when the lock is tried
+	/// again. In memory only (see [`Self::check_sales`]).
+	lock_unsaved: Mutex<std::collections::HashSet<purchases::PurchaseKey>>,
 	/// bLIP-36 3/8: this run, drawn at each build. A part made in an earlier run is acted on only
 	/// by its `HTLCIntercepted` (design §10).
 	run: Run,
@@ -337,6 +338,14 @@ pub(crate) struct OnTheFly {
 	/// Test only (`blip36-test-peer`): holds a sale in phase C at the signing step (F9's gate).
 	#[cfg(feature = "blip36-test-peer")]
 	pub(crate) test_hold_signing: TestGate,
+	/// Test only (`blip36-test-peer`): holds a sale at the signing step right after its purchase
+	/// is saved, before its record's save in D (F9 checkpoint item 5, `sales_check`).
+	#[cfg(feature = "blip36-test-peer")]
+	pub(crate) test_hold_after_purchase_save: TestGate,
+	/// Test only (`blip36-test-peer`): the next signing step of a sale, once it said to sign,
+	/// has its event replayed instead (F9 checkpoint item 3, "a replay, and a sign again").
+	#[cfg(feature = "blip36-test-peer")]
+	pub(crate) test_replay_next_sale: std::sync::atomic::AtomicBool,
 	/// Test only (`blip36-test-peer`), F13: a fee owed to save at this node's next signing step
 	/// (payment hash, fee, max CLTV expiry), standing in for F12 until it is built.
 	#[cfg(feature = "blip36-test-peer")]
@@ -449,7 +458,7 @@ impl OnTheFly {
 			owed,
 			purchases,
 			sales_check: tokio::sync::Mutex::new(()),
-			ending: Mutex::new(Vec::new()),
+			lock_unsaved: Mutex::new(std::collections::HashSet::new()),
 			run: Run::random(),
 			context: OnceLock::new(),
 			peer_manager: OnceLock::new(),
@@ -474,6 +483,10 @@ impl OnTheFly {
 			test_hold_accept: TestGate::default(),
 			#[cfg(feature = "blip36-test-peer")]
 			test_hold_signing: TestGate::default(),
+			#[cfg(feature = "blip36-test-peer")]
+			test_hold_after_purchase_save: TestGate::default(),
+			#[cfg(feature = "blip36-test-peer")]
+			test_replay_next_sale: std::sync::atomic::AtomicBool::new(false),
 			#[cfg(feature = "blip36-test-peer")]
 			test_owe_next: Mutex::new(None),
 			#[cfg(feature = "blip36-test-peer")]
@@ -611,6 +624,7 @@ impl OnTheFly {
 			origin: Some(Origin { run: self.run, connection }),
 			fee_msat: None,
 			relay: None,
+			sold_in: None,
 		};
 		#[cfg(feature = "blip36-test-peer")]
 		let refuse = self.test_fault_is(Blip36TestFault::AddRefused);
@@ -776,8 +790,8 @@ impl OnTheFly {
 			// signed is ended by its funding's fate (`check_sales`).
 			let mut done = Vec::new();
 			for (key, _) in &near {
-				if let (_, Some(outcome)) = this.records.end_unrelayed(key, now) {
-					this.ended(*key, outcome);
+				if let (_, Some(_)) = this.records.end_unrelayed(key, now) {
+					this.ended(*key);
 					done.push(*key);
 				}
 			}
@@ -2571,9 +2585,11 @@ impl OnTheFly {
 			(Some(channel), Some(signing)) => (channel, signing),
 			_ => return self.refuse_to_sign(&channel_id, "no round selling funds is being signed"),
 		};
-		// Stage F design §10 J (Esra, 2026-12-09, option a): the customer may pay only its share
-		// of the fee, out of its channel balance; funds of its own (an input, even netted by its
-		// own change, or an output) are refused. Its contribution's amount can't show an input
+		// F8 item 1b, checked again before our signature: funds of the customer's own (an input,
+		// even netted by its own change, or an output) are refused, a divergence from liquidity
+		// ads approved by Esra on 2026-12-09 (bitcoin-wallet `docs/specs.md`, "Stage F in
+		// ldk-node: F8"). Its share of the fee, out of its channel balance, is not such a fund
+		// (stage F design §10 J, Esra's option a: the bound F8 checks). Its contribution's amount can't show an input
 		// netted by its change, so the transaction is read here: every input but the shared one,
 		// and every output but the new funding one, must be ours.
 		if unsigned_transaction.compute_txid() != txid
@@ -2678,6 +2694,8 @@ impl OnTheFly {
 		if self.purchases.save_signed(purchase).await.is_err() {
 			return self.refuse_to_sign(&channel_id, "its purchase couldn't be saved");
 		}
+		#[cfg(feature = "blip36-test-peer")]
+		self.test_hold_after_purchase_save.pass().await;
 		let funding = Funding { channel_id, funding_txid: txid, exchanged: false, locked: false };
 		let stale = match self.records.modify(&key, now_secs(), |r| r.sign(funding, &shares)) {
 			Some(Some(stale)) => stale,
@@ -2712,16 +2730,19 @@ impl OnTheFly {
 		true
 	}
 
-	/// Ends the purchase a relay's `outcome` is for: paid if what was collected covers the fee
-	/// owed ([`store::Outcome::paid`]), unpaid otherwise. Only a locked purchase ends so; before
-	/// the lock its funding's own fate ends it ([`Self::check_sales`]).
-	/// Whether nothing is left to do for `outcome`: its purchase ended now, or isn't locked (a
-	/// purchase still signed is ended by its funding's fate; a final one stays as it is).
+	/// Ends the purchase a record's `outcome` is for, as [`seller::purchase_end`] says (128: paid
+	/// if what was collected covers the fee owed, else unpaid; 130, G7: delivered if claimed, else
+	/// not delivered). Only a locked purchase ends so; a purchase still signed is ended by its
+	/// funding's fate ([`Self::check_sales`]), a final one stays as it is. Whether nothing is left
+	/// to do for `outcome`: its purchase ended now, or isn't locked.
 	async fn end_purchase(&self, key: &Key, outcome: &store::Outcome) -> bool {
 		let purchase = (key.0, outcome.funding.funding_txid);
-		// Only an open purchase is ended; a final one stays as it is.
-		let open = self.purchases.open().into_iter().find(|p| p.key() == purchase);
-		let ended = match open {
+		let locked = self
+			.purchases
+			.open()
+			.into_iter()
+			.find(|p| p.key() == purchase && p.state == purchases::PurchaseState::Locked);
+		let ended = match locked {
 			Some(p) => {
 				let (end, fee_collected_msat) = seller::purchase_end(
 					&p.request,
@@ -2737,13 +2758,24 @@ impl OnTheFly {
 		ended || self.purchases.state(&purchase) != Some(purchases::PurchaseState::Locked)
 	}
 
-	/// A record left D or E with `outcome` (F10's relay, or the margin): its purchase is ended,
-	/// then the record saved, in that order, so a purchase write that fails leaves the record
-	/// saved as it was, in D or E, and the outcome is tried again on the tick (review of F9,
-	/// finding 1). Not saved across a restart: there, the record read back in D or E is relayed
-	/// or ended again (F10).
-	pub(crate) fn ended(self: &Arc<Self>, key: Key, outcome: store::Outcome) {
-		self.ending.lock().expect("lock").push((key, outcome));
+	/// The purchase of the record of `key` has an outcome (F10's relay, the margin, or its funding
+	/// gone): the record is saved with it, still in D or E, then the purchase is ended and only
+	/// then the record goes back to B and is saved again ([`Self::finish_ends`]). A purchase write
+	/// that fails leaves the record in D or E with its outcome, in memory and in the store, and
+	/// the end is tried again on the tick and after a restart (review of F9, finding 1; F9
+	/// checkpoint item 1, option a, Esra 2026-12-10).
+	pub(crate) fn ended(self: &Arc<Self>, key: Key) {
+		if let Some(context) = self.context.get() {
+			let this = Arc::clone(self);
+			context.runtime.spawn_cancellable_background_task(async move {
+				let _ = this.records.save(&key).await;
+				this.finish_ends().await;
+			});
+		}
+	}
+
+	/// [`Self::finish_ends`] on a task.
+	pub(crate) fn finish_ends_soon(self: &Arc<Self>) {
 		if let Some(context) = self.context.get() {
 			let this = Arc::clone(self);
 			context.runtime.spawn_cancellable_background_task(async move {
@@ -2752,15 +2784,20 @@ impl OnTheFly {
 		}
 	}
 
-	/// Ends the purchases of [`Self::ended`]'s outcomes, and saves their records.
+	/// Ends the purchase of every record with an outcome, then returns the record to B and saves
+	/// it, in that order (see [`Self::ended`]).
 	async fn finish_ends(&self) {
 		let _check = self.sales_check.lock().await;
-		let ending = std::mem::take(&mut *self.ending.lock().expect("lock"));
-		for (key, outcome) in ending {
-			if self.end_purchase(&key, &outcome).await {
+		self.finish_ends_checked().await;
+	}
+
+	/// [`Self::finish_ends`], with `sales_check` held by the caller.
+	async fn finish_ends_checked(&self) {
+		for (key, outcome) in self.records.outcomes() {
+			if self.end_purchase(&key, &outcome).await
+				&& self.records.back_to_b(&key, &outcome.funding.funding_txid, now_secs())
+			{
 				let _ = self.records.save(&key).await;
-			} else {
-				self.ending.lock().expect("lock").push((key, outcome));
 			}
 		}
 	}
@@ -2857,8 +2894,12 @@ impl OnTheFly {
 							purchase.funding_feerate_per_kw,
 						);
 						if !self.purchases.lock(&purchase.key(), fee_collected_msat).await {
+							// Seen locked: if the channel moves on before the lock is saved, the
+							// funding still happened (F9 checkpoint item 4).
+							self.lock_unsaved.lock().expect("lock").insert(purchase.key());
 							continue;
 						}
+						self.lock_unsaved.lock().expect("lock").remove(&purchase.key());
 						log_info!(
 							self.logger,
 							"Customer {}'s purchase {} locked: its parts are to be relayed",
@@ -2903,6 +2944,38 @@ impl OnTheFly {
 				// A later splice moved the channel's funding on: the lock is a saved fact.
 				Some(FundingPlace::Gone) if purchase.state == purchases::PurchaseState::Locked => {
 				},
+				// Seen locked, its lock not yet saved, and the channel has moved on (a later splice)
+				// or closed since: the funding happened, so it is never void (F9 checkpoint item 4;
+				// Esra, 2026-12-10). The lock is tried again; once saved, the record's funding is
+				// marked locked and its outcome ends the purchase. In memory only: after a crash
+				// with the lock unsaved, a funding no longer the channel's is taken as gone.
+				Some(FundingPlace::Gone) | None
+					if purchase.state == purchases::PurchaseState::Signed
+						&& self.lock_unsaved.lock().expect("lock").contains(&purchase.key()) =>
+				{
+					let fee_collected_msat = seller::fee_collected_at_lock(
+						&purchase.request,
+						purchase.funding_feerate_per_kw,
+					);
+					if !self.purchases.lock(&purchase.key(), fee_collected_msat).await {
+						continue;
+					}
+					self.lock_unsaved.lock().expect("lock").remove(&purchase.key());
+					log_info!(
+						self.logger,
+						"Customer {}'s purchase {} locked, its channel since moved on or closed",
+						purchase.customer,
+						txid
+					);
+					if self.records.mark_funding(&key, &txid, now, |f| {
+						let changed = !f.locked || !f.exchanged;
+						f.locked = true;
+						f.exchanged = true;
+						changed
+					}) {
+						let _ = self.records.save(&key).await;
+					}
+				},
 				Some(FundingPlace::Gone) | None => {
 					let funded = self
 						.records
@@ -2922,8 +2995,8 @@ impl OnTheFly {
 						self.fail_all(context, &ended);
 						match outcome {
 							// A locked purchase whose channel is gone: its outcome ends it.
-							Some(outcome) if purchase.state == purchases::PurchaseState::Locked => {
-								self.ended(key, outcome)
+							Some(_) if purchase.state == purchases::PurchaseState::Locked => {
+								self.ended(key)
 							},
 							_ => {
 								let _ = self.records.save(&key).await;
@@ -2938,6 +3011,9 @@ impl OnTheFly {
 				},
 			}
 		}
+		// A purchase locked or voided above ends with its record's outcome now, not at the next
+		// check.
+		self.finish_ends_checked().await;
 	}
 
 	#[cfg(feature = "blip36-test-peer")]
@@ -3122,6 +3198,24 @@ impl OnTheFly {
 		self.records.test_hold_saves(hold);
 	}
 
+	/// Test only: makes the part `intercept_id` of `key`'s record one of an earlier run that
+	/// rust-lightning no longer handed back (`Restored`), as a crash can leave it. Whether there
+	/// was such a part, offered.
+	pub(crate) fn test_mark_restored(&self, key: Key, intercept_id: InterceptId) -> bool {
+		self.records
+			.modify(&key, now_secs(), |r| {
+				match r.parts.iter_mut().find(|p| p.intercept_id == intercept_id) {
+					Some(part) if part.state == PartState::Offered => {
+						part.state = PartState::Restored;
+						part.origin = None;
+						true
+					},
+					_ => false,
+				}
+			})
+			.unwrap_or(false)
+	}
+
 	pub(crate) fn test_set_max_parts(&self, max: usize) {
 		self.records.test_set_max_parts(max);
 	}
@@ -3233,6 +3327,7 @@ mod tests {
 				origin: Some(Origin { run: on_the_fly.run, connection }),
 				fee_msat: None,
 				relay: None,
+				sold_in: None,
 			};
 			on_the_fly.records.update(key, now_secs(), |r| r.add_offered(part)).unwrap();
 			key
@@ -3288,6 +3383,7 @@ mod tests {
 					origin: Some(Origin { run: on_the_fly.run, connection }),
 					fee_msat: None,
 					relay: None,
+					sold_in: None,
 				};
 				on_the_fly.records.update(key, now_secs(), |r| r.add_offered(part)).unwrap();
 				let _ = on_the_fly.records.while_offered(
@@ -3316,6 +3412,7 @@ mod tests {
 				origin: Some(Origin { run: on_the_fly.run, connection }),
 				fee_msat: None,
 				relay: None,
+				sold_in: None,
 			};
 			let key = (peer(1), PaymentHash([1; 32]));
 			on_the_fly.records.update(key, now_secs(), |r| r.add_offered(first)).unwrap();
@@ -3402,6 +3499,7 @@ mod tests {
 						origin: Some(Origin { run: on_the_fly.run, connection }),
 						fee_msat: None,
 						relay: None,
+						sold_in: None,
 					};
 					on_the_fly.records.update(key, now_secs(), |r| r.add_offered(part)).unwrap();
 					let sent = on_the_fly.records.while_offered(
@@ -3477,6 +3575,7 @@ mod tests {
 			origin: Some(Origin { run: on_the_fly.run, connection }),
 			fee_msat: None,
 			relay: None,
+			sold_in: None,
 		};
 		on_the_fly.records.update(key, now_secs(), |r| r.add_offered(part)).unwrap();
 		on_the_fly.start();

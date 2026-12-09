@@ -2440,8 +2440,13 @@ where
 				prev_htlc_ids,
 			} => {
 				// Blocknil patch (bLIP-36 F10): a relayed part that failed after its hand-off is
-				// matched by identity (the payer's HTLC, stage H decision 3) and ended, once.
-				self.on_the_fly.failed_back(&prev_channel_ids, &prev_htlc_ids);
+				// matched by identity (the payer's HTLC, stage H decision 3) and ended, once. Its
+				// record is saved before the event is done; replayed if it can't be (F9 checkpoint
+				// item 1). First, so a replay doesn't run the rest twice.
+				self.on_the_fly
+					.failed_back(&prev_channel_ids, &prev_htlc_ids)
+					.await
+					.map_err(|_| ReplayEvent())?;
 				// Blocknil patch (decision 4): log and count our forwards lost to a client who
 				// went offline before the HTLC reached their channel (see `held_payments`).
 				self.held_payments.forward_failed(&failure_type, failure_reason.as_ref());
@@ -2788,8 +2793,12 @@ where
 				}
 
 				// Blocknil patch (bLIP-36 F10): a relayed part of a purchase is credited by identity
-				// (the payer's HTLC named in `prev_htlcs`, stage H decision 3), once.
-				self.on_the_fly.forwarded(&prev_htlcs, skimmed_fee_msat);
+				// (the payer's HTLC named in `prev_htlcs`, stage H decision 3), once. Its record is
+				// saved before the event is done; replayed if it can't be (F9 checkpoint item 1).
+				self.on_the_fly
+					.forwarded(&prev_htlcs, skimmed_fee_msat)
+					.await
+					.map_err(|_| ReplayEvent())?;
 
 				for next_htlc in next_htlcs.iter() {
 					self.liquidity_source
@@ -3534,10 +3543,22 @@ where
 					// F9's gate: a test holds the sale here, in phase C at the signing step.
 					#[cfg(feature = "blip36-test-peer")]
 					self.on_the_fly.test_hold_signing.pass().await;
-					return self
+					let sign = self
 						.on_the_fly
 						.sign_sale(counterparty_node_id, channel_id, &unsigned_transaction)
 						.await;
+					// A test has this step replayed once it said to sign, as a failed write
+					// below or a restart would: the replay signs again.
+					#[cfg(feature = "blip36-test-peer")]
+					if sign
+						&& self
+							.on_the_fly
+							.test_replay_next_sale
+							.swap(false, std::sync::atomic::Ordering::AcqRel)
+					{
+						return None;
+					}
+					return Some(sign);
 				}
 				// Blocknil patch (bLIP-36 5/7, F12 step 11): a purchase of room is signed only
 				// with its fee owed on record; otherwise it is cancelled. Anything else is signed
@@ -3547,14 +3568,16 @@ where
 					== crate::on_the_fly::Signing::Cancel
 				{
 					self.cancel_splice(counterparty_node_id, channel_id);
-					return false;
+					return Some(false);
 				}
-				true
+				Some(true)
 			}
 			.await
 			{
-				false => {},
-				true => match self.wallet.sign_owned_inputs(unsigned_transaction).and_then(|tx| {
+				// Test only (`blip36-test-peer`): replayed, as asked.
+				None => return Err(ReplayEvent()),
+				Some(false) => {},
+				Some(true) => match self.wallet.sign_owned_inputs(unsigned_transaction).and_then(|tx| {
 					// Blocknil patch: the inputs of our contribution a wallet outside the node owns
 					// are signed by the signer it registered.
 					self.sign_external_funding_inputs(counterparty_node_id, channel_id, tx)
