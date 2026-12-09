@@ -89,6 +89,30 @@ pub(crate) fn fee_owed_msat(request: &RequestFunds, funding_feerate_per_kw: u32)
 	.map(|fees| fees.total_sat().saturating_mul(1000))
 }
 
+/// bLIP-36 F9, stage F design §10 J: whether `tx`, a splice we sign as the seller, holds nothing
+/// of the customer's: every input is one of `ours` but exactly one (the shared input, the
+/// channel's funding), and every output is one of `ours` (each counted once) but exactly one
+/// (the new funding output).
+pub(crate) fn only_ours_and_shared(
+	tx: &bitcoin::Transaction, ours: Option<&lightning::ln::funding::FundingContribution>,
+) -> bool {
+	let our_inputs: Vec<bitcoin::OutPoint> =
+		ours.map(|c| c.inputs().iter().map(|i| i.outpoint()).collect()).unwrap_or_default();
+	let mut our_outputs: Vec<&bitcoin::TxOut> =
+		ours.map(|c| c.outputs().iter().chain(c.change_output()).collect()).unwrap_or_default();
+	let other_inputs = tx.input.iter().filter(|i| !our_inputs.contains(&i.previous_output)).count();
+	let mut other_outputs = 0;
+	for output in &tx.output {
+		match our_outputs.iter().position(|o| *o == output) {
+			Some(i) => {
+				our_outputs.swap_remove(i);
+			},
+			None => other_outputs += 1,
+		}
+	}
+	other_inputs == 1 && other_outputs == 1
+}
+
 /// bLIP-36 F9: `fee_msat` split across parts of `amounts_msat` as eclair splits it: in order, each
 /// part takes what is left of the fee, up to what it carries above the customer's
 /// `htlc_minimum_msat` (F9 design §6). `None` if the parts can't carry it all (item 7 checks
@@ -398,6 +422,46 @@ pub(crate) fn added_for_room(
 
 #[cfg(test)]
 mod tests {
+
+	/// Stage F design §10 J: a splice holding only the shared input and the new funding output
+	/// (and, in the regtests, our own coins) is signed; one more input or output is the
+	/// customer's, and refused.
+	#[test]
+	fn a_splice_with_an_input_or_output_of_the_customers_is_refused() {
+		use bitcoin::hashes::Hash;
+		use bitcoin::{absolute::LockTime, transaction::Version, Amount, OutPoint, ScriptBuf};
+		use bitcoin::{Sequence, Transaction, TxIn, TxOut, Witness};
+		let input = |n: u8| TxIn {
+			previous_output: OutPoint { txid: bitcoin::Txid::from_byte_array([n; 32]), vout: 0 },
+			script_sig: ScriptBuf::new(),
+			sequence: Sequence::MAX,
+			witness: Witness::new(),
+		};
+		let output =
+			|sats: u64| TxOut { value: Amount::from_sat(sats), script_pubkey: ScriptBuf::new() };
+		let tx = |inputs: Vec<TxIn>, outputs: Vec<TxOut>| Transaction {
+			version: Version::TWO,
+			lock_time: LockTime::ZERO,
+			input: inputs,
+			output: outputs,
+		};
+		assert!(super::only_ours_and_shared(&tx(vec![input(1)], vec![output(1_000)]), None));
+		assert!(
+			!super::only_ours_and_shared(&tx(vec![input(1), input(2)], vec![output(1_000)]), None),
+			"an input of the customer's"
+		);
+		assert!(
+			!super::only_ours_and_shared(&tx(vec![input(1)], vec![output(1_000), output(5)]), None),
+			"an output of the customer's"
+		);
+		assert!(
+			!super::only_ours_and_shared(
+				&tx(vec![input(1), input(2)], vec![output(1_000), output(5)]),
+				None
+			),
+			"an input netted by its own change"
+		);
+	}
 	use super::*;
 	use bitcoin::secp256k1::{Secp256k1, SecretKey};
 	use std::cell::Cell;

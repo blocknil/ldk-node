@@ -3440,7 +3440,9 @@ where
 				// F9's gate: a test holds the sale here, in phase C at the signing step.
 				#[cfg(feature = "blip36-test-peer")]
 				self.on_the_fly.test_hold_signing.pass().await;
-				self.on_the_fly.sign_sale(counterparty_node_id, channel_id).await
+				self.on_the_fly
+					.sign_sale(counterparty_node_id, channel_id, &unsigned_transaction)
+					.await
 			}
 			.await
 			{
