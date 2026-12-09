@@ -32,6 +32,7 @@ pub(crate) mod funding_fee;
 pub(crate) mod manager_writes;
 pub(crate) mod msgs;
 pub(crate) mod owed;
+pub(crate) mod purchases;
 pub(crate) mod relay;
 pub(crate) mod seller;
 pub(crate) mod send_only;
@@ -43,6 +44,7 @@ use std::time::{Duration, Instant};
 
 use bitcoin::constants::ChainHash;
 use bitcoin::secp256k1::PublicKey;
+use lightning::ln::channel_state::SpliceCandidateStatus;
 use lightning::ln::channelmanager::{InterceptId, OfferedHtlc};
 use lightning::ln::liquidity_ads::RequestFunds;
 use lightning::ln::msgs::{DecodeError, ErrorAction, MessageSendEvent, WarningMessage};
@@ -56,8 +58,8 @@ use msgs::{CancelOnTheFlyFunding, OnTheFlyMessage, WillAddHtlc};
 use seller::{Decision, HashState, OfferedPart, Reason, SellerPolicy, Snapshot};
 pub(crate) use send_only::SendOnly;
 use store::{
-	Key, LoadError, Negotiation, NotAdded, Origin, Part, PartState, Phase, Records, Run,
-	EXPIRY_MARGIN_BLOCKS,
+	Funding, Key, LoadError, Negotiation, NotAdded, Origin, Part, PartState, Phase, Record,
+	Records, Run, EXPIRY_MARGIN_BLOCKS,
 };
 
 use crate::held_payments::now_secs;
@@ -210,6 +212,10 @@ pub(crate) struct OnTheFly {
 	records: Records,
 	/// bLIP-36 stage F, 6/7 (F13): the fees the wallet owes for what it bought, and their store.
 	owed: owed::OwedRecords,
+	/// bLIP-36 F9: the provider's purchases (F9 design §5).
+	purchases: purchases::Purchases,
+	/// bLIP-36 F9: one check of the sales at a time ([`Self::check_sales`]).
+	sales_check: tokio::sync::Mutex<()>,
 	/// bLIP-36 3/8: this run, drawn at each build. A part made in an earlier run is acted on only
 	/// by its `HTLCIntercepted` (design §10).
 	run: Run,
@@ -317,12 +323,15 @@ pub struct Blip36TestMessage {
 impl OnTheFly {
 	pub(crate) fn new(enabled: bool, store: Arc<DynStore>, logger: Arc<Logger>) -> Self {
 		let records = Records::new(Arc::clone(&store), Arc::clone(&logger));
+		let purchases = purchases::Purchases::new(Arc::clone(&store), Arc::clone(&logger));
 		let owed = owed::OwedRecords::new(store, Arc::clone(&logger));
 		Self {
 			enabled,
 			state: Mutex::new(State::default()),
 			records,
 			owed,
+			purchases,
+			sales_check: tokio::sync::Mutex::new(()),
 			run: Run::random(),
 			context: OnceLock::new(),
 			peer_manager: OnceLock::new(),
@@ -579,6 +588,14 @@ impl OnTheFly {
 		let expired = self.records.expire(Instant::now(), now);
 		let height = context.channel_manager.current_best_block().height;
 		let near = self.records.near_expiry(height, now);
+		// bLIP-36 F9: the open purchases checked against their channels on each tick (F9
+		// design §7: the lock, and a round given up with no event seen).
+		if self.has_open_purchases() {
+			let this = Arc::clone(self);
+			context.runtime.spawn_cancellable_background_task(async move {
+				this.check_sales().await;
+			});
+		}
 		// bLIP-36 F8: a hash in C that the timer or the margin ended has its round cancelled
 		// first, then is failed as in B (stage F design §F8; lines 164-172).
 		self.cancel_left_rounds();
@@ -683,6 +700,11 @@ impl OnTheFly {
 	/// bLIP-36 F13: reads the fees owed, at build, whatever the config.
 	pub(crate) async fn load_owed(&self) -> Result<(), owed::OwedLoadError> {
 		self.owed.load().await
+	}
+
+	/// bLIP-36 F9: reads the provider's purchases, at build, whatever the config.
+	pub(crate) async fn load_purchases(&self) -> Result<(), purchases::PurchasesLoadError> {
+		self.purchases.load().await
 	}
 
 	/// bLIP-36 F13: the fees the wallet owes. Read by F12, F13b and F14, not yet built.
@@ -1067,6 +1089,14 @@ impl OnTheFly {
 	pub(crate) fn start(self: &Arc<Self>) {
 		self.records.begin_ending_all(now_secs());
 		self.cancel_left_rounds();
+		// bLIP-36 F9: the purchases and the records in D checked three ways at start (F9 design
+		// §7, "A restart in D").
+		if let Some(context) = self.context.get().filter(|_| self.has_open_purchases()) {
+			let this = Arc::clone(self);
+			context.runtime.spawn_cancellable_background_task(async move {
+				this.check_sales().await;
+			});
+		}
 		let ending = self.records.ending();
 		if ending.is_empty() {
 			return;
@@ -1317,7 +1347,7 @@ impl OnTheFly {
 			channel_busy,
 			min_feerate_per_kw: min_feerate,
 			max_feerate_per_kw: max_feerate,
-			purchases: seller::purchase_counts(&customer),
+			purchases: self.purchases.counts(&customer),
 			policy: policy.as_ref(),
 		})
 	}
@@ -1336,6 +1366,14 @@ impl OnTheFly {
 		if record.phase != Phase::Offered {
 			return HashState::Purchasing;
 		}
+		self.offered_parts(context, connection, &record)
+	}
+
+	/// Items 3-5 on `record`, in B or C: its parts offered in this run on `connection`, each
+	/// with whether rust-lightning still holds it, and the timer.
+	fn offered_parts(
+		&self, context: &Context, connection: Connection, record: &Record,
+	) -> HashState {
 		let origin = Some(Origin { run: self.run, connection });
 		let parts: Vec<OfferedPart> = record
 			.parts
@@ -1608,6 +1646,319 @@ impl OnTheFly {
 		});
 		true
 	}
+}
+
+/// bLIP-36 F9: signing a sale, phase D and the purchases (infra
+/// `docs/notes/blip36-stage-f-f9-design.md` §4-§7).
+impl OnTheFly {
+	/// The signing step of a round on `channel_id` that sells funds to `customer` (F9 design
+	/// §4). Whether to sign: then the hash's record is saved in D and the purchase as signed,
+	/// both before our signature. Otherwise the round is cancelled and the hash failed here, and
+	/// nothing was signed. The step replayed for a round already saved in D is signed again,
+	/// never cancelled: our signature may have left the node.
+	pub(crate) async fn sign_sale(
+		self: &Arc<Self>, customer: PublicKey, channel_id: ChannelId,
+	) -> bool {
+		let context = match self.context.get() {
+			Some(context) => context,
+			None => return false,
+		};
+		let channel = context
+			.channel_manager
+			.list_channels_with_counterparty(&customer)
+			.into_iter()
+			.find(|c| c.channel_id == channel_id);
+		let being_signed = channel.as_ref().and_then(|c| {
+			let sold = c.pending_splice_signing.as_ref()?.sold.clone()?;
+			c.splice_details.as_ref()?.candidates.iter().find_map(|candidate| {
+				match candidate.status {
+					SpliceCandidateStatus::AwaitingSignatures {
+						txid,
+						funding_feerate_sat_per_1000_weight,
+						..
+					} => Some((sold.clone(), txid, funding_feerate_sat_per_1000_weight)),
+					_ => None,
+				}
+			})
+		});
+		let (channel, (sold, txid, feerate)) = match (channel, being_signed) {
+			(Some(channel), Some(signing)) => (channel, signing),
+			_ => return self.refuse_to_sign(&channel_id, "no round selling funds is being signed"),
+		};
+		if self
+			.records
+			.funded(Some(&channel_id))
+			.iter()
+			.any(|(_, r)| r.funding.is_some_and(|f| f.funding_txid == txid))
+		{
+			log_info!(self.logger, "Signing again the sale {} on channel {}", txid, channel_id);
+			return true;
+		}
+		let (key, record) = match self.records.in_c_on(&channel_id) {
+			Some(in_c) => in_c,
+			None => return self.refuse_to_sign(&channel_id, "no payment is negotiated there"),
+		};
+		let (request, sold_sats) = sold;
+		let names_the_hash = matches!(
+			&request.payment_details,
+			lightning::ln::liquidity_ads::PaymentDetails::FromFutureHtlc { payment_hashes }
+				if payment_hashes == &vec![key.1]
+		);
+		if key.0 != customer || !names_the_hash || sold_sats < request.requested_sats {
+			log_error!(
+				self.logger,
+				"The sale being signed on channel {} doesn't match customer {}'s payment {}",
+				channel_id,
+				key.0,
+				key.1
+			);
+			return self.refuse_to_sign(&channel_id, "the sale doesn't match the payment");
+		}
+		// Items 3-5 again: the parts still offered on this connection, held, not near their
+		// expiry, the timer not run out; and they still fit once `sold_sats` is added.
+		let parts =
+			match self.connection(&customer).map(|c| self.offered_parts(context, c, &record)) {
+				Some(HashState::Offered { parts, timer_ran_out }) => {
+					let height = context.channel_manager.current_best_block().height;
+					let usable = !timer_ran_out
+						&& parts
+							.iter()
+							.all(|p| p.held && !store::near_its_expiry(p.cltv_expiry, height));
+					let offered_count =
+						record.parts.iter().filter(|p| p.state == PartState::Offered).count();
+					if usable && parts.len() == offered_count {
+						Some(parts)
+					} else {
+						None
+					}
+				},
+				_ => None,
+			};
+		let parts = match parts {
+			Some(parts) => parts,
+			None => return self.refuse_to_sign(&channel_id, "its parts can't be relayed"),
+		};
+		let amounts: Vec<u64> = parts.iter().map(|p| p.amount_msat).collect();
+		if !self.fits_after_splice_in(&channel_id, &customer, sold_sats, &amounts) {
+			return self.refuse_to_sign(&channel_id, "its parts wouldn't fit");
+		}
+		let htlc_minimum_msat = channel
+			.counterparty
+			.outbound_htlc_minimum_msat
+			.unwrap_or(channel.next_outbound_htlc_minimum_msat);
+		let shares = seller::fee_owed_msat(&request, feerate).and_then(|fee_msat| {
+			Some((fee_msat, seller::split_fee(&amounts, htlc_minimum_msat, fee_msat)?))
+		});
+		let (fee_msat, shares) = match shares {
+			Some(shares) => shares,
+			None => return self.refuse_to_sign(&channel_id, "its parts can't carry the fee"),
+		};
+		let shares: Vec<(InterceptId, u64)> =
+			parts.iter().map(|p| p.intercept_id).zip(shares).collect();
+		// The purchase first: a purchase whose record is lost is still found and checked
+		// (`check_sales`), a record without its purchase would not count for the limits.
+		let purchase = purchases::Purchase {
+			customer,
+			funding_txid: txid,
+			channel_id,
+			payment_hash: key.1,
+			request,
+			funding_feerate_per_kw: feerate,
+			sold_sats,
+			fee_owed_msat: fee_msat,
+			fee_collected_msat: None,
+			state: purchases::PurchaseState::Signed,
+		};
+		if self.purchases.save_signed(purchase).await.is_err() {
+			return self.refuse_to_sign(&channel_id, "its purchase couldn't be saved");
+		}
+		let funding = Funding { channel_id, funding_txid: txid, exchanged: false, locked: false };
+		if self.records.modify(&key, now_secs(), |r| r.sign(funding, &shares)) != Some(true) {
+			self.purchases.end(&(customer, txid), purchases::PurchaseEnd::Void, None).await;
+			return self.refuse_to_sign(&channel_id, "its parts changed");
+		}
+		if self.records.save(&key).await.is_err() {
+			// Nothing signed yet: back to B with its parts ended, and the round cancelled.
+			let ended =
+				self.records.modify(&key, now_secs(), |r| r.end_unrelayed()).unwrap_or_default();
+			self.fail_all(context, &ended);
+			let _ = self.records.save(&key).await;
+			self.purchases.end(&(customer, txid), purchases::PurchaseEnd::Void, None).await;
+			self.cancel_round(context, &channel_id, &customer);
+			return false;
+		}
+		log_info!(
+			self.logger,
+			"Signing the sale of {} sats to customer {} for payment {} on channel {} ({}): a fee of {} msat over {} part(s)",
+			sold_sats,
+			customer,
+			key.1,
+			channel_id,
+			txid,
+			fee_msat,
+			shares.len()
+		);
+		true
+	}
+
+	fn has_open_purchases(&self) -> bool {
+		!self.purchases.open().is_empty()
+	}
+
+	/// Cancels the round on `channel_id` at the signing step and fails its hash, as F8 did:
+	/// `false`, not to sign.
+	fn refuse_to_sign(self: &Arc<Self>, channel_id: &ChannelId, why: &str) -> bool {
+		log_error!(self.logger, "Not signing the sale on channel {}: {}", channel_id, why);
+		if !self.fail_round(channel_id, true) {
+			if let Some(context) = self.context.get() {
+				let customer = context
+					.channel_manager
+					.list_channels()
+					.into_iter()
+					.find(|c| &c.channel_id == channel_id)
+					.map(|c| c.counterparty.node_id);
+				if let Some(customer) = customer {
+					self.cancel_round(context, channel_id, &customer);
+				}
+			}
+		}
+		false
+	}
+
+	fn cancel_round(&self, context: &Context, channel_id: &ChannelId, customer: &PublicKey) {
+		if let Err(e) = context.channel_manager.cancel_funding_contributed(channel_id, customer) {
+			log_debug!(self.logger, "No round to cancel: {:?}", e);
+		}
+	}
+
+	fn fail_all(&self, context: &Context, parts: &[InterceptId]) {
+		for intercept_id in parts {
+			self.fail_upstream(context, *intercept_id);
+		}
+	}
+
+	/// Checks every open purchase against its channel (F9 design §5 and §7), at start, on the
+	/// tick, and at each event that may change it (`SpliceCommitmentsSigned`, `ChannelReady`,
+	/// `SpliceNegotiationFailed`, `ChannelClosed`). Its funding is, in this order:
+	/// - the channel's funding: `locked` is saved, and the purchase becomes locked;
+	/// - a negotiated candidate: `exchanged` is saved, and it is kept;
+	/// - the round being signed: kept;
+	/// - none of these, before the lock (the round was given up, or the channel closed): the
+	///   parts not yet relayed are failed, and the purchase is void.
+	/// A locked purchase whose channel closed has its parts not yet relayed failed; how it ends
+	/// is the relay's.
+	pub(crate) async fn check_sales(self: &Arc<Self>) {
+		let context = match self.context.get() {
+			Some(context) => context,
+			None => return,
+		};
+		let _check = self.sales_check.lock().await;
+		for purchase in self.purchases.open() {
+			let key = (purchase.customer, purchase.payment_hash);
+			let txid = purchase.funding_txid;
+			let channel = context
+				.channel_manager
+				.list_channels_with_counterparty(&purchase.customer)
+				.into_iter()
+				.find(|c| c.channel_id == purchase.channel_id);
+			let place = channel.as_ref().map(|c| {
+				if c.funding_txo.is_some_and(|o| o.txid == txid) {
+					return FundingPlace::Locked;
+				}
+				let statuses = c.splice_details.iter().flat_map(|d| d.candidates.iter());
+				for candidate in statuses {
+					match candidate.status {
+						SpliceCandidateStatus::Negotiated { txid: t, .. } if t == txid => {
+							return FundingPlace::Negotiated
+						},
+						SpliceCandidateStatus::AwaitingSignatures { txid: t, .. } if t == txid => {
+							return FundingPlace::BeingSigned
+						},
+						_ => {},
+					}
+				}
+				FundingPlace::Gone
+			});
+			let now = now_secs();
+			match place {
+				Some(FundingPlace::Locked) => {
+					if self.records.mark_funding(&key, &txid, now, |f| {
+						let changed = !f.locked || !f.exchanged;
+						f.locked = true;
+						f.exchanged = true;
+						changed
+					}) {
+						let _ = self.records.save(&key).await;
+					}
+					if self.purchases.lock(&purchase.key()).await {
+						log_info!(
+							self.logger,
+							"Customer {}'s purchase {} locked: its parts are to be relayed",
+							purchase.customer,
+							txid
+						);
+					}
+				},
+				Some(FundingPlace::Negotiated) => {
+					if self.records.mark_funding(&key, &txid, now, |f| {
+						!std::mem::replace(&mut f.exchanged, true)
+					}) {
+						let _ = self.records.save(&key).await;
+					}
+				},
+				Some(FundingPlace::BeingSigned) => {},
+				// A later splice moved the channel's funding on: the lock is a saved fact.
+				Some(FundingPlace::Gone) if purchase.state == purchases::PurchaseState::Locked => {
+				},
+				Some(FundingPlace::Gone) | None => {
+					let funded = self
+						.records
+						.get(&key)
+						.is_some_and(|r| r.funding.is_some_and(|f| f.funding_txid == txid));
+					if funded {
+						let ended = self
+							.records
+							.modify(&key, now, |r| r.end_unrelayed())
+							.unwrap_or_default();
+						if !ended.is_empty() {
+							log_info!(
+								self.logger,
+								"Customer {}'s funding {} won't be relayed (its round or channel is gone): failing {} part(s) back",
+								purchase.customer,
+								txid,
+								ended.len()
+							);
+						}
+						self.fail_all(context, &ended);
+						let _ = self.records.save(&key).await;
+					}
+					if purchase.state == purchases::PurchaseState::Signed {
+						self.purchases
+							.end(&purchase.key(), purchases::PurchaseEnd::Void, None)
+							.await;
+					}
+				},
+			}
+		}
+	}
+
+	#[cfg(feature = "blip36-test-peer")]
+	pub(crate) fn test_purchases(&self) -> Vec<purchases::Purchase> {
+		self.purchases.test_all()
+	}
+
+	#[cfg(feature = "blip36-test-peer")]
+	pub(crate) fn test_fail_purchase_saves(&self, fail: bool) {
+		self.purchases.test_fail_saves(fail)
+	}
+}
+
+/// Where a purchase's funding is on its channel ([`OnTheFly::check_sales`]).
+enum FundingPlace {
+	Locked,
+	Negotiated,
+	BeingSigned,
+	Gone,
 }
 
 /// Test only (`blip36-test-peer`): what the regtest tests look at and steer.

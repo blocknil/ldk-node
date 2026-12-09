@@ -2732,6 +2732,9 @@ fn build_with_store_internal(
 	// Blocknil patch (bLIP-36 F13): the fees the wallet owes, whatever the config. An unreadable
 	// record fails the build: skipping it would forget a fee owed.
 	runtime.block_on(on_the_fly.load_owed()).map_err(|_| BuildError::ReadFailed)?;
+	// Blocknil patch (bLIP-36 F9): the provider's purchases, whatever the config. An unreadable
+	// record fails the build: skipping it would forget a sale and its limits.
+	runtime.block_on(on_the_fly.load_purchases()).map_err(|_| BuildError::ReadFailed)?;
 
 	// Blocknil patch: payments held for our clients (see `held_payments`).
 	let held_payments = Arc::new(HeldPayments::new(
