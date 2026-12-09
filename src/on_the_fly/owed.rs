@@ -450,8 +450,6 @@ impl OwedRecords {
 	/// signs. An `Err` means it is not on disk, and the wallet must cancel the round. A record that
 	/// exists already is kept as it is, whatever its state: the signing step is raised again after
 	/// a restart, and a record is never moved back.
-	// Called by F12 (signing) and F14 (claim), not yet merged; only test builds call it now.
-	#[cfg_attr(not(feature = "blip36-test-peer"), allow(dead_code))]
 	pub(crate) async fn save_provisional(
 		&self, payment_hash: PaymentHash, funding_txid: Txid, channel_id: ChannelId,
 		counterparty_node_id: PublicKey, fee_msat: u64, max_cltv_expiry: u32, now: u64,
@@ -539,8 +537,6 @@ impl OwedRecords {
 	/// F14: the payment `payment_hash` was claimed against the record of `funding_txid`, which must
 	/// be locked. A record not locked is left alone. Returns how many records moved (0 or 1), so
 	/// the caller can tell "marked" from "nothing to mark" (review F1).
-	// Called by F12 (signing) and F14 (claim), not yet merged; only test builds call it now.
-	#[cfg_attr(not(feature = "blip36-test-peer"), allow(dead_code))]
 	pub(crate) async fn paid(
 		&self, payment_hash: PaymentHash, funding_txid: Txid, now: u64,
 	) -> Result<usize, io::Error> {
@@ -557,8 +553,6 @@ impl OwedRecords {
 	/// `payment_hash` is paid. In stage F a hash has at most one purchase that locks: the provider
 	/// takes no second purchase from a customer before the first is paid (design F8 item 11), and
 	/// a request names one hash (§10 S). Returns how many moved.
-	// Called by F12 (signing) and F14 (claim), not yet merged; only test builds call it now.
-	#[cfg_attr(not(feature = "blip36-test-peer"), allow(dead_code))]
 	pub(crate) async fn paid_for_payment(
 		&self, payment_hash: PaymentHash, now: u64,
 	) -> Result<usize, io::Error> {
@@ -570,10 +564,11 @@ impl OwedRecords {
 	/// Checks every record that is not final against its channel: `view(channel_id)` is what the
 	/// channel says, `None` once it is gone. A record whose txid the channel has as its funding is
 	/// locked; past the exchange, signed; neither being signed, an unlocked candidate nor the
-	/// funding, removed (see the module's doc). Runs at start, on a tick, and at
-	/// `SpliceNegotiationFailed` (which names no txid). `view` is called under the records' change
-	/// lock, after any save that came first. Returns the first write's error; the tick tries
-	/// again.
+	/// funding, removed (see the module's doc). Runs at start, on a tick, at
+	/// `SpliceNegotiationFailed` (which names no txid) and at F14's `PaymentClaimable`. `view` is
+	/// called under the records' change lock, after any save that came first. A failed write
+	/// doesn't stop the others (F14 review finding 1: one hash's refused removal mustn't keep
+	/// another's record from locking); the first error is returned, and the tick tries again.
 	pub(crate) async fn reconcile(
 		&self, view: impl Fn(&ChannelId) -> Option<ChannelView>, now: u64,
 	) -> Result<(), io::Error> {
@@ -583,16 +578,17 @@ impl OwedRecords {
 			records.values().filter(|o| !o.state.is_final()).cloned().collect()
 		};
 		let mut views: HashMap<ChannelId, Option<ChannelView>> = HashMap::new();
+		let mut first_error = None;
 		for owed in open {
 			let channel = views.entry(owed.channel_id).or_insert_with(|| view(&owed.channel_id));
 			let key = owed.key();
-			match judge(&owed, channel.as_ref()) {
-				Verdict::Keep => {},
+			let written = match judge(&owed, channel.as_ref()) {
+				Verdict::Keep => Ok(()),
 				Verdict::Signed => {
-					self.advance(|o| o.key() == key, OwedState::Signed, now).await?;
+					self.advance(|o| o.key() == key, OwedState::Signed, now).await.map(|_| ())
 				},
 				Verdict::Locked => {
-					self.advance(|o| o.key() == key, OwedState::Locked, now).await?;
+					self.advance(|o| o.key() == key, OwedState::Locked, now).await.map(|_| ())
 				},
 				Verdict::Remove => {
 					log_info!(
@@ -601,25 +597,24 @@ impl OwedRecords {
 						hex_utils::to_string(&owed.payment_hash.0),
 						owed.funding_txid
 					);
-					self.remove(&key).await?;
+					self.remove(&key).await
 				},
+			};
+			if let Err(e) = written {
+				first_error.get_or_insert(e);
 			}
 		}
-		Ok(())
+		first_error.map_or(Ok(()), Err)
 	}
 
 	/// F12 step 11: the records saved for `funding_txid`. One exists: the wallet signs again and
 	/// never cancels (design §7, review B1).
-	// Called by F12 (signing) and F14 (claim), not yet merged; only test builds call it now.
-	#[cfg_attr(not(feature = "blip36-test-peer"), allow(dead_code))]
 	pub(crate) fn for_txid(&self, funding_txid: &Txid) -> Vec<Owed> {
 		let records = self.records.lock().expect("lock");
 		records.values().filter(|o| &o.funding_txid == funding_txid).cloned().collect()
 	}
 
 	/// F14: the records of `payment_hash`.
-	// Called by F12 (signing) and F14 (claim), not yet merged; only test builds call it now.
-	#[cfg_attr(not(feature = "blip36-test-peer"), allow(dead_code))]
 	pub(crate) fn for_payment(&self, payment_hash: &PaymentHash) -> Vec<Owed> {
 		let records = self.records.lock().expect("lock");
 		records.values().filter(|o| &o.payment_hash == payment_hash).cloned().collect()
@@ -728,6 +723,27 @@ mod tests {
 
 	fn reconcile(records: &OwedRecords, v: Option<ChannelView>) {
 		runtime().block_on(records.reconcile(|_| v.clone(), NOW + 1)).unwrap();
+	}
+
+	#[test]
+	fn a_refused_removal_doesnt_keep_another_record_from_locking() {
+		// F14 review finding 1: the check goes on past a failed write and returns its error.
+		// Thirty records of gone rounds whose removal the store refuses, and one record whose
+		// txid is the channel's funding: it locks whatever order the records are walked in. (Had
+		// the first error stopped the walk, the record would lock only when walked first: 1 in 31.)
+		let store = store();
+		let records = OwedRecords::new(Arc::clone(&store), logger());
+		for h in 1..=30 {
+			save(&records, h, 100 + h).unwrap();
+		}
+		save(&records, 31, 31).unwrap();
+		records.test_fail_removals.store(true, std::sync::atomic::Ordering::Release);
+		let checked =
+			runtime().block_on(records.reconcile(|_| Some(view(Some(31), None, &[])), NOW));
+		assert!(checked.is_err(), "the refused removals' error is returned");
+		assert_eq!(state(&records, 31, 31), Some(OwedState::Locked));
+		assert_eq!(state(&reopened(&store), 31, 31), Some(OwedState::Locked));
+		assert_eq!(state(&records, 1, 101), Some(OwedState::Provisional), "kept for the next try");
 	}
 
 	#[test]
