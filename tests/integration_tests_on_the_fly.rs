@@ -1882,30 +1882,32 @@ async fn a_request_not_funded_is_cancelled_and_its_hash_failed_or_kept_by_cause(
 	s.stop();
 }
 
-/// bLIP-36 F8, lines 153-159 and 184-187: a request the provider funds is answered with
-/// `splice_ack` and its `will_fund`, the round is negotiated, and at signing (F8 never signs a
-/// sale: F9 does) it is cancelled and the hash failed: nothing is broadcast, and the provider's
-/// coins are free again. With the customer adding nothing, and paying its share of the
-/// on-chain fee as the splice's initiator (stage F design §10 J; Esra, 2026-12-09).
+/// The value of `channel_id` as `node` sees it, in sats.
+fn channel_value(node: &TestNode, channel_id: &ldk_node::lightning::ln::types::ChannelId) -> u64 {
+	node.list_channels()
+		.into_iter()
+		.find(|c| &c.channel_id == channel_id)
+		.unwrap()
+		.channel_value_sats
+}
+
+/// bLIP-36 F9, the money path up to the relay: a request the provider funds is answered with
+/// `splice_ack` and its `will_fund`, negotiated, saved in phase D with its purchase before our
+/// signature, signed, exchanged and broadcast; once it locks the purchase is locked. The part is
+/// kept all along (lines 169 and 184-187), never failed, waiting for the relay (F10's). With the
+/// customer adding nothing, and paying its share of the on-chain fee as the splice's initiator
+/// (stage F design §10 J; Esra, 2026-12-09).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_funded_request_is_negotiated_then_cancelled_at_signing_and_its_hash_failed() {
+async fn a_funded_request_is_signed_saved_in_d_and_locks_with_its_purchase() {
 	for pays_its_share in [false, true] {
-		negotiated_then_cancelled_at_signing(pays_its_share).await;
+		signed_saved_in_d_and_locked(pays_its_share).await;
 	}
 }
 
-async fn negotiated_then_cancelled_at_signing(pays_its_share: bool) {
+async fn signed_saved_in_d_and_locked(pays_its_share: bool) {
 	let (s, payment_hash, part, channel_id, floor) = offered_for_sale(Some(true)).await;
 	let provider = s.provider.node_id();
-	let value = |node: &TestNode| {
-		node.list_channels()
-			.into_iter()
-			.find(|c| c.channel_id == channel_id)
-			.unwrap()
-			.channel_value_sats
-	};
-	let before = value(&s.provider);
-	let coins_before = s.provider.list_balances().spendable_onchain_balance_sats;
+	let before = channel_value(&s.provider, &channel_id);
 
 	s.customer
 		.blip36_test_request_funding_with(
@@ -1917,22 +1919,110 @@ async fn negotiated_then_cancelled_at_signing(pays_its_share: bool) {
 			pays_its_share,
 		)
 		.unwrap();
-	wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
-	assert_eq!(s.parts(payment_hash)[0].2, "Ended");
-	assert!(s.provider.blip36_test_next_hop(part).is_none(), "failed back upstream");
-	wait_for(&s.customer, "the customer's round to end", |e| {
-		matches!(e, Event::SpliceNegotiationFailed { .. })
+	until("the splice to be broadcast", || {
+		!s._bitcoind.client.get_raw_mempool().unwrap().into_model().unwrap().0.is_empty()
 	})
 	.await;
-	assert_eq!(cancels_received(&s), 0, "negotiated, not refused");
-	assert_eq!((value(&s.provider), value(&s.customer)), (before, before), "nothing spliced");
-	// Never signed: nothing broadcast, and the coins chosen for the sale are free again.
+	let purchases = s.provider.blip36_test_purchases();
+	assert_eq!(purchases.len(), 1);
+	let (customer, txid, fee_owed_msat, state) = purchases[0].clone();
+	assert_eq!((customer, state.as_str()), (s.customer.node_id(), "Signed"));
+	assert!(fee_owed_msat > 0);
 	let mempool = s._bitcoind.client.get_raw_mempool().unwrap().into_model().unwrap();
-	assert!(mempool.0.is_empty(), "nothing broadcast: {:?}", mempool);
+	assert_eq!(mempool.0, vec![txid], "the splice is the funding sold");
+	assert_eq!(cancels_received(&s), 0);
+
+	generate_blocks_and_wait(&s._bitcoind.client, &s.electrsd.client, 6).await;
+	s.provider.sync_wallets().unwrap();
+	s.customer.sync_wallets().unwrap();
+	until("the purchase to lock", || s.provider.blip36_test_purchases()[0].3 == "Locked").await;
+	// What was requested, or more if the part needed it to fit (F8 item 8).
+	assert!(channel_value(&s.provider, &channel_id) >= before + 150_000);
+	assert!(s.provider.blip36_test_next_hop(part).is_some(), "the part is kept for the relay");
+	assert_ne!(s.parts(payment_hash)[0].2, "Ended");
+	assert!(!has_failed(&s.payer, payment_hash));
+	s.stop();
+}
+
+/// bLIP-36 F9 (F9 design §4, §5; F8 item 11): while a purchase is open, the customer's next
+/// request is refused (one open purchase per customer), and its hash failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_purchase_refuses_the_customers_next_request() {
+	let (s, payment_hash, _, channel_id, floor) = offered_for_sale(Some(true)).await;
+	let provider = s.provider.node_id();
+	s.customer
+		.blip36_test_request_funding(&provider, &channel_id, payment_hash, 150_000, floor)
+		.unwrap();
+	until("the splice to be broadcast", || {
+		!s._bitcoind.client.get_raw_mempool().unwrap().into_model().unwrap().0.is_empty()
+	})
+	.await;
+	generate_blocks_and_wait(&s._bitcoind.client, &s.electrsd.client, 6).await;
+	s.provider.sync_wallets().unwrap();
+	s.customer.sync_wallets().unwrap();
+	until("the purchase to lock", || s.provider.blip36_test_purchases()[0].3 == "Locked").await;
+
+	// Larger than the channel's room after the splice, so it is offered too.
+	let second = s.pay(200_000_000);
+	until("the second offer", || s.offers_received().len() == 2).await;
+	s.customer.blip36_test_request_funding(&provider, &channel_id, second, 200_000, floor).unwrap();
+	until("the cancel", || cancels_received(&s) == 1).await;
+	s.customer.blip36_test_end_request(&provider, &channel_id).unwrap();
+	assert_eq!(s.provider.blip36_test_purchases().len(), 1, "no second purchase");
+	s.stop();
+}
+
+/// bLIP-36 F9 (F9 design §4): the purchase can't be saved at the signing step: the round is
+/// cancelled before our signature and the hash failed; nothing is broadcast, and the coins are
+/// free again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sale_that_cant_be_saved_is_cancelled_before_our_signature() {
+	let (s, payment_hash, part, channel_id, floor) = offered_for_sale(Some(true)).await;
+	let coins_before = s.provider.list_balances().spendable_onchain_balance_sats;
+	s.provider.blip36_test_fail_purchase_saves(true);
+	s.customer
+		.blip36_test_request_funding(
+			&s.provider.node_id(),
+			&channel_id,
+			payment_hash,
+			150_000,
+			floor,
+		)
+		.unwrap();
+	wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
+	assert!(s.provider.blip36_test_next_hop(part).is_none(), "failed back upstream");
+	assert!(s.provider.blip36_test_purchases().is_empty());
 	until("the provider's coins to be released", || {
 		s.provider.list_balances().spendable_onchain_balance_sats == coins_before
 	})
 	.await;
+	let mempool = s._bitcoind.client.get_raw_mempool().unwrap().into_model().unwrap();
+	assert!(mempool.0.is_empty(), "nothing broadcast: {:?}", mempool);
+	s.stop();
+}
+
+/// bLIP-36 F9, lines 200-202 (F9 design §7): the channel closes after we signed, before the
+/// lock. The part not yet relayed is failed back and the purchase is void.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_close_in_phase_d_fails_the_part_and_voids_the_purchase() {
+	let (s, payment_hash, part, channel_id, floor) = offered_for_sale(Some(true)).await;
+	s.customer
+		.blip36_test_request_funding(
+			&s.provider.node_id(),
+			&channel_id,
+			payment_hash,
+			150_000,
+			floor,
+		)
+		.unwrap();
+	until("the purchase", || s.provider.blip36_test_purchases().len() == 1).await;
+	let channel =
+		s.provider.list_channels().into_iter().find(|c| c.channel_id == channel_id).unwrap();
+	s.provider.force_close_channel(&channel.user_channel_id, s.customer.node_id(), None).unwrap();
+	until("the close to fail the part", || s.provider.blip36_test_next_hop(part).is_none()).await;
+	assert_eq!(s.parts(payment_hash)[0].2, "Ended");
+	until("the purchase to be void", || s.provider.blip36_test_purchases()[0].3 == "Void").await;
+	wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
 	s.stop();
 }
 

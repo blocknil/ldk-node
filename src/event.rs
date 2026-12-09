@@ -2846,6 +2846,10 @@ where
 					);
 				}
 
+				// Blocknil patch (bLIP-36 F9): a sale whose funding the channel now runs on is
+				// locked, and its parts are to be relayed (F9 design §7).
+				self.on_the_fly.check_sales().await;
+
 				// The funding this channel now runs on is either the one it opened with or the
 				// splice round that just locked, so recording it here also catches a round that
 				// locked before anything else reported it.
@@ -2934,6 +2938,9 @@ where
 				// Blocknil patch (bLIP-36 F8): a sale in C on the channel can't go on; its hash is
 				// failed as in B. No round is left to cancel.
 				self.on_the_fly.fail_round(&channel_id, false);
+				// Blocknil patch (bLIP-36 F9): a sale in D or E on the channel has its parts not
+				// yet relayed failed, and is void if it hadn't locked (F9 design §7).
+				self.on_the_fly.check_sales().await;
 
 				// Clean up any funding fee-rate override still pending if the channel went
 				// away before the funding transaction was generated.
@@ -3421,110 +3428,109 @@ where
 			LdkEvent::FundingTransactionReadyForSigning {
 				channel_id,
 				counterparty_node_id,
+				unsigned_transaction,
 				..
-			} if self.sells_in_round_being_signed(&counterparty_node_id, &channel_id) => {
+			} => match async {
+				// Blocknil patch (bLIP-36 F9): a round that sells funds is signed only once its
+				// sale is saved in phase D, with its purchase; otherwise it is cancelled there
+				// (infra `docs/notes/blip36-stage-f-f9-design.md` §4).
+				if !self.sells_in_round_being_signed(&counterparty_node_id, &channel_id) {
+					return true;
+				}
 				// F9's gate: a test holds the sale here, in phase C at the signing step.
 				#[cfg(feature = "blip36-test-peer")]
 				self.on_the_fly.test_hold_signing.pass().await;
-				log_error!(
-					self.logger,
-					"Not signing the funding round on channel {}: it sells funds, which this build \
-					never signs (bLIP-36 F9)",
-					channel_id,
-				);
-				if !self.on_the_fly.fail_round(&channel_id, true) {
-					self.cancel_splice(counterparty_node_id, channel_id);
-				}
-			},
-			LdkEvent::FundingTransactionReadyForSigning {
-				channel_id,
-				counterparty_node_id,
-				unsigned_transaction,
-				..
-			} => match self.wallet.sign_owned_inputs(unsigned_transaction).and_then(|tx| {
-				// Blocknil patch: the inputs of our contribution a wallet outside the node owns
-				// are signed by the signer it registered.
-				self.sign_external_funding_inputs(counterparty_node_id, channel_id, tx)
-			}) {
-				Ok(partially_signed_tx) => {
-					// Record the splice round before handing our signatures to LDK:
-					// `funding_transaction_signed` releases them to the counterparty, after which
-					// either party may broadcast — and wallet sync could observe the transaction
-					// before this node has recorded what it is. The round's place in the channel's
-					// splice history is written from that history, and the round's broadcast adds
-					// nothing to it. On a failed write, replay rather than proceed unrecorded: LDK
-					// re-offers the event in-session and regenerates it across restarts while the
-					// transaction is unsigned.
-					let candidates = self.pending_splice_rounds(counterparty_node_id, channel_id);
-					let record = match self
-						.wallet
-						.record_signed_funding(&partially_signed_tx, &candidates)
-						.await
-					{
-						Ok(record) => record,
-						Err(e) => {
+				self.on_the_fly.sign_sale(counterparty_node_id, channel_id).await
+			}
+			.await
+			{
+				false => {},
+				true => match self.wallet.sign_owned_inputs(unsigned_transaction).and_then(|tx| {
+					// Blocknil patch: the inputs of our contribution a wallet outside the node owns
+					// are signed by the signer it registered.
+					self.sign_external_funding_inputs(counterparty_node_id, channel_id, tx)
+				}) {
+					Ok(partially_signed_tx) => {
+						// Record the splice round before handing our signatures to LDK:
+						// `funding_transaction_signed` releases them to the counterparty, after which
+						// either party may broadcast — and wallet sync could observe the transaction
+						// before this node has recorded what it is. The round's place in the channel's
+						// splice history is written from that history, and the round's broadcast adds
+						// nothing to it. On a failed write, replay rather than proceed unrecorded: LDK
+						// re-offers the event in-session and regenerates it across restarts while the
+						// transaction is unsigned.
+						let candidates =
+							self.pending_splice_rounds(counterparty_node_id, channel_id);
+						let record = match self
+							.wallet
+							.record_signed_funding(&partially_signed_tx, &candidates)
+							.await
+						{
+							Ok(record) => record,
+							Err(e) => {
+								log_error!(
+									self.logger,
+									"Failed to record the signed splice round of channel {}: {}",
+									channel_id,
+									e,
+								);
+								return Err(ReplayEvent());
+							},
+						};
+						if record == SignedFundingRecord::Unmeasurable {
+							// The round was not recorded and our signatures have not left the node, so
+							// the splice is cancelled rather than replayed. A replay would meet the
+							// same refusal, and an event that fails every time it is offered holds back
+							// every event queued behind it — including the ones that claim inbound
+							// HTLCs before they expire. Bounding the loss to this splice is the cheaper
+							// failure.
 							log_error!(
 								self.logger,
-								"Failed to record the signed splice round of channel {}: {}",
-								channel_id,
-								e,
-							);
-							return Err(ReplayEvent());
-						},
-					};
-					if record == SignedFundingRecord::Unmeasurable {
-						// The round was not recorded and our signatures have not left the node, so
-						// the splice is cancelled rather than replayed. A replay would meet the
-						// same refusal, and an event that fails every time it is offered holds back
-						// every event queued behind it — including the ones that claim inbound
-						// HTLCs before they expire. Bounding the loss to this splice is the cheaper
-						// failure.
-						log_error!(
-							self.logger,
-							"Not signing the funding transaction for channel {}, aborting the \
+								"Not signing the funding transaction for channel {}, aborting the \
 							splice: this node's share of the round is not on record",
-							channel_id,
-						);
-						self.cancel_splice(counterparty_node_id, channel_id);
-						return Ok(());
-					}
-					match self.channel_manager.funding_transaction_signed(
-						&channel_id,
-						&counterparty_node_id,
-						partially_signed_tx,
-					) {
-						Ok(()) => {
-							log_info!(
+								channel_id,
+							);
+							self.cancel_splice(counterparty_node_id, channel_id);
+							return Ok(());
+						}
+						match self.channel_manager.funding_transaction_signed(
+							&channel_id,
+							&counterparty_node_id,
+							partially_signed_tx,
+						) {
+							Ok(()) => {
+								log_info!(
 								self.logger,
 								"Signed funding transaction for channel {} with counterparty {}",
 								channel_id,
 								counterparty_node_id
 							);
-						},
-						Err(e) => {
-							// The signed transaction never reached LDK, so it can never be
-							// broadcast: cancel the splice, which also takes back the record
-							// written above.
-							log_error!(
-								self.logger,
-								"LDK refused the signed funding transaction for channel {}, \
+							},
+							Err(e) => {
+								// The signed transaction never reached LDK, so it can never be
+								// broadcast: cancel the splice, which also takes back the record
+								// written above.
+								log_error!(
+									self.logger,
+									"LDK refused the signed funding transaction for channel {}, \
 								aborting the splice: {:?}",
-								channel_id,
-								e,
-							);
-							self.cancel_splice(counterparty_node_id, channel_id);
-						},
-					}
-				},
-				Err(()) => {
-					// No record has been written for this transaction yet, so there is nothing to
-					// unwind: cancel the splice.
-					log_error!(
+									channel_id,
+									e,
+								);
+								self.cancel_splice(counterparty_node_id, channel_id);
+							},
+						}
+					},
+					Err(()) => {
+						// No record has been written for this transaction yet, so there is nothing to
+						// unwind: cancel the splice.
+						log_error!(
 						self.logger,
 						"Failed signing the funding transaction for channel {}, aborting the splice",
 						channel_id,
 					);
-					self.cancel_splice(counterparty_node_id, channel_id);
+						self.cancel_splice(counterparty_node_id, channel_id);
+					},
 				},
 			},
 			LdkEvent::SpliceNegotiated {
@@ -3606,6 +3612,9 @@ where
 				// Blocknil patch (bLIP-36 F8): a sale's round failed without its hash ending: the
 				// hash goes back to B, its timer as it was (stage F design §F8, "In phase C").
 				self.on_the_fly.negotiation_ended(&channel_id, None);
+				// Blocknil patch (bLIP-36 F9): a sale in D whose round was given up before the
+				// exchange has its parts failed at once, and is void (F9 design §7).
+				self.on_the_fly.check_sales().await;
 
 				// A round this node signed was recorded when signing; if the failed round was
 				// among them, it can no longer be broadcast, so take its record back. The
@@ -3665,6 +3674,9 @@ where
 					counterparty_node_id,
 					new_funding_txo,
 				);
+				// Blocknil patch (bLIP-36 F9): a sale's `exchanged` is saved (F9 design §7). Raised
+				// at most twice for a round; the check is idempotent.
+				self.on_the_fly.check_sales().await;
 				if !self.config.splice_commitments_signed_events {
 					return Ok(());
 				}

@@ -74,12 +74,38 @@ pub(crate) struct PurchaseCounts {
 	pub(crate) unpaid: u64,
 }
 
-/// bLIP-36 F8: the purchase counts of `customer`. **Zero until F9** (F8 design §4): F9 writes a
-/// purchase record at its phase D save, before our signature, and F8 never signs a sale (it
-/// cancels the round at the signing step), so no purchase can exist yet. F9 replaces this with
-/// a read of its records; the check on it in [`decide`] is already built.
-pub(crate) fn purchase_counts(_customer: &PublicKey) -> PurchaseCounts {
-	PurchaseCounts::default()
+/// The fee the customer owes for `request` at `funding_feerate_per_kw`, in msat (item 7): on
+/// `min(added, requested)`, which is `requested` (we never add less). `None` if it can't be
+/// computed.
+pub(crate) fn fee_owed_msat(request: &RequestFunds, funding_feerate_per_kw: u32) -> Option<u64> {
+	fees(
+		&request.funding_rate,
+		funding_feerate_per_kw,
+		request.requested_sats,
+		request.requested_sats,
+		false,
+	)
+	.ok()
+	.map(|fees| fees.total_sat().saturating_mul(1000))
+}
+
+/// bLIP-36 F9: `fee_msat` split across parts of `amounts_msat` as eclair splits it: in order, each
+/// part takes what is left of the fee, up to what it carries above the customer's
+/// `htlc_minimum_msat` (F9 design §6). `None` if the parts can't carry it all (item 7 checks
+/// the same sum).
+pub(crate) fn split_fee(
+	amounts_msat: &[u64], htlc_minimum_msat: u64, fee_msat: u64,
+) -> Option<Vec<u64>> {
+	let mut left = fee_msat;
+	let shares: Vec<u64> = amounts_msat
+		.iter()
+		.map(|amount| {
+			let share = left.min(amount.saturating_sub(htlc_minimum_msat));
+			left -= share;
+			share
+		})
+		.collect();
+	(left == 0).then_some(shares)
 }
 
 /// One part the answer is checked against: offered in this run, on the customer's current
@@ -281,15 +307,9 @@ pub(crate) fn decide(s: &Snapshot) -> Decision {
 	// 7. The parts can pay the fee (line 154): what each can carry above the customer's
 	// minimum, as eclair's `maxFees`. The fee is on `min(added, requested)`, which is
 	// `requested` (we never add less), so it doesn't depend on item 8's extra.
-	let fee_msat = match fees(
-		rate,
-		s.funding_feerate_per_kw,
-		request.requested_sats,
-		request.requested_sats,
-		false,
-	) {
-		Ok(fees) => fees.total_sat().saturating_mul(1000),
-		Err(()) => return reject(Reason::CantPayFee),
+	let fee_msat = match fee_owed_msat(request, s.funding_feerate_per_kw) {
+		Some(fee_msat) => fee_msat,
+		None => return reject(Reason::CantPayFee),
 	};
 	let payable_msat: u64 =
 		parts.iter().map(|p| p.amount_msat.saturating_sub(s.customer_htlc_minimum_msat)).sum();
@@ -724,8 +744,16 @@ mod tests {
 		assert!(!Reason::Policy.fails_the_hash());
 	}
 
+	/// F9 design §6: in order, each part up to its amount above the minimum; the fee 0 gives
+	/// zero shares; a part at its minimum carries nothing; a fee the parts can't carry is `None`.
 	#[test]
-	fn purchase_counts_are_empty_until_f9() {
-		assert_eq!(purchase_counts(&customer()), PurchaseCounts::default());
+	fn the_fee_is_split_in_order_up_to_each_parts_room_above_the_minimum() {
+		assert_eq!(split_fee(&[5_000, 3_000], 1_000, 6_000), Some(vec![4_000, 2_000]));
+		assert_eq!(split_fee(&[5_000, 3_000], 1_000, 3_000), Some(vec![3_000, 0]));
+		assert_eq!(split_fee(&[5_000], 1_000, 4_000), Some(vec![4_000]));
+		assert_eq!(split_fee(&[5_000, 3_000], 1_000, 0), Some(vec![0, 0]));
+		assert_eq!(split_fee(&[1_000, 3_000], 1_000, 2_000), Some(vec![0, 2_000]));
+		assert_eq!(split_fee(&[500, 3_000], 1_000, 2_000), Some(vec![0, 2_000]));
+		assert_eq!(split_fee(&[5_000, 3_000], 1_000, 6_001), None);
 	}
 }

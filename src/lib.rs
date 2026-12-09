@@ -4230,6 +4230,21 @@ impl Node {
 		self.on_the_fly.test_hold_signing.hold(hold)
 	}
 
+	/// bLIP-36 F9: this provider's purchases, by funding txid: customer, funding txid, the fee
+	/// owed in msat, and the state (`Signed`, `Locked`, `Paid`, `Unpaid`, `Void`).
+	pub fn blip36_test_purchases(&self) -> Vec<(PublicKey, bitcoin::Txid, u64, String)> {
+		self.on_the_fly
+			.test_purchases()
+			.into_iter()
+			.map(|p| (p.customer, p.funding_txid, p.fee_owed_msat, format!("{:?}", p.state)))
+			.collect()
+	}
+
+	/// bLIP-36 F9: every save of a purchase fails before its write while set.
+	pub fn blip36_test_fail_purchase_saves(&self, fail: bool) {
+		self.on_the_fly.test_fail_purchase_saves(fail)
+	}
+
 	/// bLIP-36 F9's gate: how many sales wait at either hold.
 	pub fn blip36_test_sales_held(&self) -> usize {
 		self.on_the_fly.test_hold_accept.waiting() + self.on_the_fly.test_hold_signing.waiting()
