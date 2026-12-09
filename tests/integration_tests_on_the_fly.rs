@@ -9,6 +9,8 @@
 //! (stage D; infra `docs/notes/blip36-stage-d-design.md` §13). Needs the `blip36-test-peer`
 //! feature, which no release build has:
 //! `cargo test --features blip36-test-peer --test integration_tests_on_the_fly`.
+//! Runs side by side (other sessions' regtests) pick their node ports apart by process id; to be
+//! sure, give each session its own `LDK_NODE_TEST_PORT_BASE`, a multiple of 2000 from 20000 to 46000.
 
 #![cfg(all(feature = "blip36-test-peer", not(feature = "uniffi")))]
 

@@ -435,16 +435,37 @@ pub(crate) fn random_storage_path() -> PathBuf {
 
 static NEXT_PORT: AtomicU16 = AtomicU16::new(0);
 
-/// Blocknil (test-only): the first listening port this process hands out, from
-/// `LDK_NODE_TEST_PORT_BASE` (default 20000), so test binaries running side by side can each take a
-/// range of their own instead of colliding on the same ports.
+/// Blocknil (test-only): the first listening port this process hands out. From
+/// `LDK_NODE_TEST_PORT_BASE` if set; otherwise a block of [`PORT_BLOCK`] ports picked by the
+/// process id, so test binaries running side by side (two sessions' regtests) start apart
+/// instead of all at 20000, where their nodes failed to start with `InvalidSocketAddress`. The
+/// blocks stay below 48000, under the OS's ephemeral ports (macOS: 49152 and up), which
+/// bitcoind, electrs and outgoing connections use.
 fn first_test_port() -> u16 {
-	std::env::var("LDK_NODE_TEST_PORT_BASE").ok().and_then(|v| v.parse().ok()).unwrap_or(20000)
+	if let Some(base) = std::env::var("LDK_NODE_TEST_PORT_BASE").ok().and_then(|v| v.parse().ok()) {
+		return base;
+	}
+	20000 + (std::process::id() % PORT_BLOCKS) as u16 * PORT_BLOCK
+}
+
+const PORT_BLOCK: u16 = 2000;
+const PORT_BLOCKS: u32 = 14;
+
+/// Whether `port` is free on 127.0.0.1 now: a pair another run's node already listens on is
+/// skipped (two runs whose blocks meet). A port can still be taken between this check and the
+/// node's own bind; the blocks make that rare.
+fn port_is_free(port: u16) -> bool {
+	std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
 }
 
 pub(crate) fn generate_listening_addresses() -> Vec<SocketAddress> {
 	let _ = NEXT_PORT.compare_exchange(0, first_test_port(), Ordering::Relaxed, Ordering::Relaxed);
-	let port = NEXT_PORT.fetch_add(2, Ordering::Relaxed);
+	let port = loop {
+		let port = NEXT_PORT.fetch_add(2, Ordering::Relaxed);
+		if port_is_free(port) && port_is_free(port + 1) {
+			break port;
+		}
+	};
 	vec![
 		SocketAddress::TcpIpV4 { addr: [127, 0, 0, 1], port },
 		SocketAddress::TcpIpV4 { addr: [127, 0, 0, 1], port: port + 1 },
