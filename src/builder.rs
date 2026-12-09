@@ -253,6 +253,9 @@ pub enum BuildError {
 	/// Blocknil patch (bLIP-36 4/8): `Config::will_add_htlc_timeout_secs` is below bLIP-36's 90
 	/// seconds, or too large for the clock (centuries).
 	InvalidWillAddHtlcTimeout,
+	/// Blocknil patch (bLIP-36 F8): `Config::on_the_fly_funding_max_feerate_percent` is below
+	/// `Config::on_the_fly_funding_min_feerate_percent`.
+	InvalidOnTheFlyFundingFeerates,
 }
 
 impl fmt::Display for BuildError {
@@ -302,6 +305,9 @@ impl fmt::Display for BuildError {
 			},
 			Self::InvalidWillAddHtlcTimeout => {
 				write!(f, "The will_add_htlc timeout is below bLIP-36's 90 seconds, or too large.")
+			},
+			Self::InvalidOnTheFlyFundingFeerates => {
+				write!(f, "The on-the-fly funding feerate ceiling is below its floor.")
 			},
 		}
 	}
@@ -1770,6 +1776,17 @@ fn build_with_store_internal(
 		);
 		return Err(BuildError::InvalidWillAddHtlcTimeout);
 	}
+	// Blocknil patch (bLIP-36 F8): a ceiling under the floor would refuse every feerate.
+	if config.on_the_fly_funding_max_feerate_percent < config.on_the_fly_funding_min_feerate_percent
+	{
+		log_error!(
+			logger,
+			"on_the_fly_funding_max_feerate_percent {} is below the min, {}",
+			config.on_the_fly_funding_max_feerate_percent,
+			config.on_the_fly_funding_min_feerate_percent
+		);
+		return Err(BuildError::InvalidOnTheFlyFundingFeerates);
+	}
 
 	if let Err(err) = may_announce_channel(&config) {
 		if config.announcement_addresses.is_some() {
@@ -2695,6 +2712,12 @@ fn build_with_store_internal(
 		runtime: Arc::clone(&runtime),
 		chain_hash: bitcoin::constants::ChainHash::using_genesis_block(config.network),
 		timeout: std::time::Duration::from_secs(config.will_add_htlc_timeout_secs),
+		feerate_percents: (
+			config.on_the_fly_funding_min_feerate_percent,
+			config.on_the_fly_funding_max_feerate_percent,
+		),
+		fee_estimator: Arc::clone(&fee_estimator),
+		our_rates: will_fund_rates(&config).map(|rates| rates.funding_rates).unwrap_or_default(),
 	});
 	// Blocknil patch (bLIP-36 3/8): bLIP-36's held records, after the `ChannelManager` is read so
 	// a part rust-lightning still holds is known, whatever the config. An unreadable record, or
@@ -2812,8 +2835,10 @@ fn build_with_store_internal(
 	};
 
 	// Blocknil patch (bLIP-36 5/8): the chain monitor's slot, with bLIP-36's `warning`s added.
-	let send_only =
-		Arc::new(crate::on_the_fly::SendOnly::new(Arc::clone(&chain_monitor), Arc::clone(&on_the_fly)));
+	let send_only = Arc::new(crate::on_the_fly::SendOnly::new(
+		Arc::clone(&chain_monitor),
+		Arc::clone(&on_the_fly),
+	));
 	let msg_handler = match gossip_source.as_gossip_sync() {
 		GossipSync::P2P(p2p_gossip_sync) if !config.claim_only => MessageHandler {
 			chan_handler: Arc::clone(&channel_manager),
@@ -3171,13 +3196,13 @@ fn will_fund_rates(config: &Config) -> Option<lightning::ln::liquidity_ads::Will
 			funding_fee_base_sat: rate.funding_fee_base_sat,
 			channel_creation_fee_sat: rate.channel_creation_fee_sat,
 		}],
-		// The two bLIP-36 uses: the fee from the payment, and the fee from the channel's
-		// balance. Not 0 (a purchase paid with no payment, which bLIP-36 doesn't need), and not
-		// 129, which needs the preimage before the money is there.
-		payment_types: PaymentTypes::new(&[
-			PaymentType::FromFutureHtlc,
-			PaymentType::FromChannelBalanceForFutureHtlc,
-		]),
+		// bLIP-36 F8: the fee from the payment (128) only, the one type stage F sells (stage F
+		// design §F8 item 1, §10 K). rust-lightning (G4b) sells every type it is shown here, and
+		// a type we list and then reject is not "supported". G7 adds 130 (the fee from the
+		// channel's balance) with its own checks. Not 0 (a purchase paid with no payment, which
+		// bLIP-36 doesn't need), and not 129, which needs the preimage before the money is
+		// there.
+		payment_types: PaymentTypes::new(&[PaymentType::FromFutureHtlc]),
 	})
 }
 
@@ -3240,7 +3265,8 @@ mod tests {
 		fn list_paginated(
 			&self, primary_namespace: &str, secondary_namespace: &str,
 			page_token: Option<PageToken>,
-		) -> impl Future<Output = Result<PaginatedListResponse, io::Error>> + 'static + Send {
+		) -> impl Future<Output = Result<PaginatedListResponse, io::Error>> + 'static + Send
+		{
 			PaginatedKVStore::list_paginated(
 				&self.0,
 				primary_namespace,
@@ -3518,14 +3544,9 @@ mod tests {
 				channel_creation_fee_sat: 9,
 			}]
 		);
-		// Exactly bLIP-36's two types, 128 and 130.
-		assert_eq!(
-			rates.payment_types,
-			PaymentTypes::new(&[
-				PaymentType::FromFutureHtlc,
-				PaymentType::FromChannelBalanceForFutureHtlc,
-			])
-		);
+		// Type 128 only until G7 (stage F design §F8 item 1).
+		assert_eq!(rates.payment_types, PaymentTypes::new(&[PaymentType::FromFutureHtlc]));
+		assert!(!rates.payment_types.supports(PaymentType::FromChannelBalanceForFutureHtlc));
 		assert!(!rates.payment_types.supports(PaymentType::FromChannelBalance));
 	}
 }

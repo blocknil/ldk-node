@@ -28,6 +28,7 @@ use bitcoin::secp256k1::PublicKey;
 use lightning::chain::channelmonitor::HTLC_FAIL_BACK_BUFFER;
 use lightning::ln::channelmanager::InterceptId;
 use lightning::ln::msgs::DecodeError;
+use lightning::ln::types::ChannelId;
 use lightning::types::payment::PaymentHash;
 use lightning::util::persist::KVStore;
 use lightning::util::ser::{Readable, Writeable};
@@ -190,6 +191,23 @@ pub(crate) struct Record {
 	/// `will_add_htlc`s is sent ([`Records::while_offered`]), cancelled by a disconnect (7/8). Not
 	/// saved: parts in B or C are failed at restart (§10).
 	pub(crate) deadline: Option<Instant>,
+	/// bLIP-36 F8: the funding round we accepted for this hash, while the record is in
+	/// [`Phase::Negotiating`] (C), and only then. In memory only: C is saved as B (stage F
+	/// design §6), and rust-lightning keeps no round that is only negotiated.
+	pub(crate) negotiation: Option<Negotiation>,
+	/// bLIP-36 F8: rust-lightning took our accept of [`Self::negotiation`]'s round, so the round
+	/// is ours to cancel if the hash ends. Before the accept there is no round of ours, and
+	/// `cancel_funding_contributed`, which acts on the channel, would cancel only a splice of
+	/// ours queued there (review of F8, finding 2). In memory only.
+	pub(crate) round_accepted: bool,
+}
+
+/// bLIP-36 F8: the round a record in phase C is funding: where it is and which request it
+/// answered, so it can be cancelled when the hash ends (stage F design §F8, "In phase C").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Negotiation {
+	pub(crate) channel_id: ChannelId,
+	pub(crate) request_id: [u8; 32],
 }
 
 /// Why [`Record::add_offered`] didn't take a part.
@@ -207,7 +225,30 @@ pub(crate) enum NotAdded {
 
 impl Record {
 	pub(crate) fn new(changed_at: u64) -> Self {
-		Self { phase: Phase::Offered, parts: Vec::new(), changed_at, deadline: None }
+		Self {
+			phase: Phase::Offered,
+			parts: Vec::new(),
+			changed_at,
+			deadline: None,
+			negotiation: None,
+			round_accepted: false,
+		}
+	}
+
+	/// bLIP-36 F8: in B or C, where its offered parts are still ours to end (the timer, the
+	/// margin, a refusal, a disconnect): C is B with a round under way (stage F design §F8).
+	fn offering(&self) -> bool {
+		matches!(self.phase, Phase::Offered | Phase::Negotiating)
+	}
+
+	/// bLIP-36 F8: back to B from C, keeping the parts and the timer as they are. The round it
+	/// was funding, if any, for the caller to cancel.
+	pub(crate) fn leave_negotiation(&mut self) -> Option<Negotiation> {
+		if self.phase == Phase::Negotiating {
+			self.phase = Phase::Offered;
+		}
+		self.round_accepted = false;
+		self.negotiation.take()
 	}
 
 	/// bLIP-36 4/8: adds `part`, offered. A record in B holding only ended parts, or parts of an
@@ -264,7 +305,7 @@ impl Record {
 	pub(crate) fn expire(
 		&mut self, now: Instant,
 	) -> Option<(Vec<InterceptId>, Option<Connection>)> {
-		if self.phase != Phase::Offered || !self.deadline.is_some_and(|deadline| deadline <= now) {
+		if !self.offering() || !self.deadline.is_some_and(|deadline| deadline <= now) {
 			return None;
 		}
 		self.deadline = None;
@@ -307,7 +348,7 @@ impl Record {
 	/// payer's retry that should wake the phone (design §5.1, §11 item 6). [`Self::expire`],
 	/// [`Self::begin_ending`] and [`Self::take_back`] read it the same way.
 	fn end_all_offered(&mut self) -> Vec<InterceptId> {
-		if self.phase != Phase::Offered {
+		if !self.offering() {
 			return Vec::new();
 		}
 		self.deadline = None;
@@ -327,7 +368,7 @@ impl Record {
 	pub(crate) fn end_refused(
 		&mut self, offer_id: &[u8; 32], run: Run, connection: Connection,
 	) -> Option<InterceptId> {
-		if self.phase != Phase::Offered {
+		if !self.offering() {
 			return None;
 		}
 		let origin = Some(Origin { run, connection });
@@ -363,7 +404,7 @@ impl Record {
 	/// upstream with [`Self::finish_ending`]. Only in phase B: stage D reaches no other (C waits
 	/// for stage F).
 	pub(crate) fn begin_ending(&mut self) -> Vec<InterceptId> {
-		if self.phase != Phase::Offered {
+		if !self.offering() {
 			return Vec::new();
 		}
 		self.deadline = None;
@@ -394,7 +435,7 @@ impl Record {
 	/// fail all matching upstream HTLCs", line 200) or the part is ended (its tombstone). Marks it
 	/// ended and returns whether the caller fails it upstream. `false` if it isn't one of ours.
 	pub(crate) fn take_back(&mut self, intercept_id: &InterceptId) -> bool {
-		let in_b = self.phase == Phase::Offered;
+		let in_b = self.offering();
 		match self.parts.iter_mut().find(|p| &p.intercept_id == intercept_id) {
 			Some(part) if in_b || part.state == PartState::Ended => {
 				part.state = PartState::Ended;
@@ -465,7 +506,13 @@ fn encode(key: &Key, record: &Record) -> Vec<u8> {
 	SavedRecord {
 		customer: key.0,
 		payment_hash: key.1,
-		phase: record.phase.to_byte(),
+		// bLIP-36 F8: C is in memory only and saved as B (stage F design §6): a hash in B or C
+		// is failed at a restart either way.
+		phase: match record.phase {
+			Phase::Negotiating => Phase::Offered,
+			phase => phase,
+		}
+		.to_byte(),
 		parts: record
 			.parts
 			.iter()
@@ -501,7 +548,14 @@ fn decode(mut bytes: &[u8]) -> Result<(Key, Record), DecodeError> {
 		.collect();
 	Ok((
 		(saved.customer, saved.payment_hash),
-		Record { phase, parts, changed_at: saved.changed_at, deadline: None },
+		Record {
+			phase,
+			parts,
+			changed_at: saved.changed_at,
+			deadline: None,
+			negotiation: None,
+			round_accepted: false,
+		},
 	))
 }
 
@@ -529,6 +583,21 @@ struct State {
 	/// writes were called just after its fail ([`ManagerWrites::started`]), so its tombstone may
 	/// be dropped once that fail is on disk ([`ManagerWrites::on_disk_since`]).
 	failed: HashMap<InterceptId, u64>,
+	/// bLIP-36 F8: the rounds of records that left phase C because their hash ended, for
+	/// [`Records::take_cancels`]: each must be cancelled at once ("a round is never left
+	/// behind", stage F design §F8).
+	cancels: Vec<(Key, Negotiation)>,
+}
+
+/// bLIP-36 F8: a record that just had parts ended by the timer, the margin, a refusal or a
+/// disconnect leaves phase C, and its round goes to `cancels`.
+fn leave_c(cancels: &mut Vec<(Key, Negotiation)>, key: &Key, record: &mut Record) {
+	let accepted = record.round_accepted;
+	if let Some(negotiation) = record.leave_negotiation() {
+		if accepted {
+			cancels.push((*key, negotiation));
+		}
+	}
 }
 
 /// Blocknil patch (bLIP-36 3/8): the records, in memory and in the store.
@@ -767,8 +836,12 @@ impl Records {
 		&self, key: &Key, now: u64, offer_id: &[u8; 32], run: Run, connection: Connection,
 	) -> Option<InterceptId> {
 		let mut state = self.state.lock().expect("lock");
-		let record = state.records.get_mut(key)?;
+		let State { records, cancels, .. } = &mut *state;
+		let record = records.get_mut(key)?;
 		let ended = record.end_refused(offer_id, run, connection)?;
+		// bLIP-36 F8: a `will_fail_htlc` in C cancels the round and puts the hash back in B,
+		// its timer as it was (stage F design §F8; line 226).
+		leave_c(cancels, key, record);
 		record.changed_at = now;
 		Some(ended)
 	}
@@ -780,9 +853,11 @@ impl Records {
 		&self, now: Instant, now_secs: u64,
 	) -> Vec<(Key, Vec<InterceptId>, Option<Connection>)> {
 		let mut state = self.state.lock().expect("lock");
+		let State { records, cancels, .. } = &mut *state;
 		let mut expired = Vec::new();
-		for (key, record) in state.records.iter_mut() {
+		for (key, record) in records.iter_mut() {
 			if let Some((ended, connection)) = record.expire(now) {
+				leave_c(cancels, key, record);
 				record.changed_at = now_secs;
 				expired.push((*key, ended, connection));
 			}
@@ -795,10 +870,12 @@ impl Records {
 	/// it with [`Self::save`].
 	pub(crate) fn near_expiry(&self, height: u32, now: u64) -> Vec<(Key, Vec<InterceptId>)> {
 		let mut state = self.state.lock().expect("lock");
+		let State { records, cancels, .. } = &mut *state;
 		let mut ended = Vec::new();
-		for (key, record) in state.records.iter_mut() {
+		for (key, record) in records.iter_mut() {
 			let parts = record.near_expiry(height);
 			if !parts.is_empty() {
+				leave_c(cancels, key, record);
 				record.changed_at = now;
 				ended.push((*key, parts));
 			}
@@ -818,12 +895,14 @@ impl Records {
 			return None;
 		}
 		let mut state = self.state.lock().expect("lock");
-		let record = match state.records.get_mut(key) {
+		let State { records, cancels, .. } = &mut *state;
+		let record = match records.get_mut(key) {
 			Some(record) => record,
 			None => return Some(Vec::new()),
 		};
 		let ended = record.end_all_offered();
 		if !ended.is_empty() {
+			leave_c(cancels, key, record);
 			record.changed_at = now;
 		}
 		Some(ended)
@@ -839,10 +918,12 @@ impl Records {
 		&self, customer: &PublicKey, now: u64, then: impl FnOnce(),
 	) -> Vec<(Key, Vec<InterceptId>)> {
 		let mut state = self.state.lock().expect("lock");
+		let State { records, cancels, .. } = &mut *state;
 		let mut ending = Vec::new();
-		for (key, record) in state.records.iter_mut().filter(|(key, _)| &key.0 == customer) {
+		for (key, record) in records.iter_mut().filter(|(key, _)| &key.0 == customer) {
 			let parts = record.begin_ending();
 			if !parts.is_empty() {
+				leave_c(cancels, key, record);
 				record.changed_at = now;
 				ending.push((*key, parts));
 			}
@@ -858,8 +939,10 @@ impl Records {
 	/// 7/8 fix, N3). Each record changed has its `changed_at` set to `now`.
 	pub(crate) fn begin_ending_all(&self, now: u64) {
 		let mut state = self.state.lock().expect("lock");
-		for record in state.records.values_mut() {
+		let State { records, cancels, .. } = &mut *state;
+		for (key, record) in records.iter_mut() {
 			if !record.begin_ending().is_empty() {
+				leave_c(cancels, key, record);
 				record.changed_at = now;
 			}
 		}
@@ -898,8 +981,98 @@ impl Records {
 		Some(*key)
 	}
 
+	/// bLIP-36 F8: the rounds to cancel, of records that left C because their hash ended.
+	pub(crate) fn take_cancels(&self) -> Vec<(Key, Negotiation)> {
+		std::mem::take(&mut self.state.lock().expect("lock").cancels)
+	}
+
+	/// bLIP-36 F8: moves `key`'s record from B to C for `negotiation`, if it is in B and still
+	/// has exactly `parts` offered: the parts the answer was checked against (nothing ended or
+	/// was added between the check and the accept). Whether it moved.
+	pub(crate) fn begin_negotiation(
+		&self, key: &Key, parts: &[InterceptId], negotiation: Negotiation,
+	) -> bool {
+		let mut state = self.state.lock().expect("lock");
+		let record = match state.records.get_mut(key) {
+			Some(record) if record.phase == Phase::Offered => record,
+			_ => return false,
+		};
+		let mut offered: Vec<InterceptId> = record
+			.parts
+			.iter()
+			.filter(|p| p.state == PartState::Offered)
+			.map(|p| p.intercept_id)
+			.collect();
+		let mut checked = parts.to_vec();
+		offered.sort_by_key(|id| id.0);
+		checked.sort_by_key(|id| id.0);
+		if offered != checked {
+			return false;
+		}
+		record.phase = Phase::Negotiating;
+		record.negotiation = Some(negotiation);
+		true
+	}
+
+	/// bLIP-36 F8: runs the accept `f` under the records' lock if `key`'s record is still in C
+	/// for `negotiation`; `None` otherwise. An `Ok` marks the round accepted, so a hash that ends
+	/// from then on has it cancelled. `f` must not call back into `Records`.
+	pub(crate) fn while_negotiating<T, E>(
+		&self, key: &Key, negotiation: &Negotiation, f: impl FnOnce() -> Result<T, E>,
+	) -> Option<Result<T, E>> {
+		let mut state = self.state.lock().expect("lock");
+		let record = state.records.get_mut(key)?;
+		if record.phase != Phase::Negotiating || record.negotiation.as_ref() != Some(negotiation) {
+			return None;
+		}
+		let result = f();
+		record.round_accepted = result.is_ok();
+		Some(result)
+	}
+
+	/// bLIP-36 F8: the record in C whose round is on `channel_id` (and, if given, answers
+	/// `request_id`) goes back to B, its parts and timer as they are: the round ended without
+	/// the hash ending (`SpliceNegotiationFailed`, `SpliceFundingRequestCancelled`, a failed
+	/// accept). Its key, if one did.
+	pub(crate) fn end_negotiation(
+		&self, channel_id: &ChannelId, request_id: Option<&[u8; 32]>,
+	) -> Option<Key> {
+		let mut state = self.state.lock().expect("lock");
+		let (key, record) = state.records.iter_mut().find(|(_, r)| {
+			r.negotiation.is_some_and(|n| {
+				&n.channel_id == channel_id && request_id.map_or(true, |id| &n.request_id == id)
+			})
+		})?;
+		record.leave_negotiation();
+		Some(*key)
+	}
+
+	/// bLIP-36 F8: the record in C whose round is on `channel_id` ends: the round can't go on
+	/// (F8 never signs a sale; the channel closed). Every part offered in this run is ended and
+	/// the record goes back to B. Its key and the parts, which the caller fails upstream once,
+	/// and the round, which the caller cancels if the channel is still there.
+	pub(crate) fn fail_negotiation(
+		&self, channel_id: &ChannelId, now: u64,
+	) -> Option<(Key, Vec<InterceptId>, Negotiation)> {
+		let mut state = self.state.lock().expect("lock");
+		let (key, record) = state
+			.records
+			.iter_mut()
+			.find(|(_, r)| r.negotiation.is_some_and(|n| &n.channel_id == channel_id))?;
+		let negotiation = record.leave_negotiation()?;
+		let ended = record.end_all_offered();
+		record.changed_at = now;
+		Some((*key, ended, negotiation))
+	}
+
+	/// bLIP-36 F8: whether a record in C has its round on `channel_id`: a purchase is under
+	/// way there (stage F design §F8 item 9).
+	pub(crate) fn negotiating_on(&self, channel_id: &ChannelId) -> bool {
+		let state = self.state.lock().expect("lock");
+		state.records.values().any(|r| r.negotiation.is_some_and(|n| &n.channel_id == channel_id))
+	}
+
 	/// A copy of the record of `key`.
-	#[allow(dead_code)] // Used from bLIP-36 4/8 on.
 	pub(crate) fn get(&self, key: &Key) -> Option<Record> {
 		self.state.lock().expect("lock").records.get(key).cloned()
 	}
@@ -1103,7 +1276,14 @@ mod tests {
 	}
 
 	fn record(phase: Phase, parts: Vec<Part>, changed_at: u64) -> Record {
-		Record { phase, parts, changed_at, deadline: None }
+		Record {
+			phase,
+			parts,
+			changed_at,
+			deadline: None,
+			negotiation: None,
+			round_accepted: false,
+		}
 	}
 
 	fn never_held(_: &InterceptId) -> bool {
@@ -1125,6 +1305,10 @@ mod tests {
 			}
 		}
 		record
+	}
+
+	fn negotiation(id: u8) -> Negotiation {
+		Negotiation { channel_id: ChannelId([id; 32]), request_id: [id.wrapping_add(50); 32] }
 	}
 
 	fn store() -> Arc<DynStore> {
@@ -1154,10 +1338,16 @@ mod tests {
 				part(3, PartState::Ending),
 				part(4, PartState::Restored),
 			];
-			let record = record(phase, parts, NOW);
+			let mut record = record(phase, parts, NOW);
+			let mut expected = as_read_back(&record);
+			if phase == Phase::Negotiating {
+				// F8: C is saved as B, without its round.
+				record.negotiation = Some(negotiation(1));
+				expected.phase = Phase::Offered;
+			}
 			let (read_key, read) = decode(&encode(&key, &record)).unwrap();
 			assert_eq!(read_key, key);
-			assert_eq!(read, as_read_back(&record));
+			assert_eq!(read, expected);
 			assert_eq!(
 				read.parts.iter().map(|p| p.state).collect::<Vec<_>>(),
 				[PartState::Restored, PartState::Ended, PartState::Restored, PartState::Restored]
@@ -1240,9 +1430,17 @@ mod tests {
 			);
 		}
 
+		// A record in C, D or E: C as written by a later build, since this one saves C as B.
 		for phase in [Phase::Negotiating, Phase::Signed, Phase::Relayed] {
 			let store = store();
-			write_raw(&store, &store_key(&key), encode(&key, &record(phase, Vec::new(), NOW)));
+			let saved = SavedRecord {
+				customer: key.0,
+				payment_hash: key.1,
+				phase: phase.to_byte(),
+				parts: Vec::new(),
+				changed_at: NOW,
+			};
+			write_raw(&store, &store_key(&key), saved.encode());
 			let records = Records::new(store, logger());
 			assert_eq!(
 				runtime().block_on(records.load(NOW, &never_held)),
@@ -1813,12 +2011,17 @@ mod tests {
 		);
 		assert_eq!(record.deadline, None);
 		assert_eq!(record.expire(start + Duration::from_secs(1_000)), None, "once only");
-		// Outside phase B, the timer is stopped (stage F).
-		let mut record = Record::new(NOW);
-		record.add_offered(offered(1)).unwrap();
-		record.deadline = Some(start);
-		record.phase = Phase::Negotiating;
-		assert_eq!(record.expire(start + Duration::from_secs(1_000)), None);
+		// In phase C as in B (F8: the round is cancelled by the caller); in D, stopped.
+		for (phase, ended) in [(Phase::Negotiating, true), (Phase::Signed, false)] {
+			let mut record = Record::new(NOW);
+			record.add_offered(offered(1)).unwrap();
+			record.deadline = Some(start);
+			record.phase = phase;
+			assert_eq!(
+				record.expire(start + Duration::from_secs(1_000)),
+				ended.then(|| (vec![InterceptId([1; 32])], Some(Connection(1))))
+			);
+		}
 		// A timer with nothing offered left just stops: nothing to fail, no warning, no save.
 		let mut record = Record::new(NOW);
 		record.add_offered(offered(1)).unwrap();
@@ -1852,11 +2055,16 @@ mod tests {
 		assert_eq!(record.end_refused(&offer_id(2), run, connection), Some(InterceptId([2; 32])));
 		assert_eq!(record.deadline, None);
 		assert_eq!(record.parts[2].state, PartState::Restored, "left to its own path");
-		// Outside phase B, nothing matches (stage F's phases).
-		let mut record = Record::new(NOW);
-		record.add_offered(offered(1)).unwrap();
-		record.phase = Phase::Negotiating;
-		assert_eq!(record.end_refused(&offer_id(1), run, connection), None);
+		// In phase C as in B (F8); in D, nothing matches.
+		for (phase, ended) in [(Phase::Negotiating, true), (Phase::Signed, false)] {
+			let mut record = Record::new(NOW);
+			record.add_offered(offered(1)).unwrap();
+			record.phase = phase;
+			assert_eq!(
+				record.end_refused(&offer_id(1), run, connection),
+				ended.then_some(InterceptId([1; 32]))
+			);
+		}
 	}
 
 	/// bLIP-36 6/8: only a refusal that matches marks its record changed, so refusals naming
@@ -1904,11 +2112,157 @@ mod tests {
 			states,
 			vec![PartState::Ended, PartState::Ending, PartState::Restored, PartState::Ended]
 		);
-		// Outside phase B, nothing (stage F).
-		let mut record = Record::new(NOW);
-		record.add_offered(offered(1)).unwrap();
-		record.phase = Phase::Negotiating;
-		assert!(record.begin_ending().is_empty());
+		// In phase C as in B (F8); in D, nothing.
+		for (phase, ended) in [(Phase::Negotiating, true), (Phase::Signed, false)] {
+			let mut record = Record::new(NOW);
+			record.add_offered(offered(1)).unwrap();
+			record.phase = phase;
+			assert_eq!(record.begin_ending().len(), usize::from(ended));
+		}
+	}
+
+	/// bLIP-36 F8: a record enters C only from B with exactly the parts the answer checked;
+	/// the accept runs only while it is still in C for that round; a round that ends without
+	/// the hash ending puts it back in B, parts and timer as they were, with nothing to cancel.
+	#[test]
+	fn a_round_begins_only_on_the_parts_checked_and_ends_back_in_b() {
+		let records = Records::new(store(), logger());
+		let key = (customer(1), PaymentHash([1; 32]));
+		let deadline = Instant::now() + Duration::from_secs(90);
+		records.update(key, NOW, |r| {
+			r.add_offered(offered(1)).unwrap();
+			r.add_offered(offered(2)).unwrap();
+			r.parts.push(part(3, PartState::Ended));
+			r.deadline = Some(deadline);
+		});
+		let (one, two) = (InterceptId([1; 32]), InterceptId([2; 32]));
+		let round = negotiation(1);
+		assert!(!records.begin_negotiation(&key, &[one], round), "a part added since the check");
+		assert!(!records.begin_negotiation(&(customer(2), key.1), &[one, two], round), "no record");
+		let ok = || Ok::<_, ()>(7);
+		assert_eq!(records.while_negotiating(&key, &round, ok), None, "still in B");
+		assert!(!records.negotiating_on(&round.channel_id));
+		assert!(records.begin_negotiation(&key, &[two, one], round));
+		assert!(!records.begin_negotiation(&key, &[one, two], round), "already in C");
+		assert!(records.negotiating_on(&round.channel_id));
+		assert!(!records.negotiating_on(&ChannelId([9; 32])));
+		assert_eq!(records.while_negotiating(&key, &negotiation(2), ok), None, "another round");
+		assert!(!records.get(&key).unwrap().round_accepted);
+		assert_eq!(records.while_negotiating(&key, &round, || Err::<(), _>(1)), Some(Err(1)));
+		assert!(!records.get(&key).unwrap().round_accepted, "a refused accept");
+		assert_eq!(records.while_negotiating(&key, &round, ok), Some(Ok(7)));
+		assert!(records.get(&key).unwrap().round_accepted);
+
+		// Another request on the channel, or another channel: not this round.
+		assert_eq!(records.end_negotiation(&round.channel_id, Some(&[0; 32])), None);
+		assert_eq!(records.end_negotiation(&ChannelId([9; 32]), None), None);
+		assert_eq!(records.end_negotiation(&round.channel_id, Some(&round.request_id)), Some(key));
+		let record = records.get(&key).unwrap();
+		assert_eq!(record.phase, Phase::Offered);
+		assert_eq!(record.negotiation, None);
+		assert_eq!(record.deadline, Some(deadline), "the timer runs on");
+		assert_eq!(
+			record.parts.iter().map(|p| p.state).collect::<Vec<_>>(),
+			[PartState::Offered, PartState::Offered, PartState::Ended]
+		);
+		assert!(records.take_cancels().is_empty(), "the round is already over");
+		assert_eq!(records.end_negotiation(&round.channel_id, None), None, "once");
+
+		// Any request on the channel ends it when none is named.
+		assert!(records.begin_negotiation(&key, &[one, two], round));
+		assert_eq!(records.end_negotiation(&round.channel_id, None), Some(key));
+		assert_eq!(records.get(&key).unwrap().phase, Phase::Offered);
+	}
+
+	/// bLIP-36 F8: a round that can't go on fails its hash: every part offered in this run is
+	/// ended, the record is back in B, and the round is the caller's to cancel; once.
+	#[test]
+	fn a_failed_round_ends_every_offered_part_of_its_hash_once() {
+		let records = Records::new(store(), logger());
+		let key = (customer(1), PaymentHash([1; 32]));
+		records.update(key, NOW, |r| {
+			r.add_offered(offered(1)).unwrap();
+			r.add_offered(offered(2)).unwrap();
+			r.parts.push(part(3, PartState::Restored));
+		});
+		let round = negotiation(1);
+		assert_eq!(records.fail_negotiation(&round.channel_id, NOW + 5), None, "no round");
+		let parts = [InterceptId([1; 32]), InterceptId([2; 32])];
+		assert!(records.begin_negotiation(&key, &parts, round));
+		assert_eq!(records.fail_negotiation(&ChannelId([9; 32]), NOW + 5), None);
+		assert_eq!(
+			records.fail_negotiation(&round.channel_id, NOW + 5),
+			Some((key, parts.to_vec(), round))
+		);
+		let record = records.get(&key).unwrap();
+		assert_eq!(
+			(record.phase, record.negotiation, record.changed_at),
+			(Phase::Offered, None, NOW + 5)
+		);
+		assert_eq!(
+			record.parts.iter().map(|p| p.state).collect::<Vec<_>>(),
+			[PartState::Ended, PartState::Ended, PartState::Restored]
+		);
+		assert_eq!(records.fail_negotiation(&round.channel_id, NOW + 6), None, "once");
+		assert!(records.take_cancels().is_empty(), "the caller cancels it");
+	}
+
+	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+	enum InC {
+		No,
+		BeforeTheAccept,
+		Accepted,
+	}
+
+	/// bLIP-36 F8: each path that ends parts of a hash in C (the timer, the margin, a
+	/// `will_fail_htlc`, a disconnect, a stop) puts it back in B and queues its round to cancel,
+	/// once, if rust-lightning took our accept; in B, or in C before the accept, they queue
+	/// nothing (review of F8, finding 2).
+	#[test]
+	fn each_path_ending_parts_in_c_queues_the_round_to_cancel_once() {
+		let start = Instant::now();
+		let (run, connection) = (Run([1; 16]), Connection(1));
+		let round = negotiation(1);
+		let key = (customer(1), PaymentHash([1; 32]));
+		let paths: [(&str, &dyn Fn(&Records) -> bool); 6] = [
+			("timer", &|r| !r.expire(start + Duration::from_secs(1_000), NOW).is_empty()),
+			("margin", &|r| !r.near_expiry(u32::MAX, NOW).is_empty()),
+			("arriving within the margin", &|r| {
+				r.arriving_near_expiry(&key, 0, u32::MAX, NOW).is_some()
+			}),
+			("will_fail", &|r| r.end_refused(&key, NOW, &[101; 32], run, connection).is_some()),
+			("disconnect", &|r| !r.begin_ending(&key.0, NOW, || ()).is_empty()),
+			("stop", &|r| {
+				r.begin_ending_all(NOW);
+				!r.ending().is_empty()
+			}),
+		];
+		for (name, path) in paths {
+			for in_c in [InC::No, InC::BeforeTheAccept, InC::Accepted] {
+				let records = Records::new(store(), logger());
+				records.update(key, NOW, |r| {
+					r.add_offered(offered(1)).unwrap();
+					r.add_offered(offered(2)).unwrap();
+					r.deadline = Some(start);
+				});
+				if in_c != InC::No {
+					let parts = [InterceptId([1; 32]), InterceptId([2; 32])];
+					assert!(records.begin_negotiation(&key, &parts, round));
+				}
+				if in_c == InC::Accepted {
+					assert!(records.while_negotiating(&key, &round, || Ok::<_, ()>(())).is_some());
+				}
+				assert!(path(&records), "{}: ends a part", name);
+				let cancels = records.take_cancels();
+				let expected = if in_c == InC::Accepted { vec![(key, round)] } else { vec![] };
+				assert_eq!(cancels, expected, "{}: {:?}", name, in_c);
+				let record = records.get(&key).unwrap();
+				assert_eq!((record.phase, record.negotiation), (Phase::Offered, None), "{}", name);
+				assert!(!records.negotiating_on(&round.channel_id), "{}", name);
+				let _ = path(&records);
+				assert!(records.take_cancels().is_empty(), "{}: once", name);
+			}
+		}
 	}
 
 	/// bLIP-36 7/8: only the disconnected customer's records are touched, and `ending` lists
@@ -2050,8 +2404,10 @@ mod tests {
 		restored.cltv_expiry = 900;
 		let mut r = record(Phase::Offered, vec![restored, offered(6)], NOW);
 		assert!(r.near_expiry(900).is_empty());
-		// Only in phase B.
+		// In phase C as in B (F8); in D, nothing.
 		let mut r = record(Phase::Negotiating, vec![offered(7)], NOW);
+		assert_eq!(r.near_expiry(u32::MAX), vec![InterceptId([7; 32])]);
+		let mut r = record(Phase::Signed, vec![offered(7)], NOW);
 		assert!(r.near_expiry(u32::MAX).is_empty());
 		assert!(r.end_all_offered().is_empty());
 		assert_eq!(r.parts[0].state, PartState::Offered);

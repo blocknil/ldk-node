@@ -112,8 +112,8 @@ async fn bit_561_is_in_init_only_with_the_setting_and_is_seen_by_the_peer() {
 }
 
 /// Liquidity ads, for bLIP-36: a node with `on_the_fly_funding` and a rate sends it in its `init`
-/// with payment types 128 and 130, and its peer reads it; a node with the setting off, or with no
-/// rate, sends none. Over a real connection, so both noise directions are used.
+/// with payment type 128 only (stage F's F8; G7 adds 130), and its peer reads it; a node with
+/// the setting off, or with no rate, sends none. Over a real connection, so both noise directions are used.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn our_rate_is_in_init_only_with_the_setting_and_a_rate() {
 	use ldk_node::config::LiquidityAdsRate;
@@ -155,10 +155,7 @@ async fn our_rate_is_in_init_only_with_the_setting_and_a_rate() {
 			funding_fee_base_sat: 0,
 			channel_creation_fee_sat: 0,
 		}],
-		payment_types: PaymentTypes::new(&[
-			PaymentType::FromFutureHtlc,
-			PaymentType::FromChannelBalanceForFutureHtlc,
-		]),
+		payment_types: PaymentTypes::new(&[PaymentType::FromFutureHtlc]),
 	};
 
 	// The buyer connects out to the seller, and the seller out to the node without the setting,
@@ -327,6 +324,23 @@ async fn setup_timeout(
 	provider_on_the_fly: bool, customer_on_the_fly: bool, second_payer: bool,
 	customer_logs: Option<Arc<CollectingLogWriter>>, timeout_secs: Option<u64>,
 ) -> Setup {
+	setup_rate(
+		provider_on_the_fly,
+		customer_on_the_fly,
+		second_payer,
+		customer_logs,
+		timeout_secs,
+		None,
+	)
+	.await
+}
+
+/// [`setup_timeout`], with the provider's liquidity ads rate if given (F8: it sells).
+async fn setup_rate(
+	provider_on_the_fly: bool, customer_on_the_fly: bool, second_payer: bool,
+	customer_logs: Option<Arc<CollectingLogWriter>>, timeout_secs: Option<u64>,
+	rate: Option<ldk_node::config::LiquidityAdsRate>,
+) -> Setup {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = TestChainSource::Esplora(&electrsd);
 	let payer = setup_node(&chain_source, random_config());
@@ -347,6 +361,7 @@ async fn setup_timeout(
 	if let Some(timeout_secs) = timeout_secs {
 		provider_config.node_config.will_add_htlc_timeout_secs = timeout_secs;
 	}
+	provider_config.node_config.on_the_fly_funding_rate = rate;
 	let provider = setup_node(&chain_source, provider_config.clone());
 	let mut customer_config = random_config();
 	customer_config.node_config.on_the_fly_funding = customer_on_the_fly;
@@ -1783,5 +1798,123 @@ async fn a_payment_in_three_parts_is_complete_once() {
 	assert_eq!(open.len(), offers.len(), "every offer gathered");
 	assert!(refusals_received(&s).is_empty(), "none refused");
 	let _ = split_payer.stop();
+	s.stop();
+}
+
+/// bLIP-36 F8: the provider's rate in the funding tests: 0.5 % of the amount, plus 668 weight
+/// units at the round's feerate.
+fn sale_rate() -> ldk_node::config::LiquidityAdsRate {
+	ldk_node::config::LiquidityAdsRate {
+		min_funding_amount_sat: 50_000,
+		max_funding_amount_sat: 2_000_000,
+		funding_weight: 668,
+		funding_fee_basis: 50,
+		funding_fee_base_sat: 0,
+		channel_creation_fee_sat: 0,
+	}
+}
+
+/// A provider that sells at [`sale_rate`], with `policy` set if given, and one payment of
+/// 150,000 sats offered to the customer, which doesn't fit its channel: the setup, the hash, its
+/// part, the customer's channel and the provider's lowest feerate.
+async fn offered_for_sale(
+	policy: Option<bool>,
+) -> (Setup, PaymentHash, InterceptId, ldk_node::lightning::ln::types::ChannelId, u32) {
+	let s = setup_rate(true, true, false, None, None, Some(sale_rate())).await;
+	if let Some(sell) = policy {
+		s.provider.set_on_the_fly_funding_seller_policy(Arc::new(move |_| sell));
+	}
+	let payment_hash = s.pay(150_000_000);
+	until("the offer", || s.offers_received().len() == 1).await;
+	let part = s.parts(payment_hash)[0].0;
+	let channel_id = s
+		.customer
+		.list_channels()
+		.into_iter()
+		.find(|c| c.counterparty.node_id == s.provider.node_id())
+		.unwrap()
+		.channel_id;
+	let (floor, _) = s.provider.blip36_test_seller_feerate_bounds().unwrap();
+	(s, payment_hash, part, channel_id, floor)
+}
+
+/// The `cancel_on_the_fly_funding`s the customer received.
+fn cancels_received(s: &Setup) -> usize {
+	s.customer.blip36_test_peer_received().iter().filter(|m| m.message_type == 41044).count()
+}
+
+/// bLIP-36 F8, lines 153-159: a request the provider won't fund gets a
+/// `cancel_on_the_fly_funding`. A refusal the request itself causes (here a request smaller than
+/// the payment) fails the hash at once; one of the provider's own (here no policy set: nothing
+/// is sold) keeps it offered, for a later request. The customer then ends its round.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_not_funded_is_cancelled_and_its_hash_failed_or_kept_by_cause() {
+	let (s, payment_hash, part, channel_id, floor) = offered_for_sale(None).await;
+	let provider = s.provider.node_id();
+
+	// No policy: cancelled, the hash kept.
+	s.customer
+		.blip36_test_request_funding(&provider, &channel_id, payment_hash, 150_000, floor)
+		.unwrap();
+	until("the cancel", || cancels_received(&s) == 1).await;
+	tokio::time::sleep(Duration::from_secs(2)).await;
+	assert_eq!(s.parts(payment_hash)[0].2, "Offered", "kept for a later request");
+	assert!(s.provider.blip36_test_next_hop(part).is_some(), "still held");
+	assert!(!has_failed(&s.payer, payment_hash));
+	s.customer.blip36_test_end_request(&provider, &channel_id).unwrap();
+
+	// Too small a request: cancelled, the hash failed.
+	s.provider.set_on_the_fly_funding_seller_policy(Arc::new(|_| true));
+	until("the customer's round to end", || {
+		s.customer
+			.blip36_test_request_funding(&provider, &channel_id, payment_hash, 100_000, floor)
+			.is_ok()
+	})
+	.await;
+	until("the second cancel", || cancels_received(&s) == 2).await;
+	wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
+	assert_eq!(s.parts(payment_hash)[0].2, "Ended");
+	assert!(s.provider.blip36_test_next_hop(part).is_none(), "failed back upstream");
+	s.customer.blip36_test_end_request(&provider, &channel_id).unwrap();
+	s.stop();
+}
+
+/// bLIP-36 F8, lines 153-159 and 184-187: a request the provider funds is answered with
+/// `splice_ack` and its `will_fund`, the round is negotiated, and at signing (F8 never signs a
+/// sale: F9 does) it is cancelled and the hash failed: nothing is broadcast, and the provider's
+/// coins are free again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_funded_request_is_negotiated_then_cancelled_at_signing_and_its_hash_failed() {
+	let (s, payment_hash, part, channel_id, floor) = offered_for_sale(Some(true)).await;
+	let provider = s.provider.node_id();
+	let value = |node: &TestNode| {
+		node.list_channels()
+			.into_iter()
+			.find(|c| c.channel_id == channel_id)
+			.unwrap()
+			.channel_value_sats
+	};
+	let before = value(&s.provider);
+	let coins_before = s.provider.list_balances().spendable_onchain_balance_sats;
+
+	s.customer
+		.blip36_test_request_funding(&provider, &channel_id, payment_hash, 150_000, floor)
+		.unwrap();
+	wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
+	assert_eq!(s.parts(payment_hash)[0].2, "Ended");
+	assert!(s.provider.blip36_test_next_hop(part).is_none(), "failed back upstream");
+	wait_for(&s.customer, "the customer's round to end", |e| {
+		matches!(e, Event::SpliceNegotiationFailed { .. })
+	})
+	.await;
+	assert_eq!(cancels_received(&s), 0, "negotiated, not refused");
+	assert_eq!((value(&s.provider), value(&s.customer)), (before, before), "nothing spliced");
+	// Never signed: nothing broadcast, and the coins chosen for the sale are free again.
+	let mempool = s._bitcoind.client.get_raw_mempool().unwrap().into_model().unwrap();
+	assert!(mempool.0.is_empty(), "nothing broadcast: {:?}", mempool);
+	until("the provider's coins to be released", || {
+		s.provider.list_balances().spendable_onchain_balance_sats == coins_before
+	})
+	.await;
 	s.stop();
 }

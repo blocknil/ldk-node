@@ -103,13 +103,13 @@ mod funding_signer;
 mod gossip;
 pub mod graph;
 mod held_payments;
-mod on_the_fly;
 mod hex_utils;
 pub mod io;
 pub mod liquidity;
 mod lnurl_auth;
 pub mod logger;
 mod lsps_extension;
+mod on_the_fly;
 // Blocknil patch: mempool-capped fee estimates for the bitcoind and Electrum chain sources.
 #[cfg(any(feature = "chain-bitcoind", feature = "chain-electrum"))]
 mod mempool_fee;
@@ -160,9 +160,6 @@ pub use funding_signer::FundingInputSigner;
 use gossip::GossipSource;
 use graph::NetworkGraph;
 pub use held_payments::{GatedPayment, HoldRecord, OnHeld, OnShortOfRoom, ShortOfRoom};
-/// Blocknil patch (bLIP-36 4/8): test only (`blip36-test-peer`).
-#[cfg(feature = "blip36-test-peer")]
-pub use on_the_fly::Blip36TestFault;
 use io::utils::update_and_persist_node_metrics;
 pub use lightning;
 use lightning::chain::BlockLocator;
@@ -185,6 +182,10 @@ pub use lsps_extension::{LspsExtensionHandler, LspsExtensionMessageKind};
 pub use message_handler::{
 	AppMessageHandler, APP_MESSAGES_FEATURE_BIT, APP_MESSAGE_TYPE, MAX_APP_MESSAGE_LEN,
 };
+pub use on_the_fly::seller::{SellerPolicy, SellerPolicyRequest};
+/// Blocknil patch (bLIP-36 4/8): test only (`blip36-test-peer`).
+#[cfg(feature = "blip36-test-peer")]
+pub use on_the_fly::Blip36TestFault;
 pub use provider_fee::ProviderFeeAllowance;
 
 use lightning::sign::EntropySource;
@@ -3811,7 +3812,7 @@ fn max_splice_out_output(
 /// contribution joins a splice the counterparty initiated or the RBF minimum feerate rises. It
 /// pays the difference from the change, and drops the change entirely if less than dust would be
 /// left.
-fn max_wallet_spend_sats(contribution: &FundingContribution) -> u64 {
+pub(crate) fn max_wallet_spend_sats(contribution: &FundingContribution) -> u64 {
 	let inputs_sats: u64 =
 		contribution.inputs().iter().map(|input| input.output().value.to_sat()).sum();
 	let Some(change_output) = contribution.change_output() else {
@@ -4067,6 +4068,50 @@ impl Node {
 		self.on_the_fly.test_set_offer_deadline(deadline);
 	}
 
+	/// bLIP-36 F8: as a customer, asks `provider` to fund `payment_hash` in a splice of
+	/// `channel_id`: starts the splice with a contribution of nothing and a type-128 request for
+	/// `requested_sats` at the provider's first advertised rate, at `feerate_per_kw`. Stands in
+	/// for the wallet's own request until F12.
+	pub fn blip36_test_request_funding(
+		&self, provider: &PublicKey, channel_id: &lightning::ln::types::ChannelId,
+		payment_hash: lightning::types::payment::PaymentHash, requested_sats: u64,
+		feerate_per_kw: u32,
+	) -> Result<(), String> {
+		use lightning::ln::liquidity_ads::{PaymentDetails, RequestFunds};
+		let rates = self.channel_manager.peer_will_fund_rates(provider).ok_or("no rates")?;
+		let request = RequestFunds {
+			requested_sats,
+			funding_rate: rates.funding_rates[0],
+			payment_details: PaymentDetails::FromFutureHtlc { payment_hashes: vec![payment_hash] },
+		};
+		let contribution = self
+			.channel_manager
+			.splice_channel(channel_id, provider)
+			.map_err(|e| format!("{:?}", e))?
+			.nothing(bitcoin::FeeRate::from_sat_per_kwu(feerate_per_kw as u64))
+			.and_then(|c| c.with_funding_request(request, requested_sats))
+			.map_err(|e| format!("{:?}", e))?;
+		self.channel_manager
+			.funding_contributed(channel_id, provider, contribution, None)
+			.map_err(|e| format!("{:?}", e))
+	}
+
+	/// bLIP-36 F8: as a provider, the feerates (per 1000 weight units) between which it sells
+	/// now: the floor and the ceiling.
+	pub fn blip36_test_seller_feerate_bounds(&self) -> Option<(u32, u32)> {
+		self.on_the_fly.feerate_bounds()
+	}
+
+	/// bLIP-36 F8: as a customer, gives up the funding request on `channel_id` (its `tx_abort`
+	/// after a `cancel_on_the_fly_funding`). Stands in for the wallet's own until F12.
+	pub fn blip36_test_end_request(
+		&self, provider: &PublicKey, channel_id: &lightning::ln::types::ChannelId,
+	) -> Result<(), String> {
+		self.channel_manager
+			.cancel_funding_contributed(channel_id, provider)
+			.map_err(|e| format!("{:?}", e))
+	}
+
 	/// Every bLIP-36 message this node received, in order (4/8).
 	pub fn blip36_test_peer_received(&self) -> Vec<on_the_fly::Blip36TestMessage> {
 		self.on_the_fly.test_received()
@@ -4092,9 +4137,8 @@ impl Node {
 	/// (`sha256_of_onion`, `failure_code`) a `will_fail_malformed_htlc`, as a buyer refusing an
 	/// offer would; whether it was queued (6/8).
 	pub fn blip36_test_send_will_fail(
-		&self, peer: PublicKey, id: [u8; 32],
-		payment_hash: lightning::types::payment::PaymentHash, reason: Vec<u8>,
-		malformed: Option<([u8; 32], u16)>,
+		&self, peer: PublicKey, id: [u8; 32], payment_hash: lightning::types::payment::PaymentHash,
+		reason: Vec<u8>, malformed: Option<([u8; 32], u16)>,
 	) -> bool {
 		self.on_the_fly.test_send_will_fail(peer, id, payment_hash, reason, malformed)
 	}
@@ -4250,6 +4294,16 @@ impl Node {
 	/// handler must not block (see [`OnShortOfRoom`]).
 	pub fn set_short_of_room_handler(&self, handler: OnShortOfRoom) {
 		self.held_payments.set_on_short_of_room(handler);
+	}
+
+	/// Blocknil patch (bLIP-36 F8): the provider's policy for selling funds to a customer that
+	/// asks for them in a splice (bLIP-36 on-the-fly funding, payment type 128). It is shown each
+	/// sale that passed every other check, with its figures, and answers whether to sell. **With
+	/// none set, nothing is sold**: every request is rejected and the payment stays offered.
+	/// LDK Node keeps one limit of its own whatever the policy says: one open purchase per
+	/// customer. It runs on the node's event handling, so it must not block.
+	pub fn set_on_the_fly_funding_seller_policy(&self, policy: SellerPolicy) {
+		self.on_the_fly.set_seller_policy(policy);
 	}
 
 	/// Splice on arrival: room is being added for this held payment (a splice of our own funds

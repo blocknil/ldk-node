@@ -256,16 +256,18 @@ harness = false
 # (rust-lightning#65): a splice's initial commitment_signed leaves only once a monitor update
 # completes, which with ldk-node's deferred monitors is after a ChannelManager write holding the
 # signed round.
+# Then at a6774574b, r9 with bLIP-36 F8's LDK API (rust-lightning#68):
+# outbound_htlcs_fit_after_splice_in, the room a splice-in leaves for held payments.
 [patch."https://github.com/lightningdevkit/rust-lightning"]
-lightning = { git = "https://github.com/blocknil/rust-lightning", rev = "57c3736be5459225025e939e35d056a337e41a24" }
-lightning-types = { git = "https://github.com/blocknil/rust-lightning", rev = "57c3736be5459225025e939e35d056a337e41a24" }
-lightning-invoice = { git = "https://github.com/blocknil/rust-lightning", rev = "57c3736be5459225025e939e35d056a337e41a24" }
-lightning-net-tokio = { git = "https://github.com/blocknil/rust-lightning", rev = "57c3736be5459225025e939e35d056a337e41a24" }
-lightning-persister = { git = "https://github.com/blocknil/rust-lightning", rev = "57c3736be5459225025e939e35d056a337e41a24" }
-lightning-background-processor = { git = "https://github.com/blocknil/rust-lightning", rev = "57c3736be5459225025e939e35d056a337e41a24" }
-lightning-rapid-gossip-sync = { git = "https://github.com/blocknil/rust-lightning", rev = "57c3736be5459225025e939e35d056a337e41a24" }
-lightning-block-sync = { git = "https://github.com/blocknil/rust-lightning", rev = "57c3736be5459225025e939e35d056a337e41a24" }
-lightning-transaction-sync = { git = "https://github.com/blocknil/rust-lightning", rev = "57c3736be5459225025e939e35d056a337e41a24" }
-lightning-liquidity = { git = "https://github.com/blocknil/rust-lightning", rev = "57c3736be5459225025e939e35d056a337e41a24" }
-lightning-macros = { git = "https://github.com/blocknil/rust-lightning", rev = "57c3736be5459225025e939e35d056a337e41a24" }
-lightning-dns-resolver = { git = "https://github.com/blocknil/rust-lightning", rev = "57c3736be5459225025e939e35d056a337e41a24" }
+lightning = { git = "https://github.com/blocknil/rust-lightning", rev = "a6774574b7e31d3e92b5251e9126e805ceb43d33" }
+lightning-types = { git = "https://github.com/blocknil/rust-lightning", rev = "a6774574b7e31d3e92b5251e9126e805ceb43d33" }
+lightning-invoice = { git = "https://github.com/blocknil/rust-lightning", rev = "a6774574b7e31d3e92b5251e9126e805ceb43d33" }
+lightning-net-tokio = { git = "https://github.com/blocknil/rust-lightning", rev = "a6774574b7e31d3e92b5251e9126e805ceb43d33" }
+lightning-persister = { git = "https://github.com/blocknil/rust-lightning", rev = "a6774574b7e31d3e92b5251e9126e805ceb43d33" }
+lightning-background-processor = { git = "https://github.com/blocknil/rust-lightning", rev = "a6774574b7e31d3e92b5251e9126e805ceb43d33" }
+lightning-rapid-gossip-sync = { git = "https://github.com/blocknil/rust-lightning", rev = "a6774574b7e31d3e92b5251e9126e805ceb43d33" }
+lightning-block-sync = { git = "https://github.com/blocknil/rust-lightning", rev = "a6774574b7e31d3e92b5251e9126e805ceb43d33" }
+lightning-transaction-sync = { git = "https://github.com/blocknil/rust-lightning", rev = "a6774574b7e31d3e92b5251e9126e805ceb43d33" }
+lightning-liquidity = { git = "https://github.com/blocknil/rust-lightning", rev = "a6774574b7e31d3e92b5251e9126e805ceb43d33" }
+lightning-macros = { git = "https://github.com/blocknil/rust-lightning", rev = "a6774574b7e31d3e92b5251e9126e805ceb43d33" }
+lightning-dns-resolver = { git = "https://github.com/blocknil/rust-lightning", rev = "a6774574b7e31d3e92b5251e9126e805ceb43d33" }
