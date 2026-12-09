@@ -2470,9 +2470,9 @@ async fn another_payment_that_fits_waits_until_the_purchase_is_relayed() {
 	s.stop();
 }
 
-/// F9 and F10: the customer is away when the funding confirms: the lock needs both sides'
-/// `splice_locked`, so nothing locks and nothing is handed off; both follow its return (lines
-/// 200-205).
+/// F9 and F10: the customer is away when the funding confirms. It trusts its provider for
+/// zero-conf, so its `splice_locked` went with its `tx_signatures`: the funding and the purchase
+/// lock, and only the relay waits for its return (lines 200-205).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_customer_away_at_the_lock_is_relayed_to_after_the_reconnect() {
 	let s = selling_setup(false, sale_rate()).await;
@@ -2900,6 +2900,8 @@ async fn the_wallet_asks_at_its_providers_rate_and_signs_only_once_its_record_is
 	)
 	.await;
 	until("the purchase paid", || purchase_state(&s.provider, txid) == "Paid").await;
+	// The second round went through F12's save-then-sign too (review of F9 r4, L3).
+	assert!(logs.contains(&format!("Signing the purchase for {}", second)), "{:#?}", logs.lines());
 	// Past the wallet's deadline: offers signed for are never refused (bLIP-36 line 226).
 	tokio::time::sleep(Duration::from_secs(25)).await;
 	assert!(

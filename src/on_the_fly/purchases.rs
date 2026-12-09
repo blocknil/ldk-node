@@ -350,7 +350,7 @@ impl Purchases {
 	}
 
 	/// Test only: every purchase, by funding txid.
-	#[cfg(feature = "blip36-test-peer")]
+	#[cfg(any(test, feature = "blip36-test-peer"))]
 	pub(crate) fn test_all(&self) -> Vec<Purchase> {
 		let mut all: Vec<Purchase> = self.records.lock().expect("lock").values().cloned().collect();
 		all.sort_by_key(|p| p.funding_txid);
