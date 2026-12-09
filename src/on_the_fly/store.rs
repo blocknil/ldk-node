@@ -191,8 +191,10 @@ pub(crate) struct Part {
 pub(crate) enum Relay {
 	/// Handed off; no outcome seen yet. `incoming_cltv_expiry`: the payer's HTLC's expiry, read
 	/// at the hand-off from rust-lightning's channel details (`None` if it wasn't found there),
-	/// for the backstop.
-	HandedOff { incoming_cltv_expiry: Option<u32> },
+	/// for the backstop. `payer`: that HTLC's channel's counterparty, read with it, so a failure
+	/// reported after the payer's channel closed is still matched by identity (review F10-rl
+	/// finding 1); `None` if it wasn't found, or for a record written before it.
+	HandedOff { incoming_cltv_expiry: Option<u32>, payer: Option<PublicKey> },
 	/// `PaymentForwarded` named it: the customer claimed it. `skimmed_msat` is what rust-lightning
 	/// reports it kept (65537), credited once.
 	Settled { skimmed_msat: u64 },
@@ -209,7 +211,7 @@ impl Relay {
 }
 
 impl_writeable_tlv_based_enum!(Relay,
-	(0, HandedOff) => { (1, incoming_cltv_expiry, option) },
+	(0, HandedOff) => { (1, incoming_cltv_expiry, option), (3, payer, option) },
 	(2, Settled) => { (0, skimmed_msat, required) },
 	(4, Failed) => { (0, seen, required) },
 );
@@ -1292,6 +1294,18 @@ impl Records {
 			.collect()
 	}
 
+	/// bLIP-36 F10: the handed-off part whose payer HTLC is `htlc_id` on `channel_id`, by the payer
+	/// saved at the hand-off: for a failure reported once that channel is no longer listed.
+	pub(crate) fn handed_off_by(
+		&self, channel_id: &ChannelId, htlc_id: u64,
+	) -> Option<InterceptId> {
+		self.handed_off().into_iter().find_map(|(_, part)| {
+			let Some(Relay::HandedOff { payer: Some(payer), .. }) = part.relay else { return None };
+			let id = super::relay::intercept_id_of(htlc_id, channel_id, &payer);
+			(id == part.intercept_id).then_some(id)
+		})
+	}
+
 	/// bLIP-36 F10: records the outcome of the part `intercept_id`, matched by identity only
 	/// (stage H decision 3), once: a part already settled is never credited again, so a replayed
 	/// `PaymentForwarded` changes nothing. Taken by a part handed off, or by one of a record in E
@@ -1825,7 +1839,7 @@ mod tests {
 	#[test]
 	fn a_purchases_part_raised_again_is_kept_and_a_lost_hand_off_is_cleared() {
 		let mut record = purchase(false);
-		record.parts[1].relay = Some(Relay::HandedOff { incoming_cltv_expiry: None });
+		record.parts[1].relay = Some(Relay::HandedOff { incoming_cltv_expiry: None, payer: None });
 		assert_eq!(record.take_back(&InterceptId([1; 32])), TakenBack::Keep);
 		assert_eq!(record.parts[0].state, PartState::Restored, "not ended");
 		// rust-lightning hands back a part we handed off: its manager on disk is from before.
@@ -1857,7 +1871,7 @@ mod tests {
 		assert!(records.to_relay(None).is_empty(), "under way");
 		for id in &ids {
 			assert!(records.holds_room(&customer(1)));
-			let handed = Relay::HandedOff { incoming_cltv_expiry: Some(900) };
+			let handed = Relay::HandedOff { incoming_cltv_expiry: Some(900), payer: None };
 			assert!(records.set_relay(&key, id, handed));
 		}
 		assert!(!records.holds_room(&customer(1)), "all handed off");
@@ -1867,12 +1881,44 @@ mod tests {
 	}
 
 	#[test]
+	fn a_failure_on_a_closed_payer_channel_is_matched_by_the_payer_saved_at_the_hand_off() {
+		use lightning::util::ser::{Readable, Writeable};
+		let key = (customer(1), PaymentHash([1; 32]));
+		let mut record = purchase(true);
+		record.phase = Phase::Relayed;
+		let channel = ChannelId([7; 32]);
+		let payer = customer(3);
+		// The parts' intercept ids are those of payer HTLCs 4 and 5 on `channel`.
+		record.parts[0].intercept_id = super::super::relay::intercept_id_of(4, &channel, &payer);
+		record.parts[1].intercept_id = super::super::relay::intercept_id_of(5, &channel, &payer);
+		let saved = Relay::HandedOff { incoming_cltv_expiry: Some(900), payer: Some(payer) };
+		record.parts[0].relay = Some(saved);
+		record.parts[1].relay =
+			Some(Relay::HandedOff { incoming_cltv_expiry: Some(900), payer: None });
+		let first = record.parts[0].intercept_id;
+		let records = records_with(key, record);
+		assert_eq!(records.handed_off_by(&channel, 4), Some(first));
+		assert_eq!(
+			records.handed_off_by(&channel, 5),
+			None,
+			"no payer saved: left to the backstop"
+		);
+		assert_eq!(records.handed_off_by(&channel, 6), None, "another HTLC");
+		assert_eq!(records.handed_off_by(&ChannelId([8; 32]), 4), None, "another channel");
+		// The payer is saved with the relay and read back.
+		let read = Relay::read(&mut &saved.encode()[..]).unwrap();
+		assert_eq!(read, saved);
+		records.resolve(&first, Relay::Failed { seen: true }, NOW);
+		assert_eq!(records.handed_off_by(&channel, 4), None, "resolved: no longer handed off");
+	}
+
+	#[test]
 	fn an_outcome_is_matched_by_identity_credited_once_and_ends_the_purchase() {
 		let key = (customer(1), PaymentHash([1; 32]));
 		let mut record = purchase(true);
 		record.phase = Phase::Relayed;
 		for p in &mut record.parts {
-			p.relay = Some(Relay::HandedOff { incoming_cltv_expiry: Some(900) });
+			p.relay = Some(Relay::HandedOff { incoming_cltv_expiry: Some(900), payer: None });
 		}
 		let records = records_with(key, record);
 		let settled = Relay::Settled { skimmed_msat: 100 };
@@ -1943,7 +1989,8 @@ mod tests {
 			record.funding = Some(funding);
 			record.parts[0].fee_msat = Some(100);
 			record.parts[1].fee_msat = Some(0);
-			record.parts[0].relay = Some(Relay::HandedOff { incoming_cltv_expiry: Some(900) });
+			record.parts[0].relay =
+				Some(Relay::HandedOff { incoming_cltv_expiry: Some(900), payer: None });
 			record.parts[1].relay = Some(Relay::Settled { skimmed_msat: 0 });
 			let (read_key, read) = decode(&encode(&key, &record)).unwrap();
 			assert_eq!(read_key, key);

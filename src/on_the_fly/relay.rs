@@ -221,7 +221,7 @@ impl OnTheFly {
 		let cm = &context.channel_manager;
 		// The payer's HTLC of each part, for the backstop's expiry: found by identity among the
 		// HTLCs our channels received.
-		let incoming: Vec<(InterceptId, u32)> = cm
+		let incoming: Vec<(InterceptId, u32, PublicKey)> = cm
 			.list_channels()
 			.iter()
 			.flat_map(|c| {
@@ -229,6 +229,7 @@ impl OnTheFly {
 					(
 						intercept_id_of(h.htlc_id, &c.channel_id, &c.counterparty.node_id),
 						h.cltv_expiry,
+						c.counterparty.node_id,
 					)
 				})
 			})
@@ -251,8 +252,9 @@ impl OnTheFly {
 				},
 			};
 			let funding_fee = FundingFee { fee_msat, funding_txid: funding.funding_txid };
-			let incoming_cltv_expiry =
-				incoming.iter().find(|(id, _)| id == &part.intercept_id).map(|(_, e)| *e);
+			let payer_htlc = incoming.iter().find(|(id, ..)| id == &part.intercept_id);
+			let incoming_cltv_expiry = payer_htlc.map(|(_, e, _)| *e);
+			let payer = payer_htlc.map(|(.., n)| *n);
 			// Forwarding less than the onion's amount makes rust-lightning put the difference in
 			// TLV 65537 (`skimmed_fee_msat`) by itself (`channelmanager.rs:7849-7853`), so the two
 			// fields carry the same amount: the one approved divergence (stage F §10, its wording
@@ -285,7 +287,7 @@ impl OnTheFly {
 			self.records.set_relay(
 				&key,
 				&part.intercept_id,
-				Relay::HandedOff { incoming_cltv_expiry },
+				Relay::HandedOff { incoming_cltv_expiry, payer },
 			);
 			handed += 1;
 		}
@@ -344,8 +346,9 @@ impl OnTheFly {
 	/// bLIP-36 F10: `HTLCHandlingFailed` failed back the payer's HTLCs `prev_htlc_ids` on
 	/// `prev_channel_ids` (rust-lightning's `LDK API:` field, in the same order). A part handed
 	/// off among them failed after the hand-off and is gone (§10 B): ended, once. The payer's
-	/// channel names its node; a channel no longer listed (closed) leaves the part to the
-	/// backstop. An event without the ids (written before the field) changes nothing.
+	/// channel names its node; for a channel no longer listed (closed meanwhile), the payer saved
+	/// at the hand-off does, so the failure is still matched by identity (review F10-rl finding
+	/// 1). An event without the ids (written before the field) changes nothing.
 	pub(crate) fn failed_back(
 		self: &Arc<Self>, prev_channel_ids: &[ChannelId], prev_htlc_ids: &[u64],
 	) {
@@ -355,10 +358,15 @@ impl OnTheFly {
 		let Some(context) = self.context.get() else { return };
 		let channels = context.channel_manager.list_channels();
 		for (channel_id, htlc_id) in prev_channel_ids.iter().zip(prev_htlc_ids) {
-			let Some(channel) = channels.iter().find(|c| &c.channel_id == channel_id) else {
-				continue;
+			let intercept_id = match channels.iter().find(|c| &c.channel_id == channel_id) {
+				Some(channel) => {
+					intercept_id_of(*htlc_id, channel_id, &channel.counterparty.node_id)
+				},
+				None => match self.records.handed_off_by(channel_id, *htlc_id) {
+					Some(id) => id,
+					None => continue,
+				},
 			};
-			let intercept_id = intercept_id_of(*htlc_id, channel_id, &channel.counterparty.node_id);
 			self.resolved(intercept_id, Relay::Failed { seen: true });
 		}
 	}
@@ -388,7 +396,7 @@ impl OnTheFly {
 	pub(crate) fn backstop(self: &Arc<Self>, height: u32) {
 		for (key, part) in self.records.handed_off() {
 			let expiry = match part.relay {
-				Some(Relay::HandedOff { incoming_cltv_expiry: Some(expiry) }) => expiry,
+				Some(Relay::HandedOff { incoming_cltv_expiry: Some(expiry), .. }) => expiry,
 				_ => part.cltv_expiry.saturating_add(BACKSTOP_NO_INCOMING),
 			};
 			if height <= expiry {
