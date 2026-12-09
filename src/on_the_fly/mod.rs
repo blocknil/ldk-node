@@ -414,6 +414,8 @@ impl OnTheFly {
 			cltv_expiry: next_hop.cltv_expiry,
 			state: PartState::Offered,
 			origin: Some(Origin { run: self.run, connection }),
+			fee_msat: None,
+			relay: None,
 		};
 		#[cfg(feature = "blip36-test-peer")]
 		let refuse = self.test_fault_is(Blip36TestFault::AddRefused);
@@ -1735,6 +1737,8 @@ mod tests {
 				cltv_expiry: 800_000,
 				state: PartState::Offered,
 				origin: Some(Origin { run: on_the_fly.run, connection }),
+				fee_msat: None,
+				relay: None,
 			};
 			on_the_fly.records.update(key, now_secs(), |r| r.add_offered(part)).unwrap();
 			key
@@ -1788,6 +1792,8 @@ mod tests {
 					cltv_expiry: 800_000,
 					state: PartState::Offered,
 					origin: Some(Origin { run: on_the_fly.run, connection }),
+					fee_msat: None,
+					relay: None,
 				};
 				on_the_fly.records.update(key, now_secs(), |r| r.add_offered(part)).unwrap();
 				let _ = on_the_fly.records.while_offered(
@@ -1814,6 +1820,8 @@ mod tests {
 				cltv_expiry: 800_000,
 				state: PartState::Offered,
 				origin: Some(Origin { run: on_the_fly.run, connection }),
+				fee_msat: None,
+				relay: None,
 			};
 			let key = (peer(1), PaymentHash([1; 32]));
 			on_the_fly.records.update(key, now_secs(), |r| r.add_offered(first)).unwrap();
@@ -1898,6 +1906,8 @@ mod tests {
 						cltv_expiry: 800_000,
 						state: PartState::Offered,
 						origin: Some(Origin { run: on_the_fly.run, connection }),
+						fee_msat: None,
+						relay: None,
 					};
 					on_the_fly.records.update(key, now_secs(), |r| r.add_offered(part)).unwrap();
 					let sent = on_the_fly.records.while_offered(
@@ -1971,6 +1981,8 @@ mod tests {
 			cltv_expiry: 800_000,
 			state: PartState::Offered,
 			origin: Some(Origin { run: on_the_fly.run, connection }),
+			fee_msat: None,
+			relay: None,
 		};
 		on_the_fly.records.update(key, now_secs(), |r| r.add_offered(part)).unwrap();
 		on_the_fly.start();

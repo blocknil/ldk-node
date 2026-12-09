@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use bitcoin::hashes::{sha256, Hash, HashEngine};
 use bitcoin::secp256k1::PublicKey;
+use bitcoin::Txid;
 use lightning::chain::channelmonitor::HTLC_FAIL_BACK_BUFFER;
 use lightning::ln::channelmanager::InterceptId;
 use lightning::ln::msgs::DecodeError;
@@ -32,7 +33,7 @@ use lightning::ln::types::ChannelId;
 use lightning::types::payment::PaymentHash;
 use lightning::util::persist::KVStore;
 use lightning::util::ser::{Readable, Writeable};
-use lightning::{impl_writeable_tlv_based, io};
+use lightning::{impl_writeable_tlv_based, impl_writeable_tlv_based_enum, io};
 
 use super::manager_writes::ManagerWrites;
 use super::Connection;
@@ -176,7 +177,61 @@ pub(crate) struct Part {
 	pub(crate) state: PartState,
 	/// `None` for a part read from the store.
 	pub(crate) origin: Option<Origin>,
+	/// bLIP-36 F9: this part's share of the purchase's fee, set at the phase D save (stage F
+	/// design §F9, "The fee split"), so a relay tried again uses the same numbers. `None` before.
+	pub(crate) fee_msat: Option<u64>,
+	/// bLIP-36 F10: where its relay is, once it was handed to rust-lightning. `None` before.
+	pub(crate) relay: Option<Relay>,
 }
+
+/// bLIP-36 F10: a part handed to rust-lightning's forwarding after the lock, and its outcome
+/// (stage F design §F10). Matched by identity only: the intercept id recomputed from the
+/// forward's previous HTLC (N1), never by amounts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Relay {
+	/// Handed off; no outcome seen yet. `incoming_cltv_expiry`: the payer's HTLC's expiry, read
+	/// at the hand-off from rust-lightning's channel details (`None` if it wasn't found there),
+	/// for the backstop.
+	HandedOff { incoming_cltv_expiry: Option<u32> },
+	/// `PaymentForwarded` named it: the customer claimed it. `skimmed_msat` is what rust-lightning
+	/// reports it kept (65537), credited once.
+	Settled { skimmed_msat: u64 },
+	/// It failed after the hand-off and nothing is left to retry (§10 B). `seen`: by an event;
+	/// `false` when the expiry backstop ended it with no event seen (stage H decision 3).
+	Failed { seen: bool },
+}
+
+impl Relay {
+	/// Whether it has an outcome: settled or failed.
+	pub(crate) fn resolved(self) -> bool {
+		!matches!(self, Self::HandedOff { .. })
+	}
+}
+
+impl_writeable_tlv_based_enum!(Relay,
+	(0, HandedOff) => { (1, incoming_cltv_expiry, option) },
+	(2, Settled) => { (0, skimmed_msat, required) },
+	(4, Failed) => { (0, seen, required) },
+);
+
+/// bLIP-36 F9: the funding a record in phase D or E pays for (stage F design §6). `locked` is a
+/// saved fact, set once (review B4): a later splice moves the channel's funding on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Funding {
+	pub(crate) channel_id: ChannelId,
+	pub(crate) funding_txid: Txid,
+	/// Both `commitment_signed` are in.
+	pub(crate) exchanged: bool,
+	/// The channel's funding became `funding_txid`.
+	pub(crate) locked: bool,
+}
+
+impl_writeable_tlv_based!(Funding, {
+	(0, channel_id, required),
+	(2, funding_txid, required),
+	(4, exchanged, required),
+	(6, locked, required),
+});
 
 /// The held state of one `(customer, payment_hash)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -200,6 +255,8 @@ pub(crate) struct Record {
 	/// `cancel_funding_contributed`, which acts on the channel, would cancel only a splice of
 	/// ours queued there (review of F8, finding 2). In memory only.
 	pub(crate) round_accepted: bool,
+	/// bLIP-36 F9: the funding a record in D or E pays for; `None` in B and C.
+	pub(crate) funding: Option<Funding>,
 }
 
 /// bLIP-36 F8: the round a record in phase C is funding: where it is and which request it
@@ -232,6 +289,7 @@ impl Record {
 			deadline: None,
 			negotiation: None,
 			round_accepted: false,
+			funding: None,
 		}
 	}
 
@@ -474,6 +532,8 @@ struct SavedPart {
 	amount_msat: u64,
 	cltv_expiry: u32,
 	ended: bool,
+	fee_msat: Option<u64>,
+	relay: Option<Relay>,
 }
 
 impl_writeable_tlv_based!(SavedPart, {
@@ -482,6 +542,9 @@ impl_writeable_tlv_based!(SavedPart, {
 	(4, amount_msat, required),
 	(6, cltv_expiry, required),
 	(8, ended, required),
+	// bLIP-36 F9, F10: odd, so stage D's reader skips them.
+	(9, fee_msat, option),
+	(11, relay, option),
 });
 
 /// A record as saved, in LDK's TLV format, so later stages add odd fields without breaking this
@@ -492,6 +555,7 @@ struct SavedRecord {
 	phase: u8,
 	parts: Vec<SavedPart>,
 	changed_at: u64,
+	funding: Option<Funding>,
 }
 
 impl_writeable_tlv_based!(SavedRecord, {
@@ -500,6 +564,8 @@ impl_writeable_tlv_based!(SavedRecord, {
 	(4, phase, required),
 	(6, parts, required_vec),
 	(8, changed_at, required),
+	// bLIP-36 F9: odd.
+	(9, funding, option),
 });
 
 fn encode(key: &Key, record: &Record) -> Vec<u8> {
@@ -522,9 +588,12 @@ fn encode(key: &Key, record: &Record) -> Vec<u8> {
 				amount_msat: part.amount_msat,
 				cltv_expiry: part.cltv_expiry,
 				ended: part.state == PartState::Ended,
+				fee_msat: part.fee_msat,
+				relay: part.relay,
 			})
 			.collect(),
 		changed_at: record.changed_at,
+		funding: record.funding,
 	}
 	.encode()
 }
@@ -544,6 +613,8 @@ fn decode(mut bytes: &[u8]) -> Result<(Key, Record), DecodeError> {
 			cltv_expiry: part.cltv_expiry,
 			state: if part.ended { PartState::Ended } else { PartState::Restored },
 			origin: None,
+			fee_msat: part.fee_msat,
+			relay: part.relay,
 		})
 		.collect();
 	Ok((
@@ -555,6 +626,7 @@ fn decode(mut bytes: &[u8]) -> Result<(Key, Record), DecodeError> {
 			deadline: None,
 			negotiation: None,
 			round_accepted: false,
+			funding: saved.funding,
 		},
 	))
 }
@@ -567,8 +639,8 @@ pub(crate) enum LoadError {
 	/// A record doesn't decode (an unknown even field, an unknown phase), or isn't under its own
 	/// key. Skipping it would let its parts be held and offered again (review F2 d).
 	Undecodable(String),
-	/// A record in phase C, D or E: only stage F writes those, and this build can't relay a funded
-	/// part (design §17).
+	/// A record in phase C (never saved), or in D or E without its funding: no build writes
+	/// those (design §17; bLIP-36 F10 reads D and E).
 	LaterPhase(String),
 }
 
@@ -676,7 +748,16 @@ impl Records {
 					return Err(LoadError::Undecodable(store_key_read));
 				},
 			};
-			if record.phase != Phase::Offered {
+			// bLIP-36 F10: a record in D or E pays for a funding and is read (its parts are
+			// kept for the relay, `Record::take_back`). C is never saved (it is saved as B), and
+			// a D or E without its funding is not one this build wrote. F9 adds its own checks
+			// of a record in D at start (stage F design §F9, "A restart in D").
+			let readable = match record.phase {
+				Phase::Offered => true,
+				Phase::Signed | Phase::Relayed => record.funding.is_some(),
+				Phase::Negotiating => false,
+			};
+			if !readable {
 				log_error!(
 					self.logger,
 					"The bLIP-36 held record {} is in phase {:?}, which only a later build \
@@ -1272,6 +1353,8 @@ mod tests {
 			cltv_expiry: 800_000 + id as u32,
 			state,
 			origin: None,
+			fee_msat: None,
+			relay: None,
 		}
 	}
 
@@ -1283,6 +1366,7 @@ mod tests {
 			deadline: None,
 			negotiation: None,
 			round_accepted: false,
+			funding: None,
 		}
 	}
 
@@ -1411,6 +1495,7 @@ mod tests {
 			phase: 5,
 			parts: Vec::new(),
 			changed_at: NOW,
+			funding: None,
 		}
 		.encode();
 		let unknown_even = with_extra_tlv(good.clone(), &[10u8, 1, 0]);
@@ -1439,6 +1524,7 @@ mod tests {
 				phase: phase.to_byte(),
 				parts: Vec::new(),
 				changed_at: NOW,
+				funding: None,
 			};
 			write_raw(&store, &store_key(&key), saved.encode());
 			let records = Records::new(store, logger());
@@ -1447,6 +1533,42 @@ mod tests {
 				Err(LoadError::LaterPhase(store_key(&key)))
 			);
 		}
+	}
+
+	/// bLIP-36 F9, F10: a record in D or E with its funding, its parts' shares and their relay
+	/// reads back field by field, and the load reads it; stage D's reader skips the new fields.
+	#[test]
+	fn a_funded_record_in_d_or_e_reads_back_with_its_shares_and_relays_and_loads() {
+		let key = (customer(1), PaymentHash([1; 32]));
+		let funding = Funding {
+			channel_id: ChannelId([7; 32]),
+			funding_txid: Txid::from_byte_array([8; 32]),
+			exchanged: true,
+			locked: true,
+		};
+		for phase in [Phase::Signed, Phase::Relayed] {
+			let mut record =
+				record(phase, vec![part(1, PartState::Restored), part(2, PartState::Ended)], NOW);
+			record.funding = Some(funding);
+			record.parts[0].fee_msat = Some(100);
+			record.parts[1].fee_msat = Some(0);
+			record.parts[0].relay = Some(Relay::HandedOff { incoming_cltv_expiry: Some(900) });
+			record.parts[1].relay = Some(Relay::Settled { skimmed_msat: 0 });
+			let (read_key, read) = decode(&encode(&key, &record)).unwrap();
+			assert_eq!(read_key, key);
+			assert_eq!(read, as_read_back(&record));
+			assert_eq!(read.funding, Some(funding));
+			assert_eq!(read.parts[1].fee_msat, Some(0), "a zero share is kept, not dropped");
+
+			let store = store();
+			write_raw(&store, &store_key(&key), encode(&key, &record));
+			let records = Records::new(store, logger());
+			assert_eq!(runtime().block_on(records.load(NOW, &always_held)), Ok(()));
+			assert_eq!(records.get(&key).unwrap().phase, phase);
+		}
+		let mut failed = record(Phase::Offered, vec![part(1, PartState::Offered)], NOW);
+		failed.parts[0].relay = Some(Relay::Failed { seen: false });
+		assert_eq!(decode(&encode(&key, &failed)).unwrap().1.parts[0].relay, failed.parts[0].relay);
 	}
 
 	/// A store whose reads, lists, writes and removes all fail.
