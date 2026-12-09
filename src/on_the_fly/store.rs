@@ -299,9 +299,11 @@ pub(crate) struct Outcome {
 }
 
 impl Outcome {
-	/// Every part settled: the whole fee was paid.
+	/// The fee collected covers the fee owed: the purchase ends paid (F9; a part that carried
+	/// no share may fail without loss). One test, so the log and the purchase agree (review of
+	/// F9, re-check N3).
 	pub(crate) fn paid(&self) -> bool {
-		self.failed == 0 && self.failed_unseen == 0
+		self.fee_collected_msat >= self.fee_owed_msat
 	}
 }
 
@@ -1723,6 +1725,19 @@ impl Records {
 				record.parts.iter().map(|p| (p.intercept_id, p.state)).collect()
 			},
 			Err(_) => Vec::new(),
+		}
+	}
+
+	/// Test only: the funding txid of `key`'s record as saved in the store (review of F9, re-check:
+	/// a purchase end that couldn't be saved leaves the record saved with its funding).
+	#[cfg(feature = "blip36-test-peer")]
+	pub(crate) async fn test_stored_funding(&self, key: &Key) -> Option<bitcoin::Txid> {
+		match KVStore::read(&*self.store, NAMESPACE, HELD_NAMESPACE, &store_key(key)).await {
+			Ok(bytes) => {
+				let (_, record) = decode(&bytes).expect("a saved record reads back");
+				record.funding.map(|f| f.funding_txid)
+			},
+			Err(_) => None,
 		}
 	}
 

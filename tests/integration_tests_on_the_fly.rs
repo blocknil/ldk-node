@@ -1987,9 +1987,32 @@ async fn an_open_purchase_refuses_the_customers_next_request() {
 	s.customer.blip36_test_end_request(&provider, &channel_id).unwrap();
 	assert_eq!(s.provider.blip36_test_purchases().len(), 1, "no second purchase");
 
-	// Claimed: the purchase ends paid.
+	// Claimed while the provider can't save a purchase (review of F9, finding 1): the outcome
+	// can't end the purchase, so the record stays saved with its funding, not moved to B, and the
+	// purchase stays locked. Once saves work again, the tick ends it paid and saves the record.
+	let customer = s.customer.node_id();
+	assert_eq!(s.provider.blip36_test_stored_funding(customer, payment_hash).await, Some(txid));
+	s.provider.blip36_test_fail_purchase_saves(true);
 	s.customer.bolt11_payment().claim_for_id(payment_id, preimage).unwrap();
+	wait_for(&s.payer, "the payer paid", |e| matches!(e, Event::PaymentSuccessful { .. })).await;
+	tokio::time::sleep(Duration::from_secs(3)).await;
+	assert_eq!(purchase_state(&s.provider, txid), "Locked");
+	assert_eq!(
+		s.provider.blip36_test_stored_funding(customer, payment_hash).await,
+		Some(txid),
+		"the record is kept saved with its funding until its purchase's end is saved"
+	);
+	s.provider.blip36_test_fail_purchase_saves(false);
 	until("the purchase paid", || purchase_state(&s.provider, txid) == "Paid").await;
+	let mut stored = Some(txid);
+	for _ in 0..60 {
+		stored = s.provider.blip36_test_stored_funding(customer, payment_hash).await;
+		if stored.is_none() {
+			break;
+		}
+		tokio::time::sleep(Duration::from_millis(500)).await;
+	}
+	assert_eq!(stored, None, "the record saved back in B");
 	s.stop();
 }
 

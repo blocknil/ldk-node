@@ -4176,6 +4176,14 @@ impl Node {
 		self.on_the_fly.test_stored_parts(customer, payment_hash).await
 	}
 
+	/// bLIP-36 F9: the funding txid of `customer`'s `payment_hash` record as saved in this node's
+	/// store, `None` if it has none.
+	pub async fn blip36_test_stored_funding(
+		&self, customer: PublicKey, payment_hash: lightning::types::payment::PaymentHash,
+	) -> Option<bitcoin::Txid> {
+		self.on_the_fly.test_stored_funding(customer, payment_hash).await
+	}
+
 	/// Sends `peer` a `will_fail_htlc` for its offer `id`, or with `malformed`
 	/// (`sha256_of_onion`, `failure_code`) a `will_fail_malformed_htlc`, as a buyer refusing an
 	/// offer would; whether it was queued (6/8).

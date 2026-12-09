@@ -1843,12 +1843,12 @@ impl OnTheFly {
 	}
 
 	/// Ends the purchase a relay's `outcome` is for: paid if what was collected covers the fee
-	/// owed (a part that carried no share may fail without loss), unpaid otherwise. Only a locked purchase ends so; before the lock its funding's own
-	/// fate ends it ([`Self::check_sales`]).
+	/// owed ([`store::Outcome::paid`]), unpaid otherwise. Only a locked purchase ends so; before
+	/// the lock its funding's own fate ends it ([`Self::check_sales`]).
 	/// Whether nothing is left to do for `outcome`: its purchase ended now, or isn't locked (a
 	/// purchase still signed is ended by its funding's fate; a final one stays as it is).
 	async fn end_purchase(&self, key: &Key, outcome: &store::Outcome) -> bool {
-		let end = if outcome.fee_collected_msat >= outcome.fee_owed_msat {
+		let end = if outcome.paid() {
 			purchases::PurchaseEnd::Paid
 		} else {
 			purchases::PurchaseEnd::Unpaid
@@ -2170,6 +2170,12 @@ impl OnTheFly {
 	) -> Vec<(InterceptId, String)> {
 		let parts = self.records.test_stored_parts(&(customer, payment_hash)).await;
 		parts.into_iter().map(|(id, state)| (id, format!("{:?}", state))).collect()
+	}
+
+	pub(crate) async fn test_stored_funding(
+		&self, customer: PublicKey, payment_hash: PaymentHash,
+	) -> Option<bitcoin::Txid> {
+		self.records.test_stored_funding(&(customer, payment_hash)).await
 	}
 
 	/// Sends `peer` a `will_fail_htlc` (`malformed`: `None`) or a `will_fail_malformed_htlc`

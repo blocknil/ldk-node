@@ -2846,10 +2846,6 @@ where
 					);
 				}
 
-				// Blocknil patch (bLIP-36 F9): a sale whose funding the channel now runs on is
-				// locked, and its parts are to be relayed (F9 design §7).
-				self.on_the_fly.check_sales().await;
-
 				// The funding this channel now runs on is either the one it opened with or the
 				// splice round that just locked, so recording it here also catches a round that
 				// locked before anything else reported it.

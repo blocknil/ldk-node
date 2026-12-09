@@ -237,7 +237,19 @@ impl Purchases {
 		// of F9, finding 2). Any other is refused: that funding is sold already.
 		match self.records.lock().expect("lock").get(&purchase.key()).map(|p| p.state) {
 			None | Some(PurchaseState::Void) => {},
-			Some(PurchaseState::Signed) => return Ok(()),
+			// Only the same sale: a signed purchase for another hash or channel (its void write
+			// failed) isn't this one, and is refused (review of F9, re-check N1).
+			Some(PurchaseState::Signed) => {
+				let same =
+					self.records.lock().expect("lock").get(&purchase.key()).map_or(false, |p| {
+						p.payment_hash == purchase.payment_hash
+							&& p.channel_id == purchase.channel_id
+					});
+				if same {
+					return Ok(());
+				}
+				return Err(io::Error::new(io::ErrorKind::AlreadyExists, "another signed sale"));
+			},
 			Some(_) => {
 				return Err(io::Error::new(io::ErrorKind::AlreadyExists, "a final purchase"))
 			},
@@ -459,6 +471,10 @@ mod tests {
 		assert_eq!(read.test_all(), ps.test_all());
 		rt.block_on(ps.save_signed(purchase(1, 8))).unwrap();
 		assert_eq!(ps.get(&v.key()).unwrap().fee_owed_msat, 1, "a replay changes nothing");
+		let mut other = purchase(1, 8);
+		other.payment_hash = PaymentHash([9; 32]);
+		assert!(rt.block_on(ps.save_signed(other)).is_err(), "another hash on a signed funding");
+		assert_eq!(ps.get(&v.key()).unwrap().payment_hash, purchase(1, 8).payment_hash);
 		// A sold funding is never sold again.
 		assert!(rt.block_on(ps.save_signed(purchase(1, 7))).is_err(), "unpaid, final");
 		assert_eq!(ps.get(&key).unwrap().state, PurchaseState::Unpaid);
