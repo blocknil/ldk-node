@@ -53,6 +53,10 @@ type Bolt11InvoiceDescription = LdkBolt11InvoiceDescription;
 #[cfg(feature = "uniffi")]
 type Bolt11InvoiceDescription = crate::ffi::Bolt11InvoiceDescription;
 
+/// Blocknil patch (bLIP-36 5/7, C12): the final CLTV delta an invoice through our provider asks
+/// for with [`Config::on_the_fly_funding`] on (see `Bolt11Payment::invoice_final_cltv_expiry_delta`).
+pub const ON_THE_FLY_MIN_FINAL_CLTV_EXPIRY_DELTA: u16 = 144;
+
 /// A payment handler allowing to create and pay [BOLT 11] invoices.
 ///
 /// Should be retrieved by calling [`Node::bolt11_payment`].
@@ -117,7 +121,7 @@ impl Bolt11Payment {
 			.payment_hash(payment_hash)
 			.payment_secret(payment_secret)
 			.current_timestamp()
-			.min_final_cltv_expiry_delta(MIN_FINAL_CLTV_EXPIRY_DELTA.into())
+			.min_final_cltv_expiry_delta(self.invoice_final_cltv_expiry_delta().into())
 			.expiry_time(Duration::from_secs(expiry_secs.into()))
 			.private_route(RouteHint(vec![hop]));
 		if let Some(amount_msat) = amount_msat {
@@ -134,6 +138,25 @@ impl Bolt11Payment {
 			})?;
 		log_info!(self.logger, "Invoice created through SCID {}: {}", scid, invoice);
 		Ok(invoice)
+	}
+
+	/// The `min_final_cltv_expiry_delta` an invoice through our provider asks of the payer.
+	///
+	/// Blocknil patch (bLIP-36 5/7, C12; stage F design §10 F): with
+	/// [`Config::on_the_fly_funding`] on, 144 blocks. bLIP-36's receiving node "SHOULD use a
+	/// large enough `min_final_expiry_delta` to allow funding to complete before receiving
+	/// HTLCs" (line 210). With LDK's 42 and the 40 blocks it keeps for a received HTLC, a
+	/// payment has about two blocks to be offered, funded and relayed: about 20 minutes on
+	/// mainnet and about a minute on Mutinynet. Only the invoice's field is set: a delta bound
+	/// into the payment secret (`create_inbound_payment`) is enforced in full when the HTLC is
+	/// received, so it would give no extra time, only refuse a payer that pays the bare
+	/// minimum.
+	fn invoice_final_cltv_expiry_delta(&self) -> u16 {
+		if self.config.on_the_fly_funding {
+			ON_THE_FLY_MIN_FINAL_CLTV_EXPIRY_DELTA
+		} else {
+			MIN_FINAL_CLTV_EXPIRY_DELTA
+		}
 	}
 
 	pub(crate) fn receive_inner(

@@ -2199,6 +2199,10 @@ where
 						.map(|cf| cf.custom_tlvs().into_iter().map(|tlv| tlv.into()).collect())
 						.unwrap_or_default(),
 				};
+				// Blocknil patch (bLIP-36 5/7, F12): a purchase for this payment is over, and
+				// the next one with the same provider may ask. Forgetting is idempotent, so a
+				// replay does no harm.
+				self.on_the_fly.payment_claimed(&payment_hash);
 				match self.event_queue.add_event(event).await {
 					Ok(_) => return Ok(()),
 					Err(e) => {
@@ -2858,6 +2862,23 @@ where
 						[funding_txo.vout],
 					);
 					self.record_channel_tx_facts(facts).await;
+
+					// Blocknil patch (bLIP-36 F13): a fee owed for this funding is locked, a fact
+					// kept whatever the channel does next. On a failed write, replay.
+					if let Err(e) = self
+						.on_the_fly
+						.owed()
+						.locked(channel_id, funding_txo.txid, crate::held_payments::now_secs())
+						.await
+					{
+						log_error!(
+							self.logger,
+							"Failed to mark the bLIP-36 fee owed in {} as locked: {}",
+							funding_txo.txid,
+							e
+						);
+						return Err(ReplayEvent());
+					}
 				}
 
 				// A splice round LDK promoted to the funding — a zero-conf splice before its
@@ -3419,11 +3440,6 @@ where
 					}
 				}
 			},
-			// Blocknil patch (bLIP-36 F8): a round in which we sell funds is never signed until F9
-			// builds the signing step (its decision, its save, then the signature): signed here, a
-			// purchase would have nothing recorded and no relay (stage F design §6, "the provider
-			// never signs a purchase whose hash is not in phase C"). It is cancelled, and its hash
-			// failed (F8 design §7). bLIP-36 is off on every released build until the switch.
 			LdkEvent::FundingTransactionReadyForSigning {
 				channel_id,
 				counterparty_node_id,
@@ -3433,15 +3449,26 @@ where
 				// Blocknil patch (bLIP-36 F9): a round that sells funds is signed only once its
 				// sale is saved in phase D, with its purchase; otherwise it is cancelled there
 				// (infra `docs/notes/blip36-stage-f-f9-design.md` §4).
-				if !self.sells_in_round_being_signed(&counterparty_node_id, &channel_id) {
-					return true;
+				if self.sells_in_round_being_signed(&counterparty_node_id, &channel_id) {
+					// F9's gate: a test holds the sale here, in phase C at the signing step.
+					#[cfg(feature = "blip36-test-peer")]
+					self.on_the_fly.test_hold_signing.pass().await;
+					return self
+						.on_the_fly
+						.sign_sale(counterparty_node_id, channel_id, &unsigned_transaction)
+						.await;
 				}
-				// F9's gate: a test holds the sale here, in phase C at the signing step.
-				#[cfg(feature = "blip36-test-peer")]
-				self.on_the_fly.test_hold_signing.pass().await;
-				self.on_the_fly
-					.sign_sale(counterparty_node_id, channel_id, &unsigned_transaction)
-					.await
+				// Blocknil patch (bLIP-36 5/7, F12 step 11): a purchase of room is signed only
+				// with its fee owed on record; otherwise it is cancelled. Anything else is signed
+				// as usual.
+				let txid = unsigned_transaction.compute_txid();
+				if self.on_the_fly.signing(&channel_id, &counterparty_node_id, &txid).await
+					== crate::on_the_fly::Signing::Cancel
+				{
+					self.cancel_splice(counterparty_node_id, channel_id);
+					return false;
+				}
+				true
 			}
 			.await
 			{
@@ -3452,6 +3479,26 @@ where
 					self.sign_external_funding_inputs(counterparty_node_id, channel_id, tx)
 				}) {
 					Ok(partially_signed_tx) => {
+						// Test only (`blip36-test-peer`): saves the fee owed a test asked for, for a
+						// splice that is not the wallet's own purchase (F13's tests).
+						#[cfg(feature = "blip36-test-peer")]
+						if let Some((payment_hash, fee_msat, max_cltv_expiry)) =
+							self.on_the_fly.test_take_owe_next()
+						{
+							self.on_the_fly
+								.owed()
+								.save_provisional(
+									payment_hash,
+									partially_signed_tx.compute_txid(),
+									channel_id,
+									counterparty_node_id,
+									fee_msat,
+									max_cltv_expiry,
+									crate::held_payments::now_secs(),
+								)
+								.await
+								.expect("test: the fee owed is saved");
+						}
 						// Record the splice round before handing our signatures to LDK:
 						// `funding_transaction_signed` releases them to the counterparty, after which
 						// either party may broadcast — and wallet sync could observe the transaction
@@ -3642,6 +3689,12 @@ where
 					}
 				}
 
+				// Blocknil patch (bLIP-36 F13): a fee owed for a round that is now gone is removed.
+				// The event names no txid, so the records are checked against the channel.
+				self.on_the_fly.reconcile_owed().await;
+
+				// Blocknil patch (bLIP-36 5/7, F12): kept for the wallet's round, below.
+				let failure_reason = reason.clone();
 				let parameters =
 					contribution.as_ref().map(|c| SpliceParameters::from(c.contribution()));
 				let event = Event::SpliceNegotiationFailed {
@@ -3659,6 +3712,9 @@ where
 						return Err(ReplayEvent());
 					},
 				};
+				// Blocknil patch (bLIP-36 5/7, F12): the wallet's round there, if any, ends.
+				// After the last replay point, so a replay never ends a round asked since.
+				self.on_the_fly.splice_failed(&channel_id, &failure_reason);
 			},
 			// Blocknil patch (blip36-c11): passed on as it is, if the application asked for it
 			// (see `Event::SpliceCommitmentsSigned`).
@@ -3676,8 +3732,27 @@ where
 					new_funding_txo,
 				);
 				// Blocknil patch (bLIP-36 F9): a sale's `exchanged` is saved (F9 design §7). Raised
-				// at most twice for a round; the check is idempotent.
+				// at most twice for a round; the check is idempotent, so it runs
+				// before F13's write below, which may replay the event.
 				self.on_the_fly.check_sales().await;
+				// Blocknil patch (bLIP-36 F13): `commitment_signed` exchanged, so a fee owed for
+				// this round is signed (bLIP-36 line 227), whatever the setting below. Raised again
+				// at a reestablish; a record already signed is left alone. On a failed write,
+				// replay.
+				if let Err(e) = self
+					.on_the_fly
+					.owed()
+					.signed(channel_id, new_funding_txo.txid, crate::held_payments::now_secs())
+					.await
+				{
+					log_error!(
+						self.logger,
+						"Failed to mark the bLIP-36 fee owed in {} as signed: {}",
+						new_funding_txo.txid,
+						e
+					);
+					return Err(ReplayEvent());
+				}
 				if !self.config.splice_commitments_signed_events {
 					return Ok(());
 				}

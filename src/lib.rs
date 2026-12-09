@@ -182,6 +182,7 @@ pub use lsps_extension::{LspsExtensionHandler, LspsExtensionMessageKind};
 pub use message_handler::{
 	AppMessageHandler, APP_MESSAGES_FEATURE_BIT, APP_MESSAGE_TYPE, MAX_APP_MESSAGE_LEN,
 };
+pub use on_the_fly::purchase::{OnTheFlyFundingPolicy, OnTheFlyFundingRequest};
 pub use on_the_fly::seller::{SellerPolicy, SellerPolicyRequest};
 /// Blocknil patch (bLIP-36 4/8): test only (`blip36-test-peer`).
 #[cfg(feature = "blip36-test-peer")]
@@ -953,6 +954,25 @@ impl Node {
 							// bLIP-36 F10: relay what is locked and may go now, and the backstop.
 							on_the_fly.relay_tick();
 						},
+					}
+				}
+			});
+		}
+
+		{
+			// Blocknil patch (bLIP-36 F13): the fees owed that are not final are checked against
+			// the channels at start and every 5 s, whatever the config, so a state an event
+			// didn't bring is read from the channel and a round that is gone loses its record
+			// (`on_the_fly::owed`). Lists the channels only while such a record exists.
+			let on_the_fly = Arc::clone(&self.on_the_fly);
+			let mut stop_owed = self.stop_sender.subscribe();
+			self.runtime.spawn_cancellable_background_task(async move {
+				let mut interval = tokio::time::interval(held_payments::FALLBACK_TICK);
+				interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+				loop {
+					tokio::select! {
+						_ = stop_owed.changed() => return,
+						_ = interval.tick() => on_the_fly.reconcile_owed().await,
 					}
 				}
 			});
@@ -4098,6 +4118,8 @@ impl Node {
 		feerate_per_kw: u32, pays_its_share: bool,
 	) -> Result<(), String> {
 		use lightning::ln::liquidity_ads::{PaymentDetails, RequestFunds};
+		// Asked by the test, not the wallet: its round is signed as before F12.
+		self.on_the_fly.test_hook_request(payment_hash);
 		let rates = self.channel_manager.peer_will_fund_rates(provider).ok_or("no rates")?;
 		let request = RequestFunds {
 			requested_sats,
@@ -4153,6 +4175,12 @@ impl Node {
 	) -> Option<(String, bool, Vec<(lightning::ln::channelmanager::InterceptId, String, String)>)>
 	{
 		self.on_the_fly.test_relay_state(customer, payment_hash)
+	}
+
+	/// Stage F 5/7: holds the wallet's asks for room (`true`), so the offers it gathers stay
+	/// open until its deadline, or lets them go.
+	pub fn blip36_test_hold_asks(&self, hold: bool) {
+		self.on_the_fly.test_hold_asks(hold);
 	}
 
 	/// Every bLIP-36 message this node received, in order (4/8).
@@ -4264,6 +4292,53 @@ impl Node {
 	/// How many bLIP-36 record saves are held back (4/8).
 	pub fn blip36_test_saves_waiting(&self) -> usize {
 		self.on_the_fly.test_saves_waiting()
+	}
+
+	/// F13: at this node's next signing step, saves a fee owed of `fee_msat` for `payment_hash`
+	/// in the transaction being signed, as F12 will.
+	pub fn blip36_test_owe_at_next_signing(
+		&self, payment_hash: lightning::types::payment::PaymentHash, fee_msat: u64,
+		max_cltv_expiry: u32,
+	) {
+		self.on_the_fly.test_owe_at_next_signing((payment_hash, fee_msat, max_cltv_expiry))
+	}
+
+	/// F13: with `paused`, the check of the fees owed against the channels (at start, every 5 s,
+	/// at `SpliceNegotiationFailed`) does nothing, so only the events move a record.
+	pub fn blip36_test_pause_owed_check(&self, paused: bool) {
+		self.on_the_fly.test_pause_owed_check(paused)
+	}
+
+	/// F13: saves a fee owed directly, provisional, as if F12's signing step had.
+	pub fn blip36_test_save_owed(
+		&self, payment_hash: lightning::types::payment::PaymentHash, funding_txid: bitcoin::Txid,
+		channel_id: lightning::ln::types::ChannelId, counterparty_node_id: PublicKey,
+		fee_msat: u64, max_cltv_expiry: u32,
+	) {
+		self.runtime
+			.block_on(self.on_the_fly.owed().save_provisional(
+				payment_hash,
+				funding_txid,
+				channel_id,
+				counterparty_node_id,
+				fee_msat,
+				max_cltv_expiry,
+				crate::held_payments::now_secs(),
+			))
+			.expect("test: the fee owed is saved")
+	}
+
+	/// F13: every fee owed this node holds: payment hash, funding txid, state (`Provisional`,
+	/// `Signed`, `Locked`, `Paid`), fee.
+	pub fn blip36_test_owed(
+		&self,
+	) -> Vec<(lightning::types::payment::PaymentHash, bitcoin::Txid, String, u64)> {
+		self.on_the_fly
+			.owed()
+			.test_all()
+			.into_iter()
+			.map(|o| (o.payment_hash, o.funding_txid, format!("{:?}", o.state), o.fee_msat))
+			.collect()
 	}
 }
 
@@ -4486,6 +4561,16 @@ impl Node {
 	/// `accept_underpaying_htlcs`). `None` refuses every such fee again (the default).
 	pub fn set_fee_provider(&self, provider: Option<PublicKey>) {
 		self.provider_fees.set_fee_provider(provider);
+	}
+
+	/// Blocknil patch (bLIP-36 5/7, stage F's F12): the policy that answers yes or no before the
+	/// wallet asks its provider for room for a payment it was offered (`will_add_htlc`), shown
+	/// the amount, the room, the most the provider can keep and the wallet's on-chain share.
+	/// `None` (the default) answers no: every such payment is refused
+	/// (`temporary_node_failure`). Called on the node's background tick; keep it quick.
+	#[cfg(not(feature = "uniffi"))]
+	pub fn set_on_the_fly_funding_policy(&self, policy: Option<OnTheFlyFundingPolicy>) {
+		self.on_the_fly.set_policy(policy);
 	}
 
 	/// Our provider may keep up to `fee_msat` out of the payment `payment_hash` (all its parts

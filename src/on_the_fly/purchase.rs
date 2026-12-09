@@ -1,0 +1,770 @@
+// This file is Copyright its original authors, visible in version control history.
+//
+// This file is licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+// http://www.apache.org/licenses/LICENSE-2.0> or the MIT license <LICENSE-MIT or
+// http://opensource.org/licenses/MIT>, at your option. You may not use this file except in
+// accordance with one or both of these licenses.
+
+//! Blocknil patch (bLIP-36 5/7, stage F's F12; infra `docs/notes/blip36-stage-f-design.md` §7 F12):
+//! what the wallet asks its provider for, worked out from the provider's latest rates, before
+//! anything is sent. Pure: the node's state comes in as numbers, so each rule has a unit test.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use bitcoin::secp256k1::PublicKey;
+use bitcoin::{FeeRate, Txid};
+use lightning::ln::liquidity_ads::{fees, FundingRate, PaymentType, WillFundRates};
+use lightning::ln::types::ChannelId;
+use lightning::types::payment::PaymentHash;
+
+/// What the application's policy is shown before the wallet asks its provider for room
+/// ([`crate::Node::set_on_the_fly_funding_policy`]; stage F design §7 F12 step 6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OnTheFlyFundingRequest {
+	/// The payment the room is for.
+	pub payment_hash: PaymentHash,
+	/// What the provider offers to forward, in all (the `will_add_htlc` amounts).
+	pub amount_msat: u64,
+	/// The room asked for.
+	pub requested_sats: u64,
+	/// The most the provider can keep out of the payment for the room: the liquidity fee and
+	/// its share of the on-chain fee.
+	pub fee_msat: u64,
+	/// The wallet's own share of the splice's on-chain fee, paid from its channel balance; 0
+	/// when the wallet has too little to pay it and contributes nothing (design §10 J).
+	pub onchain_share_sat: u64,
+	/// The feerate the wallet proposes for the splice, in sats per 1000 weight units.
+	pub feerate_per_kw: u32,
+}
+
+/// The policy: `true` lets the wallet ask. With none set the answer is no.
+pub type OnTheFlyFundingPolicy =
+	std::sync::Arc<dyn Fn(&OnTheFlyFundingRequest) -> bool + Send + Sync>;
+
+/// The invoice must still be valid this long from now when the wallet asks for room, so it is
+/// still valid when the HTLCs arrive (review H2). Approved by Esra as a divergence (2026-12-08,
+/// stage F design §10 U): LDK would still accept such a payment as an HTLC (bLIP-36 line 211).
+pub(crate) const MIN_INVOICE_TIME_LEFT_SECS: u64 = 10 * 60;
+
+/// What the wallet asks for: the rate, the amount, the least it takes, and the most it can owe.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Ask {
+	/// The first of the provider's rates whose range holds the amount.
+	pub(crate) rate: FundingRate,
+	/// `requested_sats`.
+	pub(crate) requested_sats: u64,
+	/// The least the provider must add: what the channel lacks for the offers (liquidity ads,
+	/// Q6: a smaller answer is taken only if it still covers the payment).
+	pub(crate) min_funding_sats: u64,
+	/// `fees(rate, feerate, requested, requested)` in msat: the most the wallet can owe. A
+	/// smaller contribution costs less; a larger one costs the same (the fee is on
+	/// `min(added, requested)`).
+	pub(crate) fee_msat: u64,
+}
+
+/// Why the wallet doesn't ask.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NoAsk {
+	/// The provider sent no rates, or doesn't list type 128 (`from_future_htlc`).
+	NoRates,
+	/// No rate's range can hold the amount.
+	NoRate,
+	/// The fee doesn't fit in the offers: the provider would reject the request (bLIP-36 lines
+	/// 153-154, stage F's F8 item 7), and bLIP-36 lines 216-217: a fee too high MUST fail.
+	FeeTooHigh { fee_msat: u64, limit_msat: u64 },
+}
+
+/// The wallet's bid for the splice's feerate: 1.25 times its own funding estimate, so a small
+/// difference from the provider's own estimate (its floor) isn't a rejection (stage F design
+/// §10 D).
+pub(crate) fn bid_feerate(estimate: FeeRate) -> FeeRate {
+	let kwu = estimate.to_sat_per_kwu();
+	FeeRate::from_sat_per_kwu(kwu.saturating_add(kwu.div_ceil(4)))
+}
+
+/// Whether an invoice whose payment expires at `expiry_secs` (from the payment secret; `None`
+/// for a spontaneous payment) still has [`MIN_INVOICE_TIME_LEFT_SECS`] from `now_secs`.
+pub(crate) fn invoice_lasts(expiry_secs: Option<u64>, now_secs: u64) -> bool {
+	expiry_secs.map_or(true, |expiry| expiry >= now_secs.saturating_add(MIN_INVOICE_TIME_LEFT_SECS))
+}
+
+/// Why the signing step won't sign a purchase for its fee (see [`purchase_fee`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FeeNo {
+	/// The seller adds less than we asked for: not the purchase we asked (review of F12, N1).
+	SellerShort { seller_sat: u64 },
+	/// The fee can't be computed at this rate.
+	NoFee,
+	/// The fee is over what the offers can pay (F8 item 7).
+	OverLimit { fee_msat: u64, limit_msat: u64 },
+}
+
+/// The signing step's fee (design §7 F12 step 11; F13 keeps it): what the seller adds is the
+/// channel's new value less its value now, less our own contribution (`net_value`, negative for
+/// a fee-only one; `SpliceSigning`'s doc). The fee is liquidity ads' on that and
+/// `requested_sats`, and must fit in `limit_msat`, the sum over the offers of
+/// `amount - htlc_minimum`. Returns what the seller adds and the fee, in msat.
+pub(crate) fn purchase_fee(
+	rate: &FundingRate, feerate_per_kw: u32, requested_sats: u64, new_value_sat: u64,
+	old_value_sat: u64, ours_sat: i64, limit_msat: u64,
+) -> Result<(u64, u64), FeeNo> {
+	let seller_sat =
+		(new_value_sat as i64).saturating_sub(old_value_sat as i64).saturating_sub(ours_sat).max(0)
+			as u64;
+	if seller_sat < requested_sats {
+		return Err(FeeNo::SellerShort { seller_sat });
+	}
+	let fee_msat = fees(rate, feerate_per_kw, requested_sats, seller_sat, false)
+		.map_err(|()| FeeNo::NoFee)?
+		.total_sat()
+		.saturating_mul(1000);
+	if fee_msat > limit_msat {
+		return Err(FeeNo::OverLimit { fee_msat, limit_msat });
+	}
+	Ok((seller_sat, fee_msat))
+}
+
+/// The request for offers of `offers_msat` in all (the `will_add_htlc` amounts), stage F design
+/// §7 F12 steps 1, 2 and 4:
+///
+/// - `needed` is what the channel lacks for the offers to fit as the wallet reads it: the offers
+///   less `room_msat` (what the provider can still send us), grown so that the reserve we ask
+///   of the provider (`their_reserve_ppm` of the channel's value) on the added amount is
+///   covered too;
+/// - `requested_sats` is the larger of the offers' total (rounded up to a sat: lines 154-155, the
+///   provider must reject less) and `needed`, raised to the rate's minimum, at the first rate
+///   whose range holds it;
+/// - the fee at `feerate_per_kw` for `requested_sats` must fit in `fee_limit_msat`, the sum over
+///   the offers of `amount - htlc_minimum`.
+pub(crate) fn plan(
+	rates: Option<&WillFundRates>, offers_msat: u64, room_msat: u64, their_reserve_ppm: u64,
+	fee_limit_msat: u64, feerate_per_kw: u32,
+) -> Result<Ask, NoAsk> {
+	let rates = match rates {
+		Some(rates) if rates.payment_types.supports(PaymentType::FromFutureHtlc) => rates,
+		_ => return Err(NoAsk::NoRates),
+	};
+	let deficit_sats = offers_msat.saturating_sub(room_msat).div_ceil(1000);
+	// The added amount X must leave X less its reserve for the offers: X (1 - r) >= deficit.
+	let kept_ppm = 1_000_000u64.saturating_sub(their_reserve_ppm.min(999_999));
+	let needed_sats = (deficit_sats as u128 * 1_000_000).div_ceil(kept_ppm as u128) as u64;
+	let wanted_sats = needed_sats.max(offers_msat.div_ceil(1000));
+	let (rate, requested_sats) = rates
+		.funding_rates
+		.iter()
+		.find_map(|rate| {
+			let requested = wanted_sats.max(rate.min_funding_amount_sat as u64);
+			(requested <= rate.max_funding_amount_sat as u64).then_some((*rate, requested))
+		})
+		.ok_or(NoAsk::NoRate)?;
+	let fee_msat = fees(&rate, feerate_per_kw, requested_sats, requested_sats, false)
+		.map_err(|()| NoAsk::NoRate)?
+		.total_sat()
+		.saturating_mul(1000);
+	if fee_msat > fee_limit_msat {
+		return Err(NoAsk::FeeTooHigh { fee_msat, limit_msat: fee_limit_msat });
+	}
+	// At least 1: a request with no minimum is refused (`with_funding_request`). An offer made
+	// for a limit that coins don't cure (the HTLC count) has no deficit; the provider rejects it.
+	let min_funding_sats = needed_sats.clamp(1, requested_sats);
+	Ok(Ask { rate, requested_sats, min_funding_sats, fee_msat })
+}
+
+/// How many times the wallet asks for one payment's room: once, and once more inside the
+/// deadline after a round fails (design §7 F12 step 9; the provider keeps the hash offered after
+/// some rejections, F8).
+pub(crate) const MAX_ASKS: u8 = 2;
+
+/// Where the wallet's purchase for one payment stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Phase {
+	/// Handed on by the buyer, and waiting to ask: the first time, again after a round that
+	/// failed, or behind another purchase from the same provider.
+	Waiting,
+	/// Asked on this channel: the request is with LDK and the provider, not yet signed.
+	Asked(ChannelId),
+	/// Asked on this channel, then cancelled by the provider (`cancel_on_the_fly_funding`): the
+	/// request is being taken back, and is never signed. Ends with `SpliceNegotiationFailed`.
+	Cancelling(ChannelId),
+	/// The signing step is saving the fee record (F13) for the round asked on this channel
+	/// (review of F12, M1): a cancel still takes the request back, and the step then cancels.
+	Signing(ChannelId),
+	/// Signed `txid` on this channel (with F13's record): from here no `will_fail_htlc` may
+	/// follow (bLIP-36). Kept until the payment is claimed, the splice failed with `txid` no
+	/// longer a candidate, or the chain reached `max_cltv_expiry`, when the offers' HTLCs can no
+	/// longer come (review of F12, B2).
+	Signed { channel_id: ChannelId, txid: Txid, max_cltv_expiry: u32 },
+	/// Asked [`MAX_ASKS`] times: nothing more to do; the offers wait for the deadline.
+	Done,
+}
+
+/// How a hand-in (`funding_contributed`) or a round ended, for the next step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ended {
+	/// A splice is pending (`CannotInitiateRbf`): ask again when it is over, without counting
+	/// this one (design §7 F12 steps 8 and 9).
+	Busy,
+	/// The provider is gone (`PeerDisconnected`): it has failed the offers; forget the round.
+	Gone,
+	/// Any other end: the round is over and counts as an ask.
+	Over,
+}
+
+struct Round {
+	provider: PublicKey,
+	phase: Phase,
+	asks: u8,
+	/// What the policy said yes to (fee and on-chain share, msat): an ask that costs no more
+	/// isn't shown to it again (review of F12, M3).
+	approved_msat: Option<u64>,
+}
+
+/// The wallet's purchases, one per payment hash, in memory: what F12 was handed by the buyer
+/// and where each stands. Kept apart from the buyer's gathering, which a change of provider
+/// forgets (F11 re-check, finding B).
+pub(crate) struct Rounds {
+	rounds: Mutex<HashMap<PaymentHash, Round>>,
+}
+
+impl Rounds {
+	pub(crate) fn new() -> Self {
+		Self { rounds: Mutex::new(HashMap::new()) }
+	}
+
+	/// The buyer handed on `payment_hash`, complete. A hash already here is left as it is.
+	pub(crate) fn handed(&self, payment_hash: PaymentHash, provider: PublicKey) {
+		self.rounds.lock().expect("lock").entry(payment_hash).or_insert(Round {
+			provider,
+			phase: Phase::Waiting,
+			asks: 0,
+			approved_msat: None,
+		});
+	}
+
+	/// The rounds to ask for now: those waiting whose provider has no other purchase asked or
+	/// signed. One request at a time per provider, so per channel (the wallet has one with its
+	/// provider): a second hash waits until the first purchase's payment is claimed, as the
+	/// provider takes no second purchase before the first is paid (design §7 F12, F8 item 11).
+	pub(crate) fn to_ask(&self) -> Vec<(PaymentHash, PublicKey)> {
+		let rounds = self.rounds.lock().expect("lock");
+		let busy: Vec<PublicKey> = rounds
+			.values()
+			.filter(|r| !matches!(r.phase, Phase::Waiting | Phase::Done))
+			.map(|r| r.provider)
+			.collect();
+		let mut ask: Vec<(PaymentHash, PublicKey)> = Vec::new();
+		for (hash, r) in rounds.iter() {
+			if r.phase == Phase::Waiting
+				&& !busy.contains(&r.provider)
+				&& !ask.iter().any(|(_, p)| *p == r.provider)
+			{
+				ask.push((*hash, r.provider));
+			}
+		}
+		ask
+	}
+
+	/// The request for `payment_hash` was handed in on `channel_id`.
+	pub(crate) fn asked(&self, payment_hash: &PaymentHash, channel_id: ChannelId) {
+		if let Some(r) = self.rounds.lock().expect("lock").get_mut(payment_hash) {
+			r.phase = Phase::Asked(channel_id);
+			r.asks = r.asks.saturating_add(1);
+		}
+	}
+
+	/// The hand-in for `payment_hash` was refused, or its round ended as `ended`. `counted`:
+	/// whether it was counted as an ask (a round that was handed in), so that `Busy` takes it
+	/// back.
+	fn end(r: &mut Round, ended: Ended, counted: bool) -> bool {
+		match ended {
+			Ended::Gone => return false,
+			Ended::Busy => {
+				if counted {
+					r.asks = r.asks.saturating_sub(1);
+				}
+				r.phase = Phase::Waiting;
+			},
+			Ended::Over => {
+				if !counted {
+					r.asks = r.asks.saturating_add(1);
+				}
+				r.phase = if r.asks < MAX_ASKS { Phase::Waiting } else { Phase::Done };
+			},
+		}
+		true
+	}
+
+	/// The signing step begins for `payment_hash` on `channel_id` with `provider`: whether it is
+	/// a round of this run still asked there (not cancelled, not signed). If so it is now
+	/// [`Phase::Signing`], under one lock (review of F12, M1).
+	pub(crate) fn begin_signing(
+		&self, payment_hash: &PaymentHash, channel_id: &ChannelId, provider: &PublicKey,
+	) -> bool {
+		let mut rounds = self.rounds.lock().expect("lock");
+		match rounds.get_mut(payment_hash) {
+			Some(r) if r.provider == *provider && r.phase == Phase::Asked(*channel_id) => {
+				r.phase = Phase::Signing(*channel_id);
+				true
+			},
+			_ => false,
+		}
+	}
+
+	/// The fee record for `payment_hash` is saved: whether the round is still being signed (not
+	/// cancelled or forgotten meanwhile). If so it is now signed, for `txid`.
+	pub(crate) fn signed(
+		&self, payment_hash: &PaymentHash, txid: Txid, max_cltv_expiry: u32,
+	) -> bool {
+		match self.rounds.lock().expect("lock").get_mut(payment_hash) {
+			Some(r) => match r.phase {
+				Phase::Signing(channel_id) => {
+					r.phase = Phase::Signed { channel_id, txid, max_cltv_expiry };
+					true
+				},
+				_ => false,
+			},
+			None => false,
+		}
+	}
+
+	/// Forgets every signed round whose offers' HTLCs can no longer come at `height` (the
+	/// highest CLTV expiry reached; review of F12, B2). Returns their hashes.
+	pub(crate) fn signed_expired(&self, height: u32) -> Vec<PaymentHash> {
+		let mut gone = Vec::new();
+		self.rounds.lock().expect("lock").retain(|hash, r| match r.phase {
+			Phase::Signed { max_cltv_expiry, .. } if max_cltv_expiry <= height => {
+				gone.push(*hash);
+				false
+			},
+			_ => true,
+		});
+		gone
+	}
+
+	/// What the policy said yes to for `payment_hash`, if anything.
+	pub(crate) fn approved(&self, payment_hash: &PaymentHash) -> Option<u64> {
+		self.rounds.lock().expect("lock").get(payment_hash).and_then(|r| r.approved_msat)
+	}
+
+	/// The policy said yes to `cost_msat` for `payment_hash`.
+	pub(crate) fn approve(&self, payment_hash: &PaymentHash, cost_msat: u64) {
+		if let Some(r) = self.rounds.lock().expect("lock").get_mut(payment_hash) {
+			r.approved_msat = Some(cost_msat);
+		}
+	}
+
+	/// `funding_contributed` refused the request for `payment_hash`.
+	pub(crate) fn refused(&self, payment_hash: &PaymentHash, ended: Ended) {
+		let mut rounds = self.rounds.lock().expect("lock");
+		if let Some(r) = rounds.get_mut(payment_hash) {
+			if r.phase == Phase::Waiting && !Self::end(r, ended, false) {
+				rounds.remove(payment_hash);
+			}
+		}
+	}
+
+	/// A splice negotiation on `channel_id` failed: our round there, if one was asked and not
+	/// signed, ends as `ended`. A round signed there whose txid is not among `live_txids` (the
+	/// channel's candidates that can still confirm) is forgotten: its splice is gone, and the
+	/// provider may be asked for the next payment (review of F12, B2). Returns its hash.
+	pub(crate) fn negotiation_failed(
+		&self, channel_id: &ChannelId, ended: Ended, live_txids: &[Txid],
+	) -> Option<PaymentHash> {
+		let mut rounds = self.rounds.lock().expect("lock");
+		let signed_gone = rounds.iter().find_map(|(hash, r)| match r.phase {
+			Phase::Signed { channel_id: on, txid, .. }
+				if on == *channel_id && !live_txids.contains(&txid) =>
+			{
+				Some(*hash)
+			},
+			_ => None,
+		});
+		if let Some(hash) = signed_gone {
+			rounds.remove(&hash);
+			return Some(hash);
+		}
+		let hash = *rounds
+			.iter()
+			.find(|(_, r)| {
+				r.phase == Phase::Asked(*channel_id)
+					|| r.phase == Phase::Signing(*channel_id)
+					|| r.phase == Phase::Cancelling(*channel_id)
+			})?
+			.0;
+		let r = rounds.get_mut(&hash).expect("found");
+		if !Self::end(r, ended, true) {
+			rounds.remove(&hash);
+		}
+		Some(hash)
+	}
+
+	/// The provider sent `cancel_on_the_fly_funding` for `payment_hashes` on `channel_id`
+	/// (bLIP-36 line 233: the attempt failed). Returns the hash of our round there if it was
+	/// asked and not signed: the caller takes the contribution back
+	/// (`cancel_funding_contributed`, the `tx_abort` Q3 asks for). Its end comes with
+	/// `SpliceNegotiationFailed`.
+	pub(crate) fn cancelled(
+		&self, channel_id: &ChannelId, payment_hashes: &[PaymentHash],
+	) -> Option<PaymentHash> {
+		let mut rounds = self.rounds.lock().expect("lock");
+		let hash = *payment_hashes.iter().find(|h| {
+			rounds.get(*h).map_or(false, |r| {
+				r.phase == Phase::Asked(*channel_id) || r.phase == Phase::Signing(*channel_id)
+			})
+		})?;
+		rounds.get_mut(&hash).expect("found").phase = Phase::Cancelling(*channel_id);
+		Some(hash)
+	}
+
+	/// Forgets `payment_hash`: its offers ended (the deadline, the provider gone) or it was
+	/// claimed. Returns the phase it was in, so the caller takes back a request still asked.
+	pub(crate) fn forget(&self, payment_hash: &PaymentHash) -> Option<Phase> {
+		self.rounds.lock().expect("lock").remove(payment_hash).map(|r| r.phase)
+	}
+
+	/// Forgets every round with `provider`, which disconnected: it fails the offers itself. A
+	/// round signed is kept: the splice goes on after a reconnect, and the payment is still to
+	/// be claimed. Returns the node and channel of each round asked, whose request the caller
+	/// takes back.
+	pub(crate) fn provider_gone(&self, provider: &PublicKey) -> Vec<(PublicKey, ChannelId)> {
+		self.keep(|r| r.provider != *provider)
+	}
+
+	/// Forgets every round with a node other than `provider`, our provider now
+	/// (`Node::set_fee_provider`), except those signed. Returns the node and channel of each
+	/// round asked.
+	pub(crate) fn keep_provider(&self, provider: Option<PublicKey>) -> Vec<(PublicKey, ChannelId)> {
+		self.keep(|r| Some(r.provider) == provider)
+	}
+
+	fn keep(&self, keep: impl Fn(&Round) -> bool) -> Vec<(PublicKey, ChannelId)> {
+		let mut asked = Vec::new();
+		self.rounds.lock().expect("lock").retain(|_, r| {
+			if keep(r) || matches!(r.phase, Phase::Signed { .. }) {
+				return true;
+			}
+			if let Phase::Asked(channel_id)
+			| Phase::Signing(channel_id)
+			| Phase::Cancelling(channel_id) = r.phase
+			{
+				asked.push((r.provider, channel_id));
+			}
+			false
+		});
+		asked
+	}
+
+	#[cfg(test)]
+	pub(crate) fn phase(&self, payment_hash: &PaymentHash) -> Option<Phase> {
+		self.rounds.lock().expect("lock").get(payment_hash).map(|r| r.phase)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use lightning::ln::liquidity_ads::PaymentTypes;
+
+	fn rate(min: u32, max: u32, basis: u16, base: u32) -> FundingRate {
+		FundingRate {
+			min_funding_amount_sat: min,
+			max_funding_amount_sat: max,
+			funding_weight: 400,
+			funding_fee_basis: basis,
+			funding_fee_base_sat: base,
+			channel_creation_fee_sat: 0,
+		}
+	}
+
+	fn rates(rates: Vec<FundingRate>, types: &[PaymentType]) -> WillFundRates {
+		WillFundRates { funding_rates: rates, payment_types: PaymentTypes::new(types) }
+	}
+
+	const T128: &[PaymentType] = &[PaymentType::FromFutureHtlc];
+
+	#[test]
+	fn no_rates_or_no_type_128_is_no_ask() {
+		assert_eq!(plan(None, 150_000_000, 0, 0, u64::MAX, 253), Err(NoAsk::NoRates));
+		let only_130 = rates(
+			vec![rate(10_000, 1_000_000, 100, 0)],
+			&[PaymentType::FromChannelBalanceForFutureHtlc],
+		);
+		assert_eq!(plan(Some(&only_130), 150_000_000, 0, 0, u64::MAX, 253), Err(NoAsk::NoRates));
+	}
+
+	#[test]
+	fn the_amount_is_the_offers_total_rounded_up_at_the_first_rate_that_holds_it() {
+		let r = rates(vec![rate(10_000, 100_000, 100, 0), rate(100_000, 1_000_000, 50, 0)], T128);
+		// 150,000.001 sats offered, 50,000 sats of room: 100,001 needed, 150,001 asked.
+		let ask = plan(Some(&r), 150_000_001, 50_000_000, 0, u64::MAX, 253).unwrap();
+		assert_eq!(ask.rate, r.funding_rates[1], "the first rate whose range holds it");
+		assert_eq!(ask.requested_sats, 150_001);
+		assert_eq!(ask.min_funding_sats, 100_001);
+		// 150,001 * 50 / 10,000 = 750, plus 400 * 253 / 1,000 = 101.
+		assert_eq!(ask.fee_msat, 851_000);
+	}
+
+	#[test]
+	fn the_amount_is_raised_to_the_rates_minimum() {
+		let r = rates(vec![rate(200_000, 1_000_000, 0, 0)], T128);
+		let ask = plan(Some(&r), 150_000_000, 0, 0, u64::MAX, 253).unwrap();
+		assert_eq!(ask.requested_sats, 200_000);
+		assert_eq!(ask.min_funding_sats, 150_000, "the minimum is what the channel lacks");
+	}
+
+	#[test]
+	fn the_reserve_asked_of_the_provider_grows_what_is_needed() {
+		let r = rates(vec![rate(1, 10_000_000, 0, 0)], T128);
+		// 1% reserve: 99,000 sats short needs 100,000 added.
+		let ask = plan(Some(&r), 99_000_000, 0, 10_000, u64::MAX, 253).unwrap();
+		assert_eq!(ask.min_funding_sats, 100_000);
+		assert_eq!(ask.requested_sats, 100_000, "more than the offers' total");
+	}
+
+	#[test]
+	fn no_rate_holds_it() {
+		let r = rates(vec![rate(10_000, 100_000, 0, 0)], T128);
+		assert_eq!(plan(Some(&r), 150_000_000, 0, 0, u64::MAX, 253), Err(NoAsk::NoRate));
+	}
+
+	#[test]
+	fn a_fee_over_what_the_offers_can_pay_is_no_ask_at_the_boundary() {
+		let r = rates(vec![rate(1, 1_000_000, 0, 1_000)], T128);
+		// 1,000 base + 400 * 253 / 1,000 = 101: 1,101,000 msat.
+		let ok = plan(Some(&r), 150_000_000, 0, 0, 1_101_000, 253).unwrap();
+		assert_eq!(ok.fee_msat, 1_101_000, "equal: asks");
+		assert_eq!(
+			plan(Some(&r), 150_000_000, 0, 0, 1_100_999, 253),
+			Err(NoAsk::FeeTooHigh { fee_msat: 1_101_000, limit_msat: 1_100_999 })
+		);
+	}
+
+	#[test]
+	fn room_enough_still_asks_with_a_minimum_of_one() {
+		let r = rates(vec![rate(1, 1_000_000, 0, 0)], T128);
+		let ask = plan(Some(&r), 150_000_000, 200_000_000, 0, u64::MAX, 253).unwrap();
+		assert_eq!((ask.requested_sats, ask.min_funding_sats), (150_000, 1));
+	}
+
+	#[test]
+	fn the_bid_is_a_quarter_above_the_estimate_rounded_up() {
+		assert_eq!(bid_feerate(FeeRate::from_sat_per_kwu(253)).to_sat_per_kwu(), 317);
+		assert_eq!(bid_feerate(FeeRate::from_sat_per_kwu(1000)).to_sat_per_kwu(), 1250);
+	}
+
+	#[test]
+	fn an_invoice_needs_ten_minutes_left() {
+		assert!(invoice_lasts(None, 1_000));
+		assert!(invoice_lasts(Some(1_600), 1_000), "exactly ten minutes");
+		assert!(!invoice_lasts(Some(1_599), 1_000));
+	}
+
+	fn node(b: u8) -> PublicKey {
+		let secp = bitcoin::secp256k1::Secp256k1::new();
+		let key = bitcoin::secp256k1::SecretKey::from_slice(&[b; 32]).unwrap();
+		PublicKey::from_secret_key(&secp, &key)
+	}
+	const CH: ChannelId = ChannelId([5; 32]);
+	fn tx() -> Txid {
+		use bitcoin::hashes::Hash;
+		Txid::from_byte_array([7; 32])
+	}
+	fn h(b: u8) -> PaymentHash {
+		PaymentHash([b; 32])
+	}
+
+	#[test]
+	fn a_handed_hash_is_asked_once_per_provider_at_a_time() {
+		let rounds = Rounds::new();
+		rounds.handed(h(1), node(1));
+		rounds.handed(h(2), node(1));
+		rounds.handed(h(3), node(2));
+		let mut ask = rounds.to_ask();
+		ask.sort_by_key(|(hash, _)| hash.0);
+		assert_eq!(ask.len(), 2, "one per provider: {ask:?}");
+		assert!(ask.iter().any(|(_, p)| *p == node(2)));
+		let first = ask.iter().find(|(_, p)| *p == node(1)).unwrap().0;
+		rounds.asked(&first, CH);
+		assert!(rounds.to_ask().iter().all(|(_, p)| *p != node(1)), "the provider is busy");
+		// Handed again: left as it is.
+		rounds.handed(first, node(1));
+		assert_eq!(rounds.phase(&first), Some(Phase::Asked(CH)));
+		// Claimed: the second is asked.
+		rounds.forget(&first);
+		let second = if first == h(1) { h(2) } else { h(1) };
+		assert!(rounds.to_ask().contains(&(second, node(1))));
+	}
+
+	#[test]
+	fn a_busy_channel_is_asked_again_without_counting() {
+		let rounds = Rounds::new();
+		rounds.handed(h(1), node(1));
+		rounds.refused(&h(1), Ended::Busy);
+		assert_eq!(rounds.phase(&h(1)), Some(Phase::Waiting));
+		rounds.asked(&h(1), CH);
+		// The provider started its own splice first.
+		assert_eq!(rounds.negotiation_failed(&CH, Ended::Busy, &[]), Some(h(1)));
+		assert_eq!(rounds.phase(&h(1)), Some(Phase::Waiting));
+		// Two real failures still allowed.
+		rounds.asked(&h(1), CH);
+		rounds.negotiation_failed(&CH, Ended::Over, &[]);
+		assert_eq!(rounds.phase(&h(1)), Some(Phase::Waiting), "asked once more");
+		rounds.asked(&h(1), CH);
+		rounds.negotiation_failed(&CH, Ended::Over, &[]);
+		assert_eq!(rounds.phase(&h(1)), Some(Phase::Done), "asked twice");
+		assert!(rounds.to_ask().is_empty());
+	}
+
+	#[test]
+	fn a_refusal_at_hand_in_counts_and_a_gone_provider_forgets() {
+		let rounds = Rounds::new();
+		rounds.handed(h(1), node(1));
+		rounds.refused(&h(1), Ended::Over);
+		rounds.refused(&h(1), Ended::Over);
+		assert_eq!(rounds.phase(&h(1)), Some(Phase::Done));
+		rounds.handed(h(2), node(1));
+		rounds.refused(&h(2), Ended::Gone);
+		assert_eq!(rounds.phase(&h(2)), None);
+		rounds.handed(h(3), node(1));
+		rounds.asked(&h(3), CH);
+		assert_eq!(rounds.negotiation_failed(&CH, Ended::Gone, &[]), Some(h(3)));
+		assert_eq!(rounds.phase(&h(3)), None);
+		rounds.handed(h(4), node(2));
+		rounds.handed(h(5), node(2));
+		rounds.asked(&h(5), CH);
+		assert_eq!(rounds.provider_gone(&node(2)), vec![(node(2), CH)], "asked: taken back");
+		assert_eq!(rounds.phase(&h(4)), None);
+		assert_eq!(rounds.phase(&h(5)), None);
+		rounds.handed(h(6), node(3));
+		rounds.handed(h(7), node(1));
+		assert!(rounds.keep_provider(Some(node(1))).is_empty());
+		assert_eq!(rounds.phase(&h(6)), None, "not our provider now");
+		assert_eq!(rounds.phase(&h(7)), Some(Phase::Waiting));
+		// A failure on a channel with no round of ours.
+		assert_eq!(rounds.negotiation_failed(&CH, Ended::Over, &[]), None);
+	}
+
+	#[test]
+	fn a_signed_round_outlives_a_disconnect_and_a_provider_change_and_ends_when_claimed() {
+		let rounds = Rounds::new();
+		rounds.handed(h(1), node(1));
+		rounds.asked(&h(1), CH);
+		assert!(rounds.begin_signing(&h(1), &CH, &node(1)));
+		assert!(rounds.signed(&h(1), tx(), 900));
+		let signed = Phase::Signed { channel_id: CH, txid: tx(), max_cltv_expiry: 900 };
+		assert!(rounds.provider_gone(&node(1)).is_empty());
+		assert!(rounds.keep_provider(None).is_empty());
+		assert_eq!(rounds.phase(&h(1)), Some(signed));
+		assert_eq!(rounds.cancelled(&CH, &[h(1)]), None, "never cancelled once signed");
+		assert_eq!(rounds.negotiation_failed(&CH, Ended::Over, &[tx()]), None, "tx() may confirm");
+		rounds.handed(h(2), node(1));
+		assert!(rounds.to_ask().is_empty(), "the second waits for the first to be claimed");
+		assert_eq!(rounds.forget(&h(1)), Some(signed));
+		assert_eq!(rounds.to_ask(), vec![(h(2), node(1))]);
+	}
+
+	#[test]
+	fn a_signed_round_ends_when_its_splice_is_gone_or_its_htlcs_can_no_longer_come() {
+		let rounds = Rounds::new();
+		for b in [1, 2] {
+			rounds.handed(h(b), node(b));
+			rounds.asked(&h(b), ChannelId([b; 32]));
+			assert!(rounds.begin_signing(&h(b), &ChannelId([b; 32]), &node(b)));
+			assert!(rounds.signed(&h(b), tx(), 900));
+		}
+		// The splice failed after we signed: tx() is no longer a candidate.
+		assert_eq!(rounds.negotiation_failed(&ChannelId([1; 32]), Ended::Over, &[]), Some(h(1)));
+		assert_eq!(rounds.phase(&h(1)), None);
+		rounds.handed(h(3), node(1));
+		assert_eq!(rounds.to_ask(), vec![(h(3), node(1))], "the provider is free again");
+		// The chain reached the offers' highest CLTV expiry.
+		assert!(rounds.signed_expired(899).is_empty());
+		assert_eq!(rounds.signed_expired(900), vec![h(2)]);
+		assert_eq!(rounds.phase(&h(2)), None);
+	}
+
+	#[test]
+	fn a_cancel_while_the_record_is_saved_stops_the_signature() {
+		let rounds = Rounds::new();
+		rounds.handed(h(1), node(1));
+		assert!(!rounds.begin_signing(&h(1), &CH, &node(1)), "not asked");
+		rounds.asked(&h(1), CH);
+		assert!(!rounds.begin_signing(&h(1), &CH, &node(2)), "another provider");
+		assert!(!rounds.begin_signing(&h(1), &ChannelId([6; 32]), &node(1)), "another channel");
+		assert!(rounds.begin_signing(&h(1), &CH, &node(1)));
+		assert!(!rounds.begin_signing(&h(1), &CH, &node(1)), "once");
+		rounds.handed(h(2), node(1));
+		assert!(rounds.to_ask().is_empty(), "busy while signing");
+		assert_eq!(rounds.cancelled(&CH, &[h(1)]), Some(h(1)), "the cancel still lands");
+		assert!(!rounds.signed(&h(1), tx(), 900), "so the step cancels");
+		assert_eq!(rounds.negotiation_failed(&CH, Ended::Over, &[]), Some(h(1)));
+		assert_eq!(rounds.phase(&h(1)), Some(Phase::Waiting));
+		// A cancel from the step itself (its fee, its save): the failure ends the round while
+		// it is still Signing, and the provider is free (re-check of F12, m2).
+		rounds.asked(&h(1), CH);
+		assert!(rounds.begin_signing(&h(1), &CH, &node(1)));
+		assert_eq!(rounds.negotiation_failed(&CH, Ended::Over, &[]), Some(h(1)));
+		assert_eq!(rounds.phase(&h(1)), Some(Phase::Done), "its second ask");
+		// Forgotten while saving (the deadline, a change of provider): not signed either.
+		rounds.asked(&h(1), CH);
+		assert!(rounds.begin_signing(&h(1), &CH, &node(1)));
+		assert_eq!(rounds.keep_provider(None), vec![(node(1), CH)]);
+		assert!(!rounds.signed(&h(1), tx(), 900));
+	}
+
+	#[test]
+	fn the_policys_yes_is_kept_per_round() {
+		let rounds = Rounds::new();
+		rounds.approve(&h(1), 5);
+		assert_eq!(rounds.approved(&h(1)), None, "no round");
+		rounds.handed(h(1), node(1));
+		rounds.approve(&h(1), 5);
+		assert_eq!(rounds.approved(&h(1)), Some(5));
+	}
+
+	#[test]
+	fn the_fee_is_on_what_the_seller_adds_less_our_own_contribution() {
+		let rate = rate(10_000, 1_000_000, 100, 0);
+		// Fee-only: our net value is -152 (our share of the fee); the seller adds 200_000.
+		let new = 1_000_000 - 152 + 200_000;
+		assert_eq!(
+			purchase_fee(&rate, 253, 200_000, new, 1_000_000, -152, 10_000_000),
+			Ok((200_000, fees(&rate, 253, 200_000, 200_000, false).unwrap().total_sat() * 1000))
+		);
+		// Leaving our contribution out would read 199_848 added: short of the request.
+		assert_eq!(
+			purchase_fee(&rate, 253, 200_000, new - 152, 1_000_000, -152, 10_000_000),
+			Err(FeeNo::SellerShort { seller_sat: 199_848 })
+		);
+		// More added than asked: the fee is on what was asked.
+		let more = purchase_fee(&rate, 253, 200_000, 1_300_000, 1_000_000, 0, 10_000_000);
+		let on_requested = fees(&rate, 253, 200_000, 200_000, false).unwrap().total_sat() * 1000;
+		assert_eq!(more, Ok((300_000, on_requested)));
+		// The limit, at the boundary.
+		let (_, fee) = more.unwrap();
+		assert!(purchase_fee(&rate, 253, 200_000, 1_300_000, 1_000_000, 0, fee).is_ok());
+		assert_eq!(
+			purchase_fee(&rate, 253, 200_000, 1_300_000, 1_000_000, 0, fee - 1),
+			Err(FeeNo::OverLimit { fee_msat: fee, limit_msat: fee - 1 })
+		);
+	}
+
+	#[test]
+	fn a_cancel_names_only_a_round_asked_on_its_channel() {
+		let rounds = Rounds::new();
+		rounds.handed(h(1), node(1));
+		assert_eq!(rounds.cancelled(&CH, &[h(1)]), None, "not asked");
+		rounds.asked(&h(1), CH);
+		assert_eq!(rounds.cancelled(&ChannelId([6; 32]), &[h(1)]), None, "another channel");
+		assert_eq!(rounds.cancelled(&CH, &[h(9)]), None, "another hash");
+		assert_eq!(rounds.cancelled(&CH, &[h(9), h(1)]), Some(h(1)));
+		assert_eq!(rounds.phase(&h(1)), Some(Phase::Cancelling(CH)));
+		assert!(!rounds.begin_signing(&h(1), &CH, &node(1)), "never signed once cancelled");
+		assert_eq!(rounds.cancelled(&CH, &[h(1)]), None, "once");
+		rounds.handed(h(2), node(1));
+		assert!(rounds.to_ask().is_empty(), "the provider is busy while it is taken back");
+		assert_eq!(rounds.negotiation_failed(&CH, Ended::Over, &[]), Some(h(1)));
+		assert_eq!(rounds.phase(&h(1)), Some(Phase::Waiting), "may ask once more");
+	}
+}

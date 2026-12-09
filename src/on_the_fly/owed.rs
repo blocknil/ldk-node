@@ -55,16 +55,13 @@
 //! [`OwedRecords::reconcile`] reads the channels under that lock too, so a record saved at the
 //! signing step can't be judged against a view of the channel from before it.
 
-// F13a: the record and its API only; its callers come with F13b (the events and the check), F12
-// (the signing step) and F14 (the claim). Removed with F13b.
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use bitcoin::hashes::{sha256, Hash, HashEngine};
 use bitcoin::secp256k1::PublicKey;
 use bitcoin::Txid;
+use lightning::ln::channel_state::{ChannelDetails, SpliceCandidateStatus};
 use lightning::ln::msgs::DecodeError;
 use lightning::ln::types::ChannelId;
 use lightning::types::payment::PaymentHash;
@@ -81,6 +78,7 @@ use crate::types::DynStore;
 pub(crate) const OWED_NAMESPACE: &str = "owed";
 
 /// bLIP-36's payment type 128, `from_future_htlc`: the fee is taken from the payment's HTLCs.
+#[cfg_attr(not(feature = "blip36-test-peer"), allow(dead_code))]
 pub(crate) const PAYMENT_TYPE_FROM_FUTURE_HTLC: u16 = 128;
 
 /// A record's identity: the payment and the funding transaction it was bought with.
@@ -215,8 +213,7 @@ fn decode(mut bytes: &[u8]) -> Result<Owed, DecodeError> {
 	})
 }
 
-/// What a channel says about a funding txid, read from its `ChannelDetails` (design F9a; the
-/// reading is F13b's).
+/// What a channel says about a funding txid, read from its [`ChannelDetails`] (design F9a).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ChannelView {
 	/// The channel's funding: a purchase whose txid it is has locked.
@@ -231,6 +228,31 @@ pub(crate) struct ChannelView {
 	/// The negotiated candidates that have not locked: each is past the `tx_signatures`
 	/// exchange, so past the exchange of `commitment_signed`.
 	pub(crate) negotiated: Vec<Txid>,
+}
+
+impl ChannelView {
+	pub(crate) fn from_details(details: &ChannelDetails) -> Self {
+		let mut view = ChannelView {
+			funding_txid: details.funding_txo.map(|outpoint| outpoint.txid),
+			..Default::default()
+		};
+		let candidates =
+			details.splice_details.as_ref().map(|d| d.candidates.as_slice()).unwrap_or(&[]);
+		for candidate in candidates {
+			match &candidate.status {
+				SpliceCandidateStatus::AwaitingSignatures { txid, .. } => {
+					let both = details
+						.pending_splice_signing
+						.as_ref()
+						.map_or(false, |s| s.we_signed && s.they_signed);
+					view.signing = Some((*txid, both));
+				},
+				SpliceCandidateStatus::Negotiated { txid, .. } => view.negotiated.push(*txid),
+				_ => {},
+			}
+		}
+		view
+	}
 }
 
 /// What [`judge`] makes of a record that is not final.
@@ -283,6 +305,9 @@ pub(crate) struct OwedRecords {
 	/// Test only: every write fails while set.
 	#[cfg(any(test, feature = "blip36-test-peer"))]
 	test_fail_saves: std::sync::atomic::AtomicBool,
+	/// Unit tests only: every removal fails while set (writes don't).
+	#[cfg(test)]
+	test_fail_removals: std::sync::atomic::AtomicBool,
 	/// Unit tests only: while set, every write and removal waits here until it is let go.
 	#[cfg(test)]
 	test_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
@@ -297,6 +322,8 @@ impl OwedRecords {
 			changing: tokio::sync::Mutex::new(()),
 			#[cfg(any(test, feature = "blip36-test-peer"))]
 			test_fail_saves: std::sync::atomic::AtomicBool::new(false),
+			#[cfg(test)]
+			test_fail_removals: std::sync::atomic::AtomicBool::new(false),
 			#[cfg(test)]
 			test_gate: Mutex::new(None),
 			logger,
@@ -397,22 +424,24 @@ impl OwedRecords {
 	async fn remove(&self, key: &OwedKey) -> Result<(), io::Error> {
 		#[cfg(test)]
 		self.test_wait_at_write().await;
-		#[cfg(any(test, feature = "blip36-test-peer"))]
-		if self.test_fail_saves.load(std::sync::atomic::Ordering::Acquire) {
-			return Err(io::Error::new(io::ErrorKind::Other, "test: saves fail"));
-		}
 		let store_key = owed_store_key(key);
-		KVStore::remove(&*self.store, NAMESPACE, OWED_NAMESPACE, &store_key, false).await.map_err(
-			|e| {
-				log_error!(
-					self.logger,
-					"Failed to remove the bLIP-36 fee owed {}: {}",
-					store_key,
-					e
-				);
-				e
-			},
-		)?;
+		// Test only: the injected failure stands exactly where the store's own would, so a test
+		// of a refused removal also pins that memory changes only after the store (review N1).
+		#[cfg(any(test, feature = "blip36-test-peer"))]
+		let refused = self.test_fail_saves.load(std::sync::atomic::Ordering::Acquire);
+		#[cfg(not(any(test, feature = "blip36-test-peer")))]
+		let refused = false;
+		#[cfg(test)]
+		let refused = refused || self.test_fail_removals.load(std::sync::atomic::Ordering::Acquire);
+		let result = if refused {
+			Err(io::Error::new(io::ErrorKind::Other, "test: saves fail"))
+		} else {
+			KVStore::remove(&*self.store, NAMESPACE, OWED_NAMESPACE, &store_key, false).await
+		};
+		result.map_err(|e| {
+			log_error!(self.logger, "Failed to remove the bLIP-36 fee owed {}: {}", store_key, e);
+			e
+		})?;
 		self.records.lock().expect("lock").remove(key);
 		Ok(())
 	}
@@ -421,6 +450,8 @@ impl OwedRecords {
 	/// signs. An `Err` means it is not on disk, and the wallet must cancel the round. A record that
 	/// exists already is kept as it is, whatever its state: the signing step is raised again after
 	/// a restart, and a record is never moved back.
+	// Called by F12 (signing) and F14 (claim), not yet merged; only test builds call it now.
+	#[cfg_attr(not(feature = "blip36-test-peer"), allow(dead_code))]
 	pub(crate) async fn save_provisional(
 		&self, payment_hash: PaymentHash, funding_txid: Txid, channel_id: ChannelId,
 		counterparty_node_id: PublicKey, fee_msat: u64, max_cltv_expiry: u32, now: u64,
@@ -429,6 +460,36 @@ impl OwedRecords {
 		let key = (payment_hash, funding_txid);
 		if self.records.lock().expect("lock").contains_key(&key) {
 			return Ok(());
+		}
+		// One request names exactly one payment hash (design §10 S), so a transaction buys for one
+		// hash. A record of another hash on this txid that isn't locked or paid is left from a
+		// round given up and negotiated again with the same transaction (same coins, amounts,
+		// feerate): it was never owed, and would otherwise move with this round's events and lock
+		// a fee for a payment the provider never funded (F12 regtest, 2026-12-09). Removed first,
+		// store before memory; if the store refuses, nothing is saved and the round is cancelled.
+		let stale: Vec<OwedKey> = self
+			.records
+			.lock()
+			.expect("lock")
+			.values()
+			.filter(|o| {
+				o.funding_txid == funding_txid
+					&& o.payment_hash != payment_hash
+					&& !o.state.is_final()
+			})
+			.map(|o| o.key())
+			.collect();
+		for stale_key in stale {
+			self.remove(&stale_key).await?;
+			log_info!(
+				self.logger,
+				"bLIP-36 fee owed for payment {} in {} removed: its round was given up, and {} is \
+				 now signed for payment {}",
+				hex_utils::to_string(&stale_key.0 .0),
+				funding_txid,
+				funding_txid,
+				hex_utils::to_string(&payment_hash.0)
+			);
 		}
 		let owed = Owed {
 			payment_hash,
@@ -478,6 +539,8 @@ impl OwedRecords {
 	/// F14: the payment `payment_hash` was claimed against the record of `funding_txid`, which must
 	/// be locked. A record not locked is left alone. Returns how many records moved (0 or 1), so
 	/// the caller can tell "marked" from "nothing to mark" (review F1).
+	// Called by F12 (signing) and F14 (claim), not yet merged; only test builds call it now.
+	#[cfg_attr(not(feature = "blip36-test-peer"), allow(dead_code))]
 	pub(crate) async fn paid(
 		&self, payment_hash: PaymentHash, funding_txid: Txid, now: u64,
 	) -> Result<usize, io::Error> {
@@ -494,6 +557,8 @@ impl OwedRecords {
 	/// `payment_hash` is paid. In stage F a hash has at most one purchase that locks: the provider
 	/// takes no second purchase from a customer before the first is paid (design F8 item 11), and
 	/// a request names one hash (§10 S). Returns how many moved.
+	// Called by F12 (signing) and F14 (claim), not yet merged; only test builds call it now.
+	#[cfg_attr(not(feature = "blip36-test-peer"), allow(dead_code))]
 	pub(crate) async fn paid_for_payment(
 		&self, payment_hash: PaymentHash, now: u64,
 	) -> Result<usize, io::Error> {
@@ -545,12 +610,16 @@ impl OwedRecords {
 
 	/// F12 step 11: the records saved for `funding_txid`. One exists: the wallet signs again and
 	/// never cancels (design §7, review B1).
+	// Called by F12 (signing) and F14 (claim), not yet merged; only test builds call it now.
+	#[cfg_attr(not(feature = "blip36-test-peer"), allow(dead_code))]
 	pub(crate) fn for_txid(&self, funding_txid: &Txid) -> Vec<Owed> {
 		let records = self.records.lock().expect("lock");
 		records.values().filter(|o| &o.funding_txid == funding_txid).cloned().collect()
 	}
 
 	/// F14: the records of `payment_hash`.
+	// Called by F12 (signing) and F14 (claim), not yet merged; only test builds call it now.
+	#[cfg_attr(not(feature = "blip36-test-peer"), allow(dead_code))]
 	pub(crate) fn for_payment(&self, payment_hash: &PaymentHash) -> Vec<Owed> {
 		let records = self.records.lock().expect("lock");
 		records.values().filter(|o| &o.payment_hash == payment_hash).cloned().collect()
@@ -659,6 +728,37 @@ mod tests {
 
 	fn reconcile(records: &OwedRecords, v: Option<ChannelView>) {
 		runtime().block_on(records.reconcile(|_| v.clone(), NOW + 1)).unwrap();
+	}
+
+	#[test]
+	fn a_round_signed_again_with_the_same_txid_for_another_payment_drops_the_given_up_record() {
+		// F12 regtest: payment 1's round was signed, then given up; payment 2's round has the
+		// same transaction. Payment 1's record must not lock with it.
+		let store = store();
+		let records = OwedRecords::new(Arc::clone(&store), logger());
+		save(&records, 1, 1).unwrap();
+		save(&records, 2, 2).unwrap();
+		let rt = runtime();
+		rt.block_on(records.signed(channel(1), txid(1), NOW)).unwrap();
+		rt.block_on(records.locked(channel(1), txid(2), NOW)).unwrap();
+		save(&records, 3, 1).unwrap();
+		assert_eq!(state(&records, 1, 1), None, "signed, not locked: dropped");
+		assert_eq!(state(&records, 3, 1), Some(OwedState::Provisional));
+		assert_eq!(rt.block_on(records.locked(channel(1), txid(1), NOW)).unwrap(), 1);
+		assert_eq!(state(&records, 1, 1), None);
+		assert_eq!(state(&reopened(&store), 1, 1), None, "gone from the store too");
+		// A locked record of the txid is a fact, never dropped (it can't be signed again).
+		save(&records, 4, 2).unwrap();
+		assert_eq!(state(&records, 2, 2), Some(OwedState::Locked));
+		// If the store refuses the removal (and only that), nothing is saved: the round is
+		// cancelled, and the given-up record stays for the next try.
+		save(&records, 5, 6).unwrap();
+		records.test_fail_removals.store(true, std::sync::atomic::Ordering::Release);
+		assert!(save(&records, 6, 6).is_err());
+		records.test_fail_removals.store(false, std::sync::atomic::Ordering::Release);
+		assert_eq!(state(&records, 5, 6), Some(OwedState::Provisional));
+		assert_eq!(state(&records, 6, 6), None);
+		assert_eq!(state(&reopened(&store), 6, 6), None, "not in the store either");
 	}
 
 	#[test]

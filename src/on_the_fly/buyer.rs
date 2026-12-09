@@ -21,8 +21,9 @@
 //!
 //! **A divergence, approved by Esra (2026-12-09, stage F design §10 Y, option 1; to be looked at
 //! again in stage G):** a new offer for a payment hash whose purchase the wallet has signed for,
-//! and which is not yet settled, is refused with `temporary_node_failure` without the check, where
-//! bLIP-36 says to process it as a normal HTLC (lines 211, 213). Between the signing step and the
+//! and which is not yet settled, is refused with `temporary_node_failure` and not gathered, where
+//! bLIP-36 says to process it as a normal HTLC (lines 211, 213). The onion is read only to build
+//! that failure ([`refuse_bought_for`]). Between the signing step and the
 //! arrival of the HTLCs the signed-for offers are neither open nor held, so the check would count
 //! too little for that hash and could accept a part beyond its total. "Settled" is read from the
 //! fee record (F13): the payment claimed, the record removed, or the chain past the highest
@@ -140,6 +141,10 @@ impl Checker for ChannelManager {
 /// One open offer: accepted by the check, not yet answered or bought for.
 struct Open<O> {
 	id: [u8; 32],
+	/// The `will_add_htlc` amount: what the provider forwards, its fee taken out of it (F12).
+	amount_msat: u64,
+	/// The `will_add_htlc` CLTV expiry: when the offer can no longer be relayed (F13's record).
+	cltv_expiry: u32,
 	offer: O,
 }
 
@@ -155,6 +160,10 @@ struct Gathering<O> {
 	/// never reset here. A retry of the funding (F12) hands it on again itself, not through this
 	/// flag.
 	complete: bool,
+	/// F12's signing step is saving the fee record for these offers (review of F12, M1): the
+	/// deadline leaves them alone until the step ends ([`Buyer::close`] or
+	/// [`Buyer::end_signing`]).
+	signing: bool,
 }
 
 /// What [`Buyer::offered`] decided: the answers to send on the offer's connection, and the
@@ -190,6 +199,21 @@ fn answer(id: [u8; 32], payment_hash: PaymentHash, failure: OfferedHtlcFailure) 
 			})
 		},
 	}
+}
+
+/// The answer to an offer of a payment the wallet has already bought for and that isn't settled
+/// (stage F design §10 Y, option 1; the divergence is described at the top of this module and at
+/// its caller, `OnTheFly::will_add`): `temporary_node_failure`, never gathered. Building any
+/// failure needs the onion read, so `msg` goes through the check with no offers before it, and an
+/// offer the check refuses gets the check's own failure instead.
+pub(crate) fn refuse_bought_for<C: Checker>(
+	checker: &C, provider: &PublicKey, msg: &WillAddHtlc,
+) -> OnTheFlyMessage {
+	let failure = match checker.check(provider, msg, &[]).0 {
+		Ok(offer) => offer.busy_failure(),
+		Err(failure) => failure,
+	};
+	answer(msg.id, msg.payment_hash, failure)
 }
 
 impl<O: Offered> Buyer<O> {
@@ -236,6 +260,7 @@ impl<O: Offered> Buyer<O> {
 			offers: Vec::new(),
 			last_offer: now,
 			complete: false,
+			signing: false,
 		});
 		let is_new_hash = entry.offers.is_empty();
 		let (result, stale) = {
@@ -250,7 +275,12 @@ impl<O: Offered> Buyer<O> {
 				if over_hashes || entry.offers.len() >= MAX_OFFERS_PER_HASH {
 					decided.answers.push(answer(msg.id, payment_hash, offer.busy_failure()));
 				} else {
-					entry.offers.push(Open { id: msg.id, offer });
+					entry.offers.push(Open {
+						id: msg.id,
+						amount_msat: msg.amount_msat,
+						cltv_expiry: msg.cltv_expiry,
+						offer,
+					});
 					entry.last_offer = now;
 				}
 			},
@@ -345,7 +375,7 @@ impl<O: Offered> Buyer<O> {
 		let mut gathering = self.gathering.lock().expect("lock");
 		let mut answers = Vec::new();
 		gathering.retain(|payment_hash, g| {
-			if now.saturating_duration_since(g.last_offer) < deadline {
+			if g.signing || now.saturating_duration_since(g.last_offer) < deadline {
 				return true;
 			}
 			for open in g.offers.drain(..) {
@@ -361,6 +391,78 @@ impl<O: Offered> Buyer<O> {
 	/// them (bLIP-36 lines 196-200). Forgotten without an answer.
 	pub(crate) fn peer_gone(&self, peer: &PublicKey) {
 		self.gathering.lock().expect("lock").retain(|_, g| g.provider != *peer);
+	}
+
+	/// F12: the open offers of a payment handed on (complete), each with its `will_add_htlc`
+	/// amount, and the connection they came on. `None` if it is not complete, or no longer
+	/// gathered (its deadline, a disconnect, a change of provider).
+	pub(crate) fn complete_offers(
+		&self, payment_hash: &PaymentHash,
+	) -> Option<(Connection, Vec<(u64, O)>)>
+	where
+		O: Clone,
+	{
+		let gathering = self.gathering.lock().expect("lock");
+		let g = gathering.get(payment_hash).filter(|g| g.complete)?;
+		Some((g.connection, g.offers.iter().map(|o| (o.amount_msat, o.offer.clone())).collect()))
+	}
+
+	/// F12's signing step (design §7 F12 step 11): whether the offers of `payment_hash` still
+	/// make the payment, as LDK would see it now: complete, none named by
+	/// `recheck_offered_htlcs` (a normal part that timed out, another total or secret held, the
+	/// chain moved on), and with what LDK holds still at least the total. If so, the
+	/// `will_add_htlc` amounts and the highest CLTV expiry among them, and the offers are
+	/// marked as being signed for, under the same lock: the deadline leaves them alone until
+	/// [`Buyer::close`] or [`Buyer::end_signing`] (review of F12, M1). If not, changes nothing.
+	pub(crate) fn begin_signing<C: Checker<Offer = O>>(
+		&self, checker: &C, payment_hash: &PaymentHash,
+	) -> Option<(Vec<u64>, u32)> {
+		let mut gathering = self.gathering.lock().expect("lock");
+		let g = gathering
+			.get_mut(payment_hash)
+			.filter(|g| g.complete && !g.signing && !g.offers.is_empty())?;
+		let accepted: Vec<&O> = g.offers.iter().map(|open| &open.offer).collect();
+		if !checker.recheck(&accepted).is_empty() {
+			return None;
+		}
+		let total_msat = g.offers[0].offer.total_msat();
+		let offered_msat: u64 = g.offers.iter().map(|o| o.offer.onion_amount_msat()).sum();
+		if offered_msat.saturating_add(checker.held_msat(*payment_hash)) < total_msat {
+			return None;
+		}
+		let max_cltv = g.offers.iter().map(|o| o.cltv_expiry).max().unwrap_or(0);
+		g.signing = true;
+		Some((g.offers.iter().map(|o| o.amount_msat).collect(), max_cltv))
+	}
+
+	/// F12's signing step ended without signing (the round was cancelled while the record was
+	/// saved): the offers are open again, and the deadline counts for them.
+	pub(crate) fn end_signing(&self, payment_hash: &PaymentHash) {
+		if let Some(g) = self.gathering.lock().expect("lock").get_mut(payment_hash) {
+			g.signing = false;
+		}
+	}
+
+	/// F12's signing step: the wallet is about to sign for the offers of `payment_hash`; they
+	/// are no longer open, and are forgotten without an answer (bLIP-36: no `will_fail_htlc`
+	/// after `commitment_signed`). Their HTLCs arrive after the splice.
+	pub(crate) fn close(&self, payment_hash: &PaymentHash) {
+		self.gathering.lock().expect("lock").remove(payment_hash);
+	}
+
+	/// F12: refuses every open offer of `payment_hash`, each with `failure(offer)`, and
+	/// forgets the payment. Returns the answers, each with the provider and the connection to
+	/// send it on. Only while the offers are open: never after the wallet signed for them
+	/// (bLIP-36: no `will_fail_htlc` after `commitment_signed`), which is F12's to keep to.
+	pub(crate) fn refuse_all(
+		&self, payment_hash: &PaymentHash, failure: impl Fn(&O) -> OfferedHtlcFailure,
+	) -> Vec<(PublicKey, Connection, OnTheFlyMessage)> {
+		let mut gathering = self.gathering.lock().expect("lock");
+		let Some(g) = gathering.remove(payment_hash) else { return Vec::new() };
+		g.offers
+			.iter()
+			.map(|o| (g.provider, g.connection, answer(o.id, *payment_hash, failure(&o.offer))))
+			.collect()
 	}
 
 	/// The ids of the open offers of `payment_hash`, in the order they were accepted.
@@ -642,6 +744,49 @@ mod tests {
 	}
 
 	#[test]
+	fn begin_signing_reads_the_offers_again_and_close_forgets_without_an_answer() {
+		let buyer = Buyer::new();
+		let checker = FakeChecker::default();
+		let now = Instant::now();
+		let mut first = offer(1, 9, 600, 1_000);
+		first.cltv_expiry = 1_000; // the total, for the fake
+		buyer.offered(&checker, provider(), C, first, now);
+		assert_eq!(buyer.begin_signing(&checker, &PaymentHash([9; 32])), None, "not complete");
+		buyer.offered(&checker, provider(), C, offer(2, 9, 400, 1_000), now);
+		assert_eq!(
+			buyer.begin_signing(&checker, &PaymentHash([9; 32])),
+			Some((vec![600, 400], 1_000))
+		);
+		buyer.end_signing(&PaymentHash([9; 32]));
+		// A part named by the recheck: no longer.
+		*checker.recheck_names.borrow_mut() = vec![1];
+		assert_eq!(buyer.begin_signing(&checker, &PaymentHash([9; 32])), None);
+		assert_eq!(buyer.open_offers(&PaymentHash([9; 32])).len(), 2, "changes nothing");
+		*checker.recheck_names.borrow_mut() = vec![];
+		// What LDK holds fell: the offers and the held parts no longer reach the total.
+		checker.held_msat.set(0);
+		let mut short = offer(3, 9, 100, 1_000);
+		short.cltv_expiry = 1_000;
+		let lone = Buyer::new();
+		lone.offered(&checker, provider(), C, short, now);
+		checker.held_msat.set(900);
+		lone.recheck_complete(&checker);
+		assert!(lone.complete_offers(&PaymentHash([9; 32])).is_some(), "complete with 900 held");
+		checker.held_msat.set(899);
+		assert_eq!(lone.begin_signing(&checker, &PaymentHash([9; 32])), None, "held fell");
+		// Being signed for: the deadline leaves the offers alone, until the step ends.
+		checker.held_msat.set(0);
+		assert!(buyer.begin_signing(&checker, &PaymentHash([9; 32])).is_some());
+		assert_eq!(buyer.begin_signing(&checker, &PaymentHash([9; 32])), None, "once");
+		assert!(buyer.expire(now + OFFER_DEADLINE).is_empty(), "the deadline waits");
+		buyer.end_signing(&PaymentHash([9; 32]));
+		assert!(buyer.begin_signing(&checker, &PaymentHash([9; 32])).is_some());
+		buyer.close(&PaymentHash([9; 32]));
+		assert!(buyer.open_offers(&PaymentHash([9; 32])).is_empty());
+		assert!(buyer.expire(now + OFFER_DEADLINE).is_empty(), "never answered");
+	}
+
+	#[test]
 	fn the_recheck_leaves_a_payment_already_handed_on_alone() {
 		// Its offers may be past commitment_signed (F12), after which bLIP-36 forbids
 		// will_fail_htlc: the recheck must never answer them.
@@ -662,6 +807,24 @@ mod tests {
 		assert_eq!(refused(&d.answers), vec![(1, REFUSED)]);
 		assert!(buyer.open_offers(&PaymentHash([9; 32])).is_empty());
 		assert!(buyer.gathering.lock().unwrap().is_empty(), "forgotten");
+	}
+
+	#[test]
+	fn an_offer_of_a_payment_bought_for_gets_temporary_node_failure_or_the_checks_own_failure() {
+		// §10 Y: an offer that passes the check is refused with `temporary_node_failure`.
+		let checker = FakeChecker::default();
+		let answer = refuse_bought_for(&checker, &provider(), &offer(1, 9, 400, 1_000));
+		assert_eq!(refused(&[answer]), vec![(1, BUSY)]);
+		assert_eq!(checker.passed.borrow().len(), 1, "checked once");
+		assert!(checker.passed.borrow()[0].is_empty(), "with no offers before it");
+		// One the check refuses gets the check's failure.
+		let answer = refuse_bought_for(&checker, &provider(), &offer(2, 9, 400, 0));
+		assert_eq!(refused(&[answer]), vec![(2, REFUSED)]);
+		let checker = FakeChecker { malformed: true, ..Default::default() };
+		match refuse_bought_for(&checker, &provider(), &offer(3, 9, 400, 1_000)) {
+			OnTheFlyMessage::WillFailMalformedHtlc(m) => assert_eq!(m.failure_code, 0xc005),
+			other => panic!("{other:?}"),
+		}
 	}
 
 	#[test]
