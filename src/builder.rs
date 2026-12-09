@@ -2704,6 +2704,9 @@ fn build_with_store_internal(
 			channel_manager.is_intercepted_htlc_pending(*intercept_id)
 		}))
 		.map_err(|_| BuildError::ReadFailed)?;
+	// Blocknil patch (bLIP-36 F13): the fees the wallet owes, whatever the config. An unreadable
+	// record fails the build: skipping it would forget a fee owed.
+	runtime.block_on(on_the_fly.load_owed()).map_err(|_| BuildError::ReadFailed)?;
 
 	// Blocknil patch: payments held for our clients (see `held_payments`).
 	let held_payments = Arc::new(HeldPayments::new(

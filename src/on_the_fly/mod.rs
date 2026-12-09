@@ -29,6 +29,7 @@
 
 pub(crate) mod manager_writes;
 pub(crate) mod msgs;
+pub(crate) mod owed;
 pub(crate) mod send_only;
 pub(crate) mod store;
 
@@ -178,6 +179,8 @@ pub(crate) struct OnTheFly {
 	state: Mutex<State>,
 	/// bLIP-36 3/8: the held state per `(customer, payment_hash)`, and its store.
 	records: Records,
+	/// bLIP-36 stage F, 6/7 (F13): the fees the wallet owes for what it bought, and their store.
+	owed: owed::OwedRecords,
 	/// bLIP-36 3/8: this run, drawn at each build. A part made in an earlier run is acted on only
 	/// by its `HTLCIntercepted` (design §10).
 	run: Run,
@@ -225,11 +228,13 @@ pub struct Blip36TestMessage {
 
 impl OnTheFly {
 	pub(crate) fn new(enabled: bool, store: Arc<DynStore>, logger: Arc<Logger>) -> Self {
-		let records = Records::new(store, Arc::clone(&logger));
+		let records = Records::new(Arc::clone(&store), Arc::clone(&logger));
+		let owed = owed::OwedRecords::new(store, Arc::clone(&logger));
 		Self {
 			enabled,
 			state: Mutex::new(State::default()),
 			records,
+			owed,
 			run: Run::random(),
 			context: OnceLock::new(),
 			peer_manager: OnceLock::new(),
@@ -560,6 +565,17 @@ impl OnTheFly {
 		&self, now: u64, is_held: &(dyn Fn(&InterceptId) -> bool + Sync),
 	) -> Result<(), LoadError> {
 		self.records.load(now, is_held).await
+	}
+
+	/// bLIP-36 F13: reads the fees owed, at build, whatever the config.
+	pub(crate) async fn load_owed(&self) -> Result<(), owed::OwedLoadError> {
+		self.owed.load().await
+	}
+
+	/// bLIP-36 F13: the fees the wallet owes. Read by F12, F13b and F14, not yet built.
+	#[allow(dead_code)]
+	pub(crate) fn owed(&self) -> &owed::OwedRecords {
+		&self.owed
 	}
 
 	/// Adds bit 561 to our `init`, with the config on.
