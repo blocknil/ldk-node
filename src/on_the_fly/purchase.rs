@@ -148,6 +148,9 @@ pub(crate) enum Phase {
 	Waiting,
 	/// Asked on this channel: the request is with LDK and the provider, not yet signed.
 	Asked(ChannelId),
+	/// Asked on this channel, then cancelled by the provider (`cancel_on_the_fly_funding`): the
+	/// request is being taken back, and is never signed. Ends with `SpliceNegotiationFailed`.
+	Cancelling(ChannelId),
 	/// Signed on this channel (with F13's record): from here no `will_fail_htlc` may follow
 	/// (bLIP-36). Kept until the payment is claimed.
 	Signed(ChannelId),
@@ -202,7 +205,9 @@ impl Rounds {
 		let rounds = self.rounds.lock().expect("lock");
 		let busy: Vec<PublicKey> = rounds
 			.values()
-			.filter(|r| matches!(r.phase, Phase::Asked(_) | Phase::Signed(_)))
+			.filter(|r| {
+				matches!(r.phase, Phase::Asked(_) | Phase::Cancelling(_) | Phase::Signed(_))
+			})
 			.map(|r| r.provider)
 			.collect();
 		let mut ask: Vec<(PaymentHash, PublicKey)> = Vec::new();
@@ -272,7 +277,12 @@ impl Rounds {
 		&self, channel_id: &ChannelId, ended: Ended,
 	) -> Option<PaymentHash> {
 		let mut rounds = self.rounds.lock().expect("lock");
-		let hash = *rounds.iter().find(|(_, r)| r.phase == Phase::Asked(*channel_id))?.0;
+		let hash = *rounds
+			.iter()
+			.find(|(_, r)| {
+				r.phase == Phase::Asked(*channel_id) || r.phase == Phase::Cancelling(*channel_id)
+			})?
+			.0;
 		let r = rounds.get_mut(&hash).expect("found");
 		if !Self::end(r, ended, true) {
 			rounds.remove(&hash);
@@ -288,11 +298,12 @@ impl Rounds {
 	pub(crate) fn cancelled(
 		&self, channel_id: &ChannelId, payment_hashes: &[PaymentHash],
 	) -> Option<PaymentHash> {
-		let rounds = self.rounds.lock().expect("lock");
-		payment_hashes
+		let mut rounds = self.rounds.lock().expect("lock");
+		let hash = *payment_hashes
 			.iter()
-			.find(|h| rounds.get(*h).map_or(false, |r| r.phase == Phase::Asked(*channel_id)))
-			.copied()
+			.find(|h| rounds.get(*h).map_or(false, |r| r.phase == Phase::Asked(*channel_id)))?;
+		rounds.get_mut(&hash).expect("found").phase = Phase::Cancelling(*channel_id);
+		Some(hash)
 	}
 
 	/// Forgets `payment_hash`: its offers ended (the deadline, the provider gone) or it was
@@ -322,7 +333,7 @@ impl Rounds {
 			if keep(r) || matches!(r.phase, Phase::Signed(_)) {
 				return true;
 			}
-			if let Phase::Asked(channel_id) = r.phase {
+			if let Phase::Asked(channel_id) | Phase::Cancelling(channel_id) = r.phase {
 				asked.push((r.provider, channel_id));
 			}
 			false
@@ -330,8 +341,21 @@ impl Rounds {
 		asked
 	}
 
+	#[cfg(test)]
 	pub(crate) fn phase(&self, payment_hash: &PaymentHash) -> Option<Phase> {
 		self.rounds.lock().expect("lock").get(payment_hash).map(|r| r.phase)
+	}
+
+	/// The signing step's question: whether `payment_hash` is a round of this run asked on
+	/// `channel_id` with `provider`, still asked (not cancelled, not signed).
+	pub(crate) fn is_asked(
+		&self, payment_hash: &PaymentHash, channel_id: &ChannelId, provider: &PublicKey,
+	) -> bool {
+		self.rounds
+			.lock()
+			.expect("lock")
+			.get(payment_hash)
+			.map_or(false, |r| r.provider == *provider && r.phase == Phase::Asked(*channel_id))
 	}
 }
 
@@ -540,7 +564,15 @@ mod tests {
 		rounds.asked(&h(1), CH);
 		assert_eq!(rounds.cancelled(&ChannelId([6; 32]), &[h(1)]), None, "another channel");
 		assert_eq!(rounds.cancelled(&CH, &[h(9)]), None, "another hash");
+		assert!(rounds.is_asked(&h(1), &CH, &node(1)));
+		assert!(!rounds.is_asked(&h(1), &CH, &node(2)), "another provider");
 		assert_eq!(rounds.cancelled(&CH, &[h(9), h(1)]), Some(h(1)));
-		assert_eq!(rounds.forget(&h(1)), Some(Phase::Asked(CH)));
+		assert_eq!(rounds.phase(&h(1)), Some(Phase::Cancelling(CH)));
+		assert!(!rounds.is_asked(&h(1), &CH, &node(1)), "never signed once cancelled");
+		assert_eq!(rounds.cancelled(&CH, &[h(1)]), None, "once");
+		rounds.handed(h(2), node(1));
+		assert!(rounds.to_ask().is_empty(), "the provider is busy while it is taken back");
+		assert_eq!(rounds.negotiation_failed(&CH, Ended::Over), Some(h(1)));
+		assert_eq!(rounds.phase(&h(1)), Some(Phase::Waiting), "may ask once more");
 	}
 }

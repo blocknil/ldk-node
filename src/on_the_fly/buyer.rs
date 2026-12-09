@@ -143,6 +143,8 @@ struct Open<O> {
 	id: [u8; 32],
 	/// The `will_add_htlc` amount: what the provider forwards, its fee taken out of it (F12).
 	amount_msat: u64,
+	/// The `will_add_htlc` CLTV expiry: when the offer can no longer be relayed (F13's record).
+	cltv_expiry: u32,
 	offer: O,
 }
 
@@ -268,7 +270,12 @@ impl<O: Offered> Buyer<O> {
 				if over_hashes || entry.offers.len() >= MAX_OFFERS_PER_HASH {
 					decided.answers.push(answer(msg.id, payment_hash, offer.busy_failure()));
 				} else {
-					entry.offers.push(Open { id: msg.id, amount_msat: msg.amount_msat, offer });
+					entry.offers.push(Open {
+						id: msg.id,
+						amount_msat: msg.amount_msat,
+						cltv_expiry: msg.cltv_expiry,
+						offer,
+					});
 					entry.last_offer = now;
 				}
 			},
@@ -393,6 +400,36 @@ impl<O: Offered> Buyer<O> {
 		let gathering = self.gathering.lock().expect("lock");
 		let g = gathering.get(payment_hash).filter(|g| g.complete)?;
 		Some((g.connection, g.offers.iter().map(|o| (o.amount_msat, o.offer.clone())).collect()))
+	}
+
+	/// F12's signing step (design §7 F12 step 11): whether the offers of `payment_hash` still
+	/// make the payment, as LDK would see it now: complete, none named by
+	/// `recheck_offered_htlcs` (a normal part that timed out, another total or secret held, the
+	/// chain moved on), and with what LDK holds still at least the total. If so, the
+	/// `will_add_htlc` amounts and the highest CLTV expiry among them; changes nothing.
+	pub(crate) fn still_complete<C: Checker<Offer = O>>(
+		&self, checker: &C, payment_hash: &PaymentHash,
+	) -> Option<(Vec<u64>, u32)> {
+		let gathering = self.gathering.lock().expect("lock");
+		let g = gathering.get(payment_hash).filter(|g| g.complete && !g.offers.is_empty())?;
+		let accepted: Vec<&O> = g.offers.iter().map(|open| &open.offer).collect();
+		if !checker.recheck(&accepted).is_empty() {
+			return None;
+		}
+		let total_msat = g.offers[0].offer.total_msat();
+		let offered_msat: u64 = g.offers.iter().map(|o| o.offer.onion_amount_msat()).sum();
+		if offered_msat.saturating_add(checker.held_msat(*payment_hash)) < total_msat {
+			return None;
+		}
+		let max_cltv = g.offers.iter().map(|o| o.cltv_expiry).max().unwrap_or(0);
+		Some((g.offers.iter().map(|o| o.amount_msat).collect(), max_cltv))
+	}
+
+	/// F12's signing step: the wallet is about to sign for the offers of `payment_hash`; they
+	/// are no longer open, and are forgotten without an answer (bLIP-36: no `will_fail_htlc`
+	/// after `commitment_signed`). Their HTLCs arrive after the splice.
+	pub(crate) fn close(&self, payment_hash: &PaymentHash) {
+		self.gathering.lock().expect("lock").remove(payment_hash);
 	}
 
 	/// F12: refuses every open offer of `payment_hash`, each with `failure(offer)`, and
@@ -686,6 +723,30 @@ mod tests {
 		assert_eq!(refused(&msgs), vec![(1, BUSY), (2, BUSY)], "only the incomplete payment's");
 		assert!(answers.iter().all(|(p, c, _)| *p == provider() && *c == C));
 		assert!(buyer.gathering.lock().unwrap().is_empty(), "both forgotten");
+	}
+
+	#[test]
+	fn still_complete_reads_the_offers_again_and_close_forgets_without_an_answer() {
+		let buyer = Buyer::new();
+		let checker = FakeChecker::default();
+		let now = Instant::now();
+		let mut first = offer(1, 9, 600, 1_000);
+		first.cltv_expiry = 1_000; // the total, for the fake
+		buyer.offered(&checker, provider(), C, first, now);
+		assert_eq!(buyer.still_complete(&checker, &PaymentHash([9; 32])), None, "not complete");
+		buyer.offered(&checker, provider(), C, offer(2, 9, 400, 1_000), now);
+		assert_eq!(
+			buyer.still_complete(&checker, &PaymentHash([9; 32])),
+			Some((vec![600, 400], 1_000))
+		);
+		// A part named by the recheck: no longer.
+		*checker.recheck_names.borrow_mut() = vec![1];
+		assert_eq!(buyer.still_complete(&checker, &PaymentHash([9; 32])), None);
+		assert_eq!(buyer.open_offers(&PaymentHash([9; 32])).len(), 2, "changes nothing");
+		*checker.recheck_names.borrow_mut() = vec![];
+		buyer.close(&PaymentHash([9; 32]));
+		assert!(buyer.open_offers(&PaymentHash([9; 32])).is_empty());
+		assert!(buyer.expire(now + OFFER_DEADLINE).is_empty(), "never answered");
 	}
 
 	#[test]

@@ -206,6 +206,17 @@ pub(crate) struct Context {
 /// dust limit.
 const DUST_LIMIT_SATS: u64 = 354;
 
+/// What the wallet does at `FundingTransactionReadyForSigning` (F12 step 11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Signing {
+	/// Not a purchase of ours: the usual signing.
+	NotAPurchase,
+	/// A purchase whose fee owed is on record: sign.
+	Sign,
+	/// A purchase not to sign: cancel the round.
+	Cancel,
+}
+
 /// The payment hash a refusal names.
 fn answer_hash(answer: &OnTheFlyMessage) -> Option<PaymentHash> {
 	match answer {
@@ -1052,6 +1063,152 @@ impl OnTheFly {
 			},
 		}
 		false
+	}
+
+	/// bLIP-36 5/7 (F12, design §7 F12 step 11): at `FundingTransactionReadyForSigning` for
+	/// `funding_txid` on `channel_id`, whether the wallet signs.
+	///
+	/// - A fee record exists for the txid (F13; the event is raised again after a restart):
+	///   sign again, never cancel (review B1). The provider may hold our `commitment_signed`.
+	/// - The round being signed carries no request of ours paid with type 128: not a purchase;
+	///   the usual signing goes on.
+	/// - A purchase that is a round of this run, still asked, whose offers still make the
+	///   payment (the deadline not passed, `recheck_offered_htlcs` naming none, what LDK holds
+	///   plus the offers still the total; review H2), and whose fee, from what the seller adds,
+	///   fits in the offers: the record is saved (F13), then sign. The offers are closed: no
+	///   `will_fail_htlc` may follow. A save that fails cancels: the wallet cancels before its
+	///   record is saved, never after (F1's carry-over).
+	/// - Any other purchase (cancelled, a restart before its record was saved, offers gone):
+	///   cancel. Nothing of ours has left.
+	pub(crate) async fn signing(
+		&self, channel_id: &ChannelId, provider: &PublicKey, funding_txid: &bitcoin::Txid,
+	) -> Signing {
+		use lightning::ln::channel_state::SpliceCandidateStatus;
+		use lightning::ln::liquidity_ads::PaymentDetails;
+		if !self.owed.for_txid(funding_txid).is_empty() {
+			log_info!(self.logger, "Signing {} again: its fee owed is on record", funding_txid);
+			return Signing::Sign;
+		}
+		let context = match self.context.get() {
+			Some(context) => context,
+			None => return Signing::NotAPurchase,
+		};
+		let cm = &context.channel_manager;
+		let channel = match cm
+			.list_channels_with_counterparty(provider)
+			.into_iter()
+			.find(|c| c.channel_id == *channel_id)
+		{
+			Some(channel) => channel,
+			None => return Signing::NotAPurchase,
+		};
+		// The round being signed, and our contribution to it.
+		let candidate = channel.splice_details.as_ref().and_then(|details| {
+			details.candidates.iter().find_map(|c| match &c.status {
+				SpliceCandidateStatus::AwaitingSignatures {
+					txid,
+					new_channel_value_satoshis,
+					..
+				} if txid == funding_txid => c
+					.contribution
+					.clone()
+					.map(|contribution| (contribution, *new_channel_value_satoshis)),
+				_ => None,
+			})
+		});
+		let (contribution, new_value_sat) = match candidate {
+			Some(candidate) => candidate,
+			None => return Signing::NotAPurchase,
+		};
+		let request = match contribution.funding_request() {
+			Some(request) => request.clone(),
+			None => return Signing::NotAPurchase,
+		};
+		let payment_hash = match &request.payment_details {
+			PaymentDetails::FromFutureHtlc { payment_hashes } if payment_hashes.len() == 1 => {
+				payment_hashes[0]
+			},
+			// Only type 128, one hash, is asked for in stage F (§10 K, S); G7 adds 130 here.
+			_ => return Signing::NotAPurchase,
+		};
+		let hash = crate::hex_utils::to_string(&payment_hash.0);
+		if !self.rounds.is_asked(&payment_hash, channel_id, provider) {
+			log_info!(
+				self.logger,
+				"Cancelling the purchase for {} in {}: not a request of this run still asked",
+				hash,
+				funding_txid
+			);
+			return Signing::Cancel;
+		}
+		let (amounts, max_cltv_expiry) = match self.buyer.still_complete(&**cm, &payment_hash) {
+			Some(offers) => offers,
+			None => {
+				log_info!(
+					self.logger,
+					"Cancelling the purchase for {}: its offers no longer make the payment",
+					hash
+				);
+				return Signing::Cancel;
+			},
+		};
+		// The fee, the wallet's own figure (F13): what the seller adds is the new value less
+		// the channel's, less ours (`SpliceSigning`'s doc).
+		let ours_sat = contribution.net_value().to_sat();
+		let seller_sat = (new_value_sat as i64)
+			.saturating_sub(channel.channel_value_satoshis as i64)
+			.saturating_sub(ours_sat)
+			.max(0) as u64;
+		let feerate_per_kw = contribution.feerate().to_sat_per_kwu().min(u32::MAX as u64) as u32;
+		let fee_msat = match lightning::ln::liquidity_ads::fees(
+			&request.funding_rate,
+			feerate_per_kw,
+			request.requested_sats,
+			seller_sat,
+			false,
+		) {
+			Ok(fees) => fees.total_sat().saturating_mul(1000),
+			Err(()) => return Signing::Cancel,
+		};
+		let htlc_minimum_msat = channel.inbound_htlc_minimum_msat.unwrap_or(0);
+		let limit_msat: u64 = amounts.iter().map(|a| a.saturating_sub(htlc_minimum_msat)).sum();
+		if fee_msat > limit_msat {
+			log_warn!(
+				self.logger,
+				"Cancelling the purchase for {}: its fee {} msat is over what the offers pay ({})",
+				hash,
+				fee_msat,
+				limit_msat
+			);
+			return Signing::Cancel;
+		}
+		if let Err(e) = self
+			.owed
+			.save_provisional(
+				payment_hash,
+				*funding_txid,
+				*channel_id,
+				*provider,
+				fee_msat,
+				max_cltv_expiry,
+				now_secs(),
+			)
+			.await
+		{
+			log_error!(self.logger, "Cancelling the purchase for {}: its record: {}", hash, e);
+			return Signing::Cancel;
+		}
+		self.rounds.signed(&payment_hash);
+		self.buyer.close(&payment_hash);
+		log_info!(
+			self.logger,
+			"Signing the purchase for {} in {}: {} sats added, fee {} msat",
+			hash,
+			funding_txid,
+			seller_sat,
+			fee_msat
+		);
+		Signing::Sign
 	}
 
 	/// Refuses every open offer of `payment_hash` with `failure`, forgets its round, and sends
