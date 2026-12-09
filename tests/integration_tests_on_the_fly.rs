@@ -2361,6 +2361,7 @@ async fn wallet_and_seller(
 async fn the_wallet_asks_at_its_providers_rate_and_signs_only_once_its_record_is_saved() {
 	let logs = Arc::new(CollectingLogWriter::new());
 	let (s, sold, asked) = wallet_and_seller(true, Arc::clone(&logs)).await;
+	s.customer.blip36_test_set_offer_deadline(Duration::from_secs(20));
 	let payment_hash = s.pay(150_000_000);
 	wait_for(
 		&s.payer,
@@ -2368,10 +2369,18 @@ async fn the_wallet_asks_at_its_providers_rate_and_signs_only_once_its_record_is
 		is_failed(payment_hash),
 	)
 	.await;
+	// The sale failed after the wallet signed: its round is over, and the next payment is
+	// asked for (review of F12, B2).
+	let second = s.pay(150_000_000);
+	wait_for(&s.payer, "the second payment to fail at the signing step", is_failed(second)).await;
+	// Past the wallet's deadline: offers signed for are never refused (bLIP-36 line 226).
+	tokio::time::sleep(Duration::from_secs(25)).await;
+	assert!(refusals_received(&s).is_empty(), "no will_fail after signing");
+	assert!(logs.contains(&format!("Signing the purchase for {}", second)), "{:#?}", logs.lines());
 	let asked = asked.lock().unwrap().clone();
 	let sold = sold.lock().unwrap().clone();
-	assert_eq!(asked.len(), 1, "asked once: {asked:?}");
-	assert_eq!(sold.len(), 1, "the provider saw one request: {sold:?}");
+	assert_eq!(asked.len(), 2, "asked once per payment: {asked:?}");
+	assert_eq!(sold.len(), 2, "the provider saw one request per payment: {sold:?}");
 	let (asked, sold) = (&asked[0], &sold[0]);
 	assert_eq!((sold.payment_hash, sold.customer), (payment_hash, s.customer.node_id()));
 	assert_eq!(sold.requested_sats, asked.requested_sats);
@@ -2416,5 +2425,25 @@ async fn a_cancelled_request_is_taken_back_and_asked_once_more_then_the_deadline
 	assert_eq!(logs.count("taking our request back"), 2, "{:#?}", logs.lines());
 	assert_eq!(refusals_received(&s).len(), 1, "the deadline's answer");
 	assert!(s.customer.blip36_test_open_offers(payment_hash).is_empty());
+	s.stop();
+}
+
+/// F12's signing step, review of F12 B3: a fee record that can't be saved cancels the purchase
+/// before the wallet signs (design §7 F12 step 11; F1's carry-over). The payment fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_that_cant_be_saved_cancels_the_purchase_before_signing() {
+	let logs = Arc::new(CollectingLogWriter::new());
+	let (s, sold, _asked) = wallet_and_seller(true, Arc::clone(&logs)).await;
+	s.customer.blip36_test_fault(Some(Blip36TestFault::SaveFails));
+	let payment_hash = s.pay(150_000_000);
+	wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
+	let hash = payment_hash.to_string();
+	assert!(
+		logs.contains(&format!("Cancelling the purchase for {}: its record", hash)),
+		"{:#?}",
+		logs.lines()
+	);
+	assert!(!logs.contains(&format!("Signing the purchase for {}", hash)));
+	assert!(!sold.lock().unwrap().is_empty(), "the provider was asked");
 	s.stop();
 }

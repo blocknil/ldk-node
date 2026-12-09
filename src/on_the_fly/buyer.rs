@@ -160,6 +160,10 @@ struct Gathering<O> {
 	/// never reset here. A retry of the funding (F12) hands it on again itself, not through this
 	/// flag.
 	complete: bool,
+	/// F12's signing step is saving the fee record for these offers (review of F12, M1): the
+	/// deadline leaves them alone until the step ends ([`Buyer::close`] or
+	/// [`Buyer::end_signing`]).
+	signing: bool,
 }
 
 /// What [`Buyer::offered`] decided: the answers to send on the offer's connection, and the
@@ -256,6 +260,7 @@ impl<O: Offered> Buyer<O> {
 			offers: Vec::new(),
 			last_offer: now,
 			complete: false,
+			signing: false,
 		});
 		let is_new_hash = entry.offers.is_empty();
 		let (result, stale) = {
@@ -370,7 +375,7 @@ impl<O: Offered> Buyer<O> {
 		let mut gathering = self.gathering.lock().expect("lock");
 		let mut answers = Vec::new();
 		gathering.retain(|payment_hash, g| {
-			if now.saturating_duration_since(g.last_offer) < deadline {
+			if g.signing || now.saturating_duration_since(g.last_offer) < deadline {
 				return true;
 			}
 			for open in g.offers.drain(..) {
@@ -406,12 +411,16 @@ impl<O: Offered> Buyer<O> {
 	/// make the payment, as LDK would see it now: complete, none named by
 	/// `recheck_offered_htlcs` (a normal part that timed out, another total or secret held, the
 	/// chain moved on), and with what LDK holds still at least the total. If so, the
-	/// `will_add_htlc` amounts and the highest CLTV expiry among them; changes nothing.
-	pub(crate) fn still_complete<C: Checker<Offer = O>>(
+	/// `will_add_htlc` amounts and the highest CLTV expiry among them, and the offers are
+	/// marked as being signed for, under the same lock: the deadline leaves them alone until
+	/// [`Buyer::close`] or [`Buyer::end_signing`] (review of F12, M1). If not, changes nothing.
+	pub(crate) fn begin_signing<C: Checker<Offer = O>>(
 		&self, checker: &C, payment_hash: &PaymentHash,
 	) -> Option<(Vec<u64>, u32)> {
-		let gathering = self.gathering.lock().expect("lock");
-		let g = gathering.get(payment_hash).filter(|g| g.complete && !g.offers.is_empty())?;
+		let mut gathering = self.gathering.lock().expect("lock");
+		let g = gathering
+			.get_mut(payment_hash)
+			.filter(|g| g.complete && !g.signing && !g.offers.is_empty())?;
 		let accepted: Vec<&O> = g.offers.iter().map(|open| &open.offer).collect();
 		if !checker.recheck(&accepted).is_empty() {
 			return None;
@@ -422,7 +431,16 @@ impl<O: Offered> Buyer<O> {
 			return None;
 		}
 		let max_cltv = g.offers.iter().map(|o| o.cltv_expiry).max().unwrap_or(0);
+		g.signing = true;
 		Some((g.offers.iter().map(|o| o.amount_msat).collect(), max_cltv))
+	}
+
+	/// F12's signing step ended without signing (the round was cancelled while the record was
+	/// saved): the offers are open again, and the deadline counts for them.
+	pub(crate) fn end_signing(&self, payment_hash: &PaymentHash) {
+		if let Some(g) = self.gathering.lock().expect("lock").get_mut(payment_hash) {
+			g.signing = false;
+		}
 	}
 
 	/// F12's signing step: the wallet is about to sign for the offers of `payment_hash`; they
@@ -726,24 +744,43 @@ mod tests {
 	}
 
 	#[test]
-	fn still_complete_reads_the_offers_again_and_close_forgets_without_an_answer() {
+	fn begin_signing_reads_the_offers_again_and_close_forgets_without_an_answer() {
 		let buyer = Buyer::new();
 		let checker = FakeChecker::default();
 		let now = Instant::now();
 		let mut first = offer(1, 9, 600, 1_000);
 		first.cltv_expiry = 1_000; // the total, for the fake
 		buyer.offered(&checker, provider(), C, first, now);
-		assert_eq!(buyer.still_complete(&checker, &PaymentHash([9; 32])), None, "not complete");
+		assert_eq!(buyer.begin_signing(&checker, &PaymentHash([9; 32])), None, "not complete");
 		buyer.offered(&checker, provider(), C, offer(2, 9, 400, 1_000), now);
 		assert_eq!(
-			buyer.still_complete(&checker, &PaymentHash([9; 32])),
+			buyer.begin_signing(&checker, &PaymentHash([9; 32])),
 			Some((vec![600, 400], 1_000))
 		);
+		buyer.end_signing(&PaymentHash([9; 32]));
 		// A part named by the recheck: no longer.
 		*checker.recheck_names.borrow_mut() = vec![1];
-		assert_eq!(buyer.still_complete(&checker, &PaymentHash([9; 32])), None);
+		assert_eq!(buyer.begin_signing(&checker, &PaymentHash([9; 32])), None);
 		assert_eq!(buyer.open_offers(&PaymentHash([9; 32])).len(), 2, "changes nothing");
 		*checker.recheck_names.borrow_mut() = vec![];
+		// What LDK holds fell: the offers and the held parts no longer reach the total.
+		checker.held_msat.set(0);
+		let mut short = offer(3, 9, 100, 1_000);
+		short.cltv_expiry = 1_000;
+		let lone = Buyer::new();
+		lone.offered(&checker, provider(), C, short, now);
+		checker.held_msat.set(900);
+		lone.recheck_complete(&checker);
+		assert!(lone.complete_offers(&PaymentHash([9; 32])).is_some(), "complete with 900 held");
+		checker.held_msat.set(899);
+		assert_eq!(lone.begin_signing(&checker, &PaymentHash([9; 32])), None, "held fell");
+		// Being signed for: the deadline leaves the offers alone, until the step ends.
+		checker.held_msat.set(0);
+		assert!(buyer.begin_signing(&checker, &PaymentHash([9; 32])).is_some());
+		assert_eq!(buyer.begin_signing(&checker, &PaymentHash([9; 32])), None, "once");
+		assert!(buyer.expire(now + OFFER_DEADLINE).is_empty(), "the deadline waits");
+		buyer.end_signing(&PaymentHash([9; 32]));
+		assert!(buyer.begin_signing(&checker, &PaymentHash([9; 32])).is_some());
 		buyer.close(&PaymentHash([9; 32]));
 		assert!(buyer.open_offers(&PaymentHash([9; 32])).is_empty());
 		assert!(buyer.expire(now + OFFER_DEADLINE).is_empty(), "never answered");
