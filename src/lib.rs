@@ -4152,6 +4152,12 @@ impl Node {
 		self.on_the_fly.feerate_bounds()
 	}
 
+	/// bLIP-36 F9, stage F design §10 J: what a customer that initiates the splice and adds
+	/// nothing of its own pays toward its fee at `funding_feerate_per_kw`, as the seller counts it.
+	pub fn blip36_test_initiator_fee_share_sats(&self, funding_feerate_per_kw: u32) -> u64 {
+		on_the_fly::seller::initiator_fee_share_sats(funding_feerate_per_kw)
+	}
+
 	/// bLIP-36 F8: as a customer, gives up the funding request on `channel_id` (its `tx_abort`
 	/// after a `cancel_on_the_fly_funding`). Stands in for the wallet's own until F12.
 	pub fn blip36_test_end_request(

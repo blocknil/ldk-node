@@ -1915,12 +1915,15 @@ fn channel_value(node: &TestNode, channel_id: &ldk_node::lightning::ln::types::C
 /// (stage F design §10 J; Esra, 2026-12-09).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_funded_request_is_signed_saved_in_d_and_locks_with_its_purchase() {
-	for pays_its_share in [false, true] {
-		signed_saved_in_d_and_locked(pays_its_share).await;
-	}
+	// The same sale twice: the second time the customer pays its share of the on-chain fee
+	// (§10 J), from its side of the channel, so the channel grows by exactly that much less.
+	let (sold, _) = signed_saved_in_d_and_locked(false).await;
+	let (grown, share) = signed_saved_in_d_and_locked(true).await;
+	assert_eq!(grown, sold - share, "the customer paid exactly its share");
 }
 
-async fn signed_saved_in_d_and_locked(pays_its_share: bool) {
+/// The channel's growth, and the customer's share of the fee at the round's feerate.
+async fn signed_saved_in_d_and_locked(pays_its_share: bool) -> (u64, u64) {
 	let (s, payment_hash, _, channel_id, floor) = offered_for_sale(Some(true)).await;
 	let provider = s.provider.node_id();
 	let before = channel_value(&s.provider, &channel_id);
@@ -1953,12 +1956,23 @@ async fn signed_saved_in_d_and_locked(pays_its_share: bool) {
 	generate_blocks_and_wait(&s._bitcoind.client, &s.electrsd.client, 6).await;
 	s.provider.sync_wallets().unwrap();
 	s.customer.sync_wallets().unwrap();
-	// What was requested, or more if the part needed it to fit (F8 item 8).
-	until("the splice to lock", || channel_value(&s.provider, &channel_id) >= before + 150_000)
-		.await;
+	let funded_by = |node: &TestNode| {
+		node.list_channels()
+			.iter()
+			.any(|c| c.channel_id == channel_id && c.funding_txo.map(|o| o.txid) == Some(txid))
+	};
+	until("the splice to lock", || funded_by(&s.provider)).await;
+	// What was requested, or more if the part needed it to fit (F8 item 8); less the customer's
+	// own share of the on-chain fee, from its side of the channel, when it pays it (§10 J).
+	let grown = channel_value(&s.provider, &channel_id) - before;
+	let share = s.provider.blip36_test_initiator_fee_share_sats(floor);
+	if !pays_its_share {
+		assert!(grown >= 150_000, "{grown}");
+	}
 	wait_for(&s.payer, "its success", |e| matches!(e, Event::PaymentSuccessful { .. })).await;
 	until("the purchase paid", || purchase_state(&s.provider, txid) == "Paid").await;
 	s.stop();
+	(grown, share)
 }
 
 /// bLIP-36 F9 (F9 design §4, §5; F8 item 11): while a purchase is open, the customer's next
@@ -2332,12 +2346,28 @@ async fn a_fee_owed_whose_lock_cant_be_written_holds_the_claim_until_it_can() {
 	let payment_hash = s.pay(150_000_000);
 	until("the part offered", || s.parts(payment_hash).len() == 1).await;
 	let (txid, fee_msat) = buy(&s, payment_hash, 150_000).await;
+	// As in F14's own test, the funding is the channel's before the fee owed is saved: the lock
+	// write that fails is the claim's, not `ChannelReady`'s (which, failing, replays until it
+	// goes through and holds every event behind it, the claim included). The provider's relay
+	// save is held meanwhile (F10 saves before the hand-off), so the part waits there.
+	s.provider.blip36_test_hold_saves(true);
+	generate_blocks_and_wait(&s._bitcoind.client, &s.electrsd.client, 6).await;
+	s.provider.sync_wallets().unwrap();
+	s.customer.sync_wallets().unwrap();
+	let (channel_id, _) = customer_channel(&s);
+	until("the funding locked at the customer", || {
+		s.customer
+			.list_channels()
+			.iter()
+			.any(|c| c.channel_id == channel_id && c.funding_txo.map(|o| o.txid) == Some(txid))
+	})
+	.await;
 	// Saved provisional; the 5 s check would lock it before the relay, so it is paused first.
 	s.customer.blip36_test_pause_owed_check(true);
 	owe(&s, payment_hash, txid, fee_msat);
 	s.customer.blip36_test_fail_owed_writes(true);
 	s.customer.blip36_test_pause_owed_check(false);
-	lock_purchase(&s, &s.provider, txid).await;
+	s.provider.blip36_test_hold_saves(false);
 	until("the part at the customer", || {
 		s.customer.blip36_test_funding_fees(&payment_hash).is_some()
 	})
