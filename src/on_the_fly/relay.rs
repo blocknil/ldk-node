@@ -41,7 +41,7 @@ use lightning::ln::channelmanager::InterceptId;
 use lightning::ln::types::ChannelId;
 
 use super::funding_fee::FundingFee;
-use super::store::{near_its_expiry, Funding, Key, Outcome, Part, Relay};
+use super::store::{near_its_expiry, Funding, Key, Outcome, Part, Relay, Resolved};
 use super::{Context, OnTheFly};
 use crate::held_payments::now_secs;
 use crate::logger::{log_debug, log_error, log_info, log_warn, LdkLogger};
@@ -377,7 +377,7 @@ impl OnTheFly {
 		match done {
 			Some(outcome) => {
 				self.log_outcome(key, &outcome);
-				self.ended(*key, outcome);
+				self.ended(*key);
 			},
 			None => self.save_soon(*key),
 		}
@@ -385,14 +385,15 @@ impl OnTheFly {
 
 	/// bLIP-36 F10: `PaymentForwarded` (stage H decision 3): credits the part it names, once.
 	/// A forward of anything else (one payer HTLC that isn't a part, or several: a trampoline
-	/// forward) changes nothing.
-	pub(crate) fn forwarded(
+	/// forward) changes nothing. `Err` if the part's record couldn't be saved: the event is then
+	/// replayed ([`Self::resolved`]).
+	pub(crate) async fn forwarded(
 		self: &Arc<Self>, prev_htlcs: &[InboundHTLCLocator], skimmed_fee_msat: Option<u64>,
-	) {
-		let [prev] = prev_htlcs else { return };
-		let Some(intercept_id) = intercept_id_of_locator(prev) else { return };
+	) -> Result<(), ()> {
+		let [prev] = prev_htlcs else { return Ok(()) };
+		let Some(intercept_id) = intercept_id_of_locator(prev) else { return Ok(()) };
 		let outcome = Relay::Settled { skimmed_msat: skimmed_fee_msat.unwrap_or(0) };
-		self.resolved(intercept_id, outcome);
+		self.resolved(intercept_id, outcome).await
 	}
 
 	/// bLIP-36 F10: `HTLCHandlingFailed` failed back the payer's HTLCs `prev_htlc_ids` on
@@ -400,14 +401,15 @@ impl OnTheFly {
 	/// off among them failed after the hand-off and is gone (§10 B): ended, once. The payer's
 	/// channel names its node; for a channel no longer listed (closed meanwhile), the payer saved
 	/// at the hand-off does, so the failure is still matched by identity (review F10-rl finding
-	/// 1). An event without the ids (written before the field) changes nothing.
-	pub(crate) fn failed_back(
+	/// 1). An event without the ids (written before the field) changes nothing. `Err` if a
+	/// part's record couldn't be saved: the event is then replayed ([`Self::resolved`]).
+	pub(crate) async fn failed_back(
 		self: &Arc<Self>, prev_channel_ids: &[ChannelId], prev_htlc_ids: &[u64],
-	) {
+	) -> Result<(), ()> {
 		if prev_htlc_ids.len() != prev_channel_ids.len() {
-			return;
+			return Ok(());
 		}
-		let Some(context) = self.context.get() else { return };
+		let Some(context) = self.context.get() else { return Ok(()) };
 		let channels = context.channel_manager.list_channels();
 		for (channel_id, htlc_id) in prev_channel_ids.iter().zip(prev_htlc_ids) {
 			let intercept_id = match channels.iter().find(|c| &c.channel_id == channel_id) {
@@ -419,28 +421,51 @@ impl OnTheFly {
 					None => continue,
 				},
 			};
-			self.resolved(intercept_id, Relay::Failed { seen: true });
+			self.resolved(intercept_id, Relay::Failed { seen: true }).await?;
 		}
+		Ok(())
 	}
 
-	fn resolved(self: &Arc<Self>, intercept_id: InterceptId, outcome: Relay) {
-		let Some((key, done)) = self.records.resolve(&intercept_id, outcome, now_secs()) else {
-			return;
-		};
-		log_info!(
-			self.logger,
-			"A relayed part of customer {}'s payment {}: {:?}",
-			key.0,
-			key.1,
-			outcome
-		);
-		match done {
-			Some(outcome) => {
-				self.log_outcome(&key, &outcome);
-				self.ended(key, outcome);
+	/// Takes a relayed part's outcome from an event, and saves its record before the event is
+	/// done with: `Err` if the save fails, and the event is replayed (F9 checkpoint item 1; Esra,
+	/// 2026-12-10). Otherwise a crash after rust-lightning drops the event, but before the record
+	/// is saved, would read the part back as handed off with no outcome, and the backstop would
+	/// end the purchase unpaid though the customer paid. A replayed event finds the outcome taken
+	/// and saves the record again.
+	async fn resolved(
+		self: &Arc<Self>, intercept_id: InterceptId, outcome: Relay,
+	) -> Result<(), ()> {
+		let (key, done) = match self.records.resolve(&intercept_id, outcome, now_secs()) {
+			None => return Ok(()),
+			Some(Resolved::Again(key)) => (key, None),
+			Some(Resolved::Taken(key, done)) => {
+				log_info!(
+					self.logger,
+					"A relayed part of customer {}'s payment {}: {:?}",
+					key.0,
+					key.1,
+					outcome
+				);
+				if let Some(outcome) = &done {
+					self.log_outcome(&key, outcome);
+				}
+				(key, done)
 			},
-			None => self.save_soon(key),
+		};
+		if self.records.save(&key).await.is_err() {
+			log_error!(
+				self.logger,
+				"Couldn't save the outcome of a relayed part of customer {}'s payment {}: the \
+				 event is replayed",
+				key.0,
+				key.1
+			);
+			return Err(());
 		}
+		if done.is_some() {
+			self.finish_ends_soon();
+		}
+		Ok(())
 	}
 
 	/// bLIP-36 F10: the backstop (stage H decision 3). A part handed off whose payer's HTLC has
@@ -460,7 +485,20 @@ impl OnTheFly {
 				expiry,
 				height
 			);
-			self.resolved(intercept_id, Relay::Failed { seen: false });
+			// No event to replay: saved soon, and a crash before the save meets the backstop
+			// again after the restart.
+			let Some(Resolved::Taken(key, done)) =
+				self.records.resolve(&intercept_id, Relay::Failed { seen: false }, now_secs())
+			else {
+				continue;
+			};
+			match done {
+				Some(outcome) => {
+					self.log_outcome(&key, &outcome);
+					self.ended(key);
+				},
+				None => self.save_soon(key),
+			}
 		}
 	}
 
@@ -510,6 +548,7 @@ mod tests {
 			origin: None,
 			fee_msat,
 			relay: None,
+			sold_in: None,
 		}
 	}
 

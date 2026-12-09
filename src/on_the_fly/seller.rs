@@ -88,7 +88,7 @@ pub(crate) fn fee_owed_msat(request: &RequestFunds, funding_feerate_per_kw: u32)
 	.map(|fees| fees.total_sat().saturating_mul(1000))
 }
 
-/// bLIP-36 F9, stage F design §10 J: whether `tx`, a splice we sign as the seller, holds nothing
+/// bLIP-36 F9, F8 item 1b checked again: whether `tx`, a splice we sign as the seller, holds nothing
 /// of the customer's: every input is one of `ours` but exactly one (the shared input, the
 /// channel's funding), and every output is one of `ours` (each counted once) but exactly one
 /// (the new funding output).
