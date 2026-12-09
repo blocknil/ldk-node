@@ -227,23 +227,25 @@ fn answer_hash(answer: &OnTheFlyMessage) -> Option<PaymentHash> {
 	}
 }
 
-/// How a failed negotiation ends our round (design §7 F12 step 9).
 /// bLIP-36 stage G, G7 (design G7, "What counts as a rejected 130"): how our round's end counts
 /// for the next ask's type. A cancel by the provider is [`payment_type::Refusal::Cancelled`]
-/// whatever the reason (`Rounds::negotiation_failed`). Our own rust-lightning aborting at
-/// `splice_ack` is raised as `NegotiationError`, whether we can't pay at the amount the seller
-/// added or its `will_fund` is invalid; they are told apart by its text, and text that is
-/// neither ends the asks ([`payment_type::refusal_of_negotiation_error`]; Esra, 2026-12-09,
+/// whatever the reason (`Rounds::negotiation_failed`). Our own rust-lightning's abort at
+/// `splice_ack` on a bad answer has a reason of its own (`FundingRequestNotMet`, fork patch
+/// bLIP-36 6/6): [`payment_type::Refusal::BadWillFund`]. Its abort because we can't pay at the
+/// amount the seller added comes as `NegotiationError`, told by its text, and text that isn't
+/// recognised ends the asks ([`payment_type::refusal_of_negotiation_error`]; Esra, 2026-12-09,
 /// option (a)). Anything else, a disconnect or the provider's own splice first, isn't a
 /// refusal.
 fn reason_refusal(reason: &lightning::events::NegotiationFailureReason) -> payment_type::Refusal {
 	use lightning::events::NegotiationFailureReason as R;
 	match reason {
+		R::FundingRequestNotMet { .. } => payment_type::Refusal::BadWillFund,
 		R::NegotiationError { msg } => payment_type::refusal_of_negotiation_error(msg),
 		_ => payment_type::Refusal::Interrupted,
 	}
 }
 
+/// How a failed negotiation ends our round (design §7 F12 step 9).
 fn reason_ended(reason: &lightning::events::NegotiationFailureReason) -> purchase::Ended {
 	use lightning::events::NegotiationFailureReason as R;
 	match reason {
@@ -344,17 +346,16 @@ pub enum Blip36TestFault {
 	/// Queued messages stay queued: the `PeerManager` drains nothing (7/8), so a disconnect
 	/// comes between the queueing and the drain.
 	KeepQueued,
-	/// G7, as a provider: item 8a takes every customer as able to pay, so a 130 from one that
-	/// can't is sold, and the customer's own rust-lightning aborts it at `splice_ack` (the
-	/// reserve: [`payment_type::INVALID_CONTRIBUTION`]).
-	SellBalanceUnchecked,
 	/// G7, as a provider: item 8a takes every customer as unable to pay, so a 130 is refused
 	/// for the balance ("channel balance cannot pay the liquidity fees").
 	SellBalanceRefused,
 	/// G7, as a provider: a sale adds this many sats less than it would (never under the
 	/// rate's minimum), so the customer's rust-lightning aborts it at `splice_ack` for adding
-	/// less than it needs ([`payment_type::FUNDING_REQUEST_NOT_MET`]).
+	/// less than it needs (its reason `FundingRequestNotMet`): a bad answer.
 	SellerAddsLess(u64),
+	/// G7, as a wallet: our `can_buy` figure says we can pay on a first ask and can't on the
+	/// one after, so the switch from a refused 130 to a 128 is tested.
+	WalletFigureFlips,
 }
 
 /// Test only (`blip36-test-peer`): a bLIP-36 message a node received, as on the wire after its
@@ -1039,12 +1040,12 @@ impl OnTheFly {
 		// Design §10 J: a fee-only contribution when the balance pays our share of the splice's
 		// fee and leaves at least the dust limit; otherwise nothing.
 		let balance_sat = channel.outbound_capacity_msat / 1000;
-		let contribution = template
-			.clone()
-			.fee_only(feerate, feerate)
-			.ok()
-			.filter(|c| c.estimated_fee().to_sat().saturating_add(DUST_LIMIT_SATS) <= balance_sat)
-			.map_or_else(|| template.nothing(feerate), Ok);
+		let fee_only =
+			template.clone().fee_only(feerate, feerate).ok().filter(|c| {
+				c.estimated_fee().to_sat().saturating_add(DUST_LIMIT_SATS) <= balance_sat
+			});
+		let adds_nothing = fee_only.is_none();
+		let contribution = fee_only.map_or_else(|| template.nothing(feerate), Ok);
 		let contribution = match contribution {
 			Ok(contribution) => contribution,
 			Err(e) => {
@@ -1056,7 +1057,9 @@ impl OnTheFly {
 		let onchain_share_sat = contribution.estimated_fee().to_sat();
 		// bLIP-36 stage G, G7 (design G7, "The wallet"): the type. 130 when we can pay the fee
 		// from our balance (`can_buy`, the provider's own rule, at the amount we request), else
-		// 128; after a counted ask, what its end calls for (`retry_type`).
+		// 128; after a counted ask, what its end calls for (`retry_type`). The share in
+		// `can_buy` is the provider's (`initiator_fee_share_sats`), not our estimate, which can be
+		// a sat under it (review of the G7 wiring, N1): the two sides then compute the same.
 		let payment_type = match self.payment_type(
 			&payment_hash,
 			cm,
@@ -1065,8 +1068,19 @@ impl OnTheFly {
 			rates.as_ref(),
 			&ask,
 			feerate_per_kw,
-			onchain_share_sat,
+			seller::initiator_fee_share_sats(feerate_per_kw),
 		) {
+			// A contribution that adds nothing can't carry a 130 (`with_funding_request`), and
+			// is built only when our balance can't pay our share: `can_buy`, which needs the
+			// share too, then says no. Refused rather than asked with 128 (line 219).
+			Ok(PaymentType::FromChannelBalanceForFutureHtlc) if adds_nothing => {
+				log_warn!(
+					self.logger,
+					"Not asking for room for {}: 130 called for, but our balance can't pay our share",
+					hash
+				);
+				return self.refuse_payment(&payment_hash, |o| o.busy_failure());
+			},
 			Ok(payment_type) => payment_type,
 			Err(no) => {
 				log_info!(self.logger, "Not asking our provider for room for {}: {:?}", hash, no);
@@ -1093,15 +1107,20 @@ impl OnTheFly {
 			payment_type,
 		};
 		// The policy is shown an ask once, and again only if it costs more than what it said
-		// yes to: a busy channel retries on every tick (review of F12, M3).
+		// yes to, or is of another type (review of the G7 wiring, B2: with 130 the fee is spent
+		// even if the payment never comes): a busy channel retries on every tick (review of
+		// F12, M3).
 		let cost_msat = ask.fee_msat.saturating_add(request.onchain_share_sat.saturating_mul(1000));
-		if self.rounds.approved(&payment_hash).map_or(true, |yes| cost_msat > yes) {
+		let shown = self.rounds.approved(&payment_hash);
+		if shown
+			.map_or(true, |(yes, approved_type)| cost_msat > yes || approved_type != payment_type)
+		{
 			let policy = self.policy.lock().expect("lock").clone();
 			if !policy.map_or(false, |policy| policy(&request)) {
 				log_info!(self.logger, "The policy said no to asking for room for {}", hash);
 				return self.refuse_payment(&payment_hash, |o| o.busy_failure());
 			}
-			self.rounds.approve(&payment_hash, cost_msat);
+			self.rounds.approve(&payment_hash, cost_msat, payment_type);
 		}
 		let funds = RequestFunds {
 			requested_sats: ask.requested_sats,
@@ -1176,6 +1195,12 @@ impl OnTheFly {
 				None
 			},
 		};
+		#[cfg(feature = "blip36-test-peer")]
+		let can_buy = if self.test_fault_is(Blip36TestFault::WalletFigureFlips) {
+			Some(self.rounds.before(payment_hash).is_none())
+		} else {
+			can_buy
+		};
 		let we_funded = channel.is_outbound;
 		let fresh =
 			|| payment_type::first_type(listed, can_buy, we_funded).ok_or(purchase::NoAsk::NoType);
@@ -1185,12 +1210,15 @@ impl OnTheFly {
 					Retry::With(payment_type) => Ok(payment_type),
 					Retry::Fresh => fresh(),
 					Retry::Disagree => {
-						log_warn!(
-							self.logger,
-							"{} ({})",
-							payment_type::DISAGREE_ON_CAN_BUY,
-							crate::hex_utils::to_string(&payment_hash.0)
-						);
+						// Once per offer, not on every busy tick (review of the G7 wiring, N2).
+						if self.rounds.note_disagreement(payment_hash) {
+							log_warn!(
+								self.logger,
+								"{} ({})",
+								payment_type::DISAGREE_ON_CAN_BUY,
+								crate::hex_utils::to_string(&payment_hash.0)
+							);
+						}
 						fresh()
 					},
 					Retry::Stop => Err(purchase::NoAsk::Stop),
@@ -2009,13 +2037,7 @@ impl OnTheFly {
 		let channel_busy = self.records.negotiating_on(&channel_id)
 			|| channel.splice_details.as_ref().is_some_and(|d| !d.candidates.is_empty());
 		#[cfg(feature = "blip36-test-peer")]
-		let forced = if self.test_fault_is(Blip36TestFault::SellBalanceUnchecked) {
-			Some(true)
-		} else if self.test_fault_is(Blip36TestFault::SellBalanceRefused) {
-			Some(false)
-		} else {
-			None
-		};
+		let forced = self.test_fault_is(Blip36TestFault::SellBalanceRefused).then_some(false);
 		#[cfg(not(feature = "blip36-test-peer"))]
 		let forced: Option<bool> = None;
 		let can_buy = |added_sats: u64| forced.map(Some).unwrap_or_else(|| can_buy(added_sats));

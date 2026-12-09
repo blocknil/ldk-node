@@ -64,12 +64,12 @@ pub(crate) enum Refusal {
 	/// what the spec then asks for.
 	CantPayAtRealAmounts,
 	/// Our rust-lightning aborted at `splice_ack` on the seller's `will_fund`: missing, or its
-	/// rate, script, signature or amount wrong; its text starts with
-	/// [`FUNDING_REQUEST_NOT_MET`]. The answer was invalid; another type wouldn't make it valid.
+	/// rate, script, signature or amount wrong (its own reason, `FundingRequestNotMet`, fork
+	/// patch bLIP-36 6/6). The answer was invalid; another type wouldn't make it valid.
 	BadWillFund,
-	/// Our round ended with a `NegotiationError` whose text starts with neither prefix (Esra,
-	/// 2026-12-09, option (a)): taken as a bad answer, and no more is asked, so that a renamed
-	/// text can never lead to a 128 we shouldn't send.
+	/// Our round ended with a `NegotiationError` whose text isn't [`INVALID_CONTRIBUTION`]'s
+	/// (Esra, 2026-12-09, option (a)): taken as a bad answer, and no more is asked, so that a
+	/// renamed text can never lead to a 128 we shouldn't send.
 	Unrecognised,
 	/// A disconnect, or the provider starting a splice of its own first (stage F, F12 steps 8
 	/// and 9), or any other end that isn't a refusal.
@@ -80,19 +80,15 @@ pub(crate) enum Refusal {
 /// seller added: `ChannelError::Abort(AbortReason::InvalidContribution(..))` as it reaches us,
 /// in `NegotiationFailureReason::NegotiationError`'s text (`Debug` of `ChannelError`, then
 /// `Display` of `AbortReason`). Neither type is public, so the text is all we have (Esra,
-/// 2026-12-09, option (a)); a regtest pins it against the pinned rust-lightning, and the patch
-/// inventory has it checked again at every rust-lightning bump.
+/// 2026-12-09, option (a)); the patch inventory has it checked again at every rust-lightning
+/// bump. Only a foreign seller can cause this abort: our provider's rust-lightning runs the
+/// same check when it accepts, and refuses first.
 pub(crate) const INVALID_CONTRIBUTION: &str = "Abort: Invalid contribution: ";
-/// As [`INVALID_CONTRIBUTION`], for an abort on the seller's answer:
-/// `AbortReason::FundingRequestNotMet(..)`.
-pub(crate) const FUNDING_REQUEST_NOT_MET: &str = "Abort: Funding request not met: ";
 
 /// How a `NegotiationError`'s text counts: by its prefix (see [`INVALID_CONTRIBUTION`]).
 pub(crate) fn refusal_of_negotiation_error(msg: &str) -> Refusal {
 	if msg.starts_with(INVALID_CONTRIBUTION) {
 		Refusal::CantPayAtRealAmounts
-	} else if msg.starts_with(FUNDING_REQUEST_NOT_MET) {
-		Refusal::BadWillFund
 	} else {
 		Refusal::Unrecognised
 	}
@@ -282,10 +278,14 @@ mod tests {
 	fn an_abort_is_told_by_its_text_and_unknown_text_ends_the_asks() {
 		let invalid =
 			format!("{}Our post-splice channel balance 1 is smaller", INVALID_CONTRIBUTION);
-		let not_met = format!("{}the counterparty adds 1 sats", FUNDING_REQUEST_NOT_MET);
 		assert_eq!(refusal_of_negotiation_error(&invalid), Refusal::CantPayAtRealAmounts);
-		assert_eq!(refusal_of_negotiation_error(&not_met), Refusal::BadWillFund);
-		for other in ["", "Abort: Insufficient RBF feerate", "Warn: x", "Invalid contribution: x"] {
+		for other in [
+			"",
+			"Abort: Insufficient RBF feerate",
+			"Warn: x",
+			"Invalid contribution: x",
+			"Abort: Funding request not met: x",
+		] {
 			assert_eq!(refusal_of_negotiation_error(other), Refusal::Unrecognised, "{other}");
 		}
 	}

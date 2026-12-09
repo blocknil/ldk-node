@@ -242,9 +242,12 @@ struct Round {
 	provider: PublicKey,
 	phase: Phase,
 	asks: u8,
-	/// What the policy said yes to (fee and on-chain share, msat): an ask that costs no more
-	/// isn't shown to it again (review of F12, M3).
-	approved_msat: Option<u64>,
+	/// What the policy said yes to (fee and on-chain share, msat) and for which type: an ask
+	/// that costs no more, of the same type, isn't shown to it again (review of F12, M3; of the
+	/// G7 wiring, B2).
+	approved: Option<(u64, PaymentType)>,
+	/// The disagreement on `can_buy` was logged for this offer.
+	disagreement_logged: bool,
 	/// The type of the counted ask before this one, and how its round ended (bLIP-36 stage G,
 	/// G7): what the next ask's type follows ([`super::payment_type::retry_type`]). `None`
 	/// before a counted ask ended.
@@ -273,7 +276,8 @@ impl Rounds {
 			provider,
 			phase: Phase::Waiting,
 			asks: 0,
-			approved_msat: None,
+			approved: None,
+			disagreement_logged: false,
 			before: None,
 			asked_type: None,
 			cancelled_for_balance: false,
@@ -334,7 +338,6 @@ impl Rounds {
 	/// handed in), so that `Busy` takes it back.
 	fn end(r: &mut Round, ended: Ended, refusal: Refusal, counted: bool) -> bool {
 		let asked_type = r.asked_type.take();
-		r.cancelled_for_balance = false;
 		match ended {
 			Ended::Gone => return false,
 			Ended::Busy => {
@@ -401,15 +404,29 @@ impl Rounds {
 		gone
 	}
 
-	/// What the policy said yes to for `payment_hash`, if anything.
-	pub(crate) fn approved(&self, payment_hash: &PaymentHash) -> Option<u64> {
-		self.rounds.lock().expect("lock").get(payment_hash).and_then(|r| r.approved_msat)
+	/// What the policy said yes to for `payment_hash`, and for which type, if anything.
+	pub(crate) fn approved(&self, payment_hash: &PaymentHash) -> Option<(u64, PaymentType)> {
+		self.rounds.lock().expect("lock").get(payment_hash).and_then(|r| r.approved)
 	}
 
-	/// The policy said yes to `cost_msat` for `payment_hash`.
-	pub(crate) fn approve(&self, payment_hash: &PaymentHash, cost_msat: u64) {
+	/// The policy said yes to `cost_msat` with `payment_type` for `payment_hash`.
+	pub(crate) fn approve(
+		&self, payment_hash: &PaymentHash, cost_msat: u64, payment_type: PaymentType,
+	) {
 		if let Some(r) = self.rounds.lock().expect("lock").get_mut(payment_hash) {
-			r.approved_msat = Some(cost_msat);
+			r.approved = Some((cost_msat, payment_type));
+		}
+	}
+
+	/// Whether the disagreement on `can_buy` for `payment_hash` is yet to be logged; it is now
+	/// taken as logged.
+	pub(crate) fn note_disagreement(&self, payment_hash: &PaymentHash) -> bool {
+		match self.rounds.lock().expect("lock").get_mut(payment_hash) {
+			Some(r) if !r.disagreement_logged => {
+				r.disagreement_logged = true;
+				true
+			},
+			_ => false,
 		}
 	}
 
@@ -812,11 +829,26 @@ mod tests {
 	#[test]
 	fn the_policys_yes_is_kept_per_round() {
 		let rounds = Rounds::new();
-		rounds.approve(&h(1), 5);
+		let (t128, t130) =
+			(PaymentType::FromFutureHtlc, PaymentType::FromChannelBalanceForFutureHtlc);
+		rounds.approve(&h(1), 5, t128);
 		assert_eq!(rounds.approved(&h(1)), None, "no round");
 		rounds.handed(h(1), node(1));
-		rounds.approve(&h(1), 5);
-		assert_eq!(rounds.approved(&h(1)), Some(5));
+		rounds.approve(&h(1), 5, t128);
+		assert_eq!(rounds.approved(&h(1)), Some((5, t128)));
+		// G7 (review B2): the type is kept with the cost, so a 130 is shown again.
+		rounds.approve(&h(1), 5, t130);
+		assert_eq!(rounds.approved(&h(1)), Some((5, t130)));
+	}
+
+	/// G7 (review of the wiring, N2): the disagreement is logged once per offer.
+	#[test]
+	fn a_disagreement_is_noted_once_per_offer() {
+		let rounds = Rounds::new();
+		assert!(!rounds.note_disagreement(&h(1)), "no round");
+		rounds.handed(h(1), node(1));
+		assert!(rounds.note_disagreement(&h(1)));
+		assert!(!rounds.note_disagreement(&h(1)));
 	}
 
 	#[test]
