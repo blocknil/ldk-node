@@ -186,6 +186,32 @@ pub(crate) fn plan(
 	Ok(Ask { rate, requested_sats, min_funding_sats, fee_msat })
 }
 
+/// bLIP-36 G7: the amounts `can_buy` is read at for `ask`: the amount we request, both as
+/// requested and as added (design G7, "The wallet": the provider's own rule, item 8a, at the
+/// amount we request).
+pub(crate) fn can_buy_amounts(ask: &Ask) -> (u64, u64) {
+	(ask.requested_sats, ask.requested_sats)
+}
+
+/// bLIP-36 G7: the on-chain share `can_buy` counts. The provider's
+/// ([`super::seller::initiator_fee_share_sats`], what its item 8a counts), not
+/// `our_estimate_sat`, our contribution's own estimate, which can be a sat under it: the two
+/// sides then compute the same (review of the G7 wiring, N1).
+pub(crate) fn can_buy_share_sat(our_estimate_sat: u64, feerate_per_kw: u32) -> u64 {
+	let _ = our_estimate_sat;
+	super::seller::initiator_fee_share_sats(feerate_per_kw)
+}
+
+/// Whether the policy is shown an ask costing `cost_msat` with `payment_type`, given what it said
+/// yes to (`approved`): if it said nothing yet, or the ask costs more, or is of another type
+/// (review of the G7 wiring, B2: with 130 the fee is spent even if the payment never comes). A
+/// busy channel retries on every tick, so the same ask isn't shown again (review of F12, M3).
+pub(crate) fn policy_to_be_asked(
+	approved: Option<(u64, PaymentType)>, cost_msat: u64, payment_type: PaymentType,
+) -> bool {
+	approved.map_or(true, |(yes, approved_type)| cost_msat > yes || approved_type != payment_type)
+}
+
 /// Whether `ask`'s fee, paid with `payment_type`, fits: with type 128 it is taken from the offers
 /// and must fit in `fee_limit_msat`, the sum over them of `amount - htlc_minimum` (stage F's F8
 /// item 7); with 130 it is paid from the channel balance, which `can_buy` has checked.
@@ -946,5 +972,36 @@ mod tests {
 			Some(h(1))
 		);
 		assert_eq!(rounds.phase(&h(1)), Some(Phase::Waiting), "may ask once more");
+	}
+
+	/// Review of the G7 wiring, B2: the policy is shown an ask again when it costs more or is of
+	/// another type, and not when it is the same ask.
+	#[test]
+	fn the_policy_is_asked_again_for_another_type_or_a_higher_cost() {
+		let (t128, t130) =
+			(PaymentType::FromFutureHtlc, PaymentType::FromChannelBalanceForFutureHtlc);
+		assert!(policy_to_be_asked(None, 5, t130), "nothing said yet");
+		assert!(!policy_to_be_asked(Some((5, t130)), 5, t130), "the same ask");
+		assert!(!policy_to_be_asked(Some((5, t130)), 4, t130), "a cheaper one");
+		assert!(policy_to_be_asked(Some((5, t130)), 6, t130), "a dearer one");
+		assert!(policy_to_be_asked(Some((5, t128)), 5, t130), "128 approved, 130 asked");
+		assert!(policy_to_be_asked(Some((5, t130)), 5, t128), "130 approved, 128 asked");
+	}
+
+	/// Review of the G7 wiring, N1: `can_buy` counts the provider's share, not our own estimate,
+	/// and the amount we request as both requested and added.
+	#[test]
+	fn can_buy_is_read_with_the_providers_share_at_the_amount_requested() {
+		// 312 sat/kw: our estimate (599 weight units) is 187 sats, the provider's 188.
+		assert_eq!(super::super::seller::initiator_fee_share_sats(312), 188);
+		assert_eq!(can_buy_share_sat(187, 312), 188);
+		assert_eq!(can_buy_share_sat(0, 312), 188, "a contribution that adds nothing");
+		let ask = Ask {
+			rate: rate(50_000, 200_000, 100, 0),
+			requested_sats: 150_000,
+			min_funding_sats: 101_000,
+			fee_msat: 1,
+		};
+		assert_eq!(can_buy_amounts(&ask), (150_000, 150_000));
 	}
 }

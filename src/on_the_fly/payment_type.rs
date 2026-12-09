@@ -86,6 +86,49 @@ pub(crate) enum Refusal {
 /// same check when it accepts, and refuses first.
 pub(crate) const INVALID_CONTRIBUTION: &str = "Abort: Invalid contribution: ";
 
+/// The next ask's type, as [`choose`] picks it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Choice {
+	/// Ask with this type.
+	Ask(PaymentType),
+	/// Ask with this type; the provider refused a 130 for our balance while our figure says we
+	/// can pay: [`DISAGREE_ON_CAN_BUY`] is logged (option (ii)).
+	Disagree(PaymentType),
+	/// The provider lists no type we may ask with.
+	NoType,
+	/// No more asks.
+	Stop,
+}
+
+/// bLIP-36 stage G, G7: the type of the next ask. `before` is how a counted ask ended, if one
+/// did (its type, if it was asked, and its refusal); `can_buy` our fresh figure; `adds_nothing`
+/// whether our contribution adds nothing (our balance can't pay even our share: with the figure
+/// absent, we can't pay; re-check of the wiring, R3); `we_funded` whether we opened the
+/// channel. A first ask takes [`first_type`]; one after a counted ask takes what [`retry_type`]
+/// says, and where that calls for no change of type, picks as a first ask does (F12's one more
+/// ask, stage F design §7 F12 step 9).
+pub(crate) fn choose(
+	listed: &PaymentTypes, before: Option<(Option<PaymentType>, Refusal)>, can_buy: Option<bool>,
+	adds_nothing: bool, we_funded: bool,
+) -> Choice {
+	let can_buy = can_buy.or(adds_nothing.then_some(false));
+	let fresh = || first_type(listed, can_buy, we_funded).map_or(Choice::NoType, Choice::Ask);
+	match before {
+		Some((Some(first), refusal)) => {
+			match retry_type(listed, first, refusal, can_buy, we_funded) {
+				Retry::With(payment_type) => Choice::Ask(payment_type),
+				Retry::Fresh => fresh(),
+				Retry::Disagree => match fresh() {
+					Choice::Ask(payment_type) => Choice::Disagree(payment_type),
+					other => other,
+				},
+				Retry::Stop => Choice::Stop,
+			}
+		},
+		_ => fresh(),
+	}
+}
+
 /// How a `NegotiationError`'s text counts: by its prefix (see [`INVALID_CONTRIBUTION`]).
 pub(crate) fn refusal_of_negotiation_error(msg: &str) -> Refusal {
 	if msg.starts_with(INVALID_CONTRIBUTION) {
@@ -299,5 +342,54 @@ mod tests {
 		assert!(part_fee_allowed(T128, 0));
 		assert!(part_fee_allowed(T128, 2_000_000));
 		assert!(!part_fee_allowed(PaymentType::FromChannelBalance, 0));
+	}
+
+	/// Re-check of the G7 wiring, R2: the type a retry calls for (`Retry::With`) is asked with,
+	/// even where a fresh pick would give the other. With no figure on a channel the provider
+	/// funded, a fresh pick is 130; after a 130 refused, the retry is 128.
+	#[test]
+	fn a_retry_asks_with_the_type_it_calls_for_not_a_fresh_pick() {
+		let cancelled = Refusal::Cancelled { for_balance: false };
+		assert_eq!(choose(&both(), None, None, false, false), Choice::Ask(T130), "fresh");
+		assert_eq!(
+			choose(&both(), Some((Some(T130), cancelled)), None, false, false),
+			Choice::Ask(T128)
+		);
+		// After a 128 refused, 130 only when our figure says we can pay; then a fresh pick is
+		// 130 too, so `With(130)` needs no pin of its own.
+		assert_eq!(
+			choose(&both(), Some((Some(T128), cancelled)), None, false, true),
+			Choice::Ask(T128)
+		);
+	}
+
+	/// The rest of `choose`: a disagreement asks with 130 and says so; an unrecognised abort
+	/// stops; an end before any type was asked picks fresh; with no figure, a contribution that
+	/// adds nothing means we can't pay (re-check R3).
+	#[test]
+	fn the_next_type_is_chosen_from_how_the_last_ask_ended() {
+		let for_balance = Refusal::Cancelled { for_balance: true };
+		assert_eq!(
+			choose(&both(), Some((Some(T130), for_balance)), Some(true), false, false),
+			Choice::Disagree(T130)
+		);
+		assert_eq!(
+			choose(&both(), Some((Some(T130), Refusal::Unrecognised)), Some(true), false, false),
+			Choice::Stop
+		);
+		assert_eq!(
+			choose(&both(), Some((None, for_balance)), Some(true), false, false),
+			Choice::Ask(T130)
+		);
+		assert_eq!(choose(&both(), None, None, true, false), Choice::Ask(T128));
+		assert_eq!(
+			choose(&both(), None, Some(true), true, false),
+			Choice::Ask(T130),
+			"the figure wins"
+		);
+		assert_eq!(
+			choose(&PaymentTypes::new(&[T130]), None, Some(false), false, false),
+			Choice::NoType
+		);
 	}
 }

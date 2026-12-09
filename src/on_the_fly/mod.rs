@@ -1068,7 +1068,7 @@ impl OnTheFly {
 			rates.as_ref(),
 			&ask,
 			feerate_per_kw,
-			seller::initiator_fee_share_sats(feerate_per_kw),
+			purchase::can_buy_share_sat(onchain_share_sat, feerate_per_kw),
 			adds_nothing,
 		) {
 			// A contribution that adds nothing can't carry a 130 (`with_funding_request`). It
@@ -1115,10 +1115,11 @@ impl OnTheFly {
 		// even if the payment never comes): a busy channel retries on every tick (review of
 		// F12, M3).
 		let cost_msat = ask.fee_msat.saturating_add(request.onchain_share_sat.saturating_mul(1000));
-		let shown = self.rounds.approved(&payment_hash);
-		if shown
-			.map_or(true, |(yes, approved_type)| cost_msat > yes || approved_type != payment_type)
-		{
+		if purchase::policy_to_be_asked(
+			self.rounds.approved(&payment_hash),
+			cost_msat,
+			payment_type,
+		) {
 			let policy = self.policy.lock().expect("lock").clone();
 			if !policy.map_or(false, |policy| policy(&request)) {
 				log_info!(self.logger, "The policy said no to asking for room for {}", hash);
@@ -1181,19 +1182,19 @@ impl OnTheFly {
 		provider: &PublicKey, rates: Option<&lightning::ln::liquidity_ads::WillFundRates>,
 		ask: &purchase::Ask, feerate_per_kw: u32, share_sat: u64, adds_nothing: bool,
 	) -> Result<lightning::ln::liquidity_ads::PaymentType, purchase::NoAsk> {
-		use payment_type::Retry;
 		let listed = match rates {
 			Some(rates) => &rates.payment_types,
 			None => return Err(purchase::NoAsk::NoRates),
 		};
+		let (requested_sats, added_sats) = purchase::can_buy_amounts(ask);
 		let can_buy = match cm.can_buy_from_balance(
 			&channel.channel_id,
 			provider,
 			true,
 			&ask.rate,
 			feerate_per_kw,
-			ask.requested_sats,
-			ask.requested_sats,
+			requested_sats,
+			added_sats,
 			share_sat,
 		) {
 			Ok(can_buy) => can_buy,
@@ -1202,37 +1203,29 @@ impl OnTheFly {
 				None
 			},
 		};
-		let can_buy = can_buy.or(adds_nothing.then_some(false));
 		#[cfg(feature = "blip36-test-peer")]
 		let can_buy = if self.test_fault_is(Blip36TestFault::WalletFigureFlips) {
 			Some(self.rounds.before(payment_hash).is_none())
 		} else {
 			can_buy
 		};
-		let we_funded = channel.is_outbound;
-		let fresh =
-			|| payment_type::first_type(listed, can_buy, we_funded).ok_or(purchase::NoAsk::NoType);
-		match self.rounds.before(payment_hash) {
-			Some((Some(first), refusal)) => {
-				match payment_type::retry_type(listed, first, refusal, can_buy, we_funded) {
-					Retry::With(payment_type) => Ok(payment_type),
-					Retry::Fresh => fresh(),
-					Retry::Disagree => {
-						// Once per offer, not on every busy tick (review of the G7 wiring, N2).
-						if self.rounds.note_disagreement(payment_hash) {
-							log_warn!(
-								self.logger,
-								"{} ({})",
-								payment_type::DISAGREE_ON_CAN_BUY,
-								crate::hex_utils::to_string(&payment_hash.0)
-							);
-						}
-						fresh()
-					},
-					Retry::Stop => Err(purchase::NoAsk::Stop),
+		let before = self.rounds.before(payment_hash);
+		match payment_type::choose(listed, before, can_buy, adds_nothing, channel.is_outbound) {
+			payment_type::Choice::Ask(payment_type) => Ok(payment_type),
+			payment_type::Choice::Disagree(payment_type) => {
+				// Once per offer, not on every busy tick (review of the G7 wiring, N2).
+				if self.rounds.note_disagreement(payment_hash) {
+					log_warn!(
+						self.logger,
+						"{} ({})",
+						payment_type::DISAGREE_ON_CAN_BUY,
+						crate::hex_utils::to_string(&payment_hash.0)
+					);
 				}
+				Ok(payment_type)
 			},
-			_ => fresh(),
+			payment_type::Choice::NoType => Err(purchase::NoAsk::NoType),
+			payment_type::Choice::Stop => Err(purchase::NoAsk::Stop),
 		}
 	}
 
