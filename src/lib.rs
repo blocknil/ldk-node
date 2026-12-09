@@ -4120,6 +4120,8 @@ impl Node {
 		feerate_per_kw: u32, pays_its_share: bool,
 	) -> Result<(), String> {
 		use lightning::ln::liquidity_ads::{PaymentDetails, RequestFunds};
+		// Asked by the test, not the wallet: its round is signed as before F12.
+		self.on_the_fly.test_hook_request(payment_hash);
 		let rates = self.channel_manager.peer_will_fund_rates(provider).ok_or("no rates")?;
 		let request = RequestFunds {
 			requested_sats,
@@ -4150,6 +4152,12 @@ impl Node {
 		self.on_the_fly.feerate_bounds()
 	}
 
+	/// bLIP-36 F9, stage F design §10 J: what a customer that initiates the splice and adds
+	/// nothing of its own pays toward its fee at `funding_feerate_per_kw`, as the seller counts it.
+	pub fn blip36_test_initiator_fee_share_sats(&self, funding_feerate_per_kw: u32) -> u64 {
+		on_the_fly::seller::initiator_fee_share_sats(funding_feerate_per_kw)
+	}
+
 	/// bLIP-36 F8: as a customer, gives up the funding request on `channel_id` (its `tx_abort`
 	/// after a `cancel_on_the_fly_funding`). Stands in for the wallet's own until F12.
 	pub fn blip36_test_end_request(
@@ -4158,24 +4166,6 @@ impl Node {
 		self.channel_manager
 			.cancel_funding_contributed(channel_id, provider)
 			.map_err(|e| format!("{:?}", e))
-	}
-
-	/// bLIP-36 F10: as a provider, stands in for F9's signing until it is built: `customer`'s
-	/// `payment_hash` is signed for `funding_txid` on `channel_id`, its live parts taking
-	/// `fees_msat` in order; with `locked`, its funding is locked and the relay is tried.
-	pub fn blip36_test_sign_purchase(
-		&self, customer: PublicKey, payment_hash: lightning::types::payment::PaymentHash,
-		channel_id: lightning::ln::types::ChannelId, funding_txid: bitcoin::Txid,
-		fees_msat: Vec<u64>, locked: bool,
-	) -> Result<(), String> {
-		self.runtime.block_on(self.on_the_fly.test_sign_purchase(
-			customer,
-			payment_hash,
-			channel_id,
-			funding_txid,
-			fees_msat,
-			locked,
-		))
 	}
 
 	/// bLIP-36 F10: as a wallet, the `funding_fee` (`fee_msat`, funding txid) each part of
@@ -4201,12 +4191,6 @@ impl Node {
 		self.on_the_fly.test_hold_asks(hold);
 	}
 
-	/// Stage F 5/7: as a provider, waits `delay` before F8 cancels a sale at its signing step
-	/// (until F9 signs sales), so that the wallet's signing step runs first.
-	pub fn blip36_test_delay_sale_cancel(&self, delay: Option<Duration>) {
-		self.on_the_fly.set_test_sale_cancel_delay(delay);
-	}
-
 	/// Every bLIP-36 message this node received, in order (4/8).
 	pub fn blip36_test_peer_received(&self) -> Vec<on_the_fly::Blip36TestMessage> {
 		self.on_the_fly.test_received()
@@ -4226,6 +4210,14 @@ impl Node {
 		&self, customer: PublicKey, payment_hash: lightning::types::payment::PaymentHash,
 	) -> Vec<(lightning::ln::channelmanager::InterceptId, String)> {
 		self.on_the_fly.test_stored_parts(customer, payment_hash).await
+	}
+
+	/// bLIP-36 F9: the funding txid of `customer`'s `payment_hash` record as saved in this node's
+	/// store, `None` if it has none.
+	pub async fn blip36_test_stored_funding(
+		&self, customer: PublicKey, payment_hash: lightning::types::payment::PaymentHash,
+	) -> Option<bitcoin::Txid> {
+		self.on_the_fly.test_stored_funding(customer, payment_hash).await
 	}
 
 	/// Sends `peer` a `will_fail_htlc` for its offer `id`, or with `malformed`
@@ -4250,6 +4242,38 @@ impl Node {
 		&self, payment_hash: lightning::types::payment::PaymentHash,
 	) -> Vec<lightning::ln::channelmanager::InterceptId> {
 		self.held_payments.test_held(&payment_hash)
+	}
+
+	/// bLIP-36 F9's gate: holds this provider's next sales in phase C before its accept (the
+	/// request answered, coins not yet chosen), or lets them go. Event handling waits meanwhile.
+	pub fn blip36_test_hold_sales_before_accept(&self, hold: bool) {
+		self.on_the_fly.test_hold_accept.hold(hold)
+	}
+
+	/// bLIP-36 F9's gate: holds this provider's sales in phase C at the signing step (accepted
+	/// and negotiated, not signed), or lets them go. Event handling waits meanwhile.
+	pub fn blip36_test_hold_sales_at_signing(&self, hold: bool) {
+		self.on_the_fly.test_hold_signing.hold(hold)
+	}
+
+	/// bLIP-36 F9: this provider's purchases, by funding txid: customer, funding txid, the fee
+	/// owed in msat, and the state (`Signed`, `Locked`, `Paid`, `Unpaid`, `Void`).
+	pub fn blip36_test_purchases(&self) -> Vec<(PublicKey, bitcoin::Txid, u64, String)> {
+		self.on_the_fly
+			.test_purchases()
+			.into_iter()
+			.map(|p| (p.customer, p.funding_txid, p.fee_owed_msat, format!("{:?}", p.state)))
+			.collect()
+	}
+
+	/// bLIP-36 F9: every save of a purchase fails before its write while set.
+	pub fn blip36_test_fail_purchase_saves(&self, fail: bool) {
+		self.on_the_fly.test_fail_purchase_saves(fail)
+	}
+
+	/// bLIP-36 F9's gate: how many sales wait at either hold.
+	pub fn blip36_test_sales_held(&self) -> usize {
+		self.on_the_fly.test_hold_accept.waiting() + self.on_the_fly.test_hold_signing.waiting()
 	}
 
 	/// Holds this node's bLIP-36 record saves back before their write, or lets them go (4/8).

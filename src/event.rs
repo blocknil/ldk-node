@@ -1080,6 +1080,9 @@ where
 				) {
 					return;
 				}
+				// F9's gate: a test holds the sale here, in phase C before our accept.
+				#[cfg(feature = "blip36-test-peer")]
+				self.on_the_fly.test_hold_accept.pass().await;
 				(payment_hash, added_sats)
 			},
 		};
@@ -2998,6 +3001,9 @@ where
 					.handle_channel_ready(user_channel_id, &channel_id, &counterparty_node_id)
 					.await;
 
+				// Blocknil patch (bLIP-36 F9): the purchase this lock funded is locked, and its
+				// record with it, before the relay below reads the record.
+				self.on_the_fly.check_sales().await;
 				// Blocknil patch (bLIP-36 F10): a purchase this lock funded is relayed first, before
 				// any other held payment can take its room (S20; `held_payments` waits for it too).
 				self.on_the_fly.relay(Some(counterparty_node_id));
@@ -3033,6 +3039,9 @@ where
 				// Blocknil patch (bLIP-36 F8): a sale in C on the channel can't go on; its hash is
 				// failed as in B. No round is left to cancel.
 				self.on_the_fly.fail_round(&channel_id, false);
+				// Blocknil patch (bLIP-36 F9): a sale in D or E on the channel has its parts not
+				// yet relayed failed, and is void if it hadn't locked (F9 design §7).
+				self.on_the_fly.check_sales().await;
 
 				// Clean up any funding fee-rate override still pending if the channel went
 				// away before the funding transaction was generated.
@@ -3512,36 +3521,24 @@ where
 					}
 				}
 			},
-			// Blocknil patch (bLIP-36 F8): a round in which we sell funds is never signed until F9
-			// builds the signing step (its decision, its save, then the signature): signed here, a
-			// purchase would have nothing recorded and no relay (stage F design §6, "the provider
-			// never signs a purchase whose hash is not in phase C"). It is cancelled, and its hash
-			// failed (F8 design §7). bLIP-36 is off on every released build until the switch.
-			LdkEvent::FundingTransactionReadyForSigning {
-				channel_id,
-				counterparty_node_id,
-				..
-			} if self.sells_in_round_being_signed(&counterparty_node_id, &channel_id) => {
-				#[cfg(feature = "blip36-test-peer")]
-				if let Some(delay) = self.on_the_fly.test_sale_cancel_delay() {
-					tokio::time::sleep(delay).await;
-				}
-				log_error!(
-					self.logger,
-					"Not signing the funding round on channel {}: it sells funds, which this build \
-					never signs (bLIP-36 F9)",
-					channel_id,
-				);
-				if !self.on_the_fly.fail_round(&channel_id, true) {
-					self.cancel_splice(counterparty_node_id, channel_id);
-				}
-			},
 			LdkEvent::FundingTransactionReadyForSigning {
 				channel_id,
 				counterparty_node_id,
 				unsigned_transaction,
 				..
-			} => {
+			} => match async {
+				// Blocknil patch (bLIP-36 F9): a round that sells funds is signed only once its
+				// sale is saved in phase D, with its purchase; otherwise it is cancelled there
+				// (infra `docs/notes/blip36-stage-f-f9-design.md` §4).
+				if self.sells_in_round_being_signed(&counterparty_node_id, &channel_id) {
+					// F9's gate: a test holds the sale here, in phase C at the signing step.
+					#[cfg(feature = "blip36-test-peer")]
+					self.on_the_fly.test_hold_signing.pass().await;
+					return self
+						.on_the_fly
+						.sign_sale(counterparty_node_id, channel_id, &unsigned_transaction)
+						.await;
+				}
 				// Blocknil patch (bLIP-36 5/7, F12 step 11): a purchase of room is signed only
 				// with its fee owed on record; otherwise it is cancelled. Anything else is signed
 				// as usual.
@@ -3550,9 +3547,14 @@ where
 					== crate::on_the_fly::Signing::Cancel
 				{
 					self.cancel_splice(counterparty_node_id, channel_id);
-					return Ok(());
+					return false;
 				}
-				match self.wallet.sign_owned_inputs(unsigned_transaction).and_then(|tx| {
+				true
+			}
+			.await
+			{
+				false => {},
+				true => match self.wallet.sign_owned_inputs(unsigned_transaction).and_then(|tx| {
 					// Blocknil patch: the inputs of our contribution a wallet outside the node owns
 					// are signed by the signer it registered.
 					self.sign_external_funding_inputs(counterparty_node_id, channel_id, tx)
@@ -3658,7 +3660,7 @@ where
 					);
 						self.cancel_splice(counterparty_node_id, channel_id);
 					},
-				}
+				},
 			},
 			LdkEvent::SpliceNegotiated {
 				channel_id,
@@ -3739,6 +3741,9 @@ where
 				// Blocknil patch (bLIP-36 F8): a sale's round failed without its hash ending: the
 				// hash goes back to B, its timer as it was (stage F design §F8, "In phase C").
 				self.on_the_fly.negotiation_ended(&channel_id, None);
+				// Blocknil patch (bLIP-36 F9): a sale in D whose round was given up before the
+				// exchange has its parts failed at once, and is void (F9 design §7).
+				self.on_the_fly.check_sales().await;
 
 				// A round this node signed was recorded when signing; if the failed round was
 				// among them, it can no longer be broadcast, so take its record back. The
@@ -3808,6 +3813,10 @@ where
 					counterparty_node_id,
 					new_funding_txo,
 				);
+				// Blocknil patch (bLIP-36 F9): a sale's `exchanged` is saved (F9 design §7). Raised
+				// at most twice for a round; the check is idempotent, so it runs
+				// before F13's write below, which may replay the event.
+				self.on_the_fly.check_sales().await;
 				// Blocknil patch (bLIP-36 F13): `commitment_signed` exchanged, so a fee owed for
 				// this round is signed (bLIP-36 line 227), whatever the setting below. Raised again
 				// at a reestablish; a record already signed is left alone. On a failed write,

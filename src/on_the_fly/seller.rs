@@ -43,8 +43,7 @@ pub struct SellerPolicyRequest {
 	pub fee_msat: u64,
 	/// The splice's feerate, set by the customer, per 1000 weight units.
 	pub funding_feerate_per_kw: u32,
-	/// The customer's purchases that ended unpaid. Zero until stage F's F9 builds the purchase
-	/// records.
+	/// The customer's purchases that ended unpaid.
 	pub unpaid_purchases: u64,
 }
 
@@ -74,12 +73,62 @@ pub(crate) struct PurchaseCounts {
 	pub(crate) unpaid: u64,
 }
 
-/// bLIP-36 F8: the purchase counts of `customer`. **Zero until F9** (F8 design §4): F9 writes a
-/// purchase record at its phase D save, before our signature, and F8 never signs a sale (it
-/// cancels the round at the signing step), so no purchase can exist yet. F9 replaces this with
-/// a read of its records; the check on it in [`decide`] is already built.
-pub(crate) fn purchase_counts(_customer: &PublicKey) -> PurchaseCounts {
-	PurchaseCounts::default()
+/// The fee the customer owes for `request` at `funding_feerate_per_kw`, in msat (item 7): on
+/// `min(added, requested)`, which is `requested` (we never add less). `None` if it can't be
+/// computed.
+pub(crate) fn fee_owed_msat(request: &RequestFunds, funding_feerate_per_kw: u32) -> Option<u64> {
+	fees(
+		&request.funding_rate,
+		funding_feerate_per_kw,
+		request.requested_sats,
+		request.requested_sats,
+		false,
+	)
+	.ok()
+	.map(|fees| fees.total_sat().saturating_mul(1000))
+}
+
+/// bLIP-36 F9, stage F design §10 J: whether `tx`, a splice we sign as the seller, holds nothing
+/// of the customer's: every input is one of `ours` but exactly one (the shared input, the
+/// channel's funding), and every output is one of `ours` (each counted once) but exactly one
+/// (the new funding output).
+pub(crate) fn only_ours_and_shared(
+	tx: &bitcoin::Transaction, ours: Option<&lightning::ln::funding::FundingContribution>,
+) -> bool {
+	let our_inputs: Vec<bitcoin::OutPoint> =
+		ours.map(|c| c.inputs().iter().map(|i| i.outpoint()).collect()).unwrap_or_default();
+	let mut our_outputs: Vec<&bitcoin::TxOut> =
+		ours.map(|c| c.outputs().iter().chain(c.change_output()).collect()).unwrap_or_default();
+	let other_inputs = tx.input.iter().filter(|i| !our_inputs.contains(&i.previous_output)).count();
+	let mut other_outputs = 0;
+	for output in &tx.output {
+		match our_outputs.iter().position(|o| *o == output) {
+			Some(i) => {
+				our_outputs.swap_remove(i);
+			},
+			None => other_outputs += 1,
+		}
+	}
+	other_inputs == 1 && other_outputs == 1
+}
+
+/// bLIP-36 F9: `fee_msat` split across parts of `amounts_msat` as eclair splits it: in order, each
+/// part takes what is left of the fee, up to what it carries above the customer's
+/// `htlc_minimum_msat` (F9 design §6). `None` if the parts can't carry it all (item 7 checks
+/// the same sum).
+pub(crate) fn split_fee(
+	amounts_msat: &[u64], htlc_minimum_msat: u64, fee_msat: u64,
+) -> Option<Vec<u64>> {
+	let mut left = fee_msat;
+	let shares: Vec<u64> = amounts_msat
+		.iter()
+		.map(|amount| {
+			let share = left.min(amount.saturating_sub(htlc_minimum_msat));
+			left -= share;
+			share
+		})
+		.collect();
+	(left == 0).then_some(shares)
 }
 
 /// One part the answer is checked against: offered in this run, on the customer's current
@@ -241,7 +290,8 @@ pub(crate) fn decide(s: &Snapshot) -> Decision {
 	}
 	// 1b. The customer adds no funds of its own: type 128 pays from the payment, and a purchase
 	// inside a splice-in or splice-out of the customer's is not sold in stage F (review of F8,
-	// finding 4). It may pay its share of the on-chain fee as the splice's initiator, a negative
+	// finding 4): a divergence from liquidity ads ("Otherwise: MUST send `will_fund`"),
+	// approved by Esra on 2026-12-09 (`bitcoin-wallet/docs/specs.md`, "Stage F in ldk-node: F8"). It may pay its share of the on-chain fee as the splice's initiator, a negative
 	// contribution of at most that share at the round's feerate (stage F design §10 J; Esra,
 	// 2026-12-09, option a). Any output of its own would take at least the dust limit more.
 	// Paying less than 95% of the share fails the round later, at `tx_complete`, on the fee
@@ -281,15 +331,9 @@ pub(crate) fn decide(s: &Snapshot) -> Decision {
 	// 7. The parts can pay the fee (line 154): what each can carry above the customer's
 	// minimum, as eclair's `maxFees`. The fee is on `min(added, requested)`, which is
 	// `requested` (we never add less), so it doesn't depend on item 8's extra.
-	let fee_msat = match fees(
-		rate,
-		s.funding_feerate_per_kw,
-		request.requested_sats,
-		request.requested_sats,
-		false,
-	) {
-		Ok(fees) => fees.total_sat().saturating_mul(1000),
-		Err(()) => return reject(Reason::CantPayFee),
+	let fee_msat = match fee_owed_msat(request, s.funding_feerate_per_kw) {
+		Some(fee_msat) => fee_msat,
+		None => return reject(Reason::CantPayFee),
 	};
 	let payable_msat: u64 =
 		parts.iter().map(|p| p.amount_msat.saturating_sub(s.customer_htlc_minimum_msat)).sum();
@@ -378,6 +422,46 @@ pub(crate) fn added_for_room(
 
 #[cfg(test)]
 mod tests {
+
+	/// Stage F design §10 J: a splice holding only the shared input and the new funding output
+	/// (and, in the regtests, our own coins) is signed; one more input or output is the
+	/// customer's, and refused.
+	#[test]
+	fn a_splice_with_an_input_or_output_of_the_customers_is_refused() {
+		use bitcoin::hashes::Hash;
+		use bitcoin::{absolute::LockTime, transaction::Version, Amount, OutPoint, ScriptBuf};
+		use bitcoin::{Sequence, Transaction, TxIn, TxOut, Witness};
+		let input = |n: u8| TxIn {
+			previous_output: OutPoint { txid: bitcoin::Txid::from_byte_array([n; 32]), vout: 0 },
+			script_sig: ScriptBuf::new(),
+			sequence: Sequence::MAX,
+			witness: Witness::new(),
+		};
+		let output =
+			|sats: u64| TxOut { value: Amount::from_sat(sats), script_pubkey: ScriptBuf::new() };
+		let tx = |inputs: Vec<TxIn>, outputs: Vec<TxOut>| Transaction {
+			version: Version::TWO,
+			lock_time: LockTime::ZERO,
+			input: inputs,
+			output: outputs,
+		};
+		assert!(super::only_ours_and_shared(&tx(vec![input(1)], vec![output(1_000)]), None));
+		assert!(
+			!super::only_ours_and_shared(&tx(vec![input(1), input(2)], vec![output(1_000)]), None),
+			"an input of the customer's"
+		);
+		assert!(
+			!super::only_ours_and_shared(&tx(vec![input(1)], vec![output(1_000), output(5)]), None),
+			"an output of the customer's"
+		);
+		assert!(
+			!super::only_ours_and_shared(
+				&tx(vec![input(1), input(2)], vec![output(1_000), output(5)]),
+				None
+			),
+			"an input netted by its own change"
+		);
+	}
 	use super::*;
 	use bitcoin::secp256k1::{Secp256k1, SecretKey};
 	use std::cell::Cell;
@@ -724,8 +808,16 @@ mod tests {
 		assert!(!Reason::Policy.fails_the_hash());
 	}
 
+	/// F9 design §6: in order, each part up to its amount above the minimum; the fee 0 gives
+	/// zero shares; a part at its minimum carries nothing; a fee the parts can't carry is `None`.
 	#[test]
-	fn purchase_counts_are_empty_until_f9() {
-		assert_eq!(purchase_counts(&customer()), PurchaseCounts::default());
+	fn the_fee_is_split_in_order_up_to_each_parts_room_above_the_minimum() {
+		assert_eq!(split_fee(&[5_000, 3_000], 1_000, 6_000), Some(vec![4_000, 2_000]));
+		assert_eq!(split_fee(&[5_000, 3_000], 1_000, 3_000), Some(vec![3_000, 0]));
+		assert_eq!(split_fee(&[5_000], 1_000, 4_000), Some(vec![4_000]));
+		assert_eq!(split_fee(&[5_000, 3_000], 1_000, 0), Some(vec![0, 0]));
+		assert_eq!(split_fee(&[1_000, 3_000], 1_000, 2_000), Some(vec![0, 2_000]));
+		assert_eq!(split_fee(&[500, 3_000], 1_000, 2_000), Some(vec![0, 2_000]));
+		assert_eq!(split_fee(&[5_000, 3_000], 1_000, 6_001), None);
 	}
 }
