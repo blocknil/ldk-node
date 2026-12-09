@@ -88,8 +88,7 @@ pub(crate) enum Retry {
 }
 
 /// The log line for [`Retry::Disagree`] (Esra, 2026-12-09).
-pub(crate) const DISAGREE_ON_CAN_BUY: &str =
-	"provider and wallet disagree on can_buy: our 130 was refused while our figure says we can pay; no 128 is sent (bLIP-36 line 219)";
+pub(crate) const DISAGREE_ON_CAN_BUY: &str = "provider refused our 130 while our figure says we can pay: provider and wallet disagree on can_buy, or it refused for another reason (busy, feerate, policy), or a seller added more than requested and we could not pay at that (accepted by Esra, 2026-12-09); no 128 is sent (bLIP-36 line 219)";
 
 /// What follows the first request, with `first`, refused as `refusal`. Never more than two
 /// requests per offer (Esra, 2026-12-02 and 2026-12-08, §14 item 4): call this for the first

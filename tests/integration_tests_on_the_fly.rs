@@ -1869,14 +1869,18 @@ fn cancels_received(s: &Setup) -> usize {
 /// is sold) keeps it offered, for a later request. The customer then ends its round.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_not_funded_is_cancelled_and_its_hash_failed_or_kept_by_cause() {
-	let (s, payment_hash, part, channel_id, floor) = offered_for_sale(None).await;
+	// A customer that can't pay from its balance, so its 128 reaches the policy (since G7 a
+	// 128 from one that can is refused first, bLIP-36 line 184).
+	let (s, payment_hash, part, channel_id, floor, requested) =
+		offered_to_a_customer_that_cannot_pay(None).await;
 	let provider = s.provider.node_id();
 
 	// No policy: cancelled, the hash kept.
 	s.customer
-		.blip36_test_request_funding(&provider, &channel_id, payment_hash, 150_000, floor)
+		.blip36_test_request_funding(&provider, &channel_id, payment_hash, requested, floor)
 		.unwrap();
 	until("the cancel", || cancels_received(&s) == 1).await;
+	assert!(cancelled_for(&s, "funding rejected by policy"));
 	tokio::time::sleep(Duration::from_secs(2)).await;
 	assert_eq!(s.parts(payment_hash)[0].2, "Offered", "kept for a later request");
 	assert!(s.provider.blip36_test_next_hop(part).is_some(), "still held");
@@ -1915,7 +1919,7 @@ async fn negotiated_then_cancelled_at_signing(pays_its_share: bool) {
 	// A customer that can't pay from its balance: since G7 a 128 from one that can is refused
 	// (bLIP-36 line 184).
 	let (s, payment_hash, part, channel_id, floor, requested) =
-		offered_to_a_customer_that_cannot_pay().await;
+		offered_to_a_customer_that_cannot_pay(Some(true)).await;
 	let provider = s.provider.node_id();
 	let value = |node: &TestNode| {
 		node.list_channels()
@@ -2542,16 +2546,24 @@ async fn a_customer_that_can_pay_is_refused_128_and_sold_130() {
 	s.stop();
 }
 
-/// G7: a provider that sells at [`sale_rate`] with a policy that says yes, and a customer that
-/// can't pay a purchase's fee from its balance: it first pays the provider all it can but 2,000
-/// sats, which leaves it its reserve and those. Then one payment offered to it that doesn't fit:
-/// 3,000 sats more than the provider's room to it, within the channel's 300,000. Returns the
-/// setup, the hash, its part, the customer's channel, the provider's lowest feerate and the
-/// amount to request (the payment's, in sats).
+/// G7: a provider that sells at [`sale_rate`], with `policy` set if given, and a customer that
+/// can't pay a purchase's fee from its balance: it first pays the provider all it can but 4,000
+/// sats, which leaves it its 3,000-sat reserve and those, about 7,000. Then one payment offered
+/// to it that doesn't fit: 3,000 sats more than the provider's room to it, within the channel's
+/// 300,000, so about 296,000. Returns the setup, the hash, its part, the customer's channel, the
+/// provider's lowest feerate and the amount to request (the payment's, in sats).
+///
+/// The 7,000 sits in the window a 128 needs (review of G7, R3): above its share and the reserve
+/// the splice raises (about 152 + 5,960, 1% of the new value), so its own rust-lightning goes on
+/// past `splice_ack` when it pays its share; and below what `can_buy` asks (about 1,650 of fee,
+/// the share and that reserve, 7,760), so it can't buy with 130. The second is asserted here.
 async fn offered_to_a_customer_that_cannot_pay(
+	policy: Option<bool>,
 ) -> (Setup, PaymentHash, InterceptId, ldk_node::lightning::ln::types::ChannelId, u32, u64) {
 	let s = setup_rate(true, true, false, None, None, Some(sale_rate())).await;
-	s.provider.set_on_the_fly_funding_seller_policy(Arc::new(|_| true));
+	if let Some(sell) = policy {
+		s.provider.set_on_the_fly_funding_seller_policy(Arc::new(move |_| sell));
+	}
 	let provider = s.provider.node_id();
 	let channel_with = |node: &TestNode, peer| {
 		node.list_channels().into_iter().find(|c| c.counterparty.node_id == peer).unwrap()
@@ -2560,7 +2572,7 @@ async fn offered_to_a_customer_that_cannot_pay(
 	let description =
 		Bolt11InvoiceDescription::Direct(Description::new("drain".to_string()).unwrap());
 	let drain =
-		s.provider.bolt11_payment().receive(limit_msat - 2_000_000, &description, 3600).unwrap();
+		s.provider.bolt11_payment().receive(limit_msat - 4_000_000, &description, 3600).unwrap();
 	s.customer.bolt11_payment().send(&drain, None).unwrap();
 	wait_for(&s.customer, "the drain", |e| matches!(e, Event::PaymentSuccessful { .. })).await;
 	let room_msat = channel_with(&s.provider, s.customer.node_id()).next_outbound_htlc_limit_msat;
@@ -2571,16 +2583,22 @@ async fn offered_to_a_customer_that_cannot_pay(
 	let part = s.parts(payment_hash)[0].0;
 	let channel_id = channel_with(&s.customer, provider).channel_id;
 	let (floor, _) = s.provider.blip36_test_seller_feerate_bounds().unwrap();
-	(s, payment_hash, part, channel_id, floor, amount_msat / 1000)
+	let requested = amount_msat / 1000;
+	assert_eq!(
+		s.customer.blip36_test_can_buy(&provider, &channel_id, requested, floor),
+		Ok(Some(false)),
+		"can't buy with 130"
+	);
+	(s, payment_hash, part, channel_id, floor, requested)
 }
 
 /// G7: a customer without the balance to pay asking with 130 is refused, its payment kept
 /// offered; asking again with 128, it is sold. The customer first pays the provider nearly all
-/// it can, leaving it a few thousand sats above its reserve.
+/// it can (see [`offered_to_a_customer_that_cannot_pay`]).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_customer_that_cannot_pay_is_refused_130_and_sold_128() {
 	let (s, payment_hash, part, channel_id, floor, requested) =
-		offered_to_a_customer_that_cannot_pay().await;
+		offered_to_a_customer_that_cannot_pay(Some(true)).await;
 	let provider = s.provider.node_id();
 	assert_eq!(
 		s.customer.blip36_test_can_buy(&provider, &channel_id, requested, floor),
