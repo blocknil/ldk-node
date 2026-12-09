@@ -1632,8 +1632,15 @@ where
 				onion_fields,
 				counterparty_skimmed_fee_msat,
 				receiving_channel_ids,
+				update_add_custom_tlvs,
 				..
 			} => {
+				// Blocknil patch (bLIP-36 F10, tests only): what each part's `update_add_htlc`
+				// carried, for a regtest to read `funding_fee` at the wallet (F14 checks it).
+				#[cfg(feature = "blip36-test-peer")]
+				self.on_the_fly.test_note_claimable(payment_hash, &update_add_custom_tlvs);
+				#[cfg(not(feature = "blip36-test-peer"))]
+				let _ = update_add_custom_tlvs;
 				let (payment_id, mut payment_info) =
 					self.resolve_inbound_payment_id(payment_id, &payment_hash).await?;
 
@@ -2338,7 +2345,15 @@ where
 					prober.handle_background_probe_failed(&path, payment_id);
 				}
 			},
-			LdkEvent::HTLCHandlingFailed { failure_type, failure_reason, .. } => {
+			LdkEvent::HTLCHandlingFailed {
+				failure_type,
+				failure_reason,
+				prev_channel_ids,
+				prev_htlc_ids,
+			} => {
+				// Blocknil patch (bLIP-36 F10): a relayed part that failed after its hand-off is
+				// matched by identity (the payer's HTLC, stage H decision 3) and ended, once.
+				self.on_the_fly.failed_back(&prev_channel_ids, &prev_htlc_ids);
 				// Blocknil patch (decision 4): log and count our forwards lost to a client who
 				// went offline before the HTLC reached their channel (see `held_payments`).
 				self.held_payments.forward_failed(&failure_type, failure_reason.as_ref());
@@ -2684,6 +2699,10 @@ where
 					);
 				}
 
+				// Blocknil patch (bLIP-36 F10): a relayed part of a purchase is credited by identity
+				// (the payer's HTLC named in `prev_htlcs`, stage H decision 3), once.
+				self.on_the_fly.forwarded(&prev_htlcs, skimmed_fee_msat);
+
 				for next_htlc in next_htlcs.iter() {
 					self.liquidity_source
 						.lsps2_service()
@@ -2877,6 +2896,9 @@ where
 					.handle_channel_ready(user_channel_id, &channel_id, &counterparty_node_id)
 					.await;
 
+				// Blocknil patch (bLIP-36 F10): a purchase this lock funded is relayed first, before
+				// any other held payment can take its room (S20; `held_payments` waits for it too).
+				self.on_the_fly.relay(Some(counterparty_node_id));
 				// Blocknil patch: a payment held for this client goes out now that their channel
 				// is ready, or bigger: a splice that locked is re-signalled as `ChannelReady`.
 				self.held_payments.release_for(counterparty_node_id);

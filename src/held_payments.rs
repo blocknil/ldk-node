@@ -1007,9 +1007,16 @@ impl HeldPayments {
 				// much room there is (on `ChannelReady`, a splice's promotion, a reconnect or the
 				// timer): only its release (`set_fee`) lifts the gate. It still fails back at its
 				// deadline below.
+				// Blocknil patch (bLIP-36 F10, S20): while the customer has a purchase whose parts
+				// aren't all relayed, nothing else of theirs goes out, so nothing takes the room
+				// they paid for first (stage F design §F10). The part waits held (it fits) or is
+				// offered on its own (it doesn't), and still fails back at its deadline. This is
+				// the one place a held part is forwarded, whatever triggered the pass: a new part,
+				// a reconnect, `set_fee`, `ChannelReady` or the timer.
+				let room_held = self.on_the_fly.holds_room(&h.customer);
 				let channel = channels
 					.iter()
-					.filter(|_| !h.gated)
+					.filter(|_| !h.gated && !room_held)
 					.filter(|c| c.is_usable && c.next_outbound_htlc_limit_msat >= forward_msat)
 					.max_by_key(|c| c.next_outbound_htlc_limit_msat);
 				if let Some(channel) = channel {

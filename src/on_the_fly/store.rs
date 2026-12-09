@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use bitcoin::hashes::{sha256, Hash, HashEngine};
 use bitcoin::secp256k1::PublicKey;
+use bitcoin::Txid;
 use lightning::chain::channelmonitor::HTLC_FAIL_BACK_BUFFER;
 use lightning::ln::channelmanager::InterceptId;
 use lightning::ln::msgs::DecodeError;
@@ -32,7 +33,7 @@ use lightning::ln::types::ChannelId;
 use lightning::types::payment::PaymentHash;
 use lightning::util::persist::KVStore;
 use lightning::util::ser::{Readable, Writeable};
-use lightning::{impl_writeable_tlv_based, io};
+use lightning::{impl_writeable_tlv_based, impl_writeable_tlv_based_enum_upgradable, io};
 
 use super::manager_writes::ManagerWrites;
 use super::Connection;
@@ -176,7 +177,65 @@ pub(crate) struct Part {
 	pub(crate) state: PartState,
 	/// `None` for a part read from the store.
 	pub(crate) origin: Option<Origin>,
+	/// bLIP-36 F9: this part's share of the purchase's fee, set at the phase D save (stage F
+	/// design §F9, "The fee split"), so a relay tried again uses the same numbers. `None` before.
+	pub(crate) fee_msat: Option<u64>,
+	/// bLIP-36 F10: where its relay is, once it was handed to rust-lightning. `None` before.
+	pub(crate) relay: Option<Relay>,
 }
+
+/// bLIP-36 F10: a part handed to rust-lightning's forwarding after the lock, and its outcome
+/// (stage F design §F10). Matched by identity only: the intercept id recomputed from the
+/// forward's previous HTLC (N1), never by amounts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Relay {
+	/// Handed off; no outcome seen yet. `incoming_cltv_expiry`: the payer's HTLC's expiry, read
+	/// at the hand-off from rust-lightning's channel details (`None` if it wasn't found there),
+	/// for the backstop. `payer`: that HTLC's channel's counterparty, read with it, so a failure
+	/// reported after the payer's channel closed is still matched by identity (review F10-rl
+	/// finding 1); `None` if it wasn't found, or for a record written before it.
+	HandedOff { incoming_cltv_expiry: Option<u32>, payer: Option<PublicKey> },
+	/// `PaymentForwarded` named it: the customer claimed it. `skimmed_msat` is what rust-lightning
+	/// reports it kept (65537), credited once.
+	Settled { skimmed_msat: u64 },
+	/// It failed after the hand-off and nothing is left to retry (§10 B). `seen`: by an event;
+	/// `false` when the expiry backstop ended it with no event seen (stage H decision 3).
+	Failed { seen: bool },
+}
+
+impl Relay {
+	/// Whether it has an outcome: settled or failed.
+	pub(crate) fn resolved(self) -> bool {
+		!matches!(self, Self::HandedOff { .. })
+	}
+}
+
+// Upgradable: a build that meets a variant added later reads the part's relay as `None` (not
+// noted) instead of refusing the store (review F10, finding 10).
+impl_writeable_tlv_based_enum_upgradable!(Relay,
+	(0, HandedOff) => { (1, incoming_cltv_expiry, option), (3, payer, option) },
+	(2, Settled) => { (0, skimmed_msat, required) },
+	(4, Failed) => { (0, seen, required) },
+);
+
+/// bLIP-36 F9: the funding a record in phase D or E pays for (stage F design §6). `locked` is a
+/// saved fact, set once (review B4): a later splice moves the channel's funding on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Funding {
+	pub(crate) channel_id: ChannelId,
+	pub(crate) funding_txid: Txid,
+	/// Both `commitment_signed` are in.
+	pub(crate) exchanged: bool,
+	/// The channel's funding became `funding_txid`.
+	pub(crate) locked: bool,
+}
+
+impl_writeable_tlv_based!(Funding, {
+	(0, channel_id, required),
+	(2, funding_txid, required),
+	(4, exchanged, required),
+	(6, locked, required),
+});
 
 /// The held state of one `(customer, payment_hash)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -200,6 +259,8 @@ pub(crate) struct Record {
 	/// `cancel_funding_contributed`, which acts on the channel, would cancel only a splice of
 	/// ours queued there (review of F8, finding 2). In memory only.
 	pub(crate) round_accepted: bool,
+	/// bLIP-36 F9: the funding a record in D or E pays for; `None` in B and C.
+	pub(crate) funding: Option<Funding>,
 }
 
 /// bLIP-36 F8: the round a record in phase C is funding: where it is and which request it
@@ -208,6 +269,40 @@ pub(crate) struct Record {
 pub(crate) struct Negotiation {
 	pub(crate) channel_id: ChannelId,
 	pub(crate) request_id: [u8; 32],
+}
+
+/// bLIP-36 F10: what [`Record::take_back`] answers for an HTLC rust-lightning raised again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TakenBack {
+	/// One of ours to fail upstream at once (stage D's restart rule).
+	Fail,
+	/// A part of a purchase (D or E): kept, to be relayed with its fee.
+	Keep,
+	/// Not ours: `held_payments` takes it.
+	NotOurs,
+}
+
+/// bLIP-36 F10: what a purchase came to once every part ended or had an outcome. Logged, and the
+/// provider's ledger reads it (stage H, H2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Outcome {
+	pub(crate) funding: Funding,
+	/// The sum of the parts' shares (F9's split).
+	pub(crate) fee_owed_msat: u64,
+	/// What rust-lightning reported it kept on the parts that settled.
+	pub(crate) fee_collected_msat: u64,
+	pub(crate) settled: usize,
+	/// Ended before the hand-off, or failed after it with an event seen.
+	pub(crate) failed: usize,
+	/// Ended by the backstop with no event seen (stage H decision 3): shown apart.
+	pub(crate) failed_unseen: usize,
+}
+
+impl Outcome {
+	/// Every part settled: the whole fee was paid.
+	pub(crate) fn paid(&self) -> bool {
+		self.failed == 0 && self.failed_unseen == 0
+	}
 }
 
 /// Why [`Record::add_offered`] didn't take a part.
@@ -232,6 +327,7 @@ impl Record {
 			deadline: None,
 			negotiation: None,
 			round_accepted: false,
+			funding: None,
 		}
 	}
 
@@ -432,18 +528,85 @@ impl Record {
 	/// "Restart"): after a restart, it hands back every HTLC it still holds, and after a crash
 	/// that lost our fail, one we had failed. A part of this record is failed at once, never held
 	/// or offered again, if the record is in B (bLIP-36 "On disconnection or restart: ... MUST
-	/// fail all matching upstream HTLCs", line 200) or the part is ended (its tombstone). Marks it
-	/// ended and returns whether the caller fails it upstream. `false` if it isn't one of ours.
-	pub(crate) fn take_back(&mut self, intercept_id: &InterceptId) -> bool {
+	/// fail all matching upstream HTLCs", line 200) or the part is ended (its tombstone).
+	///
+	/// bLIP-36 F10 (stage F design §F10, "Restart in D or E"; review, medium 1): a part of a
+	/// record in D or E that isn't ended is **kept**: it is ours to relay with its fee once the
+	/// purchase is locked, and must never reach `held_payments`, which would forward it with no
+	/// fee. One whose hand-off a crash lost (rust-lightning's manager on disk is from before the
+	/// forward) is relayed again: its relay is cleared, but only if rust-lightning still holds it
+	/// (`held`): an event replayed after the part went out again changes nothing (review F10,
+	/// finding 5).
+	pub(crate) fn take_back(&mut self, intercept_id: &InterceptId, held: bool) -> TakenBack {
 		let in_b = self.offering();
+		let funded = self.funding.is_some();
 		match self.parts.iter_mut().find(|p| &p.intercept_id == intercept_id) {
 			Some(part) if in_b || part.state == PartState::Ended => {
 				part.state = PartState::Ended;
-				true
+				TakenBack::Fail
 			},
-			// Not reached in stage D: a build refuses a record in C, D or E (`LaterPhase`).
-			_ => false,
+			Some(part) if funded => {
+				if held && part.relay.is_some() {
+					part.relay = None;
+				}
+				TakenBack::Keep
+			},
+			_ => TakenBack::NotOurs,
 		}
+	}
+
+	/// bLIP-36 F10: whether this record holds the customer's purchased room: it pays for a
+	/// funding (D or E) and has a part not yet handed off (S20, stage F design §F10).
+	pub(crate) fn awaiting_relay(&self) -> bool {
+		self.funding.is_some()
+			&& self.parts.iter().any(|p| p.state != PartState::Ended && p.relay.is_none())
+	}
+
+	/// bLIP-36 F10: the parts still to hand off.
+	pub(crate) fn to_relay(&self) -> Vec<Part> {
+		self.parts
+			.iter()
+			.filter(|p| p.state != PartState::Ended && p.relay.is_none())
+			.cloned()
+			.collect()
+	}
+
+	/// bLIP-36 F10: if every part of a record in D or E has ended or has an outcome, what the purchase
+	/// came to, and the record goes back to phase B, empty of live parts, its parts kept as
+	/// tombstones (stage F design §F9, "When every part of a record is ended or settled"), so a
+	/// payer's retry of the hash is offered again.
+	pub(crate) fn finish_if_done(&mut self) -> Option<Outcome> {
+		let funding = self.funding?;
+		if !self
+			.parts
+			.iter()
+			.all(|p| p.state == PartState::Ended || p.relay.is_some_and(Relay::resolved))
+		{
+			return None;
+		}
+		let mut outcome = Outcome {
+			funding,
+			fee_owed_msat: 0,
+			fee_collected_msat: 0,
+			settled: 0,
+			failed: 0,
+			failed_unseen: 0,
+		};
+		for part in &mut self.parts {
+			outcome.fee_owed_msat += part.fee_msat.unwrap_or(0);
+			match part.relay {
+				Some(Relay::Settled { skimmed_msat }) => {
+					outcome.settled += 1;
+					outcome.fee_collected_msat += skimmed_msat;
+				},
+				Some(Relay::Failed { seen: false }) => outcome.failed_unseen += 1,
+				_ => outcome.failed += 1,
+			}
+			part.state = PartState::Ended;
+		}
+		self.phase = Phase::Offered;
+		self.funding = None;
+		Some(outcome)
 	}
 
 	/// Whether it may be cleaned up at `now` (design §5.2): it last changed at least
@@ -458,7 +621,10 @@ impl Record {
 	/// (`channelmanager.rs:21323-21332` at `847c8885e`), so the clean-up at load would delete live
 	/// records: one more reason that mode is blocked with bLIP-36 (design §11 item 14).
 	fn removable(&self, now: u64, is_held: &(dyn Fn(&InterceptId) -> bool + Sync)) -> bool {
-		now.saturating_sub(self.changed_at) >= RECORD_MIN_AGE_SECS
+		// bLIP-36 F10: a purchase (D or E) is never removed: its parts may be out with no outcome
+		// yet, and its own end returns it to B (review F10, finding 7).
+		self.funding.is_none()
+			&& now.saturating_sub(self.changed_at) >= RECORD_MIN_AGE_SECS
 			&& self.parts.iter().all(|part| match part.state {
 				PartState::Offered | PartState::Ending => false,
 				PartState::Restored | PartState::Ended => !is_held(&part.intercept_id),
@@ -474,6 +640,8 @@ struct SavedPart {
 	amount_msat: u64,
 	cltv_expiry: u32,
 	ended: bool,
+	fee_msat: Option<u64>,
+	relay: Option<Relay>,
 }
 
 impl_writeable_tlv_based!(SavedPart, {
@@ -482,6 +650,9 @@ impl_writeable_tlv_based!(SavedPart, {
 	(4, amount_msat, required),
 	(6, cltv_expiry, required),
 	(8, ended, required),
+	// bLIP-36 F9, F10: odd, so stage D's reader skips them.
+	(9, fee_msat, option),
+	(11, relay, upgradable_option),
 });
 
 /// A record as saved, in LDK's TLV format, so later stages add odd fields without breaking this
@@ -492,6 +663,7 @@ struct SavedRecord {
 	phase: u8,
 	parts: Vec<SavedPart>,
 	changed_at: u64,
+	funding: Option<Funding>,
 }
 
 impl_writeable_tlv_based!(SavedRecord, {
@@ -500,6 +672,8 @@ impl_writeable_tlv_based!(SavedRecord, {
 	(4, phase, required),
 	(6, parts, required_vec),
 	(8, changed_at, required),
+	// bLIP-36 F9: odd.
+	(9, funding, option),
 });
 
 fn encode(key: &Key, record: &Record) -> Vec<u8> {
@@ -522,9 +696,12 @@ fn encode(key: &Key, record: &Record) -> Vec<u8> {
 				amount_msat: part.amount_msat,
 				cltv_expiry: part.cltv_expiry,
 				ended: part.state == PartState::Ended,
+				fee_msat: part.fee_msat,
+				relay: part.relay,
 			})
 			.collect(),
 		changed_at: record.changed_at,
+		funding: record.funding,
 	}
 	.encode()
 }
@@ -544,6 +721,8 @@ fn decode(mut bytes: &[u8]) -> Result<(Key, Record), DecodeError> {
 			cltv_expiry: part.cltv_expiry,
 			state: if part.ended { PartState::Ended } else { PartState::Restored },
 			origin: None,
+			fee_msat: part.fee_msat,
+			relay: part.relay,
 		})
 		.collect();
 	Ok((
@@ -555,6 +734,7 @@ fn decode(mut bytes: &[u8]) -> Result<(Key, Record), DecodeError> {
 			deadline: None,
 			negotiation: None,
 			round_accepted: false,
+			funding: saved.funding,
 		},
 	))
 }
@@ -567,8 +747,8 @@ pub(crate) enum LoadError {
 	/// A record doesn't decode (an unknown even field, an unknown phase), or isn't under its own
 	/// key. Skipping it would let its parts be held and offered again (review F2 d).
 	Undecodable(String),
-	/// A record in phase C, D or E: only stage F writes those, and this build can't relay a funded
-	/// part (design §17).
+	/// A record in phase C (never saved), or in D or E without its funding: no build writes
+	/// those (design §17; bLIP-36 F10 reads D and E).
 	LaterPhase(String),
 }
 
@@ -587,6 +767,9 @@ struct State {
 	/// [`Records::take_cancels`]: each must be cancelled at once ("a round is never left
 	/// behind", stage F design §F8).
 	cancels: Vec<(Key, Negotiation)>,
+	/// bLIP-36 F10: the records whose relay is under way (between [`Records::begin_relay`] and
+	/// [`Records::end_relay`]), so two triggers never hand the same parts off twice.
+	relaying: std::collections::HashSet<Key>,
 }
 
 /// bLIP-36 F8: a record that just had parts ended by the timer, the margin, a refusal or a
@@ -676,7 +859,16 @@ impl Records {
 					return Err(LoadError::Undecodable(store_key_read));
 				},
 			};
-			if record.phase != Phase::Offered {
+			// bLIP-36 F10: a record in D or E pays for a funding and is read (its parts are
+			// kept for the relay, `Record::take_back`). C is never saved (it is saved as B), and
+			// a D or E without its funding is not one this build wrote. F9 adds its own checks
+			// of a record in D at start (stage F design §F9, "A restart in D").
+			let readable = match record.phase {
+				Phase::Offered => true,
+				Phase::Signed | Phase::Relayed => record.funding.is_some(),
+				Phase::Negotiating => false,
+			};
+			if !readable {
 				log_error!(
 					self.logger,
 					"The bLIP-36 held record {} is in phase {:?}, which only a later build \
@@ -968,17 +1160,223 @@ impl Records {
 
 	/// bLIP-36 7/8: runs [`Record::take_back`] on the record holding `intercept_id`, if any: its
 	/// key if the caller fails the part upstream. That record's `changed_at` is set to `now`.
+	#[cfg(test)]
 	pub(crate) fn take_back(&self, intercept_id: &InterceptId, now: u64) -> Option<Key> {
+		match self.take_back_or_keep(intercept_id, now, true) {
+			Some((key, TakenBack::Fail)) => Some(key),
+			_ => None,
+		}
+	}
+
+	/// bLIP-36 F10: [`Record::take_back`] on the record holding `intercept_id`, if any, with its
+	/// key: the part is failed upstream ([`TakenBack::Fail`]) or kept for the relay
+	/// ([`TakenBack::Keep`]). `None` if it isn't ours. That record's `changed_at` is set to `now`.
+	pub(crate) fn take_back_or_keep(
+		&self, intercept_id: &InterceptId, now: u64, held: bool,
+	) -> Option<(Key, TakenBack)> {
 		let mut state = self.state.lock().expect("lock");
 		let (key, record) = state
 			.records
 			.iter_mut()
 			.find(|(_, record)| record.parts.iter().any(|p| &p.intercept_id == intercept_id))?;
-		if !record.take_back(intercept_id) {
+		let taken = record.take_back(intercept_id, held);
+		if taken == TakenBack::NotOurs {
 			return None;
 		}
 		record.changed_at = now;
-		Some(*key)
+		Some((*key, taken))
+	}
+
+	/// bLIP-36 F10 (S20): whether `customer` has a purchase whose parts aren't all handed off:
+	/// while it does, `held_payments` forwards nothing else to them, so nothing takes the room
+	/// they paid for first (stage F design §F10, review B3).
+	pub(crate) fn holds_room(&self, customer: &PublicKey) -> bool {
+		let state = self.state.lock().expect("lock");
+		state.records.iter().any(|((c, _), record)| c == customer && record.awaiting_relay())
+	}
+
+	/// bLIP-36 F10: the locked purchases with parts still to hand off, of `only` or of everyone,
+	/// with their funding and those parts; none whose relay is under way.
+	pub(crate) fn to_relay(&self, only: Option<&PublicKey>) -> Vec<(Key, Funding, Vec<Part>)> {
+		let state = self.state.lock().expect("lock");
+		state
+			.records
+			.iter()
+			.filter(|((customer, _), _)| only.map_or(true, |only| only == customer))
+			.filter(|(key, _)| !state.relaying.contains(*key))
+			.filter_map(|(key, record)| {
+				let funding = record.funding.filter(|f| f.locked)?;
+				let parts = record.to_relay();
+				(!parts.is_empty()).then(|| (*key, funding, parts))
+			})
+			.collect()
+	}
+
+	/// bLIP-36 F10: starts the relay of `key`'s record if it still has exactly the parts `ids`
+	/// to hand off (nothing ended or kept meanwhile) and no relay is under way: the record goes to
+	/// phase E, in memory; the caller saves it before the first part goes out (stage F design
+	/// §F10). Whether it started; if so, [`Self::end_relay`] must follow.
+	pub(crate) fn begin_relay(&self, key: &Key, ids: &[InterceptId], now: u64) -> bool {
+		let mut state = self.state.lock().expect("lock");
+		let state = &mut *state;
+		if state.relaying.contains(key) {
+			return false;
+		}
+		let record = match state.records.get_mut(key) {
+			Some(record) => record,
+			None => return false,
+		};
+		let same = record.funding.is_some_and(|f| f.locked)
+			&& record.to_relay().iter().map(|p| p.intercept_id).eq(ids.iter().copied());
+		if !same {
+			return false;
+		}
+		record.phase = Phase::Relayed;
+		record.changed_at = now;
+		state.relaying.insert(*key);
+		true
+	}
+
+	/// bLIP-36 F10: the relay of `key` is over (all handed off, or stopped), and the next trigger
+	/// may try what is left.
+	pub(crate) fn end_relay(&self, key: &Key) {
+		self.state.lock().expect("lock").relaying.remove(key);
+	}
+
+	/// bLIP-36 F10: sets the relay of `key`'s part `intercept_id`, if it has none yet and isn't
+	/// ended: an outcome noted during a slow save is never overwritten (re-check N3). Whether it
+	/// was set.
+	pub(crate) fn set_relay(&self, key: &Key, intercept_id: &InterceptId, relay: Relay) -> bool {
+		let mut state = self.state.lock().expect("lock");
+		let part = state
+			.records
+			.get_mut(key)
+			.and_then(|r| r.parts.iter_mut().find(|p| &p.intercept_id == intercept_id));
+		match part {
+			Some(part) if part.relay.is_none() && part.state != PartState::Ended => {
+				part.relay = Some(relay);
+				true
+			},
+			_ => false,
+		}
+	}
+
+	/// bLIP-36 F10: the relay of `key` stopped before any part went out: the record goes back to
+	/// D (re-check N2). Whether it did.
+	pub(crate) fn unbegin_relay(&self, key: &Key, now: u64) -> bool {
+		let mut state = self.state.lock().expect("lock");
+		match state.records.get_mut(key) {
+			Some(record)
+				if record.phase == Phase::Relayed
+					&& record.parts.iter().all(|p| p.relay.is_none()) =>
+			{
+				record.phase = Phase::Signed;
+				record.changed_at = now;
+				true
+			},
+			_ => false,
+		}
+	}
+
+	/// bLIP-36 F10: a part of a locked purchase that rust-lightning no longer holds before any
+	/// hand-off (it failed it itself, near its expiry): the whole hash is failed, as no part may
+	/// go out without the others (all or none). Ends every part of `key` not yet handed off and
+	/// returns them, for the caller to fail upstream once.
+	pub(crate) fn end_unrelayed(&self, key: &Key, now: u64) -> (Vec<InterceptId>, Option<Outcome>) {
+		let mut state = self.state.lock().expect("lock");
+		let record = match state.records.get_mut(key) {
+			Some(record) if record.funding.is_some() => record,
+			_ => return (Vec::new(), None),
+		};
+		record.changed_at = now;
+		let mut ended = Vec::new();
+		for part in
+			record.parts.iter_mut().filter(|p| p.state != PartState::Ended && p.relay.is_none())
+		{
+			part.state = PartState::Ended;
+			ended.push(part.intercept_id);
+		}
+		let done = record.finish_if_done();
+		(ended, done)
+	}
+
+	/// bLIP-36 F10: the parts handed off with no outcome yet, with their record's key.
+	pub(crate) fn handed_off(&self) -> Vec<(Key, Part)> {
+		let state = self.state.lock().expect("lock");
+		state
+			.records
+			.iter()
+			.filter(|(_, record)| record.funding.is_some())
+			.flat_map(|(key, record)| {
+				record
+					.parts
+					.iter()
+					.filter(|p| {
+						p.state != PartState::Ended
+							&& matches!(p.relay, Some(Relay::HandedOff { .. }))
+					})
+					.map(move |p| (*key, p.clone()))
+			})
+			.collect()
+	}
+
+	/// bLIP-36 F10: the handed-off part whose payer HTLC is `htlc_id` on `channel_id`, by the payer
+	/// saved at the hand-off: for a failure reported once that channel is no longer listed.
+	pub(crate) fn handed_off_by(
+		&self, channel_id: &ChannelId, htlc_id: u64,
+	) -> Option<InterceptId> {
+		self.handed_off().into_iter().find_map(|(_, part)| {
+			let Some(Relay::HandedOff { payer: Some(payer), .. }) = part.relay else { return None };
+			let id = super::relay::intercept_id_of(htlc_id, channel_id, &payer);
+			(id == part.intercept_id).then_some(id)
+		})
+	}
+
+	/// bLIP-36 F10, the backstop (stage H decision 3): the handed-off parts with no outcome past
+	/// their payer HTLC's expiry at `height`, with that expiry. A part whose payer HTLC wasn't
+	/// found at the hand-off uses its own expiry plus `no_incoming` blocks.
+	pub(crate) fn past_backstop(
+		&self, height: u32, no_incoming: u32,
+	) -> Vec<(Key, InterceptId, u32)> {
+		self.handed_off()
+			.into_iter()
+			.filter_map(|(key, part)| {
+				let expiry = match part.relay {
+					Some(Relay::HandedOff { incoming_cltv_expiry: Some(expiry), .. }) => expiry,
+					_ => part.cltv_expiry.saturating_add(no_incoming),
+				};
+				(height > expiry).then_some((key, part.intercept_id, expiry))
+			})
+			.collect()
+	}
+
+	/// bLIP-36 F10: records the outcome of the part `intercept_id`, matched by identity only
+	/// (stage H decision 3), once: a part already settled is never credited again, so a replayed
+	/// `PaymentForwarded` changes nothing. Taken by a part handed off, or by one of a record in E
+	/// with no relay noted (it went out before a crash lost the note). The key of the record changed, if any, and the purchase's outcome if it is now done (the
+	/// record is then back in phase B).
+	pub(crate) fn resolve(
+		&self, intercept_id: &InterceptId, outcome: Relay, now: u64,
+	) -> Option<(Key, Option<Outcome>)> {
+		debug_assert!(outcome.resolved());
+		let mut state = self.state.lock().expect("lock");
+		let (key, record) = state.records.iter_mut().find(|(_, record)| {
+			record.funding.is_some() && record.parts.iter().any(|p| &p.intercept_id == intercept_id)
+		})?;
+		let in_e = record.phase == Phase::Relayed;
+		let part = record.parts.iter_mut().find(|p| &p.intercept_id == intercept_id)?;
+		let takes = match (part.relay, outcome) {
+			(Some(Relay::HandedOff { .. }), _) => true,
+			(None, _) => in_e && part.state != PartState::Ended,
+			_ => false,
+		};
+		if !takes {
+			return None;
+		}
+		part.relay = Some(outcome);
+		record.changed_at = now;
+		let done = record.finish_if_done();
+		Some((*key, done))
 	}
 
 	/// bLIP-36 F8: the rounds to cancel, of records that left C because their hash ended.
@@ -1272,6 +1670,8 @@ mod tests {
 			cltv_expiry: 800_000 + id as u32,
 			state,
 			origin: None,
+			fee_msat: None,
+			relay: None,
 		}
 	}
 
@@ -1283,6 +1683,7 @@ mod tests {
 			deadline: None,
 			negotiation: None,
 			round_accepted: false,
+			funding: None,
 		}
 	}
 
@@ -1411,6 +1812,7 @@ mod tests {
 			phase: 5,
 			parts: Vec::new(),
 			changed_at: NOW,
+			funding: None,
 		}
 		.encode();
 		let unknown_even = with_extra_tlv(good.clone(), &[10u8, 1, 0]);
@@ -1439,6 +1841,7 @@ mod tests {
 				phase: phase.to_byte(),
 				parts: Vec::new(),
 				changed_at: NOW,
+				funding: None,
 			};
 			write_raw(&store, &store_key(&key), saved.encode());
 			let records = Records::new(store, logger());
@@ -1447,6 +1850,269 @@ mod tests {
 				Err(LoadError::LaterPhase(store_key(&key)))
 			);
 		}
+	}
+
+	fn funding(locked: bool) -> Funding {
+		Funding {
+			channel_id: ChannelId([7; 32]),
+			funding_txid: Txid::from_byte_array([8; 32]),
+			exchanged: true,
+			locked,
+		}
+	}
+
+	/// bLIP-36 F10: a record in D with its parts' shares, locked; one part has two shares.
+	fn purchase(locked: bool) -> Record {
+		let mut record = record(
+			Phase::Signed,
+			vec![part(1, PartState::Restored), part(2, PartState::Restored)],
+			NOW,
+		);
+		record.parts[0].fee_msat = Some(100);
+		record.parts[1].fee_msat = Some(200);
+		record.funding = Some(funding(locked));
+		record
+	}
+
+	fn records_with(key: Key, record: Record) -> Records {
+		let records = Records::new(store(), logger());
+		records.state.lock().unwrap().records.insert(key, record);
+		records
+	}
+
+	#[test]
+	fn a_purchases_part_raised_again_is_kept_and_a_lost_hand_off_is_cleared() {
+		let mut record = purchase(false);
+		let handed = Relay::HandedOff { incoming_cltv_expiry: None, payer: None };
+		record.parts[1].relay = Some(handed);
+		// An event replayed after the part went out again (rust-lightning no longer holds it):
+		// kept, its relay untouched.
+		assert_eq!(record.take_back(&InterceptId([2; 32]), false), TakenBack::Keep);
+		assert_eq!(record.parts[1].relay, Some(handed), "not cleared");
+		assert_eq!(record.take_back(&InterceptId([1; 32]), true), TakenBack::Keep);
+		assert_eq!(record.parts[0].state, PartState::Restored, "not ended");
+		// rust-lightning hands back a part we handed off: its manager on disk is from before.
+		assert_eq!(record.take_back(&InterceptId([2; 32]), true), TakenBack::Keep);
+		assert_eq!(record.parts[1].relay, None, "relayed again");
+		assert_eq!(record.take_back(&InterceptId([3; 32]), true), TakenBack::NotOurs);
+		// A tombstone of a purchase still fails.
+		record.parts[0].state = PartState::Ended;
+		assert_eq!(record.take_back(&InterceptId([1; 32]), true), TakenBack::Fail);
+	}
+
+	#[test]
+	fn the_room_is_held_only_while_a_part_awaits_its_hand_off() {
+		let key = (customer(1), PaymentHash([1; 32]));
+		let records = records_with(key, purchase(false));
+		assert!(records.holds_room(&customer(1)), "signed, not locked: held");
+		assert!(!records.holds_room(&customer(2)));
+		assert!(records.to_relay(None).is_empty(), "not locked: nothing to relay");
+		records.state.lock().unwrap().records.get_mut(&key).unwrap().funding = Some(funding(true));
+		let to_relay = records.to_relay(Some(&customer(1)));
+		assert_eq!(to_relay.len(), 1);
+		assert_eq!(to_relay[0].2.len(), 2);
+		assert!(records.to_relay(Some(&customer(2))).is_empty());
+		let ids = [InterceptId([1; 32]), InterceptId([2; 32])];
+		assert!(!records.begin_relay(&key, &ids[..1], NOW), "a changed record isn't relayed");
+		assert!(records.begin_relay(&key, &ids, NOW));
+		assert_eq!(records.get(&key).unwrap().phase, Phase::Relayed);
+		assert!(!records.begin_relay(&key, &ids, NOW), "one relay at a time");
+		assert!(records.to_relay(None).is_empty(), "under way");
+		for id in &ids {
+			assert!(records.holds_room(&customer(1)));
+			let handed = Relay::HandedOff { incoming_cltv_expiry: Some(900), payer: None };
+			assert!(records.set_relay(&key, id, handed));
+		}
+		assert!(!records.holds_room(&customer(1)), "all handed off");
+		records.end_relay(&key);
+		assert!(records.to_relay(None).is_empty());
+		assert_eq!(records.handed_off().len(), 2);
+	}
+
+	#[test]
+	fn a_failure_on_a_closed_payer_channel_is_matched_by_the_payer_saved_at_the_hand_off() {
+		use lightning::util::ser::{MaybeReadable, Writeable};
+		let key = (customer(1), PaymentHash([1; 32]));
+		let mut record = purchase(true);
+		record.phase = Phase::Relayed;
+		let channel = ChannelId([7; 32]);
+		let payer = customer(3);
+		// The parts' intercept ids are those of payer HTLCs 4 and 5 on `channel`.
+		record.parts[0].intercept_id = super::super::relay::intercept_id_of(4, &channel, &payer);
+		record.parts[1].intercept_id = super::super::relay::intercept_id_of(5, &channel, &payer);
+		let saved = Relay::HandedOff { incoming_cltv_expiry: Some(900), payer: Some(payer) };
+		record.parts[0].relay = Some(saved);
+		record.parts[1].relay =
+			Some(Relay::HandedOff { incoming_cltv_expiry: Some(900), payer: None });
+		let first = record.parts[0].intercept_id;
+		let records = records_with(key, record);
+		assert_eq!(records.handed_off_by(&channel, 4), Some(first));
+		assert_eq!(
+			records.handed_off_by(&channel, 5),
+			None,
+			"no payer saved: left to the backstop"
+		);
+		assert_eq!(records.handed_off_by(&channel, 6), None, "another HTLC");
+		assert_eq!(records.handed_off_by(&ChannelId([8; 32]), 4), None, "another channel");
+		// The payer is saved with the relay and read back.
+		let read = Relay::read(&mut &saved.encode()[..]).unwrap();
+		assert_eq!(read, Some(saved));
+		records.resolve(&first, Relay::Failed { seen: true }, NOW);
+		assert_eq!(records.handed_off_by(&channel, 4), None, "resolved: no longer handed off");
+	}
+
+	#[test]
+	fn the_backstop_takes_a_part_past_its_payers_expiry_or_its_own_plus_the_margin() {
+		let key = (customer(1), PaymentHash([1; 32]));
+		let mut record = purchase(true);
+		record.phase = Phase::Relayed;
+		// Part 1: its payer HTLC expires at 900. Part 2: not found at the hand-off; its own
+		// expiry plus the margin.
+		record.parts[0].relay =
+			Some(Relay::HandedOff { incoming_cltv_expiry: Some(900), payer: None });
+		record.parts[1].relay = Some(Relay::HandedOff { incoming_cltv_expiry: None, payer: None });
+		let own = record.parts[1].cltv_expiry;
+		let (first, second) = (record.parts[0].intercept_id, record.parts[1].intercept_id);
+		let records = records_with(key, record);
+		assert!(records.past_backstop(900, 144).is_empty(), "at the expiry: not yet");
+		assert_eq!(records.past_backstop(901, 144), vec![(key, first, 900)]);
+		assert!(!records.past_backstop(own + 144, 144).iter().any(|(_, id, _)| id == &second));
+		assert!(records.past_backstop(own + 145, 144).contains(&(key, second, own + 144)));
+		// Resolved by an event first: the backstop never takes it.
+		records.resolve(&first, Relay::Settled { skimmed_msat: 0 }, NOW);
+		assert!(!records.past_backstop(own + 145, 144).iter().any(|(_, id, _)| id == &first));
+	}
+
+	#[test]
+	fn a_record_whose_purchase_is_unresolved_is_never_cleaned_up() {
+		let mut record = purchase(true);
+		record.phase = Phase::Relayed;
+		for p in record.parts.iter_mut() {
+			p.state = PartState::Restored;
+			p.relay = Some(Relay::HandedOff { incoming_cltv_expiry: Some(900), payer: None });
+		}
+		let old = record.changed_at + RECORD_MIN_AGE_SECS + 1;
+		assert!(!record.removable(old, &|_| false), "funded: kept");
+		record.funding = None;
+		assert!(record.removable(old, &|_| false));
+	}
+
+	#[test]
+	fn a_relay_stopped_before_any_hand_off_goes_back_to_d_and_an_outcome_is_never_overwritten() {
+		let key = (customer(1), PaymentHash([1; 32]));
+		let mut record = purchase(true);
+		record.phase = Phase::Relayed;
+		let (first, second) = (record.parts[0].intercept_id, record.parts[1].intercept_id);
+		let records = records_with(key, record);
+		assert!(records.unbegin_relay(&key, NOW), "nothing out: back to D");
+		assert_eq!(records.get(&key).unwrap().phase, Phase::Signed);
+		assert!(!records.unbegin_relay(&key, NOW), "already D");
+		records.state.lock().unwrap().records.get_mut(&key).unwrap().phase = Phase::Relayed;
+		let handed = Relay::HandedOff { incoming_cltv_expiry: Some(900), payer: None };
+		assert!(records.set_relay(&key, &first, handed));
+		assert!(!records.unbegin_relay(&key, NOW), "a part is out: stays E");
+		// A part resolved during the save keeps its outcome.
+		records.resolve(&second, Relay::Failed { seen: true }, NOW);
+		assert!(!records.set_relay(&key, &second, handed));
+		let parts = &records.get(&key).unwrap().parts;
+		assert_ne!(parts[1].relay, Some(handed), "not overwritten");
+	}
+
+	#[test]
+	fn an_outcome_is_matched_by_identity_credited_once_and_ends_the_purchase() {
+		let key = (customer(1), PaymentHash([1; 32]));
+		let mut record = purchase(true);
+		record.phase = Phase::Relayed;
+		for p in &mut record.parts {
+			p.relay = Some(Relay::HandedOff { incoming_cltv_expiry: Some(900), payer: None });
+		}
+		let records = records_with(key, record);
+		let settled = Relay::Settled { skimmed_msat: 100 };
+		assert_eq!(records.resolve(&InterceptId([9; 32]), settled, NOW), None, "not a part");
+		assert_eq!(records.resolve(&InterceptId([1; 32]), settled, NOW), Some((key, None)));
+		let again = Relay::Settled { skimmed_msat: 999 };
+		assert_eq!(records.resolve(&InterceptId([1; 32]), again, NOW), None, "credited once");
+		let (_, done) =
+			records.resolve(&InterceptId([2; 32]), Relay::Failed { seen: true }, NOW).unwrap();
+		let outcome = done.expect("every part has an outcome");
+		assert!(!outcome.paid());
+		assert_eq!((outcome.fee_owed_msat, outcome.fee_collected_msat), (300, 100));
+		assert_eq!((outcome.settled, outcome.failed, outcome.failed_unseen), (1, 1, 0));
+		let record = records.get(&key).unwrap();
+		assert_eq!(record.phase, Phase::Offered, "back in B");
+		assert_eq!(record.funding, None);
+		assert!(record.parts.iter().all(|p| p.state == PartState::Ended));
+		assert!(!records.holds_room(&customer(1)));
+		// A replayed event once the purchase is over changes nothing.
+		assert_eq!(records.resolve(&InterceptId([2; 32]), settled, NOW), None);
+	}
+
+	#[test]
+	fn a_part_in_e_with_no_relay_noted_takes_its_outcome_and_all_settled_is_paid() {
+		// Handed off before a crash lost the note: the record is in E, the part has no relay.
+		let key = (customer(1), PaymentHash([1; 32]));
+		let mut record = purchase(true);
+		record.phase = Phase::Relayed;
+		let records = records_with(key, record);
+		records.resolve(&InterceptId([1; 32]), Relay::Settled { skimmed_msat: 100 }, NOW).unwrap();
+		let (_, done) = records
+			.resolve(&InterceptId([2; 32]), Relay::Settled { skimmed_msat: 200 }, NOW)
+			.unwrap();
+		let outcome = done.unwrap();
+		assert!(outcome.paid());
+		assert_eq!(outcome.fee_collected_msat, 300);
+		// In D (no relay started) a part with no relay takes no outcome.
+		let records = records_with(key, purchase(true));
+		assert_eq!(records.resolve(&InterceptId([1; 32]), Relay::Failed { seen: true }, NOW), None);
+	}
+
+	#[test]
+	fn a_part_gone_before_the_hand_off_ends_the_others_and_the_purchase_unpaid() {
+		let key = (customer(1), PaymentHash([1; 32]));
+		let records = records_with(key, purchase(true));
+		let (ended, done) = records.end_unrelayed(&key, NOW);
+		assert_eq!(ended, vec![InterceptId([1; 32]), InterceptId([2; 32])]);
+		let outcome = done.unwrap();
+		assert!(!outcome.paid());
+		assert_eq!((outcome.fee_collected_msat, outcome.failed), (0, 2));
+		assert_eq!(records.get(&key).unwrap().phase, Phase::Offered);
+	}
+
+	/// bLIP-36 F9, F10: a record in D or E with its funding, its parts' shares and their relay
+	/// reads back field by field, and the load reads it; stage D's reader skips the new fields.
+	#[test]
+	fn a_funded_record_in_d_or_e_reads_back_with_its_shares_and_relays_and_loads() {
+		let key = (customer(1), PaymentHash([1; 32]));
+		let funding = Funding {
+			channel_id: ChannelId([7; 32]),
+			funding_txid: Txid::from_byte_array([8; 32]),
+			exchanged: true,
+			locked: true,
+		};
+		for phase in [Phase::Signed, Phase::Relayed] {
+			let mut record =
+				record(phase, vec![part(1, PartState::Restored), part(2, PartState::Ended)], NOW);
+			record.funding = Some(funding);
+			record.parts[0].fee_msat = Some(100);
+			record.parts[1].fee_msat = Some(0);
+			record.parts[0].relay =
+				Some(Relay::HandedOff { incoming_cltv_expiry: Some(900), payer: None });
+			record.parts[1].relay = Some(Relay::Settled { skimmed_msat: 0 });
+			let (read_key, read) = decode(&encode(&key, &record)).unwrap();
+			assert_eq!(read_key, key);
+			assert_eq!(read, as_read_back(&record));
+			assert_eq!(read.funding, Some(funding));
+			assert_eq!(read.parts[1].fee_msat, Some(0), "a zero share is kept, not dropped");
+
+			let store = store();
+			write_raw(&store, &store_key(&key), encode(&key, &record));
+			let records = Records::new(store, logger());
+			assert_eq!(runtime().block_on(records.load(NOW, &always_held)), Ok(()));
+			assert_eq!(records.get(&key).unwrap().phase, phase);
+		}
+		let mut failed = record(Phase::Offered, vec![part(1, PartState::Offered)], NOW);
+		failed.parts[0].relay = Some(Relay::Failed { seen: false });
+		assert_eq!(decode(&encode(&key, &failed)).unwrap().1.parts[0].relay, failed.parts[0].relay);
 	}
 
 	/// A store whose reads, lists, writes and removes all fail.
@@ -2310,8 +2976,8 @@ mod tests {
 		record.phase = Phase::Signed;
 		record.parts.push(part(1, PartState::Restored));
 		record.parts.push(part(2, PartState::Ended));
-		assert!(!record.take_back(&InterceptId([1; 32])));
-		assert!(record.take_back(&InterceptId([2; 32])));
+		assert_eq!(record.take_back(&InterceptId([1; 32]), true), TakenBack::NotOurs);
+		assert_eq!(record.take_back(&InterceptId([2; 32]), true), TakenBack::Fail);
 	}
 
 	#[test]

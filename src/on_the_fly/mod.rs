@@ -28,9 +28,11 @@
 //! Nothing here takes `held`, and nothing takes the records' lock under the state lock.
 
 pub(crate) mod buyer;
+pub(crate) mod funding_fee;
 pub(crate) mod manager_writes;
 pub(crate) mod msgs;
 pub(crate) mod owed;
+pub(crate) mod relay;
 pub(crate) mod seller;
 pub(crate) mod send_only;
 pub(crate) mod store;
@@ -231,6 +233,10 @@ pub(crate) struct OnTheFly {
 	/// Test only (`blip36-test-peer`): the fault `offer` meets, if any.
 	#[cfg(feature = "blip36-test-peer")]
 	test_fault: Mutex<Option<Blip36TestFault>>,
+	/// Test only (`blip36-test-peer`, F10): the `funding_fee` records of each claimable payment,
+	/// one per part, as read from its `update_add_htlc`s.
+	#[cfg(feature = "blip36-test-peer")]
+	test_funding_fees: Mutex<HashMap<PaymentHash, Vec<Option<funding_fee::FundingFee>>>>,
 	logger: Arc<Logger>,
 }
 
@@ -284,6 +290,8 @@ impl OnTheFly {
 			test_received: Mutex::new(Vec::new()),
 			#[cfg(feature = "blip36-test-peer")]
 			test_fault: Mutex::new(None),
+			#[cfg(feature = "blip36-test-peer")]
+			test_funding_fees: Mutex::new(HashMap::new()),
 			logger,
 		}
 	}
@@ -414,6 +422,8 @@ impl OnTheFly {
 			cltv_expiry: next_hop.cltv_expiry,
 			state: PartState::Offered,
 			origin: Some(Origin { run: self.run, connection }),
+			fee_msat: None,
+			relay: None,
 		};
 		#[cfg(feature = "blip36-test-peer")]
 		let refuse = self.test_fault_is(Blip36TestFault::AddRefused);
@@ -921,6 +931,8 @@ impl OnTheFly {
 			state.warnings.retain(|(to, _, _)| *to != peer);
 			state.peers.insert(peer, Peer { connection, supports });
 		});
+		// bLIP-36 F10: a purchase locked while the customer was away is relayed by the tick
+		// once their channel is reestablished (after this), not here (review F10, finding 3).
 	}
 
 	/// `peer` disconnected: ends its offers (bLIP-36 7/8), forgets it, and drops what is still
@@ -1037,9 +1049,27 @@ impl OnTheFly {
 	/// offered before. Rust-lightning doesn't raise it again for an HTLC whose `hold_htlc` flag is
 	/// set, which only its `RECONSTRUCT_HTLCS_FROM_CHANS` mode (off) leaves set on a released
 	/// part: switching that mode on is blocked on this (design §10, §11).
+	///
+	/// bLIP-36 F10: a part of a purchase (a record in D or E) is **kept**, and `true` returned
+	/// too: it is relayed with its fee once the purchase is locked, never by `held_payments`
+	/// (stage F design §F10, "Restart in D or E").
 	pub(crate) fn intercepted(self: &Arc<Self>, intercept_id: InterceptId) -> bool {
-		let key = match self.records.take_back(&intercept_id, now_secs()) {
-			Some(key) => key,
+		let held = self
+			.context
+			.get()
+			.map_or(true, |c| c.channel_manager.is_intercepted_htlc_pending(intercept_id));
+		let key = match self.records.take_back_or_keep(&intercept_id, now_secs(), held) {
+			Some((key, store::TakenBack::Fail)) => key,
+			Some((key, _keep)) => {
+				log_info!(
+					self.logger,
+					"Keeping a part of customer {}'s payment {} for its relay after a restart",
+					key.0,
+					key.1
+				);
+				self.relay(Some(key.0));
+				return true;
+			},
 			None => return false,
 		};
 		log_info!(
@@ -1574,6 +1604,79 @@ impl OnTheFly {
 			.collect()
 	}
 
+	/// bLIP-36 F10: stands in for F9 until it is built. Moves `customer`'s `payment_hash` record
+	/// to phase D, signed for `funding_txid` on `channel_id`, its parts not ended taking
+	/// `fees_msat` in order, stops its timer, and saves it; with `locked`, the funding is locked,
+	/// and the relay is tried at once. Called again with `locked`, it locks a record in D.
+	pub(crate) async fn test_sign_purchase(
+		self: &Arc<Self>, customer: PublicKey, payment_hash: PaymentHash, channel_id: ChannelId,
+		funding_txid: bitcoin::Txid, fees_msat: Vec<u64>, locked: bool,
+	) -> Result<(), String> {
+		let key = (customer, payment_hash);
+		let set = self.records.modify(&key, now_secs(), |record| {
+			let live: Vec<&mut Part> =
+				record.parts.iter_mut().filter(|p| p.state != PartState::Ended).collect();
+			if live.len() != fees_msat.len() {
+				return Err(format!("{} live parts, {} fees", live.len(), fees_msat.len()));
+			}
+			for (part, fee_msat) in live.into_iter().zip(&fees_msat) {
+				part.fee_msat = Some(*fee_msat);
+			}
+			record.leave_negotiation();
+			record.phase = Phase::Signed;
+			record.deadline = None;
+			record.funding =
+				Some(store::Funding { channel_id, funding_txid, exchanged: true, locked });
+			Ok(())
+		});
+		set.ok_or("no record")??;
+		self.records.save(&key).await.map_err(|e| e.to_string())?;
+		if locked {
+			self.relay(Some(customer));
+		}
+		Ok(())
+	}
+
+	/// bLIP-36 F10: notes the `funding_fee` of each part of a claimable payment: rust-lightning
+	/// gives each part's `update_add_htlc` TLVs, in the parts' order.
+	pub(crate) fn test_note_claimable(
+		&self, payment_hash: PaymentHash, update_add_custom_tlvs: &[Vec<(u64, Vec<u8>)>],
+	) {
+		let fees = update_add_custom_tlvs
+			.iter()
+			.map(|tlvs| {
+				tlvs.iter()
+					.find(|(typ, _)| *typ == lightning::ln::msgs::BLIP36_FUNDING_FEE_TLV_TYPE)
+					.and_then(|(_, value)| funding_fee::FundingFee::from_value(value))
+			})
+			.collect();
+		self.test_funding_fees.lock().expect("lock").insert(payment_hash, fees);
+	}
+
+	/// bLIP-36 F10: the `funding_fee` of each part of `payment_hash` when it was last claimable:
+	/// `(fee_msat, funding_txid)`, `None` for a part without one.
+	pub(crate) fn test_funding_fees(
+		&self, payment_hash: &PaymentHash,
+	) -> Option<Vec<Option<(u64, bitcoin::Txid)>>> {
+		let fees = self.test_funding_fees.lock().expect("lock");
+		fees.get(payment_hash)
+			.map(|parts| parts.iter().map(|f| f.map(|f| (f.fee_msat, f.funding_txid))).collect())
+	}
+
+	/// bLIP-36 F10: `customer`'s `payment_hash` record: its phase, whether it pays for a funding,
+	/// and each part's intercept id, state and relay.
+	pub(crate) fn test_relay_state(
+		&self, customer: PublicKey, payment_hash: PaymentHash,
+	) -> Option<(String, bool, Vec<(InterceptId, String, String)>)> {
+		let record = self.records.get(&(customer, payment_hash))?;
+		let parts = record
+			.parts
+			.iter()
+			.map(|p| (p.intercept_id, format!("{:?}", p.state), format!("{:?}", p.relay)))
+			.collect();
+		Some((format!("{:?}", record.phase), record.funding.is_some(), parts))
+	}
+
 	pub(crate) fn test_fault(&self, fault: Option<Blip36TestFault>) {
 		*self.test_fault.lock().expect("lock") = fault;
 		self.records.test_fail_saves(fault == Some(Blip36TestFault::SaveFails));
@@ -1735,6 +1838,8 @@ mod tests {
 				cltv_expiry: 800_000,
 				state: PartState::Offered,
 				origin: Some(Origin { run: on_the_fly.run, connection }),
+				fee_msat: None,
+				relay: None,
 			};
 			on_the_fly.records.update(key, now_secs(), |r| r.add_offered(part)).unwrap();
 			key
@@ -1788,6 +1893,8 @@ mod tests {
 					cltv_expiry: 800_000,
 					state: PartState::Offered,
 					origin: Some(Origin { run: on_the_fly.run, connection }),
+					fee_msat: None,
+					relay: None,
 				};
 				on_the_fly.records.update(key, now_secs(), |r| r.add_offered(part)).unwrap();
 				let _ = on_the_fly.records.while_offered(
@@ -1814,6 +1921,8 @@ mod tests {
 				cltv_expiry: 800_000,
 				state: PartState::Offered,
 				origin: Some(Origin { run: on_the_fly.run, connection }),
+				fee_msat: None,
+				relay: None,
 			};
 			let key = (peer(1), PaymentHash([1; 32]));
 			on_the_fly.records.update(key, now_secs(), |r| r.add_offered(first)).unwrap();
@@ -1898,6 +2007,8 @@ mod tests {
 						cltv_expiry: 800_000,
 						state: PartState::Offered,
 						origin: Some(Origin { run: on_the_fly.run, connection }),
+						fee_msat: None,
+						relay: None,
 					};
 					on_the_fly.records.update(key, now_secs(), |r| r.add_offered(part)).unwrap();
 					let sent = on_the_fly.records.while_offered(
@@ -1971,6 +2082,8 @@ mod tests {
 			cltv_expiry: 800_000,
 			state: PartState::Offered,
 			origin: Some(Origin { run: on_the_fly.run, connection }),
+			fee_msat: None,
+			relay: None,
 		};
 		on_the_fly.records.update(key, now_secs(), |r| r.add_offered(part)).unwrap();
 		on_the_fly.start();
