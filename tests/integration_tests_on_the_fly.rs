@@ -32,7 +32,7 @@ use ldk_node::io::sqlite_store::{SqliteStore, KV_TABLE_NAME, SQLITE_DB_FILE_NAME
 use ldk_node::{Blip36TestFault, BuildError, Builder, Event, Node, ShortOfRoom};
 use lightning::ln::channelmanager::InterceptId;
 use lightning::routing::router::RouteParametersConfig;
-use lightning::types::payment::PaymentHash;
+use lightning::types::payment::{PaymentHash, PaymentPreimage};
 use lightning::util::persist::KVStore;
 use lightning::util::ser::Writeable;
 use lightning_invoice::{Bolt11Invoice, Bolt11InvoiceDescription, Description};
@@ -373,6 +373,9 @@ async fn setup_rate(
 	let mut customer_config = random_config();
 	customer_config.node_config.on_the_fly_funding = customer_on_the_fly;
 	customer_config.node_config.trusted_peers_0conf.push(provider.node_id());
+	// Tests that hold a payment unclaimed take it with `receive_for_hash`; upstream refuses such
+	// a payment unless this is set (as `tests/common` sets it for its receiver).
+	customer_config.node_config.manually_handle_unknown_bolt11_payments = true;
 	if let Some(logs) = customer_logs {
 		customer_config.log_writer = TestLogWriter::Custom(logs);
 	}
@@ -1903,33 +1906,38 @@ async fn a_request_not_funded_is_cancelled_and_its_hash_failed_or_kept_by_cause(
 	s.stop();
 }
 
-/// bLIP-36 F8, lines 153-159 and 184-187: a request the provider funds is answered with
-/// `splice_ack` and its `will_fund`, the round is negotiated, and at signing (F8 never signs a
-/// sale: F9 does) it is cancelled and the hash failed: nothing is broadcast, and the provider's
-/// coins are free again. With the customer adding nothing, and paying its share of the
-/// on-chain fee as the splice's initiator (stage F design §10 J; Esra, 2026-12-09).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_funded_request_is_negotiated_then_cancelled_at_signing_and_its_hash_failed() {
-	for pays_its_share in [false, true] {
-		negotiated_then_cancelled_at_signing(pays_its_share).await;
-	}
+/// The value of `channel_id` as `node` sees it, in sats.
+fn channel_value(node: &TestNode, channel_id: &ldk_node::lightning::ln::types::ChannelId) -> u64 {
+	node.list_channels()
+		.into_iter()
+		.find(|c| &c.channel_id == channel_id)
+		.unwrap()
+		.channel_value_sats
 }
 
-async fn negotiated_then_cancelled_at_signing(pays_its_share: bool) {
+/// bLIP-36 F9, the money path up to the relay: a request the provider funds is answered with
+/// `splice_ack` and its `will_fund`, negotiated, saved in phase D with its purchase before our
+/// signature, signed, exchanged and broadcast; once it locks the purchase is locked. The part is
+/// kept all along (lines 169 and 184-187), never failed, waiting for the relay (F10's). With the
+/// customer adding nothing, and paying its share of the on-chain fee as the splice's initiator
+/// (stage F design §10 J; Esra, 2026-12-09).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_funded_request_is_signed_saved_in_d_and_locks_with_its_purchase() {
+	// The same sale twice: the second time the customer pays its share of the on-chain fee
+	// (§10 J), from its side of the channel, so the channel grows by exactly that much less.
+	let (sold, _) = signed_saved_in_d_and_locked(false).await;
+	let (grown, share) = signed_saved_in_d_and_locked(true).await;
+	assert_eq!(grown, sold - share, "the customer paid exactly its share");
+}
+
+/// The channel's growth, and the customer's share of the fee at the round's feerate.
+async fn signed_saved_in_d_and_locked(pays_its_share: bool) -> (u64, u64) {
 	// A customer that can't pay from its balance: since G7 a 128 from one that can is refused
 	// (bLIP-36 line 184).
-	let (s, payment_hash, part, channel_id, floor, requested) =
+	let (s, payment_hash, _, channel_id, floor, requested) =
 		offered_to_a_customer_that_cannot_pay(Some(true)).await;
 	let provider = s.provider.node_id();
-	let value = |node: &TestNode| {
-		node.list_channels()
-			.into_iter()
-			.find(|c| c.channel_id == channel_id)
-			.unwrap()
-			.channel_value_sats
-	};
-	let before = value(&s.provider);
-	let coins_before = s.provider.list_balances().spendable_onchain_balance_sats;
+	let before = channel_value(&s.provider, &channel_id);
 
 	s.customer
 		.blip36_test_request_funding_with(
@@ -1941,22 +1949,165 @@ async fn negotiated_then_cancelled_at_signing(pays_its_share: bool) {
 			pays_its_share,
 		)
 		.unwrap();
-	wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
-	assert_eq!(s.parts(payment_hash)[0].2, "Ended");
-	assert!(s.provider.blip36_test_next_hop(part).is_none(), "failed back upstream");
-	wait_for(&s.customer, "the customer's round to end", |e| {
-		matches!(e, Event::SpliceNegotiationFailed { .. })
+	until("the splice to be broadcast", || {
+		!s._bitcoind.client.get_raw_mempool().unwrap().into_model().unwrap().0.is_empty()
 	})
 	.await;
-	assert_eq!(cancels_received(&s), 0, "negotiated, not refused");
-	assert_eq!((value(&s.provider), value(&s.customer)), (before, before), "nothing spliced");
-	// Never signed: nothing broadcast, and the coins chosen for the sale are free again.
+	let purchases = s.provider.blip36_test_purchases();
+	assert_eq!(purchases.len(), 1);
+	let (customer, txid, fee_owed_msat, state) = purchases[0].clone();
+	assert_eq!((customer, state.as_str()), (s.customer.node_id(), "Signed"));
+	assert!(fee_owed_msat > 0);
 	let mempool = s._bitcoind.client.get_raw_mempool().unwrap().into_model().unwrap();
-	assert!(mempool.0.is_empty(), "nothing broadcast: {:?}", mempool);
+	assert_eq!(mempool.0, vec![txid], "the splice is the funding sold");
+	assert_eq!(cancels_received(&s), 0);
+	owe(&s, payment_hash, txid, fee_owed_msat);
+
+	// The part is kept until the lock, then relayed (F10's); the fee collected ends it paid.
+	generate_blocks_and_wait(&s._bitcoind.client, &s.electrsd.client, 6).await;
+	s.provider.sync_wallets().unwrap();
+	s.customer.sync_wallets().unwrap();
+	let funded_by = |node: &TestNode| {
+		node.list_channels()
+			.iter()
+			.any(|c| c.channel_id == channel_id && c.funding_txo.map(|o| o.txid) == Some(txid))
+	};
+	until("the splice to lock", || funded_by(&s.provider)).await;
+	// What was requested, or more if the part needed it to fit (F8 item 8); less the customer's
+	// own share of the on-chain fee, from its side of the channel, when it pays it (§10 J).
+	let grown = channel_value(&s.provider, &channel_id) - before;
+	let share = s.provider.blip36_test_initiator_fee_share_sats(floor);
+	if !pays_its_share {
+		assert!(grown >= requested, "{grown}");
+	}
+	wait_for(&s.payer, "its success", |e| matches!(e, Event::PaymentSuccessful { .. })).await;
+	until("the purchase paid", || purchase_state(&s.provider, txid) == "Paid").await;
+	s.stop();
+	(grown, share)
+}
+
+/// bLIP-36 F9 (F9 design §4, §5; F8 item 11): while a purchase is open, the customer's next
+/// request is refused (one open purchase per customer), and its hash failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_purchase_refuses_the_customers_next_request() {
+	let s = selling_setup(false, sale_rate()).await;
+	let provider = s.provider.node_id();
+	// The customer doesn't claim the first payment at once: its part is relayed and held there,
+	// so its purchase stays locked, open, with no outcome yet.
+	let preimage = PaymentPreimage([7; 32]);
+	let payment_hash = PaymentHash(sha256::Hash::hash(&preimage.0).to_byte_array());
+	let description =
+		Bolt11InvoiceDescription::Direct(Description::new("held".to_string()).unwrap());
+	let invoice = s
+		.customer
+		.bolt11_payment()
+		.receive_for_hash(150_000_000, &description, 3600, payment_hash)
+		.unwrap();
+	s.payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("the part offered", || s.parts(payment_hash).len() == 1).await;
+	let (txid, fee_msat) = buy(&s, payment_hash, 150_000).await;
+	owe(&s, payment_hash, txid, fee_msat);
+	lock_purchase(&s, &s.provider, txid).await;
+	let claimable = wait_for(&s.customer, "the part claimable", |e| {
+		matches!(e, Event::PaymentClaimable { .. })
+	})
+	.await;
+	let payment_id = match claimable {
+		Event::PaymentClaimable { payment_id, .. } => payment_id,
+		_ => unreachable!(),
+	};
+	assert_eq!(purchase_state(&s.provider, txid), "Locked");
+
+	// Larger than the channel's room after the splice, so it is offered too.
+	let (channel_id, _) = customer_channel(&s);
+	let (floor, _) = s.provider.blip36_test_seller_feerate_bounds().unwrap();
+	let second = s.pay(200_000_000);
+	until("the second offer", || s.offers_received().len() == 2).await;
+	s.customer.blip36_test_request_funding(&provider, &channel_id, second, 200_000, floor).unwrap();
+	until("the cancel", || cancels_received(&s) == 1).await;
+	s.customer.blip36_test_end_request(&provider, &channel_id).unwrap();
+	assert_eq!(s.provider.blip36_test_purchases().len(), 1, "no second purchase");
+
+	// Claimed while the provider can't save a purchase (review of F9, finding 1): the outcome
+	// can't end the purchase, so the record stays saved with its funding, not moved to B, and the
+	// purchase stays locked. Once saves work again, the tick ends it paid and saves the record.
+	let customer = s.customer.node_id();
+	assert_eq!(s.provider.blip36_test_stored_funding(customer, payment_hash).await, Some(txid));
+	s.provider.blip36_test_fail_purchase_saves(true);
+	s.customer.bolt11_payment().claim_for_id(payment_id, preimage).unwrap();
+	wait_for(&s.payer, "the payer paid", |e| matches!(e, Event::PaymentSuccessful { .. })).await;
+	tokio::time::sleep(Duration::from_secs(3)).await;
+	assert_eq!(purchase_state(&s.provider, txid), "Locked");
+	assert_eq!(
+		s.provider.blip36_test_stored_funding(customer, payment_hash).await,
+		Some(txid),
+		"the record is kept saved with its funding until its purchase's end is saved"
+	);
+	s.provider.blip36_test_fail_purchase_saves(false);
+	until("the purchase paid", || purchase_state(&s.provider, txid) == "Paid").await;
+	let mut stored = Some(txid);
+	for _ in 0..60 {
+		stored = s.provider.blip36_test_stored_funding(customer, payment_hash).await;
+		if stored.is_none() {
+			break;
+		}
+		tokio::time::sleep(Duration::from_millis(500)).await;
+	}
+	assert_eq!(stored, None, "the record saved back in B");
+	s.stop();
+}
+
+/// bLIP-36 F9 (F9 design §4): the purchase can't be saved at the signing step: the round is
+/// cancelled before our signature and the hash failed; nothing is broadcast, and the coins are
+/// free again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sale_that_cant_be_saved_is_cancelled_before_our_signature() {
+	let (s, payment_hash, part, channel_id, floor) = offered_for_sale(Some(true)).await;
+	let coins_before = s.provider.list_balances().spendable_onchain_balance_sats;
+	s.provider.blip36_test_fail_purchase_saves(true);
+	s.customer
+		.blip36_test_request_funding(
+			&s.provider.node_id(),
+			&channel_id,
+			payment_hash,
+			150_000,
+			floor,
+		)
+		.unwrap();
+	wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
+	assert!(s.provider.blip36_test_next_hop(part).is_none(), "failed back upstream");
+	assert!(s.provider.blip36_test_purchases().is_empty());
 	until("the provider's coins to be released", || {
 		s.provider.list_balances().spendable_onchain_balance_sats == coins_before
 	})
 	.await;
+	let mempool = s._bitcoind.client.get_raw_mempool().unwrap().into_model().unwrap();
+	assert!(mempool.0.is_empty(), "nothing broadcast: {:?}", mempool);
+	s.stop();
+}
+
+/// bLIP-36 F9, lines 200-202 (F9 design §7): the channel closes after we signed, before the
+/// lock. The part not yet relayed is failed back and the purchase is void.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_close_in_phase_d_fails_the_part_and_voids_the_purchase() {
+	let (s, payment_hash, part, channel_id, floor) = offered_for_sale(Some(true)).await;
+	s.customer
+		.blip36_test_request_funding(
+			&s.provider.node_id(),
+			&channel_id,
+			payment_hash,
+			150_000,
+			floor,
+		)
+		.unwrap();
+	until("the purchase", || s.provider.blip36_test_purchases().len() == 1).await;
+	let channel =
+		s.provider.list_channels().into_iter().find(|c| c.channel_id == channel_id).unwrap();
+	s.provider.force_close_channel(&channel.user_channel_id, s.customer.node_id(), None).unwrap();
+	until("the close to fail the part", || s.provider.blip36_test_next_hop(part).is_none()).await;
+	assert_eq!(s.parts(payment_hash)[0].2, "Ended");
+	until("the purchase to be void", || s.provider.blip36_test_purchases()[0].3 == "Void").await;
+	wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
 	s.stop();
 }
 
@@ -2011,9 +2162,8 @@ async fn a_policy_that_says_no_is_shown_the_request_and_the_offers_are_refused()
 }
 
 // bLIP-36 stage F, F10: the provider's relay after the lock (infra
-// `docs/notes/blip36-stage-f-design.md` §F10). Until F9 signs for real, the provider's own splice
-// gives the room and `blip36_test_sign_purchase` stands in for F9's record: signed for that
-// funding, the fee split given, locked or not.
+// `docs/notes/blip36-stage-f-design.md` §F10), on F9's sale: the customer asks for the funding,
+// the provider signs it with its purchase, and the relay goes once it locks.
 
 /// The customer's channel on the provider: its id, its user channel id.
 fn customer_channel(s: &Setup) -> (lightning::ln::types::ChannelId, ldk_node::UserChannelId) {
@@ -2026,39 +2176,89 @@ fn customer_channel(s: &Setup) -> (lightning::ln::types::ChannelId, ldk_node::Us
 	(channel.channel_id, channel.user_channel_id)
 }
 
-/// The provider splices `sats` of its own into the customer's channel and waits for the lock;
-/// returns the new funding txid. The parts offered meanwhile stay offered.
-async fn add_room(s: &Setup, sats: u64) -> bitcoin::Txid {
-	let (_, user_channel_id) = customer_channel(s);
-	s.provider.splice_in(&user_channel_id, s.customer.node_id(), sats, None).unwrap();
-	let customer = s.customer.node_id();
-	let ready = move |e: &Event| matches!(e, Event::ChannelReady { counterparty_node_id: Some(c), .. } if *c == customer);
-	// Mine only once the splice transaction is out, or the blocks miss it and it never locks;
-	// then both sync to see it confirmed (as `integration_tests_rust.rs`'s splice tests do).
-	let negotiated = move |e: &Event| matches!(e, Event::SpliceNegotiated { counterparty_node_id: c, .. } if *c == customer);
-	let Event::SpliceNegotiated { new_funding_txo, .. } =
-		wait_for(&s.provider, "the splice to be negotiated", negotiated).await
-	else {
-		unreachable!()
-	};
-	common::wait_for_tx(&s.electrsd.client, new_funding_txo.txid).await;
-	generate_blocks_and_wait(&s._bitcoind.client, &s.electrsd.client, 6).await;
-	s.provider.sync_wallets().unwrap();
-	s.customer.sync_wallets().unwrap();
-	wait_for(&s.provider, "the splice to lock", ready).await;
-	let channel = s
-		.provider
-		.list_channels()
-		.into_iter()
-		.find(|c| c.counterparty.node_id == customer)
-		.unwrap();
-	channel.funding_txo.unwrap().txid
+/// A provider that sells at `rate` (its policy says yes), with a timer long enough for a test.
+async fn selling_setup(second_payer: bool, rate: ldk_node::config::LiquidityAdsRate) -> Setup {
+	let s = setup_rate(true, true, second_payer, None, Some(3600), Some(rate)).await;
+	s.provider.set_on_the_fly_funding_seller_policy(Arc::new(|_| true));
+	s
 }
 
-/// The customer lets its provider keep `fee_msat` of `payment_hash`, as F14's check will.
-fn allow_fee(s: &Setup, payment_hash: PaymentHash, fee_msat: u64) {
+/// [`sale_rate`] with no fee at all: every share is zero.
+fn free_rate() -> ldk_node::config::LiquidityAdsRate {
+	ldk_node::config::LiquidityAdsRate {
+		funding_weight: 0,
+		funding_fee_basis: 0,
+		funding_fee_base_sat: 0,
+		..sale_rate()
+	}
+}
+
+/// The customer buys `requested_sats` for `payment_hash` at the provider's floor feerate: the
+/// provider signs it (F9) and the splice is out. Its funding txid and the fee owed, in msat.
+async fn buy(s: &Setup, payment_hash: PaymentHash, requested_sats: u64) -> (bitcoin::Txid, u64) {
+	// The test asks in the wallet's place: the wallet's own asks (F12) are held, as in r13's
+	// F10 and F14 tests, so it doesn't act on this payment's offers once `owe` names its provider.
+	s.customer.blip36_test_hold_asks(true);
+	let (channel_id, _) = customer_channel(s);
+	let (floor, _) = s.provider.blip36_test_seller_feerate_bounds().unwrap();
+	s.customer
+		.blip36_test_request_funding(
+			&s.provider.node_id(),
+			&channel_id,
+			payment_hash,
+			requested_sats,
+			floor,
+		)
+		.unwrap();
+	until("the purchase signed", || {
+		s.provider.blip36_test_purchases().iter().any(|p| p.3 == "Signed")
+	})
+	.await;
+	let (_, txid, fee_owed_msat, _) =
+		s.provider.blip36_test_purchases().into_iter().find(|p| p.3 == "Signed").unwrap();
+	// Mine only once the splice transaction is out, or the blocks miss it and it never locks.
+	common::wait_for_tx(&s.electrsd.client, txid).await;
+	(txid, fee_owed_msat)
+}
+
+/// Mines the purchase's splice in and waits until `provider` has locked the purchase.
+async fn lock_purchase(s: &Setup, provider: &TestNode, txid: bitcoin::Txid) {
+	generate_blocks_and_wait(&s._bitcoind.client, &s.electrsd.client, 6).await;
+	provider.sync_wallets().unwrap();
+	s.customer.sync_wallets().unwrap();
+	until("the purchase locked", || {
+		provider.blip36_test_purchases().iter().any(|p| p.1 == txid && p.3 != "Signed")
+	})
+	.await;
+}
+
+fn purchase_state(provider: &TestNode, txid: bitcoin::Txid) -> String {
+	provider.blip36_test_purchases().into_iter().find(|p| p.1 == txid).unwrap().3
+}
+
+/// The customer owes its provider `fee_msat` for `payment_hash` in the splice `txid`, as F12's
+/// signing step will record (F13's record, saved provisional). F14's check reads it; the channel
+/// check moves it to locked, since `txid` is the channel's funding by then.
+fn owe(s: &Setup, payment_hash: PaymentHash, txid: bitcoin::Txid, fee_msat: u64) {
+	// The provider is the wallet's fee provider, so its channel takes a part short of its amount
+	// (`accept_underpaying_htlcs`, design §F14); no quote-path allowance is given.
 	s.customer.set_fee_provider(Some(s.provider.node_id()));
-	s.customer.allow_provider_fee(payment_hash, fee_msat).unwrap();
+	let (channel_id, _) = customer_channel(s);
+	let height = s.customer.status().current_best_block.height;
+	s.customer.blip36_test_save_owed(
+		payment_hash,
+		txid,
+		channel_id,
+		s.provider.node_id(),
+		fee_msat,
+		height + 1_000,
+	);
+}
+
+/// The customer's fee owed for `payment_hash`: its txid, state and fee.
+fn owed(s: &Setup, payment_hash: PaymentHash) -> Vec<(bitcoin::Txid, String, u64)> {
+	let all = s.customer.blip36_test_owed();
+	all.into_iter().filter(|o| o.0 == payment_hash).map(|o| (o.1, o.2, o.3)).collect()
 }
 
 fn relay_state(
@@ -2075,32 +2275,21 @@ fn is_received_amount(amount: u64) -> impl Fn(&Event) -> bool {
 	move |e| matches!(e, Event::PaymentReceived { amount_msat, .. } if *amount_msat == amount)
 }
 
-/// F10: the locked purchase's part is relayed with `funding_fee` (its share and the funding txid,
-/// read at the wallet), 65537 for the same amount, and credited by identity: the record is back
-/// in B with the part settled for its skim.
+/// F9 and F10, the money path end to end: the sale is signed and locks; its part is relayed with
+/// `funding_fee` (its share and the funding txid, read at the wallet), 65537 for the same
+/// amount, and credited by identity: the record is back in B with the part settled for its
+/// skim, and the purchase is paid.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_locked_purchase_is_relayed_with_funding_fee_and_credited_by_identity() {
-	let s = setup_timeout(true, true, false, None, Some(3600)).await;
-	// F10 stands in for F9 with the provider's own splice: the wallet doesn't ask (F12).
-	s.customer.blip36_test_hold_asks(true);
+	let s = selling_setup(false, sale_rate()).await;
 	let payment_hash = s.pay(150_000_000);
 	until("the part offered", || s.parts(payment_hash).len() == 1).await;
-	let fee_msat = 2_345_000;
-	allow_fee(&s, payment_hash, fee_msat);
-	let txid = add_room(&s, 300_000).await;
+	let (txid, fee_msat) = buy(&s, payment_hash, 150_000).await;
+	assert!(fee_msat > 0);
+	owe(&s, payment_hash, txid, fee_msat);
 	assert!(s.provider.blip36_test_next_hop(s.parts(payment_hash)[0].0).is_some(), "still held");
+	lock_purchase(&s, &s.provider, txid).await;
 
-	let (channel_id, _) = customer_channel(&s);
-	s.provider
-		.blip36_test_sign_purchase(
-			s.customer.node_id(),
-			payment_hash,
-			channel_id,
-			txid,
-			vec![fee_msat],
-			true,
-		)
-		.unwrap();
 	wait_for(&s.customer, "the relayed part", is_received_amount(150_000_000 - fee_msat)).await;
 	wait_for(&s.provider, "its forward", is_forwarded_with_skim(fee_msat)).await;
 	wait_for(&s.payer, "its success", |e| matches!(e, Event::PaymentSuccessful { .. })).await;
@@ -2108,6 +2297,9 @@ async fn a_locked_purchase_is_relayed_with_funding_fee_and_credited_by_identity(
 		s.customer.blip36_test_funding_fees(&payment_hash),
 		Some(vec![Some((fee_msat, txid))])
 	);
+	// F14: claimed against the fee owed, which is now paid, and kept.
+	until("the fee owed paid", || owed(&s, payment_hash) == vec![(txid, "Paid".into(), fee_msat)])
+		.await;
 	let settled = format!("Some(Settled {{ skimmed_msat: {fee_msat} }})");
 	until("credited, back in B", || {
 		let (phase, funded, parts) = relay_state(&s, payment_hash);
@@ -2118,6 +2310,121 @@ async fn a_locked_purchase_is_relayed_with_funding_fee_and_credited_by_identity(
 			&& parts[0].2 == settled
 	})
 	.await;
+	until("the purchase paid", || purchase_state(&s.provider, txid) == "Paid").await;
+	s.stop();
+}
+
+/// F14 (bLIP-36 line 230): a `funding_fee` total above the fee owed fails the payment. The
+/// provider keeps F9's fee where the customer owes 1 msat less: the customer fails the part, the
+/// payer's payment fails, and the fee owed stays locked, unpaid. (Sold by F9, merged into F9.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_funding_fee_above_the_fee_owed_fails_the_payment() {
+	let s = selling_setup(false, sale_rate()).await;
+	let payment_hash = s.pay(150_000_000);
+	until("the part offered", || s.parts(payment_hash).len() == 1).await;
+	// F9 sells for real; the customer owes 1 msat less than the fee the provider keeps.
+	let (txid, fee_msat) = buy(&s, payment_hash, 150_000).await;
+	assert!(fee_msat > 1);
+	owe(&s, payment_hash, txid, fee_msat - 1);
+	lock_purchase(&s, &s.provider, txid).await;
+	wait_for(&s.payer, "its failure", |e| matches!(e, Event::PaymentFailed { .. })).await;
+	assert_eq!(
+		s.customer.blip36_test_funding_fees(&payment_hash),
+		Some(vec![Some((fee_msat, txid))]),
+		"the part reached the customer with its fee"
+	);
+	let (_, _, parts) = relay_state(&s, payment_hash);
+	assert!(parts[0].2.contains("Failed { seen: true }"), "failed by the customer: {parts:?}");
+	assert_eq!(owed(&s, payment_hash), vec![(txid, "Locked".to_string(), fee_msat - 1)]);
+	s.stop();
+}
+
+/// The customer's received payment `payment_hash`, if it has succeeded.
+fn received(s: &Setup, payment_hash: PaymentHash) -> bool {
+	let page = s.customer.list_payments(None).unwrap();
+	page.payments.iter().any(|p| {
+		p.status == ldk_node::payment::PaymentStatus::Succeeded
+			&& matches!(&p.kind, ldk_node::payment::PaymentKind::Bolt11 { hash, .. } if hash == &payment_hash)
+	})
+}
+
+/// F14 review finding 1: the check of the fees owed at `PaymentClaimable` can't write the lock
+/// (the store refuses it). The payment is neither failed nor claimed: the event is replayed, the
+/// parts held, until the write goes through; then it is claimed and the fee owed paid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fee_owed_whose_lock_cant_be_written_holds_the_claim_until_it_can() {
+	let s = selling_setup(false, sale_rate()).await;
+	let payment_hash = s.pay(150_000_000);
+	until("the part offered", || s.parts(payment_hash).len() == 1).await;
+	let (txid, fee_msat) = buy(&s, payment_hash, 150_000).await;
+	// As in F14's own test, the funding is the channel's before the fee owed is saved: the lock
+	// write that fails is the claim's, not `ChannelReady`'s (which, failing, replays until it
+	// goes through and holds every event behind it, the claim included). The provider's relay
+	// save is held meanwhile (F10 saves before the hand-off), so the part waits there.
+	s.provider.blip36_test_hold_saves(true);
+	generate_blocks_and_wait(&s._bitcoind.client, &s.electrsd.client, 6).await;
+	s.provider.sync_wallets().unwrap();
+	s.customer.sync_wallets().unwrap();
+	let (channel_id, _) = customer_channel(&s);
+	until("the funding locked at the customer", || {
+		s.customer
+			.list_channels()
+			.iter()
+			.any(|c| c.channel_id == channel_id && c.funding_txo.map(|o| o.txid) == Some(txid))
+	})
+	.await;
+	// Saved provisional; the 5 s check would lock it before the relay, so it is paused first.
+	s.customer.blip36_test_pause_owed_check(true);
+	owe(&s, payment_hash, txid, fee_msat);
+	s.customer.blip36_test_fail_owed_writes(true);
+	s.customer.blip36_test_pause_owed_check(false);
+	s.provider.blip36_test_hold_saves(false);
+	until("the part at the customer", || {
+		s.customer.blip36_test_funding_fees(&payment_hash).is_some()
+	})
+	.await;
+	tokio::time::sleep(Duration::from_secs(15)).await;
+	assert_eq!(owed(&s, payment_hash), vec![(txid, "Provisional".to_string(), fee_msat)]);
+	assert!(!received(&s, payment_hash), "not claimed while the lock can't be written");
+	assert!(!has_failed(&s.payer, payment_hash), "not failed either");
+
+	s.customer.blip36_test_fail_owed_writes(false);
+	wait_for(&s.payer, "its success", |e| matches!(e, Event::PaymentSuccessful { .. })).await;
+	until("received", || received(&s, payment_hash)).await;
+	until("the fee owed paid", || owed(&s, payment_hash) == vec![(txid, "Paid".into(), fee_msat)])
+		.await;
+	s.stop();
+}
+
+/// F14 review finding 2: the paid mark can't be written at `PaymentClaimed`. The event is
+/// replayed: the record stays locked while the store refuses, and is paid once it doesn't.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_paid_mark_that_cant_be_written_is_written_on_the_replay() {
+	let s = selling_setup(false, sale_rate()).await;
+	let payment_hash = s.pay(150_000_000);
+	until("the part offered", || s.parts(payment_hash).len() == 1).await;
+	let (txid, fee_msat) = buy(&s, payment_hash, 150_000).await;
+	owe(&s, payment_hash, txid, fee_msat);
+	// The relay saves its record before the hand-off (F10): held, so the part waits at the
+	// provider while the customer's check locks the fee owed and its writes are made to fail.
+	s.provider.blip36_test_hold_saves(true);
+	generate_blocks_and_wait(&s._bitcoind.client, &s.electrsd.client, 6).await;
+	s.provider.sync_wallets().unwrap();
+	s.customer.sync_wallets().unwrap();
+	until("the fee owed locked", || {
+		owed(&s, payment_hash) == vec![(txid, "Locked".into(), fee_msat)]
+	})
+	.await;
+	assert!(!received(&s, payment_hash), "nothing relayed while the relay's save is held");
+	s.customer.blip36_test_fail_owed_writes(true);
+	s.provider.blip36_test_hold_saves(false);
+	wait_for(&s.payer, "its success", |e| matches!(e, Event::PaymentSuccessful { .. })).await;
+	tokio::time::sleep(Duration::from_secs(10)).await;
+	assert_eq!(owed(&s, payment_hash), vec![(txid, "Locked".to_string(), fee_msat)]);
+
+	s.customer.blip36_test_fail_owed_writes(false);
+	until("the fee owed paid", || owed(&s, payment_hash) == vec![(txid, "Paid".into(), fee_msat)])
+		.await;
 	s.stop();
 }
 
@@ -2125,48 +2432,33 @@ async fn a_locked_purchase_is_relayed_with_funding_fee_and_credited_by_identity(
 /// lock.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_zero_share_still_carries_funding_fee_and_nothing_goes_before_the_lock() {
-	let s = setup_timeout(true, true, false, None, Some(3600)).await;
-	// F10 stands in for F9 with the provider's own splice: the wallet doesn't ask (F12).
-	s.customer.blip36_test_hold_asks(true);
+	let s = selling_setup(false, free_rate()).await;
 	let payment_hash = s.pay(150_000_000);
 	until("the part offered", || s.parts(payment_hash).len() == 1).await;
-	let txid = add_room(&s, 300_000).await;
-	let (channel_id, _) = customer_channel(&s);
-	let customer = s.customer.node_id();
-	s.provider
-		.blip36_test_sign_purchase(customer, payment_hash, channel_id, txid, vec![0], false)
-		.unwrap();
+	let (txid, fee_msat) = buy(&s, payment_hash, 150_000).await;
+	assert_eq!(fee_msat, 0);
 	tokio::time::sleep(Duration::from_secs(12)).await;
 	let (phase, _, parts) = relay_state(&s, payment_hash);
 	assert_eq!(phase, "Signed");
 	assert_eq!(parts[0].2, "None", "not relayed before the lock");
 	assert!(s.provider.blip36_test_next_hop(parts[0].0).is_some());
 
-	s.provider
-		.blip36_test_sign_purchase(customer, payment_hash, channel_id, txid, vec![0], true)
-		.unwrap();
+	lock_purchase(&s, &s.provider, txid).await;
 	wait_for(&s.customer, "the relayed part", is_received_amount(150_000_000)).await;
 	assert_eq!(s.customer.blip36_test_funding_fees(&payment_hash), Some(vec![Some((0, txid))]));
 	s.stop();
 }
 
 /// F10 (S20): while a purchase waits for its relay, another payment of the customer's that fits
-/// the new room waits too, through each entry point (a new part, a reconnect, `set_fee`'s release,
-/// the lock), and goes out only after the purchase's parts.
+/// the new room waits too, through each entry point (a new part, a reconnect, the timer, the
+/// lock), and goes out only after the purchase's parts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn another_payment_that_fits_waits_until_the_purchase_is_relayed() {
-	let s = setup_timeout(true, true, false, None, Some(3600)).await;
-	// F10 stands in for F9 with the provider's own splice: the wallet doesn't ask (F12).
-	s.customer.blip36_test_hold_asks(true);
+	let s = selling_setup(false, sale_rate()).await;
 	let payment_hash = s.pay(150_000_000);
 	until("the part offered", || s.parts(payment_hash).len() == 1).await;
-	let txid = add_room(&s, 300_000).await;
-	let (channel_id, _) = customer_channel(&s);
-	let customer = s.customer.node_id();
-	s.provider
-		.blip36_test_sign_purchase(customer, payment_hash, channel_id, txid, vec![1_000_000], false)
-		.unwrap();
-	allow_fee(&s, payment_hash, 1_000_000);
+	let (txid, fee_msat) = buy(&s, payment_hash, 150_000).await;
+	owe(&s, payment_hash, txid, fee_msat);
 
 	// A new part that fits: held, not forwarded.
 	let other = s.pay(10_000_000);
@@ -2178,9 +2470,7 @@ async fn another_payment_that_fits_waits_until_the_purchase_is_relayed() {
 	assert_eq!(s.provider.blip36_test_held(other).len(), 1, "still held while the purchase waits");
 
 	// The lock: the purchase goes out, then the other.
-	s.provider
-		.blip36_test_sign_purchase(customer, payment_hash, channel_id, txid, vec![1_000_000], true)
-		.unwrap();
+	lock_purchase(&s, &s.provider, txid).await;
 	let first =
 		wait_for(&s.customer, "a payment", |e| matches!(e, Event::PaymentReceived { .. })).await;
 	assert!(
@@ -2191,49 +2481,55 @@ async fn another_payment_that_fits_waits_until_the_purchase_is_relayed() {
 	s.stop();
 }
 
-/// F10: the customer is away at the lock: nothing is handed off; it is relayed after the
-/// reconnect (lines 200-205).
+/// F9 and F10: the customer is away when the funding confirms. It trusts its provider for
+/// zero-conf, so its `splice_locked` went with its `tx_signatures`: the funding and the purchase
+/// lock, and only the relay waits for its return (lines 200-205).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_customer_away_at_the_lock_is_relayed_to_after_the_reconnect() {
-	let s = setup_timeout(true, true, false, None, Some(3600)).await;
-	// F10 stands in for F9 with the provider's own splice: the wallet doesn't ask (F12).
-	s.customer.blip36_test_hold_asks(true);
+	let s = selling_setup(false, sale_rate()).await;
 	let payment_hash = s.pay(150_000_000);
 	until("the part offered", || s.parts(payment_hash).len() == 1).await;
-	let txid = add_room(&s, 300_000).await;
-	let (channel_id, _) = customer_channel(&s);
+	let (txid, fee_msat) = buy(&s, payment_hash, 150_000).await;
+	owe(&s, payment_hash, txid, fee_msat);
 	let customer = s.customer.node_id();
-	s.provider
-		.blip36_test_sign_purchase(customer, payment_hash, channel_id, txid, vec![500_000], false)
-		.unwrap();
-	allow_fee(&s, payment_hash, 500_000);
-	s.customer.disconnect(s.provider.node_id()).unwrap();
-	until("the customer gone", || {
-		!s.provider.list_peers().iter().any(|p| p.node_id == customer && p.is_connected)
-	})
-	.await;
-	s.provider
-		.blip36_test_sign_purchase(customer, payment_hash, channel_id, txid, vec![500_000], true)
-		.unwrap();
-	tokio::time::sleep(Duration::from_secs(12)).await;
-	let (phase, _, parts) = relay_state(&s, payment_hash);
-	assert_eq!(parts[0].2, "None", "nothing handed off while away (phase {phase})");
+	// Stopped, not disconnected: nothing can redial it (F10's flake, r13 #143, came from the
+	// provider's redial of a disconnected customer). Checked throughout the wait all the same.
+	s.customer.stop().unwrap();
+	let connected =
+		|| s.provider.list_peers().iter().any(|p| p.node_id == customer && p.is_connected);
+	until("the customer gone", || !connected()).await;
+	generate_blocks_and_wait(&s._bitcoind.client, &s.electrsd.client, 6).await;
+	s.provider.sync_wallets().unwrap();
+	let away_since = tokio::time::Instant::now();
+	while away_since.elapsed() < Duration::from_secs(12) {
+		assert!(!connected(), "the customer came back at {:?}", away_since.elapsed());
+		tokio::time::sleep(Duration::from_millis(50)).await;
+	}
+	// The customer trusts its provider for zero-conf, so it sent its `splice_locked` with its
+	// `tx_signatures`, before it left: the funding locks on the provider's own confirmations, and
+	// the purchase with it. Only the relay waits for the customer (lines 200-205).
+	let (phase, funded, parts) = relay_state(&s, payment_hash);
+	assert_eq!((phase.as_str(), funded), ("Signed", true), "in D, funded, not relayed");
+	assert_eq!(parts[0].2, "None", "nothing handed off while away");
 	assert!(s.provider.blip36_test_next_hop(parts[0].0).is_some(), "still held");
+	assert_eq!(purchase_state(&s.provider, txid), "Locked");
 
+	s.customer.start().unwrap();
 	reconnect(&s.provider, &[&s.customer]).await;
-	wait_for(&s.customer, "the relayed part", is_received_amount(150_000_000 - 500_000)).await;
+	s.customer.sync_wallets().unwrap();
+	wait_for(&s.customer, "the relayed part", is_received_amount(150_000_000 - fee_msat)).await;
 	s.stop();
 }
 
-/// F10: two parts of equal amount, both relayed with their shares; the customer's node takes the
-/// first, which meets the invoice, and fails the second back. Each outcome is matched to its part
-/// by identity (N1's id on `PaymentForwarded`, the failed HTLC's id on `HTLCHandlingFailed`),
-/// never by amounts: one settled for its own share, one failed, the purchase unpaid.
+/// F10: two parts of equal amount, both relayed with their shares (F9's split: the first takes
+/// the whole fee); the customer's node takes the first to arrive, which meets the invoice, and
+/// fails the second back. Each outcome is matched to its part by identity (N1's id on
+/// `PaymentForwarded`, the failed HTLC's id on `HTLCHandlingFailed`), never by amounts: one
+/// settled for its own share, one failed, the purchase unpaid if the settled one's share isn't
+/// the whole fee.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_equal_parts_are_told_apart_by_identity_one_settled_one_failed() {
-	let s = setup_timeout(true, true, true, None, Some(3600)).await;
-	// F10 stands in for F9 with the provider's own splice: the wallet doesn't ask (F12).
-	s.customer.blip36_test_hold_asks(true);
+	let s = selling_setup(true, sale_rate()).await;
 	let second_payer = s.second_payer.as_ref().unwrap();
 	let invoice = s.invoice(150_000_000);
 	let payment_hash = invoice.payment_hash();
@@ -2241,14 +2537,9 @@ async fn two_equal_parts_are_told_apart_by_identity_one_settled_one_failed() {
 	until("the first part", || s.parts(payment_hash).len() == 1).await;
 	second_payer.bolt11_payment().send(&invoice, None).unwrap();
 	until("the second part", || s.parts(payment_hash).len() == 2).await;
-	allow_fee(&s, payment_hash, 3_000_000);
-	let txid = add_room(&s, 600_000).await;
-	let (channel_id, _) = customer_channel(&s);
-	let customer = s.customer.node_id();
-	let shares = vec![1_000_000, 2_000_000];
-	s.provider
-		.blip36_test_sign_purchase(customer, payment_hash, channel_id, txid, shares.clone(), true)
-		.unwrap();
+	let (txid, fee_msat) = buy(&s, payment_hash, 300_000).await;
+	owe(&s, payment_hash, txid, fee_msat);
+	lock_purchase(&s, &s.provider, txid).await;
 
 	until_within("both outcomes", Duration::from_secs(60), || {
 		let (phase, funded, _) = relay_state(&s, payment_hash);
@@ -2263,27 +2554,24 @@ async fn two_equal_parts_are_told_apart_by_identity_one_settled_one_failed() {
 	let (claimed_share, claimed_txid) = fees.iter().flatten().next().copied().unwrap();
 	assert_eq!(claimed_txid, txid);
 	assert!(settled[0].2.contains(&format!("skimmed_msat: {claimed_share}")), "{parts:?}");
-	assert!(shares.contains(&claimed_share));
+	assert!(claimed_share == fee_msat || claimed_share == 0, "a share of F9's split");
+	// Paid when the settled part carried the whole fee; the other carried none.
+	let end = if claimed_share == fee_msat { "Paid" } else { "Unpaid" };
+	until("the purchase ended", || purchase_state(&s.provider, txid) == end).await;
 	s.stop();
 }
 
-/// F10, "Restart in D or E": the provider is rebuilt with a purchase signed and not locked. The
-/// part rust-lightning hands back is kept (never failed, never forwarded plain); after the lock it
-/// is relayed with its fee.
+/// F9 and F10, "Restart in D or E": the provider is rebuilt with a purchase signed and not
+/// locked. The part rust-lightning hands back is kept (never failed, never forwarded plain), the
+/// purchase is checked at start and kept; after the lock it is relayed with its fee.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_part_of_a_purchase_is_kept_across_a_restart_and_relayed_with_its_fee() {
-	let s = setup_timeout(true, true, false, None, Some(3600)).await;
-	// F10 stands in for F9 with the provider's own splice: the wallet doesn't ask (F12).
-	s.customer.blip36_test_hold_asks(true);
+	let s = selling_setup(false, sale_rate()).await;
 	let payment_hash = s.pay(150_000_000);
 	until("the part offered", || s.parts(payment_hash).len() == 1).await;
-	let txid = add_room(&s, 300_000).await;
-	let (channel_id, _) = customer_channel(&s);
+	let (txid, fee_msat) = buy(&s, payment_hash, 150_000).await;
+	owe(&s, payment_hash, txid, fee_msat);
 	let customer = s.customer.node_id();
-	s.provider
-		.blip36_test_sign_purchase(customer, payment_hash, channel_id, txid, vec![700_000], false)
-		.unwrap();
-	allow_fee(&s, payment_hash, 700_000);
 	s.provider.stop().unwrap();
 	let provider = rebuild_provider(&s).await;
 	tokio::time::sleep(Duration::from_secs(12)).await;
@@ -2293,17 +2581,219 @@ async fn a_part_of_a_purchase_is_kept_across_a_restart_and_relayed_with_its_fee(
 	assert!(provider.blip36_test_next_hop(parts[0].0).is_some(), "still held");
 	assert!(provider.blip36_test_held(payment_hash).is_empty(), "never given to held_payments");
 	assert!(!has_failed(&s.payer, payment_hash));
+	assert_eq!(purchase_state(&provider, txid), "Signed", "kept at start");
 
-	provider
-		.blip36_test_sign_purchase(customer, payment_hash, channel_id, txid, vec![700_000], true)
-		.unwrap();
-	wait_for(&s.customer, "the relayed part", is_received_amount(150_000_000 - 700_000)).await;
+	lock_purchase(&s, &provider, txid).await;
+	wait_for(&s.customer, "the relayed part", is_received_amount(150_000_000 - fee_msat)).await;
 	assert_eq!(
 		s.customer.blip36_test_funding_fees(&payment_hash),
-		Some(vec![Some((700_000, txid))])
+		Some(vec![Some((fee_msat, txid))])
 	);
 	let _ = provider.stop();
 	s.stop();
+}
+
+/// bLIP-36 F9's gate: where a test holds a sale in phase C.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Held {
+	/// The request answered, our coins not yet chosen, rust-lightning not yet told.
+	BeforeTheAccept,
+	/// Accepted and negotiated, at the signing step, not signed.
+	AtSigning,
+}
+
+/// A sale held in phase C at `at`: the provider sells (policy yes), the customer asks for 150,000
+/// sats for its offered payment `wait` after the offer, and the provider waits at `at`. The setup, the hash, its part,
+/// the customer's channel and the provider's spendable on-chain balance before the request.
+async fn held_sale(
+	at: Held, wait: Duration,
+) -> (Setup, PaymentHash, InterceptId, ldk_node::lightning::ln::types::ChannelId, u64) {
+	let (s, payment_hash, part, channel_id, floor) = offered_for_sale(Some(true)).await;
+	tokio::time::sleep(wait).await;
+	match at {
+		Held::BeforeTheAccept => s.provider.blip36_test_hold_sales_before_accept(true),
+		Held::AtSigning => s.provider.blip36_test_hold_sales_at_signing(true),
+	}
+	let coins_before = s.provider.list_balances().spendable_onchain_balance_sats;
+	s.customer
+		.blip36_test_request_funding(
+			&s.provider.node_id(),
+			&channel_id,
+			payment_hash,
+			150_000,
+			floor,
+		)
+		.unwrap();
+	until("the sale to be held", || s.provider.blip36_test_sales_held() == 1).await;
+	(s, payment_hash, part, channel_id, coins_before)
+}
+
+/// Lets a held sale go (while it is held, the provider's event handling waits, and with it the
+/// fail-backs to the payer), then checks what every way out of phase C leaves: nothing broadcast, the
+/// provider's coins free again, and the channel usable (a payment that fits goes through).
+async fn released_and_clean(
+	s: &Setup, at: Held, channel_id: &ldk_node::lightning::ln::types::ChannelId, coins_before: u64,
+	connected: bool,
+) {
+	s.provider.blip36_test_hold_sales_before_accept(false);
+	s.provider.blip36_test_hold_sales_at_signing(false);
+	until("the held sale to go", || s.provider.blip36_test_sales_held() == 0).await;
+	if at == Held::BeforeTheAccept && connected {
+		// The accept finds the hash gone: rejected, with the cancel, and never accepted. The
+		// customer then gives its request up (its `tx_abort`), which ends the quiescence.
+		until("the cancel", || cancels_received(s) >= 1).await;
+		s.customer.blip36_test_end_request(&s.provider.node_id(), channel_id).unwrap();
+	}
+	until("the provider's coins to be released", || {
+		s.provider.list_balances().spendable_onchain_balance_sats == coins_before
+	})
+	.await;
+	let mempool = s._bitcoind.client.get_raw_mempool().unwrap().into_model().unwrap();
+	assert!(mempool.0.is_empty(), "nothing broadcast: {:?}", mempool);
+	reconnect(&s.provider, &[&s.customer]).await;
+	let fits = s.pay(10_000_000);
+	wait_for_within(
+		&s.customer,
+		"a payment that fits",
+		Duration::from_secs(60),
+		|e| matches!(e, Event::PaymentReceived { payment_hash, .. } if *payment_hash == fits),
+	)
+	.await;
+}
+
+/// bLIP-36 F9's gate, lines 164-167: the hash's timer runs out while its sale is in phase C,
+/// before our accept and at the signing step. The payment fails back, the round is never signed,
+/// and the coins and the channel are free again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_timer_in_phase_c_fails_the_hash_and_the_sale() {
+	for at in [Held::BeforeTheAccept, Held::AtSigning] {
+		// The request is sent 75 s into the 90 s timer, so that the timer runs out while the
+		// sale is held, before the customer's own wait for our answer ends (about 60 s of
+		// quiescence, then it disconnects).
+		let (s, payment_hash, part, channel_id, coins_before) =
+			held_sale(at, Duration::from_secs(75)).await;
+		until_within("the timer to fail the part", Duration::from_secs(150), || {
+			s.provider.blip36_test_next_hop(part).is_none()
+		})
+		.await;
+		assert_eq!(s.parts(payment_hash)[0].2, "Ended", "{:?}", at);
+		released_and_clean(&s, at, &channel_id, coins_before, true).await;
+		wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
+		s.stop();
+	}
+}
+
+/// bLIP-36 F9's gate, lines 200-202: the customer disconnects while its sale is in phase C.
+/// Every offered part fails back, and the sale ends as above.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disconnect_in_phase_c_fails_the_hash_and_the_sale() {
+	for at in [Held::BeforeTheAccept, Held::AtSigning] {
+		let (s, payment_hash, part, channel_id, coins_before) = held_sale(at, Duration::ZERO).await;
+		s.provider.disconnect(s.customer.node_id()).unwrap();
+		until("the disconnect to fail the part", || {
+			s.provider.blip36_test_next_hop(part).is_none()
+		})
+		.await;
+		assert_eq!(s.parts(payment_hash)[0].2, "Ended", "{:?}", at);
+		released_and_clean(&s, at, &channel_id, coins_before, false).await;
+		wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
+		s.stop();
+	}
+}
+
+/// bLIP-36 F9's gate, lines 140-144 and 226: the customer refuses its part with `will_fail_htlc`
+/// while the sale is in phase C (before its own `commitment_signed`, where it still may). The part
+/// fails back and the sale ends as above.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_will_fail_in_phase_c_fails_the_part_and_the_sale() {
+	for at in [Held::BeforeTheAccept, Held::AtSigning] {
+		let (s, payment_hash, part, channel_id, coins_before) = held_sale(at, Duration::ZERO).await;
+		let offer = offer_for(&s, payment_hash, part);
+		assert!(s.customer.blip36_test_send_will_fail(
+			s.provider.node_id(),
+			offer.id,
+			payment_hash,
+			vec![1; 32],
+			None
+		));
+		until("the refusal to fail the part", || s.provider.blip36_test_next_hop(part).is_none())
+			.await;
+		assert_eq!(s.parts(payment_hash)[0].2, "Ended", "{:?}", at);
+		released_and_clean(&s, at, &channel_id, coins_before, true).await;
+		wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
+		s.stop();
+	}
+}
+
+/// bLIP-36 F9's gate, lines 200-202: the provider closes the customer's channel while the sale is
+/// in phase C. Every offered part fails back, nothing but the close is broadcast, and the coins
+/// chosen for the sale (at the signing step) are free again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_close_in_phase_c_fails_the_hash_and_the_sale() {
+	for at in [Held::BeforeTheAccept, Held::AtSigning] {
+		let (s, payment_hash, part, _, coins_before) = held_sale(at, Duration::ZERO).await;
+		let channel = s
+			.provider
+			.list_channels()
+			.into_iter()
+			.find(|c| c.counterparty.node_id == s.customer.node_id())
+			.unwrap();
+		s.provider
+			.force_close_channel(&channel.user_channel_id, s.customer.node_id(), None)
+			.unwrap();
+		// The close's `ChannelClosed` is an event, handled once the held one lets go.
+		s.provider.blip36_test_hold_sales_before_accept(false);
+		s.provider.blip36_test_hold_sales_at_signing(false);
+		until("the held sale to go", || s.provider.blip36_test_sales_held() == 0).await;
+		until("the close to fail the part", || s.provider.blip36_test_next_hop(part).is_none())
+			.await;
+		assert_eq!(s.parts(payment_hash)[0].2, "Ended", "{:?}", at);
+		until("the provider's coins to be released", || {
+			s.provider.list_balances().spendable_onchain_balance_sats == coins_before
+		})
+		.await;
+		let mempool = s._bitcoind.client.get_raw_mempool().unwrap().into_model().unwrap();
+		assert_eq!(mempool.0.len(), 1, "{:?}: only the close is broadcast: {:?}", at, mempool);
+		wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
+		s.stop();
+	}
+}
+
+/// bLIP-36 F9's gate, lines 200-202 and design §10 (what was offered is failed at restart): the
+/// provider stops while the sale is in phase C, which is saved as phase B. The held handling is
+/// let go during the stop. At start every part is ended, the payment fails back, and the coins
+/// and the channel are free again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_in_phase_c_fails_the_hash_and_the_sale() {
+	for at in [Held::BeforeTheAccept, Held::AtSigning] {
+		let (s, payment_hash, _, channel_id, coins_before) = held_sale(at, Duration::ZERO).await;
+		tokio::task::block_in_place(|| {
+			std::thread::scope(|scope| {
+				scope.spawn(|| {
+					// Once the stop has begun (its peers disconnected), the held handling may go on.
+					std::thread::sleep(Duration::from_secs(3));
+					s.provider.blip36_test_hold_sales_before_accept(false);
+					s.provider.blip36_test_hold_sales_at_signing(false);
+				});
+				s.provider.stop().unwrap();
+			})
+		});
+		s.provider.start().unwrap();
+		assert!(
+			s.parts(payment_hash).iter().all(|(_, _, state)| state == "Ended"),
+			"{:?}: ended by start at the latest",
+			at
+		);
+		reconnect(&s.provider, &[&s.payer, &s.customer]).await;
+		until("the channels to be usable again", || {
+			s.payer.list_channels().iter().all(|c| c.is_usable)
+				&& s.customer.list_channels().iter().all(|c| c.is_usable)
+		})
+		.await;
+		released_and_clean(&s, at, &channel_id, coins_before, false).await;
+		wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
+		s.stop();
+	}
 }
 
 /// F13, §10 Y (Esra, 2026-12-09, option 1, "refuse until settled"; an approved divergence from
@@ -2359,9 +2849,6 @@ async fn wallet_and_seller(
 	let s = setup_rate(true, true, false, Some(logs), None, Some(sale_rate())).await;
 	let sold = Arc::new(std::sync::Mutex::new(Vec::new()));
 	let seen = Arc::clone(&sold);
-	// Until F9 the provider cancels every sale at its signing step: it waits so that the
-	// wallet's own signing step runs first.
-	s.provider.blip36_test_delay_sale_cancel(Some(Duration::from_secs(5)));
 	s.provider.set_on_the_fly_funding_seller_policy(Arc::new(move |request| {
 		seen.lock().unwrap().push(request.clone());
 		sell
@@ -2378,27 +2865,54 @@ async fn wallet_and_seller(
 	(s, sold, asked)
 }
 
-/// F12 with F8's seller, design §7 F12 steps 1-7 and 11: the wallet asks its provider for room
-/// with type 128 and one hash, at the provider's rate, for at least the offer, at its own bid
-/// feerate; the provider funds it; at the signing step the wallet saves its fee owed (F13)
-/// before it signs, and the fee it saved is the one the provider computed. (Until F9 the
-/// provider cancels every sale at signing, and fails the hash: the payment then fails.)
+/// F12 with F9's seller, design §7 F12 steps 1-7 and 11, end to end with F9 and F10: the wallet
+/// asks its provider for room with type 128 and one hash, at the provider's rate, for at least
+/// the offer, at its own bid feerate; the provider funds it; at the signing step the wallet saves
+/// its fee owed (F13) before it signs, and the fee it saved is the one the provider computed. The
+/// provider signs the sale (F9); once the splice locks the part is relayed (F10), the payment
+/// succeeds and the purchase is paid. Before that, a first sale that fails after the wallet
+/// signed (the provider's purchase can't be saved, F9 §4) ends its round, and the next payment
+/// is asked for (review of F12, B2).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_wallet_asks_at_its_providers_rate_and_signs_only_once_its_record_is_saved() {
 	let logs = Arc::new(CollectingLogWriter::new());
 	let (s, sold, asked) = wallet_and_seller(true, Arc::clone(&logs)).await;
 	s.customer.blip36_test_set_offer_deadline(Duration::from_secs(20));
+	// The provider waits at its signing step until the wallet has signed, then can't save the
+	// purchase: it cancels, and the first payment fails.
+	s.provider.blip36_test_hold_sales_at_signing(true);
+	s.provider.blip36_test_fail_purchase_saves(true);
 	let payment_hash = s.pay(150_000_000);
+	until("the wallet signed", || {
+		logs.contains(&format!("Signing the purchase for {}", payment_hash))
+	})
+	.await;
+	s.provider.blip36_test_hold_sales_at_signing(false);
 	wait_for(
 		&s.payer,
 		"the payment to fail at the provider's signing step",
 		is_failed(payment_hash),
 	)
 	.await;
-	// The sale failed after the wallet signed: its round is over, and the next payment is
-	// asked for (review of F12, B2).
+	s.provider.blip36_test_fail_purchase_saves(false);
 	let second = s.pay(150_000_000);
-	wait_for(&s.payer, "the second payment to fail at the signing step", is_failed(second)).await;
+	until("the purchase signed", || {
+		s.provider.blip36_test_purchases().iter().any(|p| p.3 == "Signed")
+	})
+	.await;
+	let (_, txid, _, _) =
+		s.provider.blip36_test_purchases().into_iter().find(|p| p.3 == "Signed").unwrap();
+	common::wait_for_tx(&s.electrsd.client, txid).await;
+	lock_purchase(&s, &s.provider, txid).await;
+	wait_for(
+		&s.payer,
+		"the second payment to succeed",
+		|e| matches!(e, Event::PaymentSuccessful { payment_hash: h, .. } if *h == second),
+	)
+	.await;
+	until("the purchase paid", || purchase_state(&s.provider, txid) == "Paid").await;
+	// The second round went through F12's save-then-sign too (review of F9 r4, L3).
+	assert!(logs.contains(&format!("Signing the purchase for {}", second)), "{:#?}", logs.lines());
 	// Past the wallet's deadline: offers signed for are never refused (bLIP-36 line 226).
 	tokio::time::sleep(Duration::from_secs(25)).await;
 	assert!(
@@ -2410,7 +2924,6 @@ async fn the_wallet_asks_at_its_providers_rate_and_signs_only_once_its_record_is
 			.filter(|l| !l.contains("Fee rate") && !l.contains("ync"))
 			.collect::<Vec<_>>()
 	);
-	assert!(logs.contains(&format!("Signing the purchase for {}", second)), "{:#?}", logs.lines());
 	let asked = asked.lock().unwrap().clone();
 	let sold = sold.lock().unwrap().clone();
 	assert_eq!(asked.len(), 2, "asked once per payment: {asked:?}");

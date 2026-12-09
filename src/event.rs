@@ -59,7 +59,7 @@ use crate::io::{
 };
 use crate::liquidity::LiquiditySource;
 use crate::logger::{log_debug, log_error, log_info, log_trace, LdkLogger, Logger};
-use crate::on_the_fly::OnTheFly;
+use crate::on_the_fly::{claim, OnTheFly};
 use crate::payment::asynchronous::om_mailbox::OnionMessageMailbox;
 use crate::payment::asynchronous::static_invoice_store::StaticInvoiceStore;
 use crate::payment::forwarding_store::{ForwardRecord, ForwardingStore};
@@ -1080,6 +1080,9 @@ where
 				) {
 					return;
 				}
+				// F9's gate: a test holds the sale here, in phase C before our accept.
+				#[cfg(feature = "blip36-test-peer")]
+				self.on_the_fly.test_hold_accept.pass().await;
 				(payment_hash, added_sats)
 			},
 		};
@@ -1703,7 +1706,70 @@ where
 					}
 				}
 
-				if counterparty_skimmed_fee_msat > 0 {
+				// Blocknil patch (bLIP-36 F14): a payment whose parts carry `funding_fee` is checked
+				// against the fee owed, on totals (`on_the_fly::claim`): above it, or with a skimmed
+				// fee that isn't the `funding_fee` total, it fails; otherwise it is claimed, and
+				// today's checks of a skimmed fee below don't apply. The channel is read first, so
+				// a lock whose event was missed counts. If that check's write fails while a record
+				// of this hash is not yet final, the event is replayed (review finding 1): judged
+				// now, a fee owed whose lock wasn't written would count as 0, and line 232 says
+				// to fulfill. The parts stay held meanwhile, up to their claim deadline.
+				let on_the_fly_claim = if update_add_custom_tlvs.is_empty() {
+					claim::Verdict::NotOnTheFly
+				} else {
+					if self.on_the_fly.reconcile_owed().await.is_err()
+						&& self
+							.on_the_fly
+							.owed()
+							.for_payment(&payment_hash)
+							.iter()
+							.any(|o| !o.state.is_final())
+					{
+						log_error!(
+							self.logger,
+							"Couldn't check the bLIP-36 fee owed for inbound payment {}; will retry",
+							hex_utils::to_string(&payment_hash.0),
+						);
+						return Err(ReplayEvent());
+					}
+					let channels: Vec<ChannelId> =
+						receiving_channel_ids.iter().map(|(channel_id, _)| *channel_id).collect();
+					claim::check(
+						&payment_hash,
+						&update_add_custom_tlvs,
+						counterparty_skimmed_fee_msat,
+						&channels,
+						&self.on_the_fly.owed().for_payment(&payment_hash),
+					)
+				};
+				match &on_the_fly_claim {
+					claim::Verdict::Fail(refusal) => {
+						log_info!(
+							self.logger,
+							"Refusing inbound payment with hash {}: its bLIP-36 funding fee doesn't \
+							 check: {:?}",
+							hex_utils::to_string(&payment_hash.0),
+							refusal,
+						);
+						self.fail_claimable_payment(payment_id, &payment_hash).await?;
+						return Ok(());
+					},
+					claim::Verdict::Claim { fee_msat, paying } => {
+						log_info!(
+							self.logger,
+							"Inbound payment with hash {} pays a bLIP-36 funding fee of {}msat for {:?}",
+							hex_utils::to_string(&payment_hash.0),
+							fee_msat,
+							paying,
+						);
+						self.on_the_fly.note_claim(payment_hash, *paying);
+					},
+					claim::Verdict::NotOnTheFly => {},
+				}
+
+				if counterparty_skimmed_fee_msat > 0
+					&& on_the_fly_claim == claim::Verdict::NotOnTheFly
+				{
 					let max_total_opening_fee_msat = match &purpose {
 						PaymentPurpose::Bolt11InvoicePayment { .. } => onion_fields
 							.as_ref()
@@ -2071,6 +2137,18 @@ where
 				);
 				// Blocknil patch: a fee allowance for it is spent now (see `provider_fee`).
 				self.provider_fees.used(&payment_hash).await;
+				// Blocknil patch (bLIP-36 F14): the fee owed this claim paid is paid (only the record
+				// its check named; review finding 4). Kept for good (stage H decision 6). On a failed
+				// write, replay.
+				if let Err(e) = self.on_the_fly.paid(payment_hash).await {
+					log_error!(
+						self.logger,
+						"Failed to mark the bLIP-36 fee owed for payment {} as paid: {}",
+						hex_utils::to_string(&payment_hash.0),
+						e
+					);
+					return Err(ReplayEvent());
+				}
 
 				let (update, kind_for_insert) = match purpose {
 					PaymentPurpose::Bolt11InvoicePayment {
@@ -2201,7 +2279,13 @@ where
 				// replay does no harm.
 				self.on_the_fly.payment_claimed(&payment_hash);
 				match self.event_queue.add_event(event).await {
-					Ok(_) => return Ok(()),
+					Ok(_) => {
+						// Blocknil patch (bLIP-36 F14): the claim's note is forgotten only now, so
+						// a replay of this event (any write above failing) still marks only the
+						// record it paid (re-check N2).
+						self.on_the_fly.forget_claim(&payment_hash);
+						return Ok(());
+					},
 					Err(e) => {
 						log_error!(self.logger, "Failed to push to event queue: {}", e);
 						return Err(ReplayEvent());
@@ -2917,6 +3001,9 @@ where
 					.handle_channel_ready(user_channel_id, &channel_id, &counterparty_node_id)
 					.await;
 
+				// Blocknil patch (bLIP-36 F9): the purchase this lock funded is locked, and its
+				// record with it, before the relay below reads the record.
+				self.on_the_fly.check_sales().await;
 				// Blocknil patch (bLIP-36 F10): a purchase this lock funded is relayed first, before
 				// any other held payment can take its room (S20; `held_payments` waits for it too).
 				self.on_the_fly.relay(Some(counterparty_node_id));
@@ -2952,6 +3039,9 @@ where
 				// Blocknil patch (bLIP-36 F8): a sale in C on the channel can't go on; its hash is
 				// failed as in B. No round is left to cancel.
 				self.on_the_fly.fail_round(&channel_id, false);
+				// Blocknil patch (bLIP-36 F9): a sale in D or E on the channel has its parts not
+				// yet relayed failed, and is void if it hadn't locked (F9 design §7).
+				self.on_the_fly.check_sales().await;
 
 				// Clean up any funding fee-rate override still pending if the channel went
 				// away before the funding transaction was generated.
@@ -3431,36 +3521,24 @@ where
 					}
 				}
 			},
-			// Blocknil patch (bLIP-36 F8): a round in which we sell funds is never signed until F9
-			// builds the signing step (its decision, its save, then the signature): signed here, a
-			// purchase would have nothing recorded and no relay (stage F design §6, "the provider
-			// never signs a purchase whose hash is not in phase C"). It is cancelled, and its hash
-			// failed (F8 design §7). bLIP-36 is off on every released build until the switch.
-			LdkEvent::FundingTransactionReadyForSigning {
-				channel_id,
-				counterparty_node_id,
-				..
-			} if self.sells_in_round_being_signed(&counterparty_node_id, &channel_id) => {
-				#[cfg(feature = "blip36-test-peer")]
-				if let Some(delay) = self.on_the_fly.test_sale_cancel_delay() {
-					tokio::time::sleep(delay).await;
-				}
-				log_error!(
-					self.logger,
-					"Not signing the funding round on channel {}: it sells funds, which this build \
-					never signs (bLIP-36 F9)",
-					channel_id,
-				);
-				if !self.on_the_fly.fail_round(&channel_id, true) {
-					self.cancel_splice(counterparty_node_id, channel_id);
-				}
-			},
 			LdkEvent::FundingTransactionReadyForSigning {
 				channel_id,
 				counterparty_node_id,
 				unsigned_transaction,
 				..
-			} => {
+			} => match async {
+				// Blocknil patch (bLIP-36 F9): a round that sells funds is signed only once its
+				// sale is saved in phase D, with its purchase; otherwise it is cancelled there
+				// (infra `docs/notes/blip36-stage-f-f9-design.md` §4).
+				if self.sells_in_round_being_signed(&counterparty_node_id, &channel_id) {
+					// F9's gate: a test holds the sale here, in phase C at the signing step.
+					#[cfg(feature = "blip36-test-peer")]
+					self.on_the_fly.test_hold_signing.pass().await;
+					return self
+						.on_the_fly
+						.sign_sale(counterparty_node_id, channel_id, &unsigned_transaction)
+						.await;
+				}
 				// Blocknil patch (bLIP-36 5/7, F12 step 11): a purchase of room is signed only
 				// with its fee owed on record; otherwise it is cancelled. Anything else is signed
 				// as usual.
@@ -3469,9 +3547,14 @@ where
 					== crate::on_the_fly::Signing::Cancel
 				{
 					self.cancel_splice(counterparty_node_id, channel_id);
-					return Ok(());
+					return false;
 				}
-				match self.wallet.sign_owned_inputs(unsigned_transaction).and_then(|tx| {
+				true
+			}
+			.await
+			{
+				false => {},
+				true => match self.wallet.sign_owned_inputs(unsigned_transaction).and_then(|tx| {
 					// Blocknil patch: the inputs of our contribution a wallet outside the node owns
 					// are signed by the signer it registered.
 					self.sign_external_funding_inputs(counterparty_node_id, channel_id, tx)
@@ -3577,7 +3660,7 @@ where
 					);
 						self.cancel_splice(counterparty_node_id, channel_id);
 					},
-				}
+				},
 			},
 			LdkEvent::SpliceNegotiated {
 				channel_id,
@@ -3658,6 +3741,9 @@ where
 				// Blocknil patch (bLIP-36 F8): a sale's round failed without its hash ending: the
 				// hash goes back to B, its timer as it was (stage F design §F8, "In phase C").
 				self.on_the_fly.negotiation_ended(&channel_id, None);
+				// Blocknil patch (bLIP-36 F9): a sale in D whose round was given up before the
+				// exchange has its parts failed at once, and is void (F9 design §7).
+				self.on_the_fly.check_sales().await;
 
 				// A round this node signed was recorded when signing; if the failed round was
 				// among them, it can no longer be broadcast, so take its record back. The
@@ -3685,8 +3771,9 @@ where
 				}
 
 				// Blocknil patch (bLIP-36 F13): a fee owed for a round that is now gone is removed.
-				// The event names no txid, so the records are checked against the channel.
-				self.on_the_fly.reconcile_owed().await;
+				// The event names no txid, so the records are checked against the channel. A failed
+				// write is logged; the tick tries again.
+				let _ = self.on_the_fly.reconcile_owed().await;
 
 				// Blocknil patch (bLIP-36 5/7, F12): kept for the wallet's round, below.
 				let failure_reason = reason.clone();
@@ -3726,6 +3813,10 @@ where
 					counterparty_node_id,
 					new_funding_txo,
 				);
+				// Blocknil patch (bLIP-36 F9): a sale's `exchanged` is saved (F9 design §7). Raised
+				// at most twice for a round; the check is idempotent, so it runs
+				// before F13's write below, which may replay the event.
+				self.on_the_fly.check_sales().await;
 				// Blocknil patch (bLIP-36 F13): `commitment_signed` exchanged, so a fee owed for
 				// this round is signed (bLIP-36 line 227), whatever the setting below. Raised again
 				// at a reestablish; a record already signed is left alone. On a failed write,

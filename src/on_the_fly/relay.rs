@@ -374,10 +374,13 @@ impl OnTheFly {
 		for intercept_id in ended {
 			self.fail_upstream(context, intercept_id);
 		}
-		if let Some(outcome) = done {
-			self.log_outcome(key, &outcome);
+		match done {
+			Some(outcome) => {
+				self.log_outcome(key, &outcome);
+				self.ended(*key, outcome);
+			},
+			None => self.save_soon(*key),
 		}
-		self.save_soon(*key);
 	}
 
 	/// bLIP-36 F10: `PaymentForwarded` (stage H decision 3): credits the part it names, once.
@@ -431,10 +434,13 @@ impl OnTheFly {
 			key.1,
 			outcome
 		);
-		if let Some(outcome) = done {
-			self.log_outcome(&key, &outcome);
+		match done {
+			Some(outcome) => {
+				self.log_outcome(&key, &outcome);
+				self.ended(key, outcome);
+			},
+			None => self.save_soon(key),
 		}
-		self.save_soon(key);
 	}
 
 	/// bLIP-36 F10: the backstop (stage H decision 3). A part handed off whose payer's HTLC has
