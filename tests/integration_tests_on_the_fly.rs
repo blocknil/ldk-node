@@ -32,7 +32,7 @@ use ldk_node::io::sqlite_store::{SqliteStore, KV_TABLE_NAME, SQLITE_DB_FILE_NAME
 use ldk_node::{Blip36TestFault, BuildError, Builder, Event, Node, ShortOfRoom};
 use lightning::ln::channelmanager::InterceptId;
 use lightning::routing::router::RouteParametersConfig;
-use lightning::types::payment::PaymentHash;
+use lightning::types::payment::{PaymentHash, PaymentPreimage};
 use lightning::util::persist::KVStore;
 use lightning::util::ser::Writeable;
 use lightning_invoice::{Bolt11Invoice, Bolt11InvoiceDescription, Description};
@@ -1905,7 +1905,7 @@ async fn a_funded_request_is_signed_saved_in_d_and_locks_with_its_purchase() {
 }
 
 async fn signed_saved_in_d_and_locked(pays_its_share: bool) {
-	let (s, payment_hash, part, channel_id, floor) = offered_for_sale(Some(true)).await;
+	let (s, payment_hash, _, channel_id, floor) = offered_for_sale(Some(true)).await;
 	let provider = s.provider.node_id();
 	let before = channel_value(&s.provider, &channel_id);
 
@@ -1931,16 +1931,17 @@ async fn signed_saved_in_d_and_locked(pays_its_share: bool) {
 	let mempool = s._bitcoind.client.get_raw_mempool().unwrap().into_model().unwrap();
 	assert_eq!(mempool.0, vec![txid], "the splice is the funding sold");
 	assert_eq!(cancels_received(&s), 0);
+	allow_fee(&s, payment_hash, fee_owed_msat);
 
+	// The part is kept until the lock, then relayed (F10's); the fee collected ends it paid.
 	generate_blocks_and_wait(&s._bitcoind.client, &s.electrsd.client, 6).await;
 	s.provider.sync_wallets().unwrap();
 	s.customer.sync_wallets().unwrap();
-	until("the purchase to lock", || s.provider.blip36_test_purchases()[0].3 == "Locked").await;
 	// What was requested, or more if the part needed it to fit (F8 item 8).
-	assert!(channel_value(&s.provider, &channel_id) >= before + 150_000);
-	assert!(s.provider.blip36_test_next_hop(part).is_some(), "the part is kept for the relay");
-	assert_ne!(s.parts(payment_hash)[0].2, "Ended");
-	assert!(!has_failed(&s.payer, payment_hash));
+	until("the splice to lock", || channel_value(&s.provider, &channel_id) >= before + 150_000)
+		.await;
+	wait_for(&s.payer, "its success", |e| matches!(e, Event::PaymentSuccessful { .. })).await;
+	until("the purchase paid", || purchase_state(&s.provider, txid) == "Paid").await;
 	s.stop();
 }
 
@@ -1948,27 +1949,47 @@ async fn signed_saved_in_d_and_locked(pays_its_share: bool) {
 /// request is refused (one open purchase per customer), and its hash failed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_open_purchase_refuses_the_customers_next_request() {
-	let (s, payment_hash, _, channel_id, floor) = offered_for_sale(Some(true)).await;
+	let s = selling_setup(false, sale_rate()).await;
 	let provider = s.provider.node_id();
-	s.customer
-		.blip36_test_request_funding(&provider, &channel_id, payment_hash, 150_000, floor)
+	// The customer doesn't claim the first payment at once: its part is relayed and held there,
+	// so its purchase stays locked, open, with no outcome yet.
+	let preimage = PaymentPreimage([7; 32]);
+	let payment_hash = PaymentHash(sha256::Hash::hash(&preimage.0).to_byte_array());
+	let description =
+		Bolt11InvoiceDescription::Direct(Description::new("held".to_string()).unwrap());
+	let invoice = s
+		.customer
+		.bolt11_payment()
+		.receive_for_hash(150_000_000, &description, 3600, payment_hash)
 		.unwrap();
-	until("the splice to be broadcast", || {
-		!s._bitcoind.client.get_raw_mempool().unwrap().into_model().unwrap().0.is_empty()
+	s.payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("the part offered", || s.parts(payment_hash).len() == 1).await;
+	let (txid, fee_msat) = buy(&s, payment_hash, 150_000).await;
+	allow_fee(&s, payment_hash, fee_msat);
+	lock_purchase(&s, &s.provider, txid).await;
+	let claimable = wait_for(&s.customer, "the part claimable", |e| {
+		matches!(e, Event::PaymentClaimable { .. })
 	})
 	.await;
-	generate_blocks_and_wait(&s._bitcoind.client, &s.electrsd.client, 6).await;
-	s.provider.sync_wallets().unwrap();
-	s.customer.sync_wallets().unwrap();
-	until("the purchase to lock", || s.provider.blip36_test_purchases()[0].3 == "Locked").await;
+	let payment_id = match claimable {
+		Event::PaymentClaimable { payment_id, .. } => payment_id,
+		_ => unreachable!(),
+	};
+	assert_eq!(purchase_state(&s.provider, txid), "Locked");
 
 	// Larger than the channel's room after the splice, so it is offered too.
+	let (channel_id, _) = customer_channel(&s);
+	let (floor, _) = s.provider.blip36_test_seller_feerate_bounds().unwrap();
 	let second = s.pay(200_000_000);
 	until("the second offer", || s.offers_received().len() == 2).await;
 	s.customer.blip36_test_request_funding(&provider, &channel_id, second, 200_000, floor).unwrap();
 	until("the cancel", || cancels_received(&s) == 1).await;
 	s.customer.blip36_test_end_request(&provider, &channel_id).unwrap();
 	assert_eq!(s.provider.blip36_test_purchases().len(), 1, "no second purchase");
+
+	// Claimed: the purchase ends paid.
+	s.customer.bolt11_payment().claim_for_id(payment_id, preimage).unwrap();
+	until("the purchase paid", || purchase_state(&s.provider, txid) == "Paid").await;
 	s.stop();
 }
 
@@ -2207,8 +2228,9 @@ async fn another_payment_that_fits_waits_until_the_purchase_is_relayed() {
 	s.stop();
 }
 
-/// F10: the customer is away when the funding locks on the provider's side: nothing is handed
-/// off; it is relayed after the reconnect (lines 200-205).
+/// F9 and F10: the customer is away when the funding confirms: the lock needs both sides'
+/// `splice_locked`, so nothing locks and nothing is handed off; both follow its return (lines
+/// 200-205).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_customer_away_at_the_lock_is_relayed_to_after_the_reconnect() {
 	let s = selling_setup(false, sale_rate()).await;
@@ -2217,18 +2239,23 @@ async fn a_customer_away_at_the_lock_is_relayed_to_after_the_reconnect() {
 	let (txid, fee_msat) = buy(&s, payment_hash, 150_000).await;
 	allow_fee(&s, payment_hash, fee_msat);
 	let customer = s.customer.node_id();
-	s.customer.disconnect(s.provider.node_id()).unwrap();
+	s.customer.stop().unwrap();
 	until("the customer gone", || {
 		!s.provider.list_peers().iter().any(|p| p.node_id == customer && p.is_connected)
 	})
 	.await;
-	lock_purchase(&s, &s.provider, txid).await;
+	generate_blocks_and_wait(&s._bitcoind.client, &s.electrsd.client, 6).await;
+	s.provider.sync_wallets().unwrap();
 	tokio::time::sleep(Duration::from_secs(12)).await;
 	let (phase, _, parts) = relay_state(&s, payment_hash);
-	assert_eq!(parts[0].2, "None", "nothing handed off while away (phase {phase})");
+	assert_eq!(phase, "Signed");
+	assert_eq!(parts[0].2, "None", "nothing handed off while away");
 	assert!(s.provider.blip36_test_next_hop(parts[0].0).is_some(), "still held");
+	assert_eq!(purchase_state(&s.provider, txid), "Signed");
 
+	s.customer.start().unwrap();
 	reconnect(&s.provider, &[&s.customer]).await;
+	s.customer.sync_wallets().unwrap();
 	wait_for(&s.customer, "the relayed part", is_received_amount(150_000_000 - fee_msat)).await;
 	s.stop();
 }
@@ -2267,6 +2294,7 @@ async fn two_equal_parts_are_told_apart_by_identity_one_settled_one_failed() {
 	assert_eq!(claimed_txid, txid);
 	assert!(settled[0].2.contains(&format!("skimmed_msat: {claimed_share}")), "{parts:?}");
 	assert!(claimed_share == fee_msat || claimed_share == 0, "a share of F9's split");
+	// Paid when the settled part carried the whole fee; the other carried none.
 	let end = if claimed_share == fee_msat { "Paid" } else { "Unpaid" };
 	until("the purchase ended", || purchase_state(&s.provider, txid) == end).await;
 	s.stop();

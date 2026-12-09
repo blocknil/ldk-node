@@ -43,8 +43,7 @@ pub struct SellerPolicyRequest {
 	pub fee_msat: u64,
 	/// The splice's feerate, set by the customer, per 1000 weight units.
 	pub funding_feerate_per_kw: u32,
-	/// The customer's purchases that ended unpaid. Zero until stage F's F9 builds the purchase
-	/// records.
+	/// The customer's purchases that ended unpaid.
 	pub unpaid_purchases: u64,
 }
 

@@ -352,7 +352,9 @@ impl Record {
 	/// parts offered in this run), the timer stopped (the parts are kept until relayed, bLIP-36
 	/// lines 169 and 184-187). Whether it moved: only a record in C funding `funding`'s channel,
 	/// with one share per offered part.
-	pub(crate) fn sign(&mut self, funding: Funding, shares: &[(InterceptId, u64)]) -> bool {
+	pub(crate) fn sign(
+		&mut self, funding: Funding, shares: &[(InterceptId, u64)],
+	) -> Option<Vec<InterceptId>> {
 		let offered: Vec<InterceptId> = self
 			.parts
 			.iter()
@@ -362,7 +364,17 @@ impl Record {
 		let in_c = self.phase == Phase::Negotiating
 			&& self.negotiation.is_some_and(|n| n.channel_id == funding.channel_id);
 		if !in_c || offered != shares.iter().map(|(id, _)| *id).collect::<Vec<_>>() {
-			return false;
+			return None;
+		}
+		// A part of an earlier run that is neither offered nor ended (`Restored`: rust-lightning
+		// no longer holds it, or its fail was lost in a crash) is no part of this sale: ended
+		// here, a tombstone, so the relay never meets it (review of F9, finding 3).
+		let mut stale = Vec::new();
+		for part in self.parts.iter_mut() {
+			if part.state != PartState::Offered && part.state != PartState::Ended {
+				part.state = PartState::Ended;
+				stale.push(part.intercept_id);
+			}
 		}
 		for (intercept_id, fee_msat) in shares {
 			if let Some(part) = self.parts.iter_mut().find(|p| &p.intercept_id == intercept_id) {
@@ -374,7 +386,7 @@ impl Record {
 		self.deadline = None;
 		self.negotiation = None;
 		self.round_accepted = false;
-		true
+		Some(stale)
 	}
 
 	/// bLIP-36 4/8: adds `part`, offered. A record in B holding only ended parts, or parts of an
@@ -3227,6 +3239,7 @@ mod tests {
 					part(1, PartState::Offered),
 					part(2, PartState::Ended),
 					part(3, PartState::Offered),
+					part(4, PartState::Restored),
 				],
 				NOW,
 			);
@@ -3237,22 +3250,24 @@ mod tests {
 		};
 		let shares = [(InterceptId([1; 32]), 700), (InterceptId([3; 32]), 0)];
 		let mut r = in_c();
-		assert!(!r.sign(funding_on(6), &shares), "another channel");
-		assert!(!r.sign(funding_on(5), &shares[..1]), "a share missing");
-		assert!(!r.sign(funding_on(5), &[shares[1], shares[0]]), "out of order");
+		assert_eq!(r.sign(funding_on(6), &shares), None, "another channel");
+		assert_eq!(r.sign(funding_on(5), &shares[..1]), None, "a share missing");
+		assert_eq!(r.sign(funding_on(5), &[shares[1], shares[0]]), None, "out of order");
 		assert_eq!(r, in_c());
-		assert!(r.sign(funding_on(5), &shares));
+		// The restored part of an earlier run is no part of the sale: ended, to be failed.
+		assert_eq!(r.sign(funding_on(5), &shares), Some(vec![InterceptId([4; 32])]));
+		assert_eq!(r.parts[3].state, PartState::Ended);
 		assert_eq!(r.phase, Phase::Signed);
 		assert_eq!(r.funding, Some(funding_on(5)));
 		assert_eq!(
 			r.parts.iter().map(|p| p.fee_msat).collect::<Vec<_>>(),
-			vec![Some(700), None, Some(0)]
+			vec![Some(700), None, Some(0), None]
 		);
 		assert_eq!((r.deadline, r.negotiation, r.round_accepted), (None, None, false));
-		assert!(!r.sign(funding_on(5), &shares), "once");
+		assert_eq!(r.sign(funding_on(5), &shares), None, "once");
 		let mut b = in_c();
 		b.phase = Phase::Offered;
-		assert!(!b.sign(funding_on(5), &shares), "not from B");
+		assert_eq!(b.sign(funding_on(5), &shares), None, "not from B");
 	}
 
 	/// bLIP-36 F9: in D, the timer, a disconnect and a refusal end nothing (the parts are kept

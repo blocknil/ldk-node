@@ -232,8 +232,15 @@ impl Purchases {
 	pub(crate) async fn save_signed(&self, purchase: Purchase) -> Result<(), io::Error> {
 		debug_assert_eq!(purchase.state, PurchaseState::Signed);
 		let _write = self.write_lock.lock().await;
-		if self.records.lock().expect("lock").contains_key(&purchase.key()) {
-			return Ok(());
+		// The same sale again (a replayed signing) is saved already. A void one is overwritten:
+		// a round rebuilt from the same coins at the same feerate can have the same txid (review
+		// of F9, finding 2). Any other is refused: that funding is sold already.
+		match self.records.lock().expect("lock").get(&purchase.key()).map(|p| p.state) {
+			None | Some(PurchaseState::Void) => {},
+			Some(PurchaseState::Signed) => return Ok(()),
+			Some(_) => {
+				return Err(io::Error::new(io::ErrorKind::AlreadyExists, "a final purchase"))
+			},
 		}
 		self.write(&purchase).await?;
 		self.records.lock().expect("lock").insert(purchase.key(), purchase);
@@ -298,6 +305,11 @@ impl Purchases {
 			);
 		}
 		ended
+	}
+
+	/// The state of the purchase `key`, if there is one.
+	pub(crate) fn state(&self, key: &PurchaseKey) -> Option<PurchaseState> {
+		self.records.lock().expect("lock").get(key).map(|p| p.state)
 	}
 
 	/// The purchases not final: `Signed` or `Locked`.
@@ -437,8 +449,19 @@ mod tests {
 		let mut again = purchase(1, 8);
 		again.state = PurchaseState::Signed;
 		again.fee_owed_msat = 1;
-		rt.block_on(ps.save_signed(again)).unwrap();
-		assert_eq!(ps.get(&v.key()).unwrap().state, PurchaseState::Void, "left as it was");
+		rt.block_on(ps.save_signed(again.clone())).unwrap();
+		// A round rebuilt with the same txid: the void purchase is a new sale (review of F9,
+		// finding 2), saved again in the store too.
+		assert_eq!(ps.get(&v.key()).unwrap().state, PurchaseState::Signed, "sold again");
+		assert_eq!(ps.get(&v.key()).unwrap().fee_owed_msat, 1);
+		let read = purchases(&store);
+		rt.block_on(read.load()).unwrap();
+		assert_eq!(read.test_all(), ps.test_all());
+		rt.block_on(ps.save_signed(purchase(1, 8))).unwrap();
+		assert_eq!(ps.get(&v.key()).unwrap().fee_owed_msat, 1, "a replay changes nothing");
+		// A sold funding is never sold again.
+		assert!(rt.block_on(ps.save_signed(purchase(1, 7))).is_err(), "unpaid, final");
+		assert_eq!(ps.get(&key).unwrap().state, PurchaseState::Unpaid);
 	}
 
 	/// A change that can't be saved isn't taken: memory and store stay as they were.

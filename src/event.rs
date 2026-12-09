@@ -2903,6 +2903,9 @@ where
 					.handle_channel_ready(user_channel_id, &channel_id, &counterparty_node_id)
 					.await;
 
+				// Blocknil patch (bLIP-36 F9): the purchase this lock funded is locked, and its
+				// record with it, before the relay below reads the record.
+				self.on_the_fly.check_sales().await;
 				// Blocknil patch (bLIP-36 F10): a purchase this lock funded is relayed first, before
 				// any other held payment can take its room (S20; `held_payments` waits for it too).
 				self.on_the_fly.relay(Some(counterparty_node_id));

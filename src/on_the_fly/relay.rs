@@ -374,10 +374,13 @@ impl OnTheFly {
 		for intercept_id in ended {
 			self.fail_upstream(context, intercept_id);
 		}
-		if let Some(outcome) = done {
-			self.log_outcome(key, &outcome);
+		match done {
+			Some(outcome) => {
+				self.log_outcome(key, &outcome);
+				self.ended(*key, outcome);
+			},
+			None => self.save_soon(*key),
 		}
-		self.save_soon(*key);
 	}
 
 	/// bLIP-36 F10: `PaymentForwarded` (stage H decision 3): credits the part it names, once.
@@ -431,10 +434,13 @@ impl OnTheFly {
 			key.1,
 			outcome
 		);
-		if let Some(outcome) = done {
-			self.log_outcome(&key, &outcome);
+		match done {
+			Some(outcome) => {
+				self.log_outcome(&key, &outcome);
+				self.ended(key, outcome);
+			},
+			None => self.save_soon(key),
 		}
-		self.save_soon(key);
 	}
 
 	/// bLIP-36 F10: the backstop (stage H decision 3). A part handed off whose payer's HTLC has
@@ -458,14 +464,7 @@ impl OnTheFly {
 		}
 	}
 
-	/// Logs what the purchase came to, and ends it (bLIP-36 F9: paid or unpaid, once).
-	fn log_outcome(self: &Arc<Self>, key: &Key, outcome: &Outcome) {
-		if let Some(context) = self.context.get() {
-			let (this, key, outcome) = (Arc::clone(self), *key, outcome.clone());
-			context.runtime.spawn_cancellable_background_task(async move {
-				this.end_purchase(&key, &outcome).await;
-			});
-		}
+	fn log_outcome(&self, key: &Key, outcome: &Outcome) {
 		log_info!(
 			self.logger,
 			"Purchase {} of customer {} for payment {} is {}: fee owed {} msat, collected {} \

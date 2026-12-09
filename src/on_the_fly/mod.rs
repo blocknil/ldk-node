@@ -214,8 +214,12 @@ pub(crate) struct OnTheFly {
 	owed: owed::OwedRecords,
 	/// bLIP-36 F9: the provider's purchases (F9 design §5).
 	purchases: purchases::Purchases,
-	/// bLIP-36 F9: one check of the sales at a time ([`Self::check_sales`]).
+	/// bLIP-36 F9: one check of the sales at a time ([`Self::check_sales`]), and no check while a
+	/// sale is being saved for signing ([`Self::sign_sale`]).
 	sales_check: tokio::sync::Mutex<()>,
+	/// bLIP-36 F9: what records that left D or E came to, kept until their purchases' ends are
+	/// saved ([`Self::ended`]); in memory only.
+	ending: Mutex<Vec<(Key, store::Outcome)>>,
 	/// bLIP-36 3/8: this run, drawn at each build. A part made in an earlier run is acted on only
 	/// by its `HTLCIntercepted` (design §10).
 	run: Run,
@@ -332,6 +336,7 @@ impl OnTheFly {
 			owed,
 			purchases,
 			sales_check: tokio::sync::Mutex::new(()),
+			ending: Mutex::new(Vec::new()),
 			run: Run::random(),
 			context: OnceLock::new(),
 			peer_manager: OnceLock::new(),
@@ -645,14 +650,18 @@ impl OnTheFly {
 			// bLIP-36 F9: a record in D or E whose parts all ended at the margin goes back to B,
 			// and a locked purchase it ends is ended too (F9 design §7). A purchase still
 			// signed is ended by its funding's fate (`check_sales`).
+			let mut done = Vec::new();
 			for (key, _) in &near {
 				if let (_, Some(outcome)) = this.records.end_unrelayed(key, now) {
-					this.end_purchase(key, &outcome).await;
+					this.ended(*key, outcome);
+					done.push(*key);
 				}
 			}
 			let keys = expired.into_iter().map(|(key, _, _)| key);
 			for key in keys.chain(near.into_iter().map(|(key, _)| key)) {
-				let _ = this.records.save(&key).await;
+				if !done.contains(&key) {
+					let _ = this.records.save(&key).await;
+				}
 			}
 		});
 	}
@@ -1793,14 +1802,23 @@ impl OnTheFly {
 			fee_collected_msat: None,
 			state: purchases::PurchaseState::Signed,
 		};
+		// No check of the sales between the purchase's save and the record's (review of F9,
+		// finding 2): one seeing the round gone would void the purchase while the record moves
+		// to D, a sale signed with no open purchase.
+		let _check = self.sales_check.lock().await;
 		if self.purchases.save_signed(purchase).await.is_err() {
 			return self.refuse_to_sign(&channel_id, "its purchase couldn't be saved");
 		}
 		let funding = Funding { channel_id, funding_txid: txid, exchanged: false, locked: false };
-		if self.records.modify(&key, now_secs(), |r| r.sign(funding, &shares)) != Some(true) {
-			self.purchases.end(&(customer, txid), purchases::PurchaseEnd::Void, None).await;
-			return self.refuse_to_sign(&channel_id, "its parts changed");
-		}
+		let stale = match self.records.modify(&key, now_secs(), |r| r.sign(funding, &shares)) {
+			Some(Some(stale)) => stale,
+			_ => {
+				self.purchases.end(&(customer, txid), purchases::PurchaseEnd::Void, None).await;
+				return self.refuse_to_sign(&channel_id, "its parts changed");
+			},
+		};
+		// Parts of an earlier run that rust-lightning no longer holds: tombstones, failed back.
+		self.fail_all(context, &stale);
 		if self.records.save(&key).await.is_err() {
 			// Nothing signed yet: back to B with its parts ended, and the round cancelled.
 			let (ended, _) = self.records.end_unrelayed(&key, now_secs());
@@ -1824,17 +1842,48 @@ impl OnTheFly {
 		true
 	}
 
-	/// Ends the purchase a relay's `outcome` is for: paid if every fee share was collected,
-	/// unpaid otherwise. Only a locked purchase ends so; before the lock its funding's own
+	/// Ends the purchase a relay's `outcome` is for: paid if what was collected covers the fee
+	/// owed (a part that carried no share may fail without loss), unpaid otherwise. Only a locked purchase ends so; before the lock its funding's own
 	/// fate ends it ([`Self::check_sales`]).
-	pub(crate) async fn end_purchase(&self, key: &Key, outcome: &store::Outcome) {
-		let end = if outcome.paid() {
+	/// Whether nothing is left to do for `outcome`: its purchase ended now, or isn't locked (a
+	/// purchase still signed is ended by its funding's fate; a final one stays as it is).
+	async fn end_purchase(&self, key: &Key, outcome: &store::Outcome) -> bool {
+		let end = if outcome.fee_collected_msat >= outcome.fee_owed_msat {
 			purchases::PurchaseEnd::Paid
 		} else {
 			purchases::PurchaseEnd::Unpaid
 		};
 		let purchase = (key.0, outcome.funding.funding_txid);
-		self.purchases.end(&purchase, end, Some(outcome.fee_collected_msat)).await;
+		self.purchases.end(&purchase, end, Some(outcome.fee_collected_msat)).await
+			|| self.purchases.state(&purchase) != Some(purchases::PurchaseState::Locked)
+	}
+
+	/// A record left D or E with `outcome` (F10's relay, or the margin): its purchase is ended,
+	/// then the record saved, in that order, so a purchase write that fails leaves the record
+	/// saved as it was, in D or E, and the outcome is tried again on the tick (review of F9,
+	/// finding 1). Not saved across a restart: there, the record read back in D or E is relayed
+	/// or ended again (F10).
+	pub(crate) fn ended(self: &Arc<Self>, key: Key, outcome: store::Outcome) {
+		self.ending.lock().expect("lock").push((key, outcome));
+		if let Some(context) = self.context.get() {
+			let this = Arc::clone(self);
+			context.runtime.spawn_cancellable_background_task(async move {
+				this.finish_ends().await;
+			});
+		}
+	}
+
+	/// Ends the purchases of [`Self::ended`]'s outcomes, and saves their records.
+	async fn finish_ends(&self) {
+		let _check = self.sales_check.lock().await;
+		let ending = std::mem::take(&mut *self.ending.lock().expect("lock"));
+		for (key, outcome) in ending {
+			if self.end_purchase(&key, &outcome).await {
+				let _ = self.records.save(&key).await;
+			} else {
+				self.ending.lock().expect("lock").push((key, outcome));
+			}
+		}
 	}
 
 	fn has_open_purchases(&self) -> bool {
@@ -1888,6 +1937,7 @@ impl OnTheFly {
 			Some(context) => context,
 			None => return,
 		};
+		self.finish_ends().await;
 		let _check = self.sales_check.lock().await;
 		for purchase in self.purchases.open() {
 			let key = (purchase.customer, purchase.payment_hash);
@@ -1939,13 +1989,17 @@ impl OnTheFly {
 					}) {
 						let _ = self.records.save(&key).await;
 					}
-					// Every part ended before the lock (their margin) and none was relayed: the
-					// funding locked with nothing to collect, and no relay outcome will come.
-					let nothing_relayed = self.records.get(&key).map_or(true, |r| {
-						!r.funding.is_some_and(|f| f.funding_txid == txid)
-							&& r.parts.iter().all(|p| p.relay.is_none())
-					});
-					if nothing_relayed {
+					// Locked just now, and its record no longer holds the funding: every part
+					// ended before the lock (their margin). Nothing was relayed, as the relay
+					// waits for the record's `locked`, set only after the purchase's lock: the
+					// funding locked with nothing to collect. A purchase locked earlier is ended
+					// only by its outcome (review of F9, finding 1).
+					let ended_before = purchase.state == purchases::PurchaseState::Signed
+						&& !self
+							.records
+							.get(&key)
+							.is_some_and(|r| r.funding.is_some_and(|f| f.funding_txid == txid));
+					if ended_before {
 						self.purchases
 							.end(&purchase.key(), purchases::PurchaseEnd::Unpaid, Some(0))
 							.await;
@@ -1969,9 +2023,6 @@ impl OnTheFly {
 						.is_some_and(|r| r.funding.is_some_and(|f| f.funding_txid == txid));
 					if funded {
 						let (ended, outcome) = self.records.end_unrelayed(&key, now);
-						if let Some(outcome) = outcome {
-							self.end_purchase(&key, &outcome).await;
-						}
 						if !ended.is_empty() {
 							log_info!(
 								self.logger,
@@ -1982,7 +2033,15 @@ impl OnTheFly {
 							);
 						}
 						self.fail_all(context, &ended);
-						let _ = self.records.save(&key).await;
+						match outcome {
+							// A locked purchase whose channel is gone: its outcome ends it.
+							Some(outcome) if purchase.state == purchases::PurchaseState::Locked => {
+								self.ended(key, outcome)
+							},
+							_ => {
+								let _ = self.records.save(&key).await;
+							},
+						}
 					}
 					if purchase.state == purchases::PurchaseState::Signed {
 						self.purchases
