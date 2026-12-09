@@ -738,8 +738,17 @@ impl OnTheFly {
 	/// `mpp_timeout`, and forgets them.
 	pub(crate) fn expire_offers(&self) {
 		let ours = self.fee_provider.get().and_then(|p| *p.read().expect("lock"));
-		self.buyer.keep_provider(ours);
 		let mut sent = false;
+		for (node, connection, answer) in self.buyer.keep_provider(ours) {
+			log_info!(
+				self.logger,
+				"An open offer from {}, no longer our provider, is refused: {}",
+				node,
+				describe(&answer)
+			);
+			let _ = self.send(node, connection, answer);
+			sent = true;
+		}
 		if let Some(context) = self.context.get() {
 			let (refused, complete) = self.buyer.recheck_complete(&*context.channel_manager);
 			for (provider, connection, answer) in refused {

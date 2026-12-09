@@ -306,11 +306,35 @@ impl<O: Offered> Buyer<O> {
 		(answers, complete)
 	}
 
-	/// Forgets, without an answer, what was gathered from any node that is not `provider`, our
-	/// provider now (`Node::set_fee_provider` can change it while we run). That node's own timer
-	/// ends its offers.
-	pub(crate) fn keep_provider(&self, provider: Option<PublicKey>) {
-		self.gathering.lock().expect("lock").retain(|_, g| Some(g.provider) == provider);
+	/// Forgets what was gathered from any node that is not `provider`, our provider now
+	/// (`Node::set_fee_provider` can change it while we run). An offer from a node that isn't our
+	/// provider is one we would refuse, so the open offers of a payment not yet complete are
+	/// answered with `temporary_node_failure` (bLIP-36 line 213), each on the connection it came
+	/// on. A payment already handed on (complete) is forgotten here without an answer: its
+	/// offers may be past `commitment_signed`, after which bLIP-36 forbids `will_fail_htlc`, and
+	/// F12 keeps its own record of the hashes it was handed. Returns the answers, each with the
+	/// node and the connection to send it on.
+	pub(crate) fn keep_provider(
+		&self, provider: Option<PublicKey>,
+	) -> Vec<(PublicKey, Connection, OnTheFlyMessage)> {
+		let mut answers = Vec::new();
+		self.gathering.lock().expect("lock").retain(|payment_hash, g| {
+			if Some(g.provider) == provider {
+				return true;
+			}
+			if !g.complete {
+				for open in g.offers.drain(..) {
+					let failure = open.offer.busy_failure();
+					answers.push((
+						g.provider,
+						g.connection,
+						answer(open.id, *payment_hash, failure),
+					));
+				}
+			}
+			false
+		});
+		answers
 	}
 
 	/// Ends every payment whose latest offer is [`OFFER_DEADLINE`] old: each of its open offers
@@ -603,11 +627,31 @@ mod tests {
 	fn a_change_of_provider_forgets_what_the_old_one_offered() {
 		let buyer = Buyer::new();
 		let checker = FakeChecker::default();
-		buyer.offered(&checker, provider(), C, offer(1, 9, 400, 1_000), Instant::now());
-		buyer.keep_provider(Some(provider()));
+		let now = Instant::now();
+		buyer.offered(&checker, provider(), C, offer(1, 9, 400, 1_000), now);
+		buyer.offered(&checker, provider(), C, offer(2, 9, 100, 1_000), now);
+		// Complete: handed on, so never answered here.
+		buyer.offered(&checker, provider(), C, offer(3, 8, 1_000, 1_000), now);
+		assert!(buyer.keep_provider(Some(provider())).is_empty());
+		assert_eq!(buyer.open_offers(&PaymentHash([9; 32])), vec![[1; 32], [2; 32]]);
+		let answers = buyer.keep_provider(None);
+		let msgs: Vec<_> = answers.iter().map(|(_, _, m)| m.clone()).collect();
+		assert_eq!(refused(&msgs), vec![(1, BUSY), (2, BUSY)], "only the incomplete payment's");
+		assert!(answers.iter().all(|(p, c, _)| *p == provider() && *c == C));
+		assert!(buyer.gathering.lock().unwrap().is_empty(), "both forgotten");
+	}
+
+	#[test]
+	fn the_recheck_leaves_a_payment_already_handed_on_alone() {
+		// Its offers may be past commitment_signed (F12), after which bLIP-36 forbids
+		// will_fail_htlc: the recheck must never answer them.
+		let buyer = Buyer::new();
+		let checker = FakeChecker::default();
+		let d = buyer.offered(&checker, provider(), C, offer(1, 9, 1_000, 1_000), Instant::now());
+		assert_eq!(d.complete, Some(PaymentHash([9; 32])));
+		*checker.recheck_names.borrow_mut() = vec![0];
+		assert_eq!(buyer.recheck_complete(&checker), (vec![], vec![]));
 		assert_eq!(buyer.open_offers(&PaymentHash([9; 32])), vec![[1; 32]]);
-		buyer.keep_provider(None);
-		assert!(buyer.gathering.lock().unwrap().is_empty(), "forgotten without an answer");
 	}
 
 	#[test]
