@@ -1945,10 +1945,18 @@ async fn add_room(s: &Setup, sats: u64) -> bitcoin::Txid {
 	s.provider.splice_in(&user_channel_id, s.customer.node_id(), sats, None).unwrap();
 	let customer = s.customer.node_id();
 	let ready = move |e: &Event| matches!(e, Event::ChannelReady { counterparty_node_id: Some(c), .. } if *c == customer);
-	// Mine only once the splice transaction is out, or the blocks miss it and it never locks.
+	// Mine only once the splice transaction is out, or the blocks miss it and it never locks;
+	// then both sync to see it confirmed (as `integration_tests_rust.rs`'s splice tests do).
 	let negotiated = move |e: &Event| matches!(e, Event::SpliceNegotiated { counterparty_node_id: c, .. } if *c == customer);
-	wait_for(&s.provider, "the splice to be negotiated", negotiated).await;
+	let Event::SpliceNegotiated { new_funding_txo, .. } =
+		wait_for(&s.provider, "the splice to be negotiated", negotiated).await
+	else {
+		unreachable!()
+	};
+	common::wait_for_tx(&s.electrsd.client, new_funding_txo.txid).await;
 	generate_blocks_and_wait(&s._bitcoind.client, &s.electrsd.client, 6).await;
+	s.provider.sync_wallets().unwrap();
+	s.customer.sync_wallets().unwrap();
 	wait_for(&s.provider, "the splice to lock", ready).await;
 	let channel = s
 		.provider
