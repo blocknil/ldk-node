@@ -1292,17 +1292,18 @@ impl OnTheFly {
 					.into_iter()
 					.find(|c| c.channel_id == *channel_id)
 			})
-			.and_then(|c| c.splice_details)
-			.map(|details| {
-				details
-					.candidates
-					.iter()
-					.filter_map(|c| match &c.status {
+			.map(|c| {
+				// The channel's funding counts too: a purchase whose splice locked is kept until
+				// it is claimed (re-check of F12, m1).
+				let funding = c.funding_txo.map(|o| o.txid);
+				let candidates = c.splice_details.into_iter().flat_map(|details| {
+					details.candidates.into_iter().filter_map(|c| match c.status {
 						SpliceCandidateStatus::AwaitingSignatures { txid, .. }
-						| SpliceCandidateStatus::Negotiated { txid, .. } => Some(*txid),
+						| SpliceCandidateStatus::Negotiated { txid, .. } => Some(txid),
 						_ => None,
 					})
-					.collect()
+				});
+				funding.into_iter().chain(candidates).collect()
 			})
 			.unwrap_or_default();
 		if let Some(payment_hash) =

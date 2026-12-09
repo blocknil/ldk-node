@@ -700,6 +700,12 @@ mod tests {
 		assert!(!rounds.signed(&h(1), tx(), 900), "so the step cancels");
 		assert_eq!(rounds.negotiation_failed(&CH, Ended::Over, &[]), Some(h(1)));
 		assert_eq!(rounds.phase(&h(1)), Some(Phase::Waiting));
+		// A cancel from the step itself (its fee, its save): the failure ends the round while
+		// it is still Signing, and the provider is free (re-check of F12, m2).
+		rounds.asked(&h(1), CH);
+		assert!(rounds.begin_signing(&h(1), &CH, &node(1)));
+		assert_eq!(rounds.negotiation_failed(&CH, Ended::Over, &[]), Some(h(1)));
+		assert_eq!(rounds.phase(&h(1)), Some(Phase::Done), "its second ask");
 		// Forgotten while saving (the deadline, a change of provider): not signed either.
 		rounds.asked(&h(1), CH);
 		assert!(rounds.begin_signing(&h(1), &CH, &node(1)));

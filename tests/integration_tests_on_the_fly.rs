@@ -2115,6 +2115,8 @@ async fn a_locked_purchase_is_relayed_with_funding_fee_and_credited_by_identity(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_zero_share_still_carries_funding_fee_and_nothing_goes_before_the_lock() {
 	let s = setup_timeout(true, true, false, None, Some(3600)).await;
+	// F10 stands in for F9 with the provider's own splice: the wallet doesn't ask (F12).
+	s.customer.blip36_test_hold_asks(true);
 	let payment_hash = s.pay(150_000_000);
 	until("the part offered", || s.parts(payment_hash).len() == 1).await;
 	let txid = add_room(&s, 300_000).await;
@@ -2143,6 +2145,8 @@ async fn a_zero_share_still_carries_funding_fee_and_nothing_goes_before_the_lock
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn another_payment_that_fits_waits_until_the_purchase_is_relayed() {
 	let s = setup_timeout(true, true, false, None, Some(3600)).await;
+	// F10 stands in for F9 with the provider's own splice: the wallet doesn't ask (F12).
+	s.customer.blip36_test_hold_asks(true);
 	let payment_hash = s.pay(150_000_000);
 	until("the part offered", || s.parts(payment_hash).len() == 1).await;
 	let txid = add_room(&s, 300_000).await;
@@ -2181,6 +2185,8 @@ async fn another_payment_that_fits_waits_until_the_purchase_is_relayed() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_customer_away_at_the_lock_is_relayed_to_after_the_reconnect() {
 	let s = setup_timeout(true, true, false, None, Some(3600)).await;
+	// F10 stands in for F9 with the provider's own splice: the wallet doesn't ask (F12).
+	s.customer.blip36_test_hold_asks(true);
 	let payment_hash = s.pay(150_000_000);
 	until("the part offered", || s.parts(payment_hash).len() == 1).await;
 	let txid = add_room(&s, 300_000).await;
@@ -2256,6 +2262,8 @@ async fn two_equal_parts_are_told_apart_by_identity_one_settled_one_failed() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_part_of_a_purchase_is_kept_across_a_restart_and_relayed_with_its_fee() {
 	let s = setup_timeout(true, true, false, None, Some(3600)).await;
+	// F10 stands in for F9 with the provider's own splice: the wallet doesn't ask (F12).
+	s.customer.blip36_test_hold_asks(true);
 	let payment_hash = s.pay(150_000_000);
 	until("the part offered", || s.parts(payment_hash).len() == 1).await;
 	let txid = add_room(&s, 300_000).await;
@@ -2386,7 +2394,10 @@ async fn the_wallet_asks_at_its_providers_rate_and_signs_only_once_its_record_is
 		refusals_received(&s).is_empty(),
 		"no will_fail after signing: {:?} {:#?}",
 		refusals_received(&s),
-		logs.lines().iter().filter(|l| !l.contains("Fee rate") && !l.contains("ync")).collect::<Vec<_>>()
+		logs.lines()
+			.iter()
+			.filter(|l| !l.contains("Fee rate") && !l.contains("ync"))
+			.collect::<Vec<_>>()
 	);
 	assert!(logs.contains(&format!("Signing the purchase for {}", second)), "{:#?}", logs.lines());
 	let asked = asked.lock().unwrap().clone();
