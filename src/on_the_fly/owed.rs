@@ -451,6 +451,36 @@ impl OwedRecords {
 		if self.records.lock().expect("lock").contains_key(&key) {
 			return Ok(());
 		}
+		// One request names exactly one payment hash (design §10 S), so a transaction buys for one
+		// hash. A record of another hash on this txid that isn't locked or paid is left from a
+		// round given up and negotiated again with the same transaction (same coins, amounts,
+		// feerate): it was never owed, and would otherwise move with this round's events and lock
+		// a fee for a payment the provider never funded (F12 regtest, 2026-12-09). Removed first,
+		// store before memory; if the store refuses, nothing is saved and the round is cancelled.
+		let stale: Vec<OwedKey> = self
+			.records
+			.lock()
+			.expect("lock")
+			.values()
+			.filter(|o| {
+				o.funding_txid == funding_txid
+					&& o.payment_hash != payment_hash
+					&& !o.state.is_final()
+			})
+			.map(|o| o.key())
+			.collect();
+		for stale_key in stale {
+			self.remove(&stale_key).await?;
+			log_info!(
+				self.logger,
+				"bLIP-36 fee owed for payment {} in {} removed: its round was given up, and {} is \
+				 now signed for payment {}",
+				hex_utils::to_string(&stale_key.0 .0),
+				funding_txid,
+				funding_txid,
+				hex_utils::to_string(&payment_hash.0)
+			);
+		}
 		let owed = Owed {
 			payment_hash,
 			funding_txid,
@@ -680,6 +710,35 @@ mod tests {
 
 	fn reconcile(records: &OwedRecords, v: Option<ChannelView>) {
 		runtime().block_on(records.reconcile(|_| v.clone(), NOW + 1)).unwrap();
+	}
+
+	#[test]
+	fn a_round_signed_again_with_the_same_txid_for_another_payment_drops_the_given_up_record() {
+		// F12 regtest: payment 1's round was signed, then given up; payment 2's round has the
+		// same transaction. Payment 1's record must not lock with it.
+		let store = store();
+		let records = OwedRecords::new(Arc::clone(&store), logger());
+		save(&records, 1, 1).unwrap();
+		save(&records, 2, 2).unwrap();
+		let rt = runtime();
+		rt.block_on(records.signed(channel(1), txid(1), NOW)).unwrap();
+		rt.block_on(records.locked(channel(1), txid(2), NOW)).unwrap();
+		save(&records, 3, 1).unwrap();
+		assert_eq!(state(&records, 1, 1), None, "signed, not locked: dropped");
+		assert_eq!(state(&records, 3, 1), Some(OwedState::Provisional));
+		assert_eq!(rt.block_on(records.locked(channel(1), txid(1), NOW)).unwrap(), 1);
+		assert_eq!(state(&records, 1, 1), None);
+		assert_eq!(state(&reopened(&store), 1, 1), None, "gone from the store too");
+		// A locked record of the txid is a fact, never dropped (it can't be signed again).
+		save(&records, 4, 2).unwrap();
+		assert_eq!(state(&records, 2, 2), Some(OwedState::Locked));
+		// If the store refuses the removal, nothing is saved: the round is cancelled.
+		save(&records, 5, 6).unwrap();
+		records.test_fail_saves(true);
+		assert!(save(&records, 6, 6).is_err());
+		records.test_fail_saves(false);
+		assert_eq!(state(&records, 5, 6), Some(OwedState::Provisional));
+		assert_eq!(state(&records, 6, 6), None);
 	}
 
 	#[test]
