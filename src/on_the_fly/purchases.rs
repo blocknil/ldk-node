@@ -375,6 +375,25 @@ mod tests {
 		PublicKey::from_secret_key(&Secp256k1::new(), &SecretKey::from_slice(&[byte; 32]).unwrap())
 	}
 
+	/// Runs a test's body on its own thread and fails it if it takes over 30 s: a lock taken
+	/// twice (as the re-check's N1 fix once did in `save_signed`) blocks its thread for good,
+	/// and must fail the test, not stall the run.
+	fn within(body: impl FnOnce() + Send + 'static) {
+		let (done, finished) = std::sync::mpsc::channel();
+		std::thread::spawn(move || {
+			body();
+			let _ = done.send(());
+		});
+		match finished.recv_timeout(std::time::Duration::from_secs(30)) {
+			Ok(()) => {},
+			// The body panicked: its sender was dropped. Its panic message is printed above.
+			Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("the test failed"),
+			Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+				panic!("hung for 30 s: a lock held twice, or a wait that never ends?")
+			},
+		}
+	}
+
 	fn runtime() -> tokio::runtime::Runtime {
 		tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
 	}
@@ -418,111 +437,122 @@ mod tests {
 	/// Every field reads back, from a store reopened as after a restart.
 	#[test]
 	fn a_purchase_reads_back_field_by_field_after_a_restart() {
-		let rt = runtime();
-		let store = store();
-		let first = purchases(&store);
-		let p = purchase(1, 7);
-		rt.block_on(first.save_signed(p.clone())).unwrap();
-		assert!(rt.block_on(first.lock(&p.key())));
-		assert!(rt.block_on(first.end(&p.key(), PurchaseEnd::Paid, Some(2_600_000))));
-		let second = purchases(&store);
-		rt.block_on(second.load()).unwrap();
-		let read = second.get(&p.key()).unwrap();
-		assert_eq!(
-			read,
-			Purchase { state: PurchaseState::Paid, fee_collected_msat: Some(2_600_000), ..p }
-		);
+		within(|| {
+			let rt = runtime();
+			let store = store();
+			let first = purchases(&store);
+			let p = purchase(1, 7);
+			rt.block_on(first.save_signed(p.clone())).unwrap();
+			assert!(rt.block_on(first.lock(&p.key())));
+			assert!(rt.block_on(first.end(&p.key(), PurchaseEnd::Paid, Some(2_600_000))));
+			let second = purchases(&store);
+			rt.block_on(second.load()).unwrap();
+			let read = second.get(&p.key()).unwrap();
+			assert_eq!(
+				read,
+				Purchase { state: PurchaseState::Paid, fee_collected_msat: Some(2_600_000), ..p }
+			);
+		});
 	}
 
 	/// The moves: `Signed` to `Locked` to `Paid` or `Unpaid`; `Void` only from `Signed`; a final
 	/// state never changes; a second `save_signed` for the same key leaves the first.
 	#[test]
 	fn a_purchase_moves_forward_only_and_ends_once() {
-		let rt = runtime();
-		let store = store();
-		let ps = purchases(&store);
-		let p = purchase(1, 7);
-		let key = p.key();
-		rt.block_on(ps.save_signed(p.clone())).unwrap();
-		assert!(!rt.block_on(ps.end(&key, PurchaseEnd::Paid, None)), "not before the lock");
-		assert!(!rt.block_on(ps.end(&key, PurchaseEnd::Unpaid, None)), "not before the lock");
-		assert!(rt.block_on(ps.lock(&key)));
-		assert!(!rt.block_on(ps.lock(&key)), "once");
-		assert!(!rt.block_on(ps.end(&key, PurchaseEnd::Void, None)), "never after the lock");
-		assert!(rt.block_on(ps.end(&key, PurchaseEnd::Unpaid, Some(0))));
-		assert!(!rt.block_on(ps.end(&key, PurchaseEnd::Paid, Some(1))), "final once");
-		assert_eq!(ps.get(&key).unwrap().state, PurchaseState::Unpaid);
+		within(|| {
+			let rt = runtime();
+			let store = store();
+			let ps = purchases(&store);
+			let p = purchase(1, 7);
+			let key = p.key();
+			rt.block_on(ps.save_signed(p.clone())).unwrap();
+			assert!(!rt.block_on(ps.end(&key, PurchaseEnd::Paid, None)), "not before the lock");
+			assert!(!rt.block_on(ps.end(&key, PurchaseEnd::Unpaid, None)), "not before the lock");
+			assert!(rt.block_on(ps.lock(&key)));
+			assert!(!rt.block_on(ps.lock(&key)), "once");
+			assert!(!rt.block_on(ps.end(&key, PurchaseEnd::Void, None)), "never after the lock");
+			assert!(rt.block_on(ps.end(&key, PurchaseEnd::Unpaid, Some(0))));
+			assert!(!rt.block_on(ps.end(&key, PurchaseEnd::Paid, Some(1))), "final once");
+			assert_eq!(ps.get(&key).unwrap().state, PurchaseState::Unpaid);
 
-		let v = purchase(1, 8);
-		rt.block_on(ps.save_signed(v.clone())).unwrap();
-		assert!(rt.block_on(ps.end(&v.key(), PurchaseEnd::Void, None)));
-		assert!(!rt.block_on(ps.lock(&v.key())), "a void one never locks");
+			let v = purchase(1, 8);
+			rt.block_on(ps.save_signed(v.clone())).unwrap();
+			assert!(rt.block_on(ps.end(&v.key(), PurchaseEnd::Void, None)));
+			assert!(!rt.block_on(ps.lock(&v.key())), "a void one never locks");
 
-		let mut again = purchase(1, 8);
-		again.state = PurchaseState::Signed;
-		again.fee_owed_msat = 1;
-		rt.block_on(ps.save_signed(again.clone())).unwrap();
-		// A round rebuilt with the same txid: the void purchase is a new sale (review of F9,
-		// finding 2), saved again in the store too.
-		assert_eq!(ps.get(&v.key()).unwrap().state, PurchaseState::Signed, "sold again");
-		assert_eq!(ps.get(&v.key()).unwrap().fee_owed_msat, 1);
-		let read = purchases(&store);
-		rt.block_on(read.load()).unwrap();
-		assert_eq!(read.test_all(), ps.test_all());
-		rt.block_on(ps.save_signed(purchase(1, 8))).unwrap();
-		assert_eq!(ps.get(&v.key()).unwrap().fee_owed_msat, 1, "a replay changes nothing");
-		let mut other = purchase(1, 8);
-		other.payment_hash = PaymentHash([9; 32]);
-		assert!(rt.block_on(ps.save_signed(other)).is_err(), "another hash on a signed funding");
-		assert_eq!(ps.get(&v.key()).unwrap().payment_hash, purchase(1, 8).payment_hash);
-		// A sold funding is never sold again.
-		assert!(rt.block_on(ps.save_signed(purchase(1, 7))).is_err(), "unpaid, final");
-		assert_eq!(ps.get(&key).unwrap().state, PurchaseState::Unpaid);
+			let mut again = purchase(1, 8);
+			again.state = PurchaseState::Signed;
+			again.fee_owed_msat = 1;
+			rt.block_on(ps.save_signed(again.clone())).unwrap();
+			// A round rebuilt with the same txid: the void purchase is a new sale (review of F9,
+			// finding 2), saved again in the store too.
+			assert_eq!(ps.get(&v.key()).unwrap().state, PurchaseState::Signed, "sold again");
+			assert_eq!(ps.get(&v.key()).unwrap().fee_owed_msat, 1);
+			let read = purchases(&store);
+			rt.block_on(read.load()).unwrap();
+			assert_eq!(read.test_all(), ps.test_all());
+			rt.block_on(ps.save_signed(purchase(1, 8))).unwrap();
+			assert_eq!(ps.get(&v.key()).unwrap().fee_owed_msat, 1, "a replay changes nothing");
+			let mut other = purchase(1, 8);
+			other.payment_hash = PaymentHash([9; 32]);
+			assert!(
+				rt.block_on(ps.save_signed(other)).is_err(),
+				"another hash on a signed funding"
+			);
+			assert_eq!(ps.get(&v.key()).unwrap().payment_hash, purchase(1, 8).payment_hash);
+			// A sold funding is never sold again.
+			assert!(rt.block_on(ps.save_signed(purchase(1, 7))).is_err(), "unpaid, final");
+			assert_eq!(ps.get(&key).unwrap().state, PurchaseState::Unpaid);
+		});
 	}
 
 	/// A change that can't be saved isn't taken: memory and store stay as they were.
 	#[test]
 	fn a_change_not_saved_is_not_taken() {
-		let rt = runtime();
-		let store = store();
-		let ps = purchases(&store);
-		let p = purchase(1, 7);
-		ps.test_fail_saves(true);
-		assert!(rt.block_on(ps.save_signed(p.clone())).is_err());
-		assert!(ps.get(&p.key()).is_none());
-		ps.test_fail_saves(false);
-		rt.block_on(ps.save_signed(p.clone())).unwrap();
-		ps.test_fail_saves(true);
-		assert!(!rt.block_on(ps.lock(&p.key())));
-		assert_eq!(ps.get(&p.key()).unwrap().state, PurchaseState::Signed);
+		within(|| {
+			let rt = runtime();
+			let store = store();
+			let ps = purchases(&store);
+			let p = purchase(1, 7);
+			ps.test_fail_saves(true);
+			assert!(rt.block_on(ps.save_signed(p.clone())).is_err());
+			assert!(ps.get(&p.key()).is_none());
+			ps.test_fail_saves(false);
+			rt.block_on(ps.save_signed(p.clone())).unwrap();
+			ps.test_fail_saves(true);
+			assert!(!rt.block_on(ps.lock(&p.key())));
+			assert_eq!(ps.get(&p.key()).unwrap().state, PurchaseState::Signed);
+		});
 	}
 
 	/// F8 item 11's counts: open is `Signed` or `Locked`, unpaid is `Unpaid`; per customer.
 	#[test]
 	fn the_counts_are_per_customer_open_and_unpaid() {
-		let rt = runtime();
-		let store = store();
-		let ps = purchases(&store);
-		for (txid, moves) in [(1, 0), (2, 1), (3, 2), (4, 3), (5, 4)] {
-			let p = purchase(1, txid);
-			rt.block_on(ps.save_signed(p.clone())).unwrap();
-			match moves {
-				1 => assert!(rt.block_on(ps.lock(&p.key()))),
-				2 => {
-					assert!(rt.block_on(ps.lock(&p.key())));
-					assert!(rt.block_on(ps.end(&p.key(), PurchaseEnd::Unpaid, None)));
-				},
-				3 => {
-					assert!(rt.block_on(ps.lock(&p.key())));
-					assert!(rt.block_on(ps.end(&p.key(), PurchaseEnd::Paid, Some(1))));
-				},
-				4 => assert!(rt.block_on(ps.end(&p.key(), PurchaseEnd::Void, None))),
-				_ => {},
+		within(|| {
+			let rt = runtime();
+			let store = store();
+			let ps = purchases(&store);
+			for (txid, moves) in [(1, 0), (2, 1), (3, 2), (4, 3), (5, 4)] {
+				let p = purchase(1, txid);
+				rt.block_on(ps.save_signed(p.clone())).unwrap();
+				match moves {
+					1 => assert!(rt.block_on(ps.lock(&p.key()))),
+					2 => {
+						assert!(rt.block_on(ps.lock(&p.key())));
+						assert!(rt.block_on(ps.end(&p.key(), PurchaseEnd::Unpaid, None)));
+					},
+					3 => {
+						assert!(rt.block_on(ps.lock(&p.key())));
+						assert!(rt.block_on(ps.end(&p.key(), PurchaseEnd::Paid, Some(1))));
+					},
+					4 => assert!(rt.block_on(ps.end(&p.key(), PurchaseEnd::Void, None))),
+					_ => {},
+				}
 			}
-		}
-		rt.block_on(ps.save_signed(purchase(2, 9))).unwrap();
-		assert_eq!(ps.counts(&customer(1)), PurchaseCounts { open: 2, unpaid: 1 });
-		assert_eq!(ps.counts(&customer(2)), PurchaseCounts { open: 1, unpaid: 0 });
-		assert_eq!(ps.counts(&customer(3)), PurchaseCounts::default());
+			rt.block_on(ps.save_signed(purchase(2, 9))).unwrap();
+			assert_eq!(ps.counts(&customer(1)), PurchaseCounts { open: 2, unpaid: 1 });
+			assert_eq!(ps.counts(&customer(2)), PurchaseCounts { open: 1, unpaid: 0 });
+			assert_eq!(ps.counts(&customer(3)), PurchaseCounts::default());
+		});
 	}
 }
