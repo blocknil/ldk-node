@@ -2913,6 +2913,7 @@ async fn the_wallet_asks_at_its_providers_rate_and_signs_only_once_its_record_is
 			.filter(|l| !l.contains("Fee rate") && !l.contains("ync"))
 			.collect::<Vec<_>>()
 	);
+	let all_sold = Arc::clone(&sold);
 	let asked = asked.lock().unwrap().clone();
 	let sold = sold.lock().unwrap().clone();
 	assert_eq!(asked.len(), 2, "asked once per payment: {asked:?}");
@@ -2939,6 +2940,13 @@ async fn the_wallet_asks_at_its_providers_rate_and_signs_only_once_its_record_is
 		"the provider's fee: {:#?}",
 		logs.lines()
 	);
+	// Stage H, H9a rule 3: the policy sees the customer's purchases of the last 24 hours. The
+	// first sale was never saved and the second wasn't yet when each was asked: 0, 0. A third
+	// payment, asked after the second was paid: 1.
+	let third = s.pay(150_000_000);
+	until("the third request", || all_sold.lock().unwrap().len() == 3).await;
+	let counts: Vec<_> = all_sold.lock().unwrap().iter().map(|r| r.purchases_last_day).collect();
+	assert_eq!(counts, vec![0, 0, 1], "for {third}");
 	s.stop();
 }
 

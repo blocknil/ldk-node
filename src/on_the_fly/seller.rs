@@ -45,8 +45,12 @@ pub struct SellerPolicyRequest {
 	pub funding_feerate_per_kw: u32,
 	/// The customer's purchases that ended unpaid.
 	pub unpaid_purchases: u64,
-	/// The customer's purchases saved in the last 24 hours, whatever their state but void (a
-	/// void one was never funded): for a daily cap (stage H, H9a rule 3). This request isn't one.
+	/// The customer's purchases signed less than 24 hours ago (counted from our signing step,
+	/// not the payment), in any state but void (a void one was never funded): for a daily cap
+	/// (stage H, H9a rule 3). This request isn't among them. The policy is asked only with no
+	/// purchase open (item 11 refuses first), so these are paid or unpaid; the unpaid ones are
+	/// in [`Self::unpaid_purchases`] too. A purchase saved by a build without the time isn't
+	/// counted.
 	pub purchases_last_day: u64,
 }
 

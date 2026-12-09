@@ -475,6 +475,41 @@ mod tests {
 		});
 	}
 
+	/// Stage H, H9a rule 3: `created_at` is an odd TLV. A record without it (an older build's)
+	/// reads with 0, and a record with it reads in an older build, which skips it.
+	#[test]
+	fn created_at_is_skipped_by_an_older_reader_and_read_as_0_without_it() {
+		struct OldPurchase {
+			customer: PublicKey,
+			fee_collected_msat: Option<u64>,
+			funding_txid: Txid,
+			channel_id: ChannelId,
+			payment_hash: PaymentHash,
+			request: RequestFunds,
+			funding_feerate_per_kw: u32,
+			sold_sats: u64,
+			fee_owed_msat: u64,
+			state: PurchaseState,
+		}
+		impl_writeable_tlv_based!(OldPurchase, {
+			(0, customer, required),
+			(1, fee_collected_msat, option),
+			(2, funding_txid, required),
+			(4, channel_id, required),
+			(6, payment_hash, required),
+			(8, request, required),
+			(10, funding_feerate_per_kw, required),
+			(12, sold_sats, required),
+			(14, fee_owed_msat, required),
+			(16, state, required),
+		});
+		let new = purchase(1, 7);
+		let old: OldPurchase = Readable::read(&mut &new.encode()[..]).expect("an older reader");
+		assert_eq!((old.funding_txid, old.fee_owed_msat), (new.funding_txid, new.fee_owed_msat));
+		let read = decode(&old.encode()).expect("a record without the field");
+		assert_eq!(read, Purchase { created_at: 0, ..new });
+	}
+
 	/// The moves: `Signed` to `Locked` to `Paid` or `Unpaid`; `Void` only from `Signed`; a final
 	/// state never changes; a second `save_signed` for the same key leaves the first.
 	#[test]
