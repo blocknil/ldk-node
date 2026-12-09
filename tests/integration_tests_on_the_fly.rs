@@ -2470,3 +2470,140 @@ async fn a_record_that_cant_be_saved_cancels_the_purchase_before_signing() {
 	assert!(!sold.lock().unwrap().is_empty(), "the provider was asked");
 	s.stop();
 }
+
+// bLIP-36 stage G, G7: the provider holds the customer to the type its balance calls for
+// (infra `docs/notes/blip36-stage-g-design.md`, G7). Until F9 signs a sale, a funded request is
+// negotiated and then cancelled at signing, as in F8's tests.
+
+/// Whether the customer received a `cancel_on_the_fly_funding` whose reason is `reason`.
+fn cancelled_for(s: &Setup, reason: &str) -> bool {
+	s.customer.blip36_test_peer_received().iter().any(|m| {
+		m.message_type == 41044 && m.body.windows(reason.len()).any(|w| w == reason.as_bytes())
+	})
+}
+
+/// G7, bLIP-36 lines 184 and 219: a customer with the balance to pay asking with 128 is
+/// refused ("SHOULD reject `from_future_htlc`"), its payment kept offered; asking again with
+/// 130, it is sold: the round is negotiated (and, until F9, cancelled at signing).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_customer_that_can_pay_is_refused_128_and_sold_130() {
+	let (s, payment_hash, part, channel_id, floor) = offered_for_sale(Some(true)).await;
+	let provider = s.provider.node_id();
+	assert_eq!(
+		s.customer.blip36_test_can_buy(&provider, &channel_id, 150_000, floor),
+		Ok(Some(true))
+	);
+
+	s.customer
+		.blip36_test_request_funding_with(
+			&provider,
+			&channel_id,
+			payment_hash,
+			150_000,
+			floor,
+			true,
+		)
+		.unwrap();
+	until("the cancel", || cancels_received(&s) == 1).await;
+	assert!(cancelled_for(&s, "channel balance can pay the liquidity fees"));
+	tokio::time::sleep(Duration::from_secs(2)).await;
+	assert_eq!(s.parts(payment_hash)[0].2, "Offered", "kept for the 130 that follows");
+	assert!(s.provider.blip36_test_next_hop(part).is_some(), "still held");
+	assert!(!has_failed(&s.payer, payment_hash));
+	s.customer.blip36_test_end_request(&provider, &channel_id).unwrap();
+
+	until("the customer's round to end", || {
+		s.customer
+			.blip36_test_request_funding_from_balance(
+				&provider,
+				&channel_id,
+				payment_hash,
+				150_000,
+				floor,
+			)
+			.is_ok()
+	})
+	.await;
+	wait_for(&s.payer, "the payment to fail at signing", is_failed(payment_hash)).await;
+	wait_for(&s.customer, "the customer's round to end", |e| {
+		matches!(e, Event::SpliceNegotiationFailed { .. })
+	})
+	.await;
+	assert_eq!(cancels_received(&s), 1, "the 130 negotiated, not refused");
+	let mempool = s._bitcoind.client.get_raw_mempool().unwrap().into_model().unwrap();
+	assert!(mempool.0.is_empty(), "nothing broadcast: {:?}", mempool);
+	s.stop();
+}
+
+/// G7: a customer without the balance to pay asking with 130 is refused, its payment kept
+/// offered; asking again with 128, it is sold. The customer first pays the provider nearly all
+/// it can, leaving it a few thousand sats above its reserve.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_customer_that_cannot_pay_is_refused_130_and_sold_128() {
+	let s = setup_rate(true, true, false, None, None, Some(sale_rate())).await;
+	s.provider.set_on_the_fly_funding_seller_policy(Arc::new(|_| true));
+	let provider = s.provider.node_id();
+	let customer_channel = |node: &TestNode, peer| {
+		node.list_channels().into_iter().find(|c| c.counterparty.node_id == peer).unwrap()
+	};
+	let limit_msat = customer_channel(&s.customer, provider).next_outbound_htlc_limit_msat;
+	let description =
+		Bolt11InvoiceDescription::Direct(Description::new("drain".to_string()).unwrap());
+	let drain =
+		s.provider.bolt11_payment().receive(limit_msat - 2_000_000, &description, 3600).unwrap();
+	s.customer.bolt11_payment().send(&drain, None).unwrap();
+	wait_for(&s.customer, "the drain", |e| matches!(e, Event::PaymentSuccessful { .. })).await;
+
+	// A payment larger than the provider's room to the customer now.
+	let room_msat =
+		customer_channel(&s.provider, s.customer.node_id()).next_outbound_htlc_limit_msat;
+	let amount_msat = (room_msat / 1000 + 100_000) * 1000;
+	let payment_hash = s.pay(amount_msat);
+	until("the offer", || s.offers_received().len() == 1).await;
+	let part = s.parts(payment_hash)[0].0;
+	let channel_id = customer_channel(&s.customer, provider).channel_id;
+	let (floor, _) = s.provider.blip36_test_seller_feerate_bounds().unwrap();
+	let requested = amount_msat / 1000;
+	assert_eq!(
+		s.customer.blip36_test_can_buy(&provider, &channel_id, requested, floor),
+		Ok(Some(false))
+	);
+
+	s.customer
+		.blip36_test_request_funding_from_balance(
+			&provider,
+			&channel_id,
+			payment_hash,
+			requested,
+			floor,
+		)
+		.unwrap();
+	until("the cancel", || cancels_received(&s) == 1).await;
+	assert!(cancelled_for(&s, "channel balance cannot pay the liquidity fees"));
+	tokio::time::sleep(Duration::from_secs(2)).await;
+	assert_eq!(s.parts(payment_hash)[0].2, "Offered", "kept for the 128 that follows");
+	assert!(s.provider.blip36_test_next_hop(part).is_some(), "still held");
+	assert!(!has_failed(&s.payer, payment_hash));
+	s.customer.blip36_test_end_request(&provider, &channel_id).unwrap();
+
+	until("the customer's round to end", || {
+		s.customer
+			.blip36_test_request_funding_with(
+				&provider,
+				&channel_id,
+				payment_hash,
+				requested,
+				floor,
+				true,
+			)
+			.is_ok()
+	})
+	.await;
+	wait_for(&s.payer, "the payment to fail at signing", is_failed(payment_hash)).await;
+	wait_for(&s.customer, "the customer's round to end", |e| {
+		matches!(e, Event::SpliceNegotiationFailed { .. })
+	})
+	.await;
+	assert_eq!(cancels_received(&s), 1, "the 128 negotiated, not refused");
+	s.stop();
+}

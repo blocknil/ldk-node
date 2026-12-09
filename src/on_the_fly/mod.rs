@@ -32,6 +32,7 @@ pub(crate) mod funding_fee;
 pub(crate) mod manager_writes;
 pub(crate) mod msgs;
 pub(crate) mod owed;
+pub(crate) mod payment_type;
 pub mod purchase;
 pub(crate) mod relay;
 pub(crate) mod seller;
@@ -1814,12 +1815,7 @@ impl OnTheFly {
 		funding_feerate_per_kw: u32, their_contribution_sats: i64,
 	) -> Decision {
 		let reject_all = |reason| Decision::Reject {
-			payment_hashes: match &request.payment_details {
-				lightning::ln::liquidity_ads::PaymentDetails::FromFutureHtlc { payment_hashes } => {
-					payment_hashes.clone()
-				},
-				_ => Vec::new(),
-			},
+			payment_hashes: seller::payment_hashes(&request.payment_details),
 			reason,
 		};
 		let (context, (min_feerate, max_feerate)) =
@@ -1836,12 +1832,8 @@ impl OnTheFly {
 			Some(channel) => channel,
 			None => return reject_all(Reason::Busy),
 		};
-		let hash = match &request.payment_details {
-			lightning::ln::liquidity_ads::PaymentDetails::FromFutureHtlc { payment_hashes }
-				if payment_hashes.len() == 1 =>
-			{
-				self.hash_state(&(customer, payment_hashes[0]))
-			},
+		let hash = match seller::payment_hashes(&request.payment_details).as_slice() {
+			[payment_hash] => self.hash_state(&(customer, *payment_hash)),
 			_ => HashState::NotOffered,
 		};
 		let amounts: Vec<u64> = match &hash {
@@ -1850,6 +1842,24 @@ impl OnTheFly {
 		};
 		let fits_after = |added_sats: u64| {
 			self.fits_after_splice_in(&channel_id, &customer, added_sats, &amounts)
+		};
+		// G7: the customer as the buyer, at the request's figures, with the share of an
+		// initiator that adds nothing (the wallet computes the same).
+		let can_buy = |added_sats: u64| match manager.can_buy_from_balance(
+			&channel_id,
+			&customer,
+			false,
+			&request.funding_rate,
+			funding_feerate_per_kw,
+			request.requested_sats,
+			added_sats,
+			seller::initiator_fee_share_sats(funding_feerate_per_kw),
+		) {
+			Ok(answer) => answer,
+			Err(e) => {
+				log_error!(self.logger, "Couldn't check the customer's balance: {:?}", e);
+				None
+			},
 		};
 		let policy = self.seller_policy.read().expect("lock").clone();
 		let channel_busy = self.records.negotiating_on(&channel_id)
@@ -1868,6 +1878,7 @@ impl OnTheFly {
 				.outbound_htlc_minimum_msat
 				.unwrap_or(channel.next_outbound_htlc_minimum_msat),
 			fits_after: &fits_after,
+			can_buy: &can_buy,
 			channel_busy,
 			min_feerate_per_kw: min_feerate,
 			max_feerate_per_kw: max_feerate,

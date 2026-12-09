@@ -4117,13 +4117,73 @@ impl Node {
 		payment_hash: lightning::types::payment::PaymentHash, requested_sats: u64,
 		feerate_per_kw: u32, pays_its_share: bool,
 	) -> Result<(), String> {
-		use lightning::ln::liquidity_ads::{PaymentDetails, RequestFunds};
-		let rates = self.channel_manager.peer_will_fund_rates(provider).ok_or("no rates")?;
-		let request = RequestFunds {
-			requested_sats,
-			funding_rate: rates.funding_rates[0],
-			payment_details: PaymentDetails::FromFutureHtlc { payment_hashes: vec![payment_hash] },
+		let details = lightning::ln::liquidity_ads::PaymentDetails::FromFutureHtlc {
+			payment_hashes: vec![payment_hash],
 		};
+		self.blip36_test_request(
+			provider,
+			channel_id,
+			details,
+			requested_sats,
+			feerate_per_kw,
+			pays_its_share,
+		)
+	}
+
+	/// bLIP-36 G7: as a customer, asks `provider` to fund `payment_hash` with a type-130 request
+	/// (the fee paid from its channel balance), paying its share of the on-chain fee as the
+	/// splice's initiator (rust-lightning refuses 130 on a contribution of nothing). Stands in
+	/// for the wallet's own request until F12.
+	pub fn blip36_test_request_funding_from_balance(
+		&self, provider: &PublicKey, channel_id: &lightning::ln::types::ChannelId,
+		payment_hash: lightning::types::payment::PaymentHash, requested_sats: u64,
+		feerate_per_kw: u32,
+	) -> Result<(), String> {
+		let details =
+			lightning::ln::liquidity_ads::PaymentDetails::FromChannelBalanceForFutureHtlc {
+				payment_hashes: vec![payment_hash],
+			};
+		self.blip36_test_request(
+			provider,
+			channel_id,
+			details,
+			requested_sats,
+			feerate_per_kw,
+			true,
+		)
+	}
+
+	/// bLIP-36 G7: as a customer, whether we can pay for `requested_sats` from our balance on
+	/// `channel_id` at the provider's first rate and `feerate_per_kw` (the provider adding what
+	/// was requested): rust-lightning's `can_buy_from_balance`, as the wallet will ask it.
+	pub fn blip36_test_can_buy(
+		&self, provider: &PublicKey, channel_id: &lightning::ln::types::ChannelId,
+		requested_sats: u64, feerate_per_kw: u32,
+	) -> Result<Option<bool>, String> {
+		let rates = self.channel_manager.peer_will_fund_rates(provider).ok_or("no rates")?;
+		self.channel_manager
+			.can_buy_from_balance(
+				channel_id,
+				provider,
+				true,
+				&rates.funding_rates[0],
+				feerate_per_kw,
+				requested_sats,
+				requested_sats,
+				crate::on_the_fly::seller::initiator_fee_share_sats(feerate_per_kw),
+			)
+			.map_err(|e| format!("{:?}", e))
+	}
+
+	fn blip36_test_request(
+		&self, provider: &PublicKey, channel_id: &lightning::ln::types::ChannelId,
+		payment_details: lightning::ln::liquidity_ads::PaymentDetails, requested_sats: u64,
+		feerate_per_kw: u32, pays_its_share: bool,
+	) -> Result<(), String> {
+		use lightning::ln::liquidity_ads::RequestFunds;
+		let rates = self.channel_manager.peer_will_fund_rates(provider).ok_or("no rates")?;
+		let request =
+			RequestFunds { requested_sats, funding_rate: rates.funding_rates[0], payment_details };
 		let template = self
 			.channel_manager
 			.splice_channel(channel_id, provider)
