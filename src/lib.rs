@@ -945,7 +945,11 @@ impl Node {
 				loop {
 					tokio::select! {
 						_ = stop_on_the_fly.changed() => return,
-						_ = interval.tick() => on_the_fly.expire(),
+						_ = interval.tick() => {
+							on_the_fly.expire();
+							// Stage F 4/7: the wallet's deadline for the offers it gathers.
+							on_the_fly.expire_offers();
+						},
 					}
 				}
 			});
@@ -4043,6 +4047,24 @@ impl Node {
 		&self, peer: &PublicKey,
 	) -> Option<lightning::ln::liquidity_ads::WillFundRates> {
 		self.channel_manager.peer_will_fund_rates(peer)
+	}
+
+	/// Stage F 4/7: every payment hash whose offers reached its total, in order: what F12 asks
+	/// for the room for.
+	pub fn blip36_test_offers_complete(&self) -> Vec<lightning::types::payment::PaymentHash> {
+		self.on_the_fly.test_complete()
+	}
+
+	/// Stage F 4/7: the ids of the open offers of `payment_hash` this wallet gathered.
+	pub fn blip36_test_open_offers(
+		&self, payment_hash: lightning::types::payment::PaymentHash,
+	) -> Vec<[u8; 32]> {
+		self.on_the_fly.test_open_offers(&payment_hash)
+	}
+
+	/// Stage F 4/7: shortens the wallet's 60 s deadline for its offers.
+	pub fn blip36_test_set_offer_deadline(&self, deadline: Duration) {
+		self.on_the_fly.test_set_offer_deadline(deadline);
 	}
 
 	/// Every bLIP-36 message this node received, in order (4/8).

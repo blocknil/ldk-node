@@ -2688,6 +2688,8 @@ fn build_with_store_internal(
 		Arc::clone(&kv_store),
 		Arc::clone(&logger),
 	));
+	// Stage F 4/7: the wallet takes offers from its provider only.
+	on_the_fly.set_fee_provider(Arc::clone(&fee_provider));
 	on_the_fly.set_context(crate::on_the_fly::Context {
 		channel_manager: Arc::clone(&channel_manager),
 		runtime: Arc::clone(&runtime),
