@@ -139,16 +139,17 @@ pub(crate) fn fee_collected_at_lock(
 
 /// How a locked purchase of `request` ends once its parts ended, and the fee collected it
 /// records. With 128, as its relay did: paid if what it collected covers the fee owed
-/// (`relay_paid`), else unpaid. With 130 (G7; stage H §2, stage F §F8 item 11): delivered if every
-/// part settled (`all_settled`), else not delivered (#371), with the fee paid in the splice
-/// either way, whatever the relay collected (0 by design).
+/// (`relay_paid`), else unpaid. With 130 (G7; stage H §2, stage F §F8 item 11): delivered if the
+/// customer claimed the payment (`claimed`: a part settled; a duplicate payer's failed part is no
+/// non-delivery), else not delivered (#371), with the fee paid in the splice either way, whatever
+/// the relay collected (0 by design).
 pub(crate) fn purchase_end(
 	request: &RequestFunds, funding_feerate_per_kw: u32, relay_paid: bool,
-	relay_collected_msat: u64, all_settled: bool,
+	relay_collected_msat: u64, claimed: bool,
 ) -> (super::purchases::PurchaseEnd, Option<u64>) {
 	use super::purchases::PurchaseEnd;
 	if paid_in_splice(request) {
-		let end = if all_settled { PurchaseEnd::Delivered } else { PurchaseEnd::NotDelivered };
+		let end = if claimed { PurchaseEnd::Delivered } else { PurchaseEnd::NotDelivered };
 		(end, fee_collected_at_lock(request, funding_feerate_per_kw))
 	} else if relay_paid {
 		(PurchaseEnd::Paid, Some(relay_collected_msat))
@@ -159,7 +160,7 @@ pub(crate) fn purchase_end(
 
 /// How a locked purchase of `request` ends when every part ended before the lock, so nothing was
 /// relayed: with 128 unpaid, nothing collected; with 130 (G7) not delivered, with the fee paid in
-/// the splice ([`purchase_end`] with nothing settled or collected).
+/// the splice ([`purchase_end`] with nothing claimed or collected).
 pub(crate) fn purchase_end_unrelayed(
 	request: &RequestFunds, funding_feerate_per_kw: u32,
 ) -> (super::purchases::PurchaseEnd, Option<u64>) {

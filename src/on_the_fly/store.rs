@@ -305,6 +305,14 @@ impl Outcome {
 	pub(crate) fn paid(&self) -> bool {
 		self.fee_collected_msat >= self.fee_owed_msat
 	}
+
+	/// The customer claimed the payment: a part settled. A claim settles every part of the
+	/// payment it claims, so a part failed beside a settled one is another payment of the hash
+	/// (a duplicate payer) or a leftover, never a part of the claimed payment missing. G7 ends a
+	/// 130 delivered on this (stage H §2: delivered means claimed; bLIP-36 doesn't define it).
+	pub(crate) fn claimed(&self) -> bool {
+		self.settled > 0
+	}
 }
 
 /// Why [`Record::add_offered`] didn't take a part.
@@ -2155,6 +2163,7 @@ mod tests {
 		assert!(!outcome.paid());
 		assert_eq!((outcome.fee_owed_msat, outcome.fee_collected_msat), (300, 100));
 		assert_eq!((outcome.settled, outcome.failed, outcome.failed_unseen), (1, 1, 0));
+		assert!(outcome.claimed(), "a part settled: claimed, though another failed");
 		let record = records.get(&key).unwrap();
 		assert_eq!(record.phase, Phase::Offered, "back in B");
 		assert_eq!(record.funding, None);
@@ -2191,6 +2200,7 @@ mod tests {
 		assert_eq!(ended, vec![InterceptId([1; 32]), InterceptId([2; 32])]);
 		let outcome = done.unwrap();
 		assert!(!outcome.paid());
+		assert!(!outcome.claimed(), "nothing settled");
 		assert_eq!((outcome.fee_collected_msat, outcome.failed), (0, 2));
 		assert_eq!(records.get(&key).unwrap().phase, Phase::Offered);
 	}

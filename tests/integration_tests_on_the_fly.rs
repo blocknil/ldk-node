@@ -2736,6 +2736,36 @@ async fn two_equal_parts_are_told_apart_by_identity_one_settled_one_failed() {
 	s.stop();
 }
 
+/// G7: two payers pay one invoice, both parts relayed under one 130; the customer claims the
+/// first and fails the duplicate. The payment arrived, so the 130 ends delivered (delivered means
+/// claimed, stage H §2), not not delivered for the duplicate's failed part.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_130_whose_duplicate_part_fails_ends_delivered() {
+	let s = selling_setup(true, sale_rate()).await;
+	let second_payer = s.second_payer.as_ref().unwrap();
+	let amount_msat = 100_000_000;
+	let invoice = s.invoice(amount_msat);
+	let payment_hash = invoice.payment_hash();
+	s.payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("the first part", || s.parts(payment_hash).len() == 1).await;
+	second_payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("the second part", || s.parts(payment_hash).len() == 2).await;
+	let (txid, _) = buy_with(&s, payment_hash, 2 * amount_msat / 1000, true).await;
+	lock_purchase(&s, &s.provider, txid).await;
+
+	until_within("both outcomes", Duration::from_secs(60), || {
+		let (phase, funded, _) = relay_state(&s, payment_hash);
+		phase == "Offered" && !funded
+	})
+	.await;
+	let (_, _, parts) = relay_state(&s, payment_hash);
+	let settled = parts.iter().filter(|p| p.2.contains("Settled")).count();
+	let failed = parts.iter().filter(|p| p.2.contains("Failed")).count();
+	assert_eq!((settled, failed), (1, 1), "{parts:?}");
+	until("the purchase delivered", || purchase_state(&s.provider, txid) == "Delivered").await;
+	s.stop();
+}
+
 /// F9 and F10, "Restart in D or E": the provider is rebuilt with a purchase signed and not
 /// locked. The part rust-lightning hands back is kept (never failed, never forwarded plain), the
 /// purchase is checked at start and kept; after the lock it is relayed with its fee.

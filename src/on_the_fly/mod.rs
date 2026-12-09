@@ -2712,14 +2712,12 @@ impl OnTheFly {
 		let open = self.purchases.open().into_iter().find(|p| p.key() == purchase);
 		let ended = match open {
 			Some(p) => {
-				// G7: a 130 is delivered only if every part settled (stage H §2).
-				let all_settled = outcome.failed == 0 && outcome.failed_unseen == 0;
 				let (end, fee_collected_msat) = seller::purchase_end(
 					&p.request,
 					p.funding_feerate_per_kw,
 					outcome.paid(),
 					outcome.fee_collected_msat,
-					all_settled,
+					outcome.claimed(),
 				);
 				self.purchases.end(&purchase, end, fee_collected_msat).await
 			},
