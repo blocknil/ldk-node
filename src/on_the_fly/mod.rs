@@ -731,13 +731,28 @@ impl OnTheFly {
 		self.test_complete.lock().expect("lock").push(_payment_hash);
 	}
 
-	/// bLIP-36 4/7: on the on-the-fly tick, hands on every payment that a held part completed
-	/// since its latest offer, then answers the offers of every payment that reached the
-	/// wallet's deadline ([`buyer::OFFER_DEADLINE`]) with `mpp_timeout`, and forgets them.
+	/// bLIP-36 4/7: on the on-the-fly tick, forgets what a node that is no longer our provider
+	/// offered; checks the open offers again, answering those that no longer pass, and hands on
+	/// every payment that a held part completed since its latest offer; then answers the offers
+	/// of every payment that reached the wallet's deadline ([`buyer::OFFER_DEADLINE`]) with
+	/// `mpp_timeout`, and forgets them.
 	pub(crate) fn expire_offers(&self) {
-		// A part LDK holds may have completed a payment since its latest offer.
+		let ours = self.fee_provider.get().and_then(|p| *p.read().expect("lock"));
+		self.buyer.keep_provider(ours);
+		let mut sent = false;
 		if let Some(context) = self.context.get() {
-			for payment_hash in self.buyer.recheck_complete(&*context.channel_manager) {
+			let (refused, complete) = self.buyer.recheck_complete(&*context.channel_manager);
+			for (provider, connection, answer) in refused {
+				log_info!(
+					self.logger,
+					"An open offer from our provider {} no longer passes: {}",
+					provider,
+					describe(&answer)
+				);
+				let _ = self.send(provider, connection, answer);
+				sent = true;
+			}
+			for payment_hash in complete {
 				log_info!(
 					self.logger,
 					"The offers of payment {} and the parts held reached its total",
@@ -746,11 +761,7 @@ impl OnTheFly {
 				self.offers_complete(payment_hash);
 			}
 		}
-		let answers = self.buyer.expire(Instant::now());
-		if answers.is_empty() {
-			return;
-		}
-		for (provider, connection, answer) in answers {
+		for (provider, connection, answer) in self.buyer.expire(Instant::now()) {
 			log_info!(
 				self.logger,
 				"The wallet's deadline ran out for an offer from our provider {}: {}",
@@ -758,8 +769,11 @@ impl OnTheFly {
 				describe(&answer)
 			);
 			let _ = self.send(provider, connection, answer);
+			sent = true;
 		}
-		self.process_events();
+		if sent {
+			self.process_events();
+		}
 	}
 
 	/// bLIP-36 6/8: the customer refused an offer: bLIP-36 has the receiving node "send

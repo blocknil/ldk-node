@@ -101,6 +101,11 @@ pub(crate) trait Checker {
 		&self, provider: &PublicKey, msg: &WillAddHtlc, accepted: &[&Self::Offer],
 	) -> (Result<Self::Offer, OfferedHtlcFailure>, Vec<(usize, OfferedHtlcFailure)>);
 
+	/// `recheck_offered_htlcs`: the open offers of one payment, in the order they were
+	/// accepted, read again against what LDK holds now. Returns those that no longer pass, each
+	/// by its index, with its failure.
+	fn recheck(&self, accepted: &[&Self::Offer]) -> Vec<(usize, OfferedHtlcFailure)>;
+
 	/// What LDK already holds of the payment, in the payer's onion amounts; 0 if nothing (or if
 	/// it is being claimed).
 	fn held_msat(&self, payment_hash: PaymentHash) -> u64;
@@ -123,6 +128,10 @@ impl Checker for ChannelManager {
 		)
 	}
 
+	fn recheck(&self, accepted: &[&OfferedHtlc]) -> Vec<(usize, OfferedHtlcFailure)> {
+		self.recheck_offered_htlcs(accepted)
+	}
+
 	fn held_msat(&self, payment_hash: PaymentHash) -> u64 {
 		self.received_amount_msat(payment_hash).map_or(0, |(received_msat, _, _)| received_msat)
 	}
@@ -142,7 +151,9 @@ struct Gathering<O> {
 	offers: Vec<Open<O>>,
 	/// When the latest offer was accepted: the deadline runs from here.
 	last_offer: Instant,
-	/// The offers and what LDK holds reached the total, and F12 was handed the hash. Once only.
+	/// The offers and what LDK holds reached the total, and F12 was handed the hash. Once only:
+	/// never reset here. A retry of the funding (F12) hands it on again itself, not through this
+	/// flag.
 	complete: bool,
 }
 
@@ -231,15 +242,7 @@ impl<O: Offered> Buyer<O> {
 			let accepted: Vec<&O> = entry.offers.iter().map(|open| &open.offer).collect();
 			checker.check(&provider, &msg, &accepted)
 		};
-		// The stale ones, by their index in the open offers: removed from the back.
-		let mut stale = stale;
-		stale.sort_by(|a, b| b.0.cmp(&a.0));
-		for (index, failure) in stale {
-			if index < entry.offers.len() {
-				let open = entry.offers.remove(index);
-				decided.answers.push(answer(open.id, payment_hash, failure));
-			}
-		}
+		drop_stale(entry, stale, &payment_hash, &mut decided.answers);
 		match result {
 			Err(failure) => decided.answers.push(answer(msg.id, payment_hash, failure)),
 			Ok(offer) => {
@@ -265,17 +268,49 @@ impl<O: Offered> Buyer<O> {
 	/// Looks again at every payment not yet complete: a part LDK holds may have arrived since
 	/// its latest offer, and LDK raises no event for a part of a payment that is still
 	/// incomplete by its own count, which leaves the offers out. Run on the on-the-fly tick, so
-	/// such a payment is complete up to 5 s after its last part arrives. Returns the payment
-	/// hashes that are complete now, each once.
-	pub(crate) fn recheck_complete<C: Checker<Offer = O>>(&self, checker: &C) -> Vec<PaymentHash> {
+	/// such a payment is complete up to 5 s after its last part arrives.
+	///
+	/// The open offers are first checked again against what LDK holds now
+	/// (`recheck_offered_htlcs`), as a new offer would be: a part that arrived with another total
+	/// or secret makes them fail as their HTLCs would, and so does the chain moving on. Those are
+	/// answered and forgotten (they are still open, so they may be), and only the rest count
+	/// toward the total.
+	///
+	/// Returns the answers, each with the provider and the connection to send it on, and the
+	/// payment hashes that are complete now, each once.
+	pub(crate) fn recheck_complete<C: Checker<Offer = O>>(
+		&self, checker: &C,
+	) -> (Vec<(PublicKey, Connection, OnTheFlyMessage)>, Vec<PaymentHash>) {
 		let mut gathering = self.gathering.lock().expect("lock");
+		let mut answers = Vec::new();
 		let mut complete = Vec::new();
-		for (payment_hash, entry) in gathering.iter_mut() {
+		gathering.retain(|payment_hash, entry| {
+			if entry.complete {
+				return true;
+			}
+			let stale = {
+				let accepted: Vec<&O> = entry.offers.iter().map(|open| &open.offer).collect();
+				checker.recheck(&accepted)
+			};
+			let mut refused = Vec::new();
+			drop_stale(entry, stale, payment_hash, &mut refused);
+			answers.extend(refused.into_iter().map(|m| (entry.provider, entry.connection, m)));
+			if entry.offers.is_empty() {
+				return false;
+			}
 			if reaches_total(checker, payment_hash, entry) {
 				complete.push(*payment_hash);
 			}
-		}
-		complete
+			true
+		});
+		(answers, complete)
+	}
+
+	/// Forgets, without an answer, what was gathered from any node that is not `provider`, our
+	/// provider now (`Node::set_fee_provider` can change it while we run). That node's own timer
+	/// ends its offers.
+	pub(crate) fn keep_provider(&self, provider: Option<PublicKey>) {
+		self.gathering.lock().expect("lock").retain(|_, g| Some(g.provider) == provider);
 	}
 
 	/// Ends every payment whose latest offer is [`OFFER_DEADLINE`] old: each of its open offers
@@ -317,6 +352,24 @@ impl<O: Offered> Buyer<O> {
 	#[cfg(any(test, feature = "blip36-test-peer"))]
 	pub(crate) fn set_deadline(&self, deadline: Duration) {
 		*self.deadline.lock().expect("lock") = deadline;
+	}
+}
+
+/// Removes from `entry` the open offers the check named as no longer passing, by their index in
+/// the open offers, and adds the answer of each to `answers`. Removed from the highest index down
+/// (LDK lists them in ascending order), so each removal leaves the lower indices in place; an
+/// index named twice, or out of range, is skipped.
+fn drop_stale<O>(
+	entry: &mut Gathering<O>, mut stale: Vec<(usize, OfferedHtlcFailure)>,
+	payment_hash: &PaymentHash, answers: &mut Vec<OnTheFlyMessage>,
+) {
+	stale.sort_by(|a, b| b.0.cmp(&a.0));
+	stale.dedup_by_key(|(index, _)| *index);
+	for (index, failure) in stale {
+		if index < entry.offers.len() {
+			let open = entry.offers.remove(index);
+			answers.push(answer(open.id, *payment_hash, failure));
+		}
 	}
 }
 
@@ -381,9 +434,12 @@ mod tests {
 
 	/// A checker that accepts an offer whose `cltv_expiry` is the total it carries, refuses one
 	/// whose expiry is 0, and, for an offer with expiry 1, also names the first open offer as
-	/// stale. It records what it was passed.
+	/// stale; with expiry 2, the first two, in ascending order as LDK lists them, the first
+	/// twice. As LDK, it refuses a part when the open offers and what is held already reach the
+	/// total. It records what it was passed. `recheck` names the indices in `recheck_names`.
 	#[derive(Default)]
 	struct FakeChecker {
+		recheck_names: RefCell<Vec<usize>>,
 		held_msat: std::cell::Cell<u64>,
 		malformed: bool,
 		passed: RefCell<Vec<Vec<Fake>>>,
@@ -402,8 +458,17 @@ mod tests {
 				};
 				return (Err(failure), Vec::new());
 			}
+			let reached =
+				accepted.iter().map(|f| f.amount_msat).sum::<u64>() + self.held_msat.get();
+			if accepted.first().map_or(false, |f| reached >= f.total_msat) {
+				return (Err(fail(REFUSED)), Vec::new());
+			}
 			match msg.cltv_expiry {
 				0 => (Err(fail(REFUSED)), Vec::new()),
+				2 => (
+					Ok(Fake { amount_msat: msg.amount_msat, total_msat: 1_000 }),
+					vec![(0, fail(STALE)), (1, fail(STALE + 1)), (0, fail(STALE))],
+				),
 				1 => (
 					Ok(Fake { amount_msat: msg.amount_msat, total_msat: 1_000 }),
 					vec![(0, fail(STALE))],
@@ -413,6 +478,14 @@ mod tests {
 					Vec::new(),
 				),
 			}
+		}
+		fn recheck(&self, accepted: &[&Fake]) -> Vec<(usize, OfferedHtlcFailure)> {
+			self.recheck_names
+				.borrow()
+				.iter()
+				.filter(|index| **index < accepted.len())
+				.map(|index| (*index, fail(STALE)))
+				.collect()
 		}
 		fn held_msat(&self, _payment_hash: PaymentHash) -> u64 {
 			self.held_msat.get()
@@ -472,10 +545,11 @@ mod tests {
 		assert_eq!(passed[0], vec![]);
 		assert_eq!(passed[2].iter().map(|f| f.amount_msat).collect::<Vec<_>>(), vec![300, 300]);
 		drop(passed);
-		// A part beyond the total that the check passes doesn't complete it again.
+		// A part beyond the total is refused by the check, and doesn't complete it again.
 		let d = buyer.offered(&checker, provider(), C, offer(4, 9, 100, 1_000), now);
+		assert_eq!(refused(&d.answers), vec![(4, REFUSED)]);
 		assert_eq!(d.complete, None, "complete once");
-		assert_eq!(buyer.open_offers(&PaymentHash([9; 32])).len(), 4);
+		assert_eq!(buyer.open_offers(&PaymentHash([9; 32])).len(), 3);
 	}
 
 	#[test]
@@ -485,7 +559,7 @@ mod tests {
 		checker.held_msat.set(600);
 		let d = buyer.offered(&checker, provider(), C, offer(1, 9, 400, 1_000), Instant::now());
 		assert_eq!(d.complete, Some(PaymentHash([9; 32])), "one normal part and one offer");
-		assert!(buyer.recheck_complete(&checker).is_empty(), "complete once");
+		assert!(buyer.recheck_complete(&checker).1.is_empty(), "complete once");
 	}
 
 	#[test]
@@ -494,10 +568,46 @@ mod tests {
 		let checker = FakeChecker::default();
 		let d = buyer.offered(&checker, provider(), C, offer(1, 9, 700, 1_000), Instant::now());
 		assert_eq!(d.complete, None);
-		assert!(buyer.recheck_complete(&checker).is_empty(), "nothing held yet");
+		assert!(buyer.recheck_complete(&checker).1.is_empty(), "nothing held yet");
 		checker.held_msat.set(300);
-		assert_eq!(buyer.recheck_complete(&checker), vec![PaymentHash([9; 32])]);
-		assert!(buyer.recheck_complete(&checker).is_empty(), "complete once");
+		assert_eq!(buyer.recheck_complete(&checker), (vec![], vec![PaymentHash([9; 32])]));
+		assert!(buyer.recheck_complete(&checker).1.is_empty(), "complete once");
+	}
+
+	#[test]
+	fn the_recheck_answers_the_offers_that_no_longer_pass_before_it_counts() {
+		let buyer = Buyer::new();
+		let checker = FakeChecker::default();
+		let now = Instant::now();
+		buyer.offered(&checker, provider(), C, offer(1, 9, 400, 1_000), now);
+		buyer.offered(&checker, provider(), C, offer(2, 9, 300, 1_000), now);
+		// A part LDK holds would complete it, but the recheck names offer 1 (its total or
+		// secret no longer matches what LDK holds): it is answered, and 300 + 300 is short.
+		checker.held_msat.set(300);
+		*checker.recheck_names.borrow_mut() = vec![0];
+		let (answers, complete) = buyer.recheck_complete(&checker);
+		let msgs: Vec<_> = answers.iter().map(|(_, _, m)| m.clone()).collect();
+		assert_eq!(refused(&msgs), vec![(1, STALE)]);
+		assert!(answers.iter().all(|(p, c, _)| *p == provider() && *c == C));
+		assert!(complete.is_empty(), "the named offer no longer counts");
+		assert_eq!(buyer.open_offers(&PaymentHash([9; 32])), vec![[2; 32]]);
+		// When it names every offer, the payment is forgotten.
+		*checker.recheck_names.borrow_mut() = vec![0];
+		let (answers, complete) = buyer.recheck_complete(&checker);
+		assert_eq!(answers.len(), 1);
+		assert!(complete.is_empty());
+		assert!(buyer.gathering.lock().unwrap().is_empty(), "forgotten");
+	}
+
+	#[test]
+	fn a_change_of_provider_forgets_what_the_old_one_offered() {
+		let buyer = Buyer::new();
+		let checker = FakeChecker::default();
+		buyer.offered(&checker, provider(), C, offer(1, 9, 400, 1_000), Instant::now());
+		buyer.keep_provider(Some(provider()));
+		assert_eq!(buyer.open_offers(&PaymentHash([9; 32])), vec![[1; 32]]);
+		buyer.keep_provider(None);
+		assert!(buyer.gathering.lock().unwrap().is_empty(), "forgotten without an answer");
 	}
 
 	#[test]
@@ -534,6 +644,20 @@ mod tests {
 		assert_eq!(refused(&d.answers), vec![(1, STALE)]);
 		assert_eq!(buyer.open_offers(&PaymentHash([9; 32])), vec![[2; 32]]);
 		assert_eq!(d.complete, None, "600 no longer counts: 500 of 1,000");
+	}
+
+	#[test]
+	fn open_offers_the_check_names_are_removed_from_the_back_each_once() {
+		let buyer = Buyer::new();
+		let checker = FakeChecker::default();
+		let now = Instant::now();
+		buyer.offered(&checker, provider(), C, offer(1, 9, 100, 1_000), now);
+		buyer.offered(&checker, provider(), C, offer(2, 9, 100, 1_000), now);
+		buyer.offered(&checker, provider(), C, offer(3, 9, 100, 1_000), now);
+		// Offer 4 names indices 0, 1 and 0 again: offers 1 and 2, not offer 3.
+		let d = buyer.offered(&checker, provider(), C, offer(4, 9, 100, 2), now);
+		assert_eq!(refused(&d.answers), vec![(2, STALE + 1), (1, STALE)]);
+		assert_eq!(buyer.open_offers(&PaymentHash([9; 32])), vec![[3; 32], [4; 32]]);
 	}
 
 	#[test]
@@ -574,6 +698,10 @@ mod tests {
 		let d = buyer.offered(&checker, provider(), C, offer(200, 200, 1, 9), now);
 		assert_eq!(refused(&d.answers), vec![(200, BUSY)], "the 17th hash");
 		assert_eq!(buyer.gathering.lock().unwrap().len(), MAX_HASHES);
+		// A hash already gathered still takes offers with 16 open.
+		let d = buyer.offered(&checker, provider(), C, offer(201, 101, 1, 9), now);
+		assert!(d.answers.is_empty(), "not a new hash");
+		assert_eq!(buyer.open_offers(&PaymentHash([101; 32])).len(), 2);
 	}
 
 	#[test]
