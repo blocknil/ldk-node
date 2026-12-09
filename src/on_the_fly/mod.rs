@@ -33,6 +33,7 @@ pub(crate) mod manager_writes;
 pub(crate) mod msgs;
 pub(crate) mod owed;
 pub(crate) mod relay;
+pub(crate) mod purchase;
 pub(crate) mod seller;
 pub(crate) mod send_only;
 pub(crate) mod store;
