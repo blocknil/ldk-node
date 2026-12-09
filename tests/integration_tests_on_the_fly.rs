@@ -369,6 +369,9 @@ async fn setup_rate(
 	let mut customer_config = random_config();
 	customer_config.node_config.on_the_fly_funding = customer_on_the_fly;
 	customer_config.node_config.trusted_peers_0conf.push(provider.node_id());
+	// Tests that hold a payment unclaimed take it with `receive_for_hash`; upstream refuses such
+	// a payment unless this is set (as `tests/common` sets it for its receiver).
+	customer_config.node_config.manually_handle_unknown_bolt11_payments = true;
 	if let Some(logs) = customer_logs {
 		customer_config.log_writer = TestLogWriter::Custom(logs);
 	}
@@ -2168,6 +2171,9 @@ fn free_rate() -> ldk_node::config::LiquidityAdsRate {
 /// The customer buys `requested_sats` for `payment_hash` at the provider's floor feerate: the
 /// provider signs it (F9) and the splice is out. Its funding txid and the fee owed, in msat.
 async fn buy(s: &Setup, payment_hash: PaymentHash, requested_sats: u64) -> (bitcoin::Txid, u64) {
+	// The test asks in the wallet's place: the wallet's own asks (F12) are held, as in r13's
+	// F10 and F14 tests, so it doesn't act on this payment's offers once `owe` names its provider.
+	s.customer.blip36_test_hold_asks(true);
 	let (channel_id, _) = customer_channel(s);
 	let (floor, _) = s.provider.blip36_test_seller_feerate_bounds().unwrap();
 	s.customer
@@ -2445,19 +2451,27 @@ async fn a_customer_away_at_the_lock_is_relayed_to_after_the_reconnect() {
 	let (txid, fee_msat) = buy(&s, payment_hash, 150_000).await;
 	owe(&s, payment_hash, txid, fee_msat);
 	let customer = s.customer.node_id();
+	// Stopped, not disconnected: nothing can redial it (F10's flake, r13 #143, came from the
+	// provider's redial of a disconnected customer). Checked throughout the wait all the same.
 	s.customer.stop().unwrap();
-	until("the customer gone", || {
-		!s.provider.list_peers().iter().any(|p| p.node_id == customer && p.is_connected)
-	})
-	.await;
+	let connected =
+		|| s.provider.list_peers().iter().any(|p| p.node_id == customer && p.is_connected);
+	until("the customer gone", || !connected()).await;
 	generate_blocks_and_wait(&s._bitcoind.client, &s.electrsd.client, 6).await;
 	s.provider.sync_wallets().unwrap();
-	tokio::time::sleep(Duration::from_secs(12)).await;
-	let (phase, _, parts) = relay_state(&s, payment_hash);
-	assert_eq!(phase, "Signed");
+	let away_since = tokio::time::Instant::now();
+	while away_since.elapsed() < Duration::from_secs(12) {
+		assert!(!connected(), "the customer came back at {:?}", away_since.elapsed());
+		tokio::time::sleep(Duration::from_millis(50)).await;
+	}
+	// The customer trusts its provider for zero-conf, so it sent its `splice_locked` with its
+	// `tx_signatures`, before it left: the funding locks on the provider's own confirmations, and
+	// the purchase with it. Only the relay waits for the customer (lines 200-205).
+	let (phase, funded, parts) = relay_state(&s, payment_hash);
+	assert_eq!((phase.as_str(), funded), ("Signed", true), "in D, funded, not relayed");
 	assert_eq!(parts[0].2, "None", "nothing handed off while away");
 	assert!(s.provider.blip36_test_next_hop(parts[0].0).is_some(), "still held");
-	assert_eq!(purchase_state(&s.provider, txid), "Signed");
+	assert_eq!(purchase_state(&s.provider, txid), "Locked");
 
 	s.customer.start().unwrap();
 	reconnect(&s.provider, &[&s.customer]).await;
