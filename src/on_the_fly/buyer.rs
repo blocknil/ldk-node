@@ -171,7 +171,9 @@ pub(crate) struct Buyer<O> {
 }
 
 /// The answer that refuses offer `id` of `payment_hash` with `failure`.
-fn answer(id: [u8; 32], payment_hash: PaymentHash, failure: OfferedHtlcFailure) -> OnTheFlyMessage {
+pub(crate) fn answer(
+	id: [u8; 32], payment_hash: PaymentHash, failure: OfferedHtlcFailure,
+) -> OnTheFlyMessage {
 	match failure {
 		OfferedHtlcFailure::Fail { reason, attribution_data } => {
 			OnTheFlyMessage::WillFailHtlc(WillFailHtlc {

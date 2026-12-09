@@ -777,6 +777,31 @@ impl OnTheFly {
 			);
 			return;
 		}
+		// bLIP-36 F13, §10 Y (Esra, 2026-12-09, option 1, "refuse until settled"): an approved
+		// divergence from lines 211 and 213, to be looked at again in stage G. Once the wallet has
+		// signed for a purchase for this payment and it isn't settled (paid, its record removed,
+		// or past the offers' expiry), a new offer of it is refused with
+		// `temporary_node_failure` and not gathered: from the signing step until their HTLCs
+		// arrive, the signed-for offers are neither open nor held, so the check would count too
+		// little for the payment. The onion is still read (no offers before it) only to build
+		// the failure; one that doesn't read gets the check's own failure.
+		let height = context.channel_manager.current_best_block().height;
+		if self.owed.signed_unsettled(&msg.payment_hash, height) {
+			use buyer::{Checker, Offered};
+			let failure = match Checker::check(&*context.channel_manager, &peer, &msg, &[]).0 {
+				Ok(offer) => offer.busy_failure(),
+				Err(failure) => failure,
+			};
+			let answer = buyer::answer(msg.id, msg.payment_hash, failure);
+			log_info!(
+				self.logger,
+				"Refused an offer of payment {} from our provider, already bought for: {}",
+				crate::hex_utils::to_string(&msg.payment_hash.0),
+				describe(&answer)
+			);
+			let _ = self.send(peer, connection, answer);
+			return;
+		}
 		let id = crate::hex_utils::to_string(&msg.id);
 		let payment_hash = crate::hex_utils::to_string(&msg.payment_hash.0);
 		let decided =
