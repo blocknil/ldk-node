@@ -1616,3 +1616,172 @@ async fn a_part_arriving_near_its_expiry_fails_the_parts_of_its_hash_already_off
 	.await;
 	s.stop();
 }
+
+// Stage F 4/7 (F11; infra `docs/notes/blip36-stage-f-design.md` §7): the wallet's side. The
+// customer is a wallet: `on_the_fly_funding` on and the provider set as its provider. Until F12
+// asks for the room, a payment whose offers reach its total waits for the wallet's deadline.
+
+/// The `will_fail_htlc`s and `will_fail_malformed_htlc`s the provider received: their offer ids.
+fn refusals_received(s: &Setup) -> Vec<[u8; 32]> {
+	s.provider
+		.blip36_test_peer_received()
+		.into_iter()
+		.filter(|m| m.message_type == 41042 || m.message_type == 41043)
+		.map(|m| m.body[..32].try_into().unwrap())
+		.collect()
+}
+
+/// [`setup_with`], with the customer a wallet whose provider is the provider, and whose deadline
+/// is `deadline`.
+async fn setup_wallet(second_payer: bool, deadline: Duration) -> Setup {
+	let s = setup_with(true, true, second_payer, None).await;
+	s.customer.set_fee_provider(Some(s.provider.node_id()));
+	s.customer.blip36_test_set_offer_deadline(deadline);
+	s
+}
+
+/// F11: an offer the wallet's own receive code accepts is gathered, and as it carries the
+/// payment's whole total, the payment is handed on as complete, once. With nothing bought, the
+/// wallet's deadline answers it with `will_fail_htlc` (`mpp_timeout`, the code is F11a's test)
+/// before the provider's 90 s timer, and the payment fails at the payer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_offer_is_gathered_complete_once_and_refused_at_the_wallets_deadline() {
+	let s = setup_wallet(false, Duration::from_secs(5)).await;
+	let payment_hash = s.pay(150_000_000);
+	until("the offer gathered", || !s.customer.blip36_test_open_offers(payment_hash).is_empty())
+		.await;
+	let offers = s.offers_received();
+	assert_eq!(offers.len(), 1, "{offers:?}");
+	assert_eq!(s.customer.blip36_test_open_offers(payment_hash), vec![offers[0].id]);
+	assert_eq!(s.customer.blip36_test_offers_complete(), vec![payment_hash]);
+	assert!(refusals_received(&s).is_empty(), "not refused before the deadline");
+
+	let started = tokio::time::Instant::now();
+	wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
+	assert!(started.elapsed() < Duration::from_secs(30), "the wallet's deadline, not 90 s");
+	assert_eq!(refusals_received(&s), vec![offers[0].id]);
+	assert!(s.customer.blip36_test_open_offers(payment_hash).is_empty(), "forgotten");
+	assert_eq!(s.customer.blip36_test_offers_complete(), vec![payment_hash], "once");
+	s.stop();
+}
+
+/// F11: a wallet takes offers from its provider only. One from a node that isn't (here: no
+/// provider set) is not checked, gathered or answered, also past the wallet's deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_offer_from_a_node_that_isnt_our_provider_is_dropped() {
+	let s = setup_with(true, true, false, None).await;
+	s.customer.blip36_test_set_offer_deadline(Duration::from_secs(1));
+	let payment_hash = s.pay(150_000_000);
+	until("the offer to arrive", || !s.offers_received().is_empty()).await;
+	tokio::time::sleep(Duration::from_secs(12)).await;
+	assert!(s.customer.blip36_test_open_offers(payment_hash).is_empty());
+	assert!(s.customer.blip36_test_offers_complete().is_empty());
+	assert!(refusals_received(&s).is_empty(), "no answer");
+	assert_eq!(s.parts(payment_hash)[0].2, "Offered", "the provider's timer will end it");
+	s.stop();
+}
+
+/// F11, "one payment, as LDK would see it": two payers each pay the whole invoice, so the
+/// provider offers two parts of one hash, each with the whole total. The first to arrive
+/// completes the payment; the other is checked after it and refused, as LDK refuses a part that
+/// comes after a payment's total, and only that payer's payment fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_part_beyond_the_total_is_refused_by_the_check() {
+	let s = setup_wallet(true, Duration::from_secs(600)).await;
+	let second_payer = s.second_payer.as_ref().unwrap();
+	let invoice = s.invoice(150_000_000);
+	let payment_hash = invoice.payment_hash();
+	s.payer.bolt11_payment().send(&invoice, None).unwrap();
+	second_payer.bolt11_payment().send(&invoice, None).unwrap();
+
+	until("both offers answered or gathered", || {
+		s.offers_received().len() == 2 && refusals_received(&s).len() == 1
+	})
+	.await;
+	let open = s.customer.blip36_test_open_offers(payment_hash);
+	assert_eq!(open.len(), 1, "{open:?}");
+	let refused = refusals_received(&s);
+	assert_ne!(open[0], refused[0]);
+	let ids: Vec<_> = s.offers_received().into_iter().map(|o| o.id).collect();
+	assert!(ids.contains(&open[0]) && ids.contains(&refused[0]));
+	assert_eq!(s.customer.blip36_test_offers_complete(), vec![payment_hash], "once");
+	// The refused part fails at its payer (as `unknown_next_peer` for now, stage D).
+	let failed = tokio::time::timeout(Duration::from_secs(30), async {
+		loop {
+			if has_failed(&s.payer, payment_hash) || has_failed(second_payer, payment_hash) {
+				return;
+			}
+			tokio::time::sleep(Duration::from_millis(200)).await;
+		}
+	})
+	.await;
+	assert!(failed.is_ok(), "one payer's payment fails");
+	s.stop();
+}
+
+/// F11: a payment in three parts makes one payment to buy for. A payer with three channels of
+/// 60,000 sats to the provider pays 150,000 sats, which no two of them can carry. Each part that
+/// doesn't fit the customer's channel is offered, any that fits is forwarded and held by LDK, and
+/// the payment is complete exactly once, when the offers and the held parts reach the total. The
+/// first run of this test had two parts offered and the third forwarded, arriving after the
+/// offers: it is counted at the tick's recheck, since LDK raises no event for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_payment_in_three_parts_is_complete_once() {
+	let s = setup_wallet(false, Duration::from_secs(600)).await;
+	let chain_source = TestChainSource::Esplora(&s.electrsd);
+	let split_payer = setup_node(&chain_source, random_config());
+	common::distribute_funds_unconfirmed(
+		&s._bitcoind.client,
+		&s.electrsd.client,
+		// One coin per channel: an open spends its coin, and its change is unconfirmed.
+		(0..3).map(|_| split_payer.onchain_payment().new_address().unwrap()).collect(),
+		Amount::from_sat(300_000),
+	)
+	.await;
+	generate_blocks_and_wait(&s._bitcoind.client, &s.electrsd.client, 1).await;
+	split_payer.sync_wallets().unwrap();
+	// Opened by hand: the provider has other events queued, which `open_channel_no_wait`'s
+	// expectation of its next event doesn't allow for.
+	for _ in 0..3 {
+		split_payer
+			.open_channel(
+				s.provider.node_id(),
+				s.provider.listening_addresses().unwrap().first().unwrap().clone(),
+				60_000,
+				None,
+				None,
+				None,
+			)
+			.unwrap();
+		let pending = |e: &Event| matches!(e, Event::ChannelPending { .. });
+		let txid = match wait_for(&split_payer, "the channel pending", pending).await {
+			Event::ChannelPending { funding_txo, .. } => funding_txo.txid,
+			_ => unreachable!(),
+		};
+		wait_for(&s.provider, "its channel pending", pending).await;
+		common::wait_for_tx(&s.electrsd.client, txid).await;
+	}
+	generate_blocks_and_wait(&s._bitcoind.client, &s.electrsd.client, 6).await;
+	split_payer.sync_wallets().unwrap();
+	s.provider.sync_wallets().unwrap();
+	until("the split payer's three channels usable", || {
+		split_payer.list_channels().iter().filter(|c| c.is_usable).count() == 3
+	})
+	.await;
+
+	let invoice = s.invoice(150_000_000);
+	let payment_hash = invoice.payment_hash();
+	split_payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("the payment complete", || !s.customer.blip36_test_offers_complete().is_empty()).await;
+	tokio::time::sleep(Duration::from_secs(3)).await;
+	assert_eq!(s.customer.blip36_test_offers_complete(), vec![payment_hash], "once");
+	let offers: Vec<_> =
+		s.offers_received().into_iter().filter(|o| o.payment_hash == payment_hash.0).collect();
+	let open = s.customer.blip36_test_open_offers(payment_hash);
+	println!("{} offered, {} open", offers.len(), open.len());
+	assert!(open.len() >= 1, "at least one part was offered");
+	assert_eq!(open.len(), offers.len(), "every offer gathered");
+	assert!(refusals_received(&s).is_empty(), "none refused");
+	let _ = split_payer.stop();
+	s.stop();
+}

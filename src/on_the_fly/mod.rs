@@ -27,6 +27,7 @@
 //! which moves the connection number in the same step that ends its offers (review of 7/8, L1).
 //! Nothing here takes `held`, and nothing takes the records' lock under the state lock.
 
+pub(crate) mod buyer;
 pub(crate) mod manager_writes;
 pub(crate) mod msgs;
 pub(crate) mod owed;
@@ -34,12 +35,12 @@ pub(crate) mod send_only;
 pub(crate) mod store;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use bitcoin::constants::ChainHash;
 use bitcoin::secp256k1::PublicKey;
-use lightning::ln::channelmanager::InterceptId;
+use lightning::ln::channelmanager::{InterceptId, OfferedHtlc};
 use lightning::ln::msgs::{DecodeError, ErrorAction, MessageSendEvent, WarningMessage};
 use lightning::ln::onion_utils::AttributionData;
 use lightning::ln::types::ChannelId;
@@ -127,6 +128,21 @@ impl State {
 /// must set.
 const BADONION: u16 = 0x8000;
 
+/// bLIP-36 4/7: an answer of ours, for the log: its kind and offer id, not the reason's bytes.
+fn describe(answer: &OnTheFlyMessage) -> String {
+	match answer {
+		OnTheFlyMessage::WillFailHtlc(m) => {
+			format!("will_fail_htlc for offer {}", crate::hex_utils::to_string(&m.id))
+		},
+		OnTheFlyMessage::WillFailMalformedHtlc(m) => format!(
+			"will_fail_malformed_htlc ({:#06x}) for offer {}",
+			m.failure_code,
+			crate::hex_utils::to_string(&m.id)
+		),
+		other => format!("{:?}", other),
+	}
+}
+
 /// bLIP-36 6/8: the failure a customer gave for an offered part (design §9), kept to pass on
 /// upstream (see [`OnTheFly::fail_refused`]).
 enum CustomerFailure {
@@ -188,6 +204,14 @@ pub(crate) struct OnTheFly {
 	context: OnceLock<Context>,
 	/// bLIP-36 4/8: set once the `PeerManager` is built; weak, as the `PeerManager` holds us.
 	peer_manager: OnceLock<Weak<PeerManager>>,
+	/// bLIP-36 4/7 (stage F, F11): the wallet's side, the offers it gathers from its provider.
+	buyer: buyer::Buyer<OfferedHtlc>,
+	/// bLIP-36 4/7: the wallet's provider (`Node::set_fee_provider`), set at build. Offers from
+	/// any other node are dropped (design §7).
+	fee_provider: OnceLock<Arc<RwLock<Option<PublicKey>>>>,
+	/// Test only (`blip36-test-peer`): every payment hash whose offers reached its total, in order.
+	#[cfg(feature = "blip36-test-peer")]
+	test_complete: Mutex<Vec<PaymentHash>>,
 	/// Test only (`blip36-test-peer`): every bLIP-36 message received, in order.
 	#[cfg(feature = "blip36-test-peer")]
 	test_received: Mutex<Vec<(PublicKey, OnTheFlyMessage)>>,
@@ -238,6 +262,10 @@ impl OnTheFly {
 			run: Run::random(),
 			context: OnceLock::new(),
 			peer_manager: OnceLock::new(),
+			buyer: buyer::Buyer::new(),
+			fee_provider: OnceLock::new(),
+			#[cfg(feature = "blip36-test-peer")]
+			test_complete: Mutex::new(Vec::new()),
 			#[cfg(feature = "blip36-test-peer")]
 			test_received: Mutex::new(Vec::new()),
 			#[cfg(feature = "blip36-test-peer")]
@@ -249,6 +277,13 @@ impl OnTheFly {
 	/// bLIP-36 4/8: what offering needs, at build.
 	pub(crate) fn set_context(&self, context: Context) {
 		if self.context.set(context).is_err() {
+			debug_assert!(false, "set once");
+		}
+	}
+
+	/// bLIP-36 4/7 (F11): the wallet's provider, at build.
+	pub(crate) fn set_fee_provider(&self, fee_provider: Arc<RwLock<Option<PublicKey>>>) {
+		if self.fee_provider.set(fee_provider).is_err() {
 			debug_assert!(false, "set once");
 		}
 	}
@@ -609,8 +644,9 @@ impl OnTheFly {
 	}
 
 	/// A message from `peer`. Dropped from a peer that didn't set the bit. bLIP-36 6/8 handles
-	/// `will_fail_htlc` and `will_fail_malformed_htlc`; the provider never takes `will_add_htlc` or
-	/// `cancel_on_the_fly_funding` (they are a provider's to send), so those are dropped.
+	/// `will_fail_htlc` and `will_fail_malformed_htlc`, the provider's side; stage F's 4/7 handles
+	/// `will_add_htlc`, the wallet's side, from its provider only (see [`Self::will_add`]).
+	/// `cancel_on_the_fly_funding` is dropped until F12.
 	pub(crate) fn received(self: &Arc<Self>, peer: PublicKey, msg: OnTheFlyMessage) {
 		#[cfg(feature = "blip36-test-peer")]
 		self.test_received.lock().expect("lock").push((peer, msg.clone()));
@@ -642,12 +678,126 @@ impl OnTheFly {
 				};
 				self.refused(peer, connection, msg.payment_hash, msg.id, failure);
 			},
+			OnTheFlyMessage::WillAddHtlc(msg) => self.will_add(peer, connection, msg),
 			msg => log_debug!(
 				self.logger,
 				"Dropped an on-the-fly funding message from {}: {:?}",
 				peer,
 				msg
 			),
+		}
+	}
+
+	/// bLIP-36 4/7 (stage F, F11; design §7): the wallet is offered a payment. Taken only from the
+	/// node set as our provider: from anyone else it is dropped, unanswered (design §7), and that
+	/// node's own timer ends it. An offer for another chain is dropped the same way (bLIP-36 is
+	/// silent on it). Otherwise it is checked as an HTLC and gathered ([`buyer::Buyer::offered`]),
+	/// and the answers go back on the connection it came on. Runs inside the `PeerManager`, which
+	/// sends what is queued when it next processes its events.
+	fn will_add(&self, peer: PublicKey, connection: Connection, msg: msgs::WillAddHtlc) {
+		let context = match self.context.get() {
+			Some(context) => context,
+			None => return,
+		};
+		let ours = self.fee_provider.get().and_then(|p| *p.read().expect("lock"));
+		if ours != Some(peer) {
+			log_info!(
+				self.logger,
+				"Dropped a will_add_htlc from {}, which isn't our provider",
+				peer
+			);
+			return;
+		}
+		if !buyer::is_our_chain(&msg, context.chain_hash) {
+			log_warn!(
+				self.logger,
+				"Dropped a will_add_htlc from our provider {} for another chain",
+				peer
+			);
+			return;
+		}
+		let id = crate::hex_utils::to_string(&msg.id);
+		let payment_hash = crate::hex_utils::to_string(&msg.payment_hash.0);
+		let decided =
+			self.buyer.offered(&*context.channel_manager, peer, connection, msg, Instant::now());
+		for answer in decided.answers {
+			log_info!(
+				self.logger,
+				"Refused an offer of payment {} from our provider: {}",
+				payment_hash,
+				describe(&answer)
+			);
+			let _ = self.send(peer, connection, answer);
+		}
+		if let Some(complete) = decided.complete {
+			log_info!(
+				self.logger,
+				"The offers of payment {} reached its total (offer {})",
+				payment_hash,
+				id
+			);
+			self.offers_complete(complete);
+		}
+	}
+
+	/// bLIP-36 4/7: the offers of `payment_hash` and what LDK holds of it reached its total. F12
+	/// asks for the room here, once per payment; until then the offers wait for the deadline.
+	fn offers_complete(&self, _payment_hash: PaymentHash) {
+		#[cfg(feature = "blip36-test-peer")]
+		self.test_complete.lock().expect("lock").push(_payment_hash);
+	}
+
+	/// bLIP-36 4/7: on the on-the-fly tick, forgets what a node that is no longer our provider
+	/// offered; checks the open offers again, answering those that no longer pass, and hands on
+	/// every payment that a held part completed since its latest offer; then answers the offers
+	/// of every payment that reached the wallet's deadline ([`buyer::OFFER_DEADLINE`]) with
+	/// `mpp_timeout`, and forgets them.
+	pub(crate) fn expire_offers(&self) {
+		let ours = self.fee_provider.get().and_then(|p| *p.read().expect("lock"));
+		let mut sent = false;
+		for (node, connection, answer) in self.buyer.keep_provider(ours) {
+			log_info!(
+				self.logger,
+				"An open offer from {}, no longer our provider, is refused: {}",
+				node,
+				describe(&answer)
+			);
+			let _ = self.send(node, connection, answer);
+			sent = true;
+		}
+		if let Some(context) = self.context.get() {
+			let (refused, complete) = self.buyer.recheck_complete(&*context.channel_manager);
+			for (provider, connection, answer) in refused {
+				log_info!(
+					self.logger,
+					"An open offer from our provider {} no longer passes: {}",
+					provider,
+					describe(&answer)
+				);
+				let _ = self.send(provider, connection, answer);
+				sent = true;
+			}
+			for payment_hash in complete {
+				log_info!(
+					self.logger,
+					"The offers of payment {} and the parts held reached its total",
+					crate::hex_utils::to_string(&payment_hash.0)
+				);
+				self.offers_complete(payment_hash);
+			}
+		}
+		for (provider, connection, answer) in self.buyer.expire(Instant::now()) {
+			log_info!(
+				self.logger,
+				"The wallet's deadline ran out for an offer from our provider {}: {}",
+				provider,
+				describe(&answer)
+			);
+			let _ = self.send(provider, connection, answer);
+			sent = true;
+		}
+		if sent {
+			self.process_events();
 		}
 	}
 
@@ -737,6 +887,9 @@ impl OnTheFly {
 	/// 7/8; eclair does the same on a connection switch, `Peer.scala`:938-947).
 	pub(crate) fn peer_connected(self: &Arc<Self>, peer: PublicKey, features: &InitFeatures) {
 		let supports = sets_on_the_fly_bit(features);
+		// bLIP-36 4/7: what we gathered from this peer as our provider is gone with the old
+		// connection (bLIP-36 lines 196-200: it fails the offers).
+		self.buyer.peer_gone(&peer);
 		self.end_offers(&peer, || {
 			let mut state = self.state.lock().expect("lock");
 			state.counter += 1;
@@ -752,6 +905,8 @@ impl OnTheFly {
 	/// `peer` disconnected: ends its offers (bLIP-36 7/8), forgets it, and drops what is still
 	/// queued for it, so nothing reaches its next connection.
 	pub(crate) fn peer_disconnected(self: &Arc<Self>, peer: &PublicKey) {
+		// bLIP-36 4/7: the offers we gathered from it, as our provider, are gone.
+		self.buyer.peer_gone(peer);
 		self.end_offers(peer, || {
 			let mut state = self.state.lock().expect("lock");
 			state.counter += 1;
@@ -973,6 +1128,21 @@ impl OnTheFly {
 /// Test only (`blip36-test-peer`): what the regtest tests look at and steer.
 #[cfg(feature = "blip36-test-peer")]
 impl OnTheFly {
+	/// bLIP-36 4/7: every payment hash whose offers reached its total, in order.
+	pub(crate) fn test_complete(&self) -> Vec<PaymentHash> {
+		self.test_complete.lock().expect("lock").clone()
+	}
+
+	/// bLIP-36 4/7: the ids of the open offers of `payment_hash`, in the order accepted.
+	pub(crate) fn test_open_offers(&self, payment_hash: &PaymentHash) -> Vec<[u8; 32]> {
+		self.buyer.open_offers(payment_hash)
+	}
+
+	/// bLIP-36 4/7: shortens the wallet's deadline.
+	pub(crate) fn test_set_offer_deadline(&self, deadline: Duration) {
+		self.buyer.set_deadline(deadline);
+	}
+
 	pub(crate) fn test_received(&self) -> Vec<Blip36TestMessage> {
 		use lightning::ln::wire::Type;
 		use lightning::util::ser::Writeable;
