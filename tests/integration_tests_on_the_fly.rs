@@ -2337,15 +2337,22 @@ async fn a_customer_away_at_the_lock_is_relayed_to_after_the_reconnect() {
 		.blip36_test_sign_purchase(customer, payment_hash, channel_id, txid, vec![500_000], false)
 		.unwrap();
 	owe(&s, payment_hash, txid, 500_000);
+	// Away on both sides: the provider opened the channel, so it keeps the customer as a peer and
+	// redials it every 60 s; within the wait below that once brought the customer back and the part
+	// was relayed (G7's run on f3f95ef7). `disconnect` drops the peer from each node's store.
 	s.customer.disconnect(s.provider.node_id()).unwrap();
-	until("the customer gone", || {
-		!s.provider.list_peers().iter().any(|p| p.node_id == customer && p.is_connected)
-	})
-	.await;
+	s.provider.disconnect(customer).unwrap();
+	let connected =
+		|| s.provider.list_peers().iter().any(|p| p.node_id == customer && p.is_connected);
+	until("the customer gone", || !connected()).await;
 	s.provider
 		.blip36_test_sign_purchase(customer, payment_hash, channel_id, txid, vec![500_000], true)
 		.unwrap();
-	tokio::time::sleep(Duration::from_secs(12)).await;
+	let away_since = tokio::time::Instant::now();
+	while away_since.elapsed() < Duration::from_secs(12) {
+		assert!(!connected(), "the customer came back at {:?}", away_since.elapsed());
+		tokio::time::sleep(Duration::from_millis(50)).await;
+	}
 	let (phase, _, parts) = relay_state(&s, payment_hash);
 	assert_eq!(parts[0].2, "None", "nothing handed off while away (phase {phase})");
 	assert!(s.provider.blip36_test_next_hop(parts[0].0).is_some(), "still held");
