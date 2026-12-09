@@ -1080,6 +1080,9 @@ where
 				) {
 					return;
 				}
+				// F9's gate: a test holds the sale here, in phase C before our accept.
+				#[cfg(feature = "blip36-test-peer")]
+				self.on_the_fly.test_hold_accept.pass().await;
 				(payment_hash, added_sats)
 			},
 		};
@@ -3420,6 +3423,9 @@ where
 				counterparty_node_id,
 				..
 			} if self.sells_in_round_being_signed(&counterparty_node_id, &channel_id) => {
+				// F9's gate: a test holds the sale here, in phase C at the signing step.
+				#[cfg(feature = "blip36-test-peer")]
+				self.on_the_fly.test_hold_signing.pass().await;
 				log_error!(
 					self.logger,
 					"Not signing the funding round on channel {}: it sells funds, which this build \
