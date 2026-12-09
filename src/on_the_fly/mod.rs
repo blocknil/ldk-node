@@ -232,13 +232,14 @@ fn answer_hash(answer: &OnTheFlyMessage) -> Option<PaymentHash> {
 /// for the next ask's type. A cancel by the provider is [`payment_type::Refusal::Cancelled`]
 /// whatever the reason (`Rounds::negotiation_failed`). Our own rust-lightning aborting at
 /// `splice_ack` is raised as `NegotiationError`, whether we can't pay at the amount the seller
-/// added or its `will_fund` is invalid; both count as a refusal here, and the fresh figure decides
-/// the type (PENDING: how the two are told apart, asked of Esra). Anything else, a disconnect or
-/// the provider's own splice first, isn't a refusal.
+/// added or its `will_fund` is invalid; they are told apart by its text, and text that is
+/// neither ends the asks ([`payment_type::refusal_of_negotiation_error`]; Esra, 2026-12-09,
+/// option (a)). Anything else, a disconnect or the provider's own splice first, isn't a
+/// refusal.
 fn reason_refusal(reason: &lightning::events::NegotiationFailureReason) -> payment_type::Refusal {
 	use lightning::events::NegotiationFailureReason as R;
 	match reason {
-		R::NegotiationError { .. } => payment_type::Refusal::CantPayAtRealAmounts,
+		R::NegotiationError { msg } => payment_type::refusal_of_negotiation_error(msg),
 		_ => payment_type::Refusal::Interrupted,
 	}
 }
@@ -343,6 +344,17 @@ pub enum Blip36TestFault {
 	/// Queued messages stay queued: the `PeerManager` drains nothing (7/8), so a disconnect
 	/// comes between the queueing and the drain.
 	KeepQueued,
+	/// G7, as a provider: item 8a takes every customer as able to pay, so a 130 from one that
+	/// can't is sold, and the customer's own rust-lightning aborts it at `splice_ack` (the
+	/// reserve: [`payment_type::INVALID_CONTRIBUTION`]).
+	SellBalanceUnchecked,
+	/// G7, as a provider: item 8a takes every customer as unable to pay, so a 130 is refused
+	/// for the balance ("channel balance cannot pay the liquidity fees").
+	SellBalanceRefused,
+	/// G7, as a provider: a sale adds this many sats less than it would (never under the
+	/// rate's minimum), so the customer's rust-lightning aborts it at `splice_ack` for adding
+	/// less than it needs ([`payment_type::FUNDING_REQUEST_NOT_MET`]).
+	SellerAddsLess(u64),
 }
 
 /// Test only (`blip36-test-peer`): a bLIP-36 message a node received, as on the wire after its
@@ -1058,7 +1070,7 @@ impl OnTheFly {
 			Ok(payment_type) => payment_type,
 			Err(no) => {
 				log_info!(self.logger, "Not asking our provider for room for {}: {:?}", hash, no);
-				if no == purchase::NoAsk::Disagree {
+				if no == purchase::NoAsk::Stop {
 					// The offers wait for the deadline; nothing more is asked.
 					self.rounds.done(&payment_hash);
 					return false;
@@ -1179,8 +1191,9 @@ impl OnTheFly {
 							payment_type::DISAGREE_ON_CAN_BUY,
 							crate::hex_utils::to_string(&payment_hash.0)
 						);
-						Err(purchase::NoAsk::Disagree)
+						fresh()
 					},
+					Retry::Stop => Err(purchase::NoAsk::Stop),
 				}
 			},
 			_ => fresh(),
@@ -1466,7 +1479,11 @@ impl OnTheFly {
 			log_debug!(self.logger, "Dropped cancel_on_the_fly_funding from {}", peer);
 			return;
 		}
-		if let Some(payment_hash) = self.rounds.cancelled(&msg.channel_id, &msg.payment_hashes) {
+		// G7: whether the provider refused us for our balance (its item 8a's reason).
+		let for_balance = msg.reason == seller::Reason::CantPayFromBalance.text().as_bytes();
+		if let Some(payment_hash) =
+			self.rounds.cancelled(&msg.channel_id, &msg.payment_hashes, for_balance)
+		{
 			log_info!(
 				self.logger,
 				"Our provider cancelled the funding for {}; taking our request back",
@@ -1991,7 +2008,18 @@ impl OnTheFly {
 		let policy = self.seller_policy.read().expect("lock").clone();
 		let channel_busy = self.records.negotiating_on(&channel_id)
 			|| channel.splice_details.as_ref().is_some_and(|d| !d.candidates.is_empty());
-		seller::decide(&Snapshot {
+		#[cfg(feature = "blip36-test-peer")]
+		let forced = if self.test_fault_is(Blip36TestFault::SellBalanceUnchecked) {
+			Some(true)
+		} else if self.test_fault_is(Blip36TestFault::SellBalanceRefused) {
+			Some(false)
+		} else {
+			None
+		};
+		#[cfg(not(feature = "blip36-test-peer"))]
+		let forced: Option<bool> = None;
+		let can_buy = |added_sats: u64| forced.map(Some).unwrap_or_else(|| can_buy(added_sats));
+		let decision = seller::decide(&Snapshot {
 			customer,
 			channel_id,
 			request,
@@ -2011,7 +2039,24 @@ impl OnTheFly {
 			max_feerate_per_kw: max_feerate,
 			purchases: seller::purchase_counts(&customer),
 			policy: policy.as_ref(),
-		})
+		});
+		#[cfg(feature = "blip36-test-peer")]
+		let decision = match (decision, *self.test_fault.lock().expect("lock")) {
+			(
+				Decision::Accept { payment_hash, parts, added_sats, payment_type, fee_msat },
+				Some(Blip36TestFault::SellerAddsLess(less)),
+			) => Decision::Accept {
+				payment_hash,
+				parts,
+				added_sats: added_sats
+					.saturating_sub(less)
+					.max(request.funding_rate.min_funding_amount_sat as u64),
+				payment_type,
+				fee_msat,
+			},
+			(decision, _) => decision,
+		};
+		decision
 	}
 
 	/// Item 3: the hash's parts offered in this run on the customer's current connection, each

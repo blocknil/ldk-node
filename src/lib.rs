@@ -4202,6 +4202,12 @@ impl Node {
 			.map_err(|e| format!("{:?}", e))
 	}
 
+	/// bLIP-36 G7: how the wallet counts a `NegotiationError` whose text is `msg`, for the next
+	/// ask's type (`Debug` of its refusal): the regtest that pins rust-lightning's abort text.
+	pub fn blip36_test_refusal_of(&self, msg: &str) -> String {
+		format!("{:?}", on_the_fly::payment_type::refusal_of_negotiation_error(msg))
+	}
+
 	/// bLIP-36 F8: as a provider, the feerates (per 1000 weight units) between which it sells
 	/// now: the floor and the ceiling.
 	pub fn blip36_test_seller_feerate_bounds(&self) -> Option<(u32, u32)> {

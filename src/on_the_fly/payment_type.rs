@@ -54,19 +54,48 @@ pub(crate) fn first_type(
 /// How a request with a type ended without a purchase, as far as the retry goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Refusal {
-	/// The provider's `cancel_on_the_fly_funding` for the round.
-	Cancelled,
+	/// The provider's `cancel_on_the_fly_funding` for the round. `for_balance`: its reason is
+	/// that our channel balance can't pay the fee ("channel balance cannot pay the liquidity
+	/// fees", our provider's item 8a).
+	Cancelled { for_balance: bool },
 	/// Our rust-lightning aborted at `splice_ack` because we can't pay at the real amounts (the
-	/// reserve check of G4, the seller having added more than requested). Our figure was wrong
-	/// for what the seller did: the other type is what the spec then asks for.
+	/// reserve check of G4, the seller having added more than requested): its text starts with
+	/// [`INVALID_CONTRIBUTION`]. Our figure was wrong for what the seller did: the other type is
+	/// what the spec then asks for.
 	CantPayAtRealAmounts,
 	/// Our rust-lightning aborted at `splice_ack` on the seller's `will_fund`: missing, or its
-	/// rate, script, signature or amount wrong. The answer was invalid; another type wouldn't
-	/// make it valid.
+	/// rate, script, signature or amount wrong; its text starts with
+	/// [`FUNDING_REQUEST_NOT_MET`]. The answer was invalid; another type wouldn't make it valid.
 	BadWillFund,
+	/// Our round ended with a `NegotiationError` whose text starts with neither prefix (Esra,
+	/// 2026-12-09, option (a)): taken as a bad answer, and no more is asked, so that a renamed
+	/// text can never lead to a 128 we shouldn't send.
+	Unrecognised,
 	/// A disconnect, or the provider starting a splice of its own first (stage F, F12 steps 8
-	/// and 9).
+	/// and 9), or any other end that isn't a refusal.
 	Interrupted,
+}
+
+/// How rust-lightning words our own abort at `splice_ack` when we can't pay at the amount the
+/// seller added: `ChannelError::Abort(AbortReason::InvalidContribution(..))` as it reaches us,
+/// in `NegotiationFailureReason::NegotiationError`'s text (`Debug` of `ChannelError`, then
+/// `Display` of `AbortReason`). Neither type is public, so the text is all we have (Esra,
+/// 2026-12-09, option (a)); a regtest pins it against the pinned rust-lightning, and the patch
+/// inventory has it checked again at every rust-lightning bump.
+pub(crate) const INVALID_CONTRIBUTION: &str = "Abort: Invalid contribution: ";
+/// As [`INVALID_CONTRIBUTION`], for an abort on the seller's answer:
+/// `AbortReason::FundingRequestNotMet(..)`.
+pub(crate) const FUNDING_REQUEST_NOT_MET: &str = "Abort: Funding request not met: ";
+
+/// How a `NegotiationError`'s text counts: by its prefix (see [`INVALID_CONTRIBUTION`]).
+pub(crate) fn refusal_of_negotiation_error(msg: &str) -> Refusal {
+	if msg.starts_with(INVALID_CONTRIBUTION) {
+		Refusal::CantPayAtRealAmounts
+	} else if msg.starts_with(FUNDING_REQUEST_NOT_MET) {
+		Refusal::BadWillFund
+	} else {
+		Refusal::Unrecognised
+	}
 }
 
 /// What follows a refused first request.
@@ -77,59 +106,68 @@ pub(crate) enum Retry {
 	/// No change of type is called for: the one more request stage F allows (its design §7 F12
 	/// step 9) picks its type as a first one does ([`first_type`]), from the fresh figure.
 	Fresh,
-	/// No more requests, because the provider refused our 130 while our fresh figure says we
-	/// can pay. With both sides on rust-lightning's `can_buy_from_balance` that is a bug, or an
-	/// update in flight, or a provider that counts differently: the caller logs it with
-	/// [`DISAGREE_ON_CAN_BUY`], and the payment fails.
+	/// As [`Retry::Fresh`], and the caller logs [`DISAGREE_ON_CAN_BUY`]: our provider refused
+	/// our 130 because, by its figure, our balance can't pay, while ours says it can. With both
+	/// sides on rust-lightning's `can_buy_from_balance` that is a bug, an update in flight, or
+	/// a provider that counts differently.
 	Disagree,
+	/// No more requests: the offer waits for its deadline and the payment fails.
+	Stop,
 }
 
 /// The log line for [`Retry::Disagree`] (Esra, 2026-12-09).
-pub(crate) const DISAGREE_ON_CAN_BUY: &str = "provider refused our 130 while our figure says we can pay: provider and wallet disagree on can_buy, or it refused for another reason (busy, feerate, policy), or a seller added more than requested and we could not pay at that (accepted by Esra, 2026-12-09); no 128 is sent (bLIP-36 line 219)";
+pub(crate) const DISAGREE_ON_CAN_BUY: &str = "provider and wallet disagree on can_buy: our 130 was refused because our balance can't pay, while our figure says it can; asking once more with 130, never with 128 (bLIP-36 line 219)";
 
 /// What follows the first request, with `first`, refused as `refusal`. Never more than two
 /// requests per offer (Esra, 2026-12-02 and 2026-12-08, §14 item 4): call this for the first
 /// request only. `can_buy` is our fresh figure, rust-lightning's `can_buy_from_balance` read
 /// again now; `we_funded` as for [`first_type`].
 ///
-/// - After a refused 130, one 128 only if our fresh figure says we can't pay (Esra,
-///   2026-12-09, "strict"): line 219 says the wallet "MUST NOT" ask with 128 when it has the
-///   balance, and both sides compute it with the same function, so a refusal while ours says
-///   yes is [`Retry::Disagree`]. With the figure absent, one 128: the provider always accepts
-///   it then (stage H decision 1 (b)).
-/// - After a refused 128, one 130 only if our fresh figure says we can pay (Esra, 2026-12-08,
-///   §14 item 4 (b): "once more with 130 if the wallet's fresh figure now says it can pay").
-///   With it absent, the funder rule of [`first_type`].
+/// - After a refused 130 (a cancel, or our own abort for the reserve): one 128 only if our
+///   fresh figure says we can't pay (Esra, 2026-12-09, "strict"), or is absent (the provider
+///   always accepts a 128 then, stage H decision 1 (b)). If it says we can, never a 128 (line
+///   219: the wallet "MUST NOT" ask with it when it has the balance), and stage F's one more
+///   request, with 130 again (coordinator for Esra, 2026-12-09, option (ii)); a cancel for the
+///   balance is then [`Retry::Disagree`].
+/// - After a refused 128: one 130 only if our fresh figure says we can pay (Esra, 2026-12-08,
+///   §14 item 4 (b): "once more with 130 if the wallet's fresh figure now says it can pay"),
+///   or, with it absent, by the funder rule of [`first_type`].
+/// - After a bad answer or an interruption: no change of type, [`Retry::Fresh`].
+/// - After an abort whose text isn't recognised: [`Retry::Stop`].
 ///
-/// A change of type only after [`Refusal::Cancelled`] or [`Refusal::CantPayAtRealAmounts`], and
-/// only to a type the provider lists; otherwise [`Retry::Fresh`].
+/// A change of type only to a type the provider lists; otherwise [`Retry::Fresh`].
 ///
 /// Two limits, accepted by Esra (2026-12-09, G7's re-check R1):
 /// - a seller that adds more than requested where we can't pay at that, so our own LDK aborts
-///   ([`Refusal::CantPayAtRealAmounts`]), ends the payment: `can_buy` is read at the amount
-///   requested and still says we can pay;
+///   ([`Refusal::CantPayAtRealAmounts`]), gets no 128 while `can_buy`, read at the amount
+///   requested, still says we can pay; the 130 asked once more may meet the same;
 /// - our provider decides 130 at the amount it would add, `can_buy` here is at the amount
-///   requested: where the customer keeps a reserve, one between the two has its 130 refused and
-///   this says [`Retry::Disagree`], and the payment fails between our own nodes. Customer
-///   channels keep no reserve (the provider refuses a config that gives one), so the band is
-///   empty; allowing a reserve needs `can_buy` read at the amount the provider adds first.
+///   requested: where the customer keeps a reserve, one between the two has its 130 refused
+///   twice and the payment fails between our own nodes. Customer channels keep no reserve
+///   (the provider refuses a config that gives one), so the band is empty; allowing a reserve
+///   needs `can_buy` read at the amount the provider adds first.
 pub(crate) fn retry_type(
 	listed: &PaymentTypes, first: PaymentType, refusal: Refusal, can_buy: Option<bool>,
 	we_funded: bool,
 ) -> Retry {
 	match refusal {
-		Refusal::Cancelled | Refusal::CantPayAtRealAmounts => {},
+		Refusal::Cancelled { .. } | Refusal::CantPayAtRealAmounts => {},
 		Refusal::BadWillFund | Refusal::Interrupted => return Retry::Fresh,
+		Refusal::Unrecognised => return Retry::Stop,
 	}
 	let other = match first {
 		PaymentType::FromChannelBalanceForFutureHtlc if can_buy == Some(true) => {
-			return Retry::Disagree
+			return match refusal {
+				Refusal::Cancelled { for_balance: true } => Retry::Disagree,
+				_ => Retry::Fresh,
+			};
 		},
 		PaymentType::FromChannelBalanceForFutureHtlc => PaymentType::FromFutureHtlc,
 		PaymentType::FromFutureHtlc if can_buy.unwrap_or(!we_funded) => {
 			PaymentType::FromChannelBalanceForFutureHtlc
 		},
-		PaymentType::FromFutureHtlc | PaymentType::FromChannelBalance => return Retry::Fresh,
+		PaymentType::FromFutureHtlc => return Retry::Fresh,
+		PaymentType::FromChannelBalance => return Retry::Stop,
 	};
 	if listed.supports(other) {
 		Retry::With(other)
@@ -199,14 +237,18 @@ mod tests {
 
 	#[test]
 	fn a_refused_type_is_followed_by_the_other_once_and_only_for_a_refusal_on_the_amounts() {
-		use Retry::{Disagree, Fresh, With};
-		for refusal in [Refusal::Cancelled, Refusal::CantPayAtRealAmounts] {
+		use Retry::{Disagree, Fresh, Stop, With};
+		let cancelled = Refusal::Cancelled { for_balance: false };
+		let for_balance = Refusal::Cancelled { for_balance: true };
+		for refusal in [cancelled, for_balance, Refusal::CantPayAtRealAmounts] {
 			for we_funded in [false, true] {
-				// A refused 130 (strict, Esra 2026-12-09): one 128 only if the fresh figure says
-				// we can't pay, or is absent; if it says we can, no 128 and a disagreement.
+				// A refused 130: one 128 only if the fresh figure says we can't pay, or is absent.
 				assert_eq!(retry_type(&both(), T130, refusal, Some(false), we_funded), With(T128));
 				assert_eq!(retry_type(&both(), T130, refusal, None, we_funded), With(T128));
-				assert_eq!(retry_type(&both(), T130, refusal, Some(true), we_funded), Disagree);
+				// If it says we can: never a 128; once more as a first ask (130), and a cancel
+				// for the balance is a disagreement to log (option (ii)).
+				let expected = if refusal == for_balance { Disagree } else { Fresh };
+				assert_eq!(retry_type(&both(), T130, refusal, Some(true), we_funded), expected);
 				// A refused 128: one 130 only if the fresh figure says we can pay.
 				assert_eq!(retry_type(&both(), T128, refusal, Some(true), we_funded), With(T130));
 				assert_eq!(retry_type(&both(), T128, refusal, Some(false), we_funded), Fresh);
@@ -220,15 +262,32 @@ mod tests {
 			assert_eq!(retry_type(&only_130, T130, refusal, Some(false), false), Fresh);
 			assert_eq!(retry_type(&only_128, T128, refusal, Some(true), false), Fresh);
 		}
-		for refusal in [Refusal::BadWillFund, Refusal::Interrupted] {
-			for can_buy in [Some(true), Some(false), None] {
-				assert_eq!(retry_type(&both(), T130, refusal, can_buy, false), Fresh);
-				assert_eq!(retry_type(&both(), T128, refusal, can_buy, false), Fresh);
+		// A bad answer or an interruption changes no type; an unrecognised abort ends the asks.
+		for can_buy in [Some(true), Some(false), None] {
+			for first in [T130, T128] {
+				for refusal in [Refusal::BadWillFund, Refusal::Interrupted] {
+					assert_eq!(retry_type(&both(), first, refusal, can_buy, false), Fresh);
+				}
+				assert_eq!(retry_type(&both(), first, Refusal::Unrecognised, can_buy, false), Stop);
 			}
 		}
 		let t0 = PaymentType::FromChannelBalance;
-		assert_eq!(retry_type(&both(), t0, Refusal::Cancelled, Some(true), false), Fresh);
+		assert_eq!(retry_type(&both(), t0, cancelled, Some(true), false), Stop);
 		assert!(DISAGREE_ON_CAN_BUY.contains("provider and wallet disagree on can_buy"));
+	}
+
+	/// Option (a) (Esra, 2026-12-09): our own abort at `splice_ack` is told by its text; text
+	/// with neither prefix ends the asks.
+	#[test]
+	fn an_abort_is_told_by_its_text_and_unknown_text_ends_the_asks() {
+		let invalid =
+			format!("{}Our post-splice channel balance 1 is smaller", INVALID_CONTRIBUTION);
+		let not_met = format!("{}the counterparty adds 1 sats", FUNDING_REQUEST_NOT_MET);
+		assert_eq!(refusal_of_negotiation_error(&invalid), Refusal::CantPayAtRealAmounts);
+		assert_eq!(refusal_of_negotiation_error(&not_met), Refusal::BadWillFund);
+		for other in ["", "Abort: Insufficient RBF feerate", "Warn: x", "Invalid contribution: x"] {
+			assert_eq!(refusal_of_negotiation_error(other), Refusal::Unrecognised, "{other}");
+		}
 	}
 
 	#[test]

@@ -84,9 +84,9 @@ pub(crate) enum NoAsk {
 	/// (bLIP-36 lines 153-154, stage F's F8 item 7), and bLIP-36 lines 216-217: a fee too high
 	/// MUST fail.
 	FeeTooHigh { fee_msat: u64, limit_msat: u64 },
-	/// The provider refused our 130 while our fresh figure says we can pay (Esra, 2026-12-09,
-	/// "strict"; [`super::payment_type::Retry::Disagree`]): no 128 is sent (line 219).
-	Disagree,
+	/// No more asks after a round whose end isn't recognised (Esra, 2026-12-09, option (a);
+	/// [`super::payment_type::Retry::Stop`]): the offers wait for the deadline.
+	Stop,
 }
 
 /// The wallet's bid for the splice's feerate: 1.25 times its own funding estimate, so a small
@@ -251,6 +251,8 @@ struct Round {
 	before: Option<(Option<PaymentType>, Refusal)>,
 	/// The type of the ask in flight.
 	asked_type: Option<PaymentType>,
+	/// The provider cancelled the ask in flight for our balance ([`Refusal::Cancelled`]).
+	cancelled_for_balance: bool,
 }
 
 /// The wallet's purchases, one per payment hash, in memory: what F12 was handed by the buyer
@@ -274,6 +276,7 @@ impl Rounds {
 			approved_msat: None,
 			before: None,
 			asked_type: None,
+			cancelled_for_balance: false,
 		});
 	}
 
@@ -331,6 +334,7 @@ impl Rounds {
 	/// handed in), so that `Busy` takes it back.
 	fn end(r: &mut Round, ended: Ended, refusal: Refusal, counted: bool) -> bool {
 		let asked_type = r.asked_type.take();
+		r.cancelled_for_balance = false;
 		match ended {
 			Ended::Gone => return false,
 			Ended::Busy => {
@@ -421,7 +425,7 @@ impl Rounds {
 
 	/// A splice negotiation on `channel_id` failed: our round there, if one was asked and not
 	/// signed, ends as `ended`, and as `refusal` unless the provider had cancelled it
-	/// ([`Refusal::Cancelled`]). A round signed there whose txid is not among `live_txids` (the
+	/// ([`Refusal::Cancelled`], as [`Self::cancelled`] recorded it). A round signed there whose txid is not among `live_txids` (the
 	/// channel's candidates that can still confirm) is forgotten: its splice is gone, and the
 	/// provider may be asked for the next payment (review of F12, B2). Returns its hash.
 	pub(crate) fn negotiation_failed(
@@ -449,8 +453,11 @@ impl Rounds {
 			})?
 			.0;
 		let r = rounds.get_mut(&hash).expect("found");
-		let refusal =
-			if r.phase == Phase::Cancelling(*channel_id) { Refusal::Cancelled } else { refusal };
+		let refusal = if r.phase == Phase::Cancelling(*channel_id) {
+			Refusal::Cancelled { for_balance: r.cancelled_for_balance }
+		} else {
+			refusal
+		};
 		if !Self::end(r, ended, refusal, true) {
 			rounds.remove(&hash);
 		}
@@ -461,9 +468,10 @@ impl Rounds {
 	/// (bLIP-36 line 233: the attempt failed). Returns the hash of our round there if it was
 	/// asked and not signed: the caller takes the contribution back
 	/// (`cancel_funding_contributed`, the `tx_abort` Q3 asks for). Its end comes with
-	/// `SpliceNegotiationFailed`.
+	/// `SpliceNegotiationFailed`. `for_balance`: the cancel's reason is that our balance can't
+	/// pay the fee.
 	pub(crate) fn cancelled(
-		&self, channel_id: &ChannelId, payment_hashes: &[PaymentHash],
+		&self, channel_id: &ChannelId, payment_hashes: &[PaymentHash], for_balance: bool,
 	) -> Option<PaymentHash> {
 		let mut rounds = self.rounds.lock().expect("lock");
 		let hash = *payment_hashes.iter().find(|h| {
@@ -471,7 +479,9 @@ impl Rounds {
 				r.phase == Phase::Asked(*channel_id) || r.phase == Phase::Signing(*channel_id)
 			})
 		})?;
-		rounds.get_mut(&hash).expect("found").phase = Phase::Cancelling(*channel_id);
+		let r = rounds.get_mut(&hash).expect("found");
+		r.phase = Phase::Cancelling(*channel_id);
+		r.cancelled_for_balance = for_balance;
 		Some(hash)
 	}
 
@@ -729,7 +739,7 @@ mod tests {
 		assert!(rounds.provider_gone(&node(1)).is_empty());
 		assert!(rounds.keep_provider(None).is_empty());
 		assert_eq!(rounds.phase(&h(1)), Some(signed));
-		assert_eq!(rounds.cancelled(&CH, &[h(1)]), None, "never cancelled once signed");
+		assert_eq!(rounds.cancelled(&CH, &[h(1)], false), None, "never cancelled once signed");
 		assert_eq!(
 			rounds.negotiation_failed(&CH, Ended::Over, Refusal::Interrupted, &[tx()]),
 			None,
@@ -776,7 +786,7 @@ mod tests {
 		assert!(!rounds.begin_signing(&h(1), &CH, &node(1)), "once");
 		rounds.handed(h(2), node(1));
 		assert!(rounds.to_ask().is_empty(), "busy while signing");
-		assert_eq!(rounds.cancelled(&CH, &[h(1)]), Some(h(1)), "the cancel still lands");
+		assert_eq!(rounds.cancelled(&CH, &[h(1)], false), Some(h(1)), "the cancel still lands");
 		assert!(!rounds.signed(&h(1), tx(), 900), "so the step cancels");
 		assert_eq!(
 			rounds.negotiation_failed(&CH, Ended::Over, Refusal::Interrupted, &[]),
@@ -849,11 +859,27 @@ mod tests {
 		rounds.asked(&h(1), CH, t130);
 		rounds.negotiation_failed(&CH, Ended::Busy, Refusal::Interrupted, &[]);
 		assert_eq!(rounds.before(&h(1)), None);
-		// Cancelled by the provider: Cancelled, whatever reason LDK gave the end.
+		// Cancelled by the provider: Cancelled, whatever reason LDK gave the end, and whether
+		// for our balance.
 		rounds.asked(&h(1), CH, t130);
-		assert_eq!(rounds.cancelled(&CH, &[h(1)]), Some(h(1)));
+		assert_eq!(rounds.cancelled(&CH, &[h(1)], true), Some(h(1)));
+		rounds.negotiation_failed(&CH, Ended::Busy, Refusal::Interrupted, &[]);
+		rounds.asked(&h(1), CH, t130);
+		assert_eq!(rounds.cancelled(&CH, &[h(1)], true), Some(h(1)));
 		rounds.negotiation_failed(&CH, Ended::Over, Refusal::Interrupted, &[]);
-		assert_eq!(rounds.before(&h(1)), Some((Some(t130), Refusal::Cancelled)));
+		assert_eq!(
+			rounds.before(&h(1)),
+			Some((Some(t130), Refusal::Cancelled { for_balance: true }))
+		);
+		rounds.forget(&h(1));
+		rounds.handed(h(1), node(1));
+		rounds.asked(&h(1), CH, t130);
+		assert_eq!(rounds.cancelled(&CH, &[h(1)], false), Some(h(1)));
+		rounds.negotiation_failed(&CH, Ended::Over, Refusal::Interrupted, &[]);
+		assert_eq!(
+			rounds.before(&h(1)),
+			Some((Some(t130), Refusal::Cancelled { for_balance: false }))
+		);
 		assert_eq!(rounds.phase(&h(1)), Some(Phase::Waiting));
 		// The second ask, ended by our own abort: recorded as given, and no third.
 		rounds.asked(&h(1), CH, t128);
@@ -873,14 +899,14 @@ mod tests {
 	fn a_cancel_names_only_a_round_asked_on_its_channel() {
 		let rounds = Rounds::new();
 		rounds.handed(h(1), node(1));
-		assert_eq!(rounds.cancelled(&CH, &[h(1)]), None, "not asked");
+		assert_eq!(rounds.cancelled(&CH, &[h(1)], false), None, "not asked");
 		rounds.asked(&h(1), CH, PaymentType::FromFutureHtlc);
-		assert_eq!(rounds.cancelled(&ChannelId([6; 32]), &[h(1)]), None, "another channel");
-		assert_eq!(rounds.cancelled(&CH, &[h(9)]), None, "another hash");
-		assert_eq!(rounds.cancelled(&CH, &[h(9), h(1)]), Some(h(1)));
+		assert_eq!(rounds.cancelled(&ChannelId([6; 32]), &[h(1)], false), None, "another channel");
+		assert_eq!(rounds.cancelled(&CH, &[h(9)], false), None, "another hash");
+		assert_eq!(rounds.cancelled(&CH, &[h(9), h(1)], false), Some(h(1)));
 		assert_eq!(rounds.phase(&h(1)), Some(Phase::Cancelling(CH)));
 		assert!(!rounds.begin_signing(&h(1), &CH, &node(1)), "never signed once cancelled");
-		assert_eq!(rounds.cancelled(&CH, &[h(1)]), None, "once");
+		assert_eq!(rounds.cancelled(&CH, &[h(1)], false), None, "once");
 		rounds.handed(h(2), node(1));
 		assert!(rounds.to_ask().is_empty(), "the provider is busy while it is taken back");
 		assert_eq!(

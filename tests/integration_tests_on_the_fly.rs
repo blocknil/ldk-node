@@ -2422,6 +2422,10 @@ async fn the_wallet_asks_at_its_providers_rate_and_signs_only_once_its_record_is
 	assert_eq!(sold.funding_feerate_per_kw, asked.feerate_per_kw, "the wallet's bid");
 	assert!(sold.added_sats >= sold.requested_sats);
 	assert_eq!(sold.fee_msat, asked.fee_msat, "the fee on the amount asked: {sold:?} {asked:?}");
+	// G7: this customer can pay from its balance, so it buys with 130, and the record owes
+	// nothing from the payment (the fee is paid in the splice; line 221).
+	let t130 = ldk_node::lightning::ln::liquidity_ads::PaymentType::FromChannelBalanceForFutureHtlc;
+	assert_eq!((asked.payment_type, sold.payment_type), (t130, t130));
 	// The record before the signature, with the provider's fee.
 	let hash = payment_hash.to_string();
 	let saved = logs
@@ -2433,10 +2437,12 @@ async fn the_wallet_asks_at_its_providers_rate_and_signs_only_once_its_record_is
 	assert!(saved.is_some() && signing.is_some(), "{:#?}", logs.lines());
 	assert!(saved < signing, "saved before signing");
 	assert!(
-		logs.contains(&format!("{} msat, saved before signing", sold.fee_msat)),
-		"the provider's fee: {:#?}",
+		logs.lines().iter().any(|l| l.contains(&format!("fee owed for payment {} in ", hash))
+			&& l.contains(": 0 msat, saved before signing")),
+		"nothing owed from the payment: {:#?}",
 		logs.lines()
 	);
+	assert!(logs.contains(&format!("fee {} msat, paid from our balance", sold.fee_msat)));
 	s.stop();
 }
 
@@ -2455,6 +2461,11 @@ async fn a_cancelled_request_is_taken_back_and_asked_once_more_then_the_deadline
 		.await;
 	assert_eq!(asked.lock().unwrap().len(), 1, "the policy is shown the same cost once");
 	assert_eq!(sold.lock().unwrap().len(), 2, "the provider saw both: {:?}", cancel_reasons(&s));
+	// G7, option (ii): a 130 refused by policy while the wallet can pay is asked once more
+	// with 130, never 128 (line 219).
+	let t130 = ldk_node::lightning::ln::liquidity_ads::PaymentType::FromChannelBalanceForFutureHtlc;
+	assert!(sold.lock().unwrap().iter().all(|r| r.payment_type == t130), "{:?}", sold);
+	assert!(!logs.contains("disagree on can_buy"), "a policy refusal is no disagreement");
 	assert_eq!(cancels_received(&s), 2, "no third request");
 	assert_eq!(logs.count("taking our request back"), 2, "{:#?}", logs.lines());
 	assert_eq!(refusals_received(&s).len(), 1, "the deadline's answer");
@@ -2546,6 +2557,26 @@ async fn a_customer_that_can_pay_is_refused_128_and_sold_130() {
 	s.stop();
 }
 
+/// G7: has the customer pay the provider all it can but 4,000 sats (see
+/// [`offered_to_a_customer_that_cannot_pay`]), and returns a payment amount to it that doesn't
+/// fit: 3,000 sats more than the provider's room to it, within the channel's 300,000.
+async fn drain_customer(s: &Setup) -> u64 {
+	let channel_with = |node: &TestNode, peer| {
+		node.list_channels().into_iter().find(|c| c.counterparty.node_id == peer).unwrap()
+	};
+	let limit_msat = channel_with(&s.customer, s.provider.node_id()).next_outbound_htlc_limit_msat;
+	let description =
+		Bolt11InvoiceDescription::Direct(Description::new("drain".to_string()).unwrap());
+	let drain =
+		s.provider.bolt11_payment().receive(limit_msat - 4_000_000, &description, 3600).unwrap();
+	s.customer.bolt11_payment().send(&drain, None).unwrap();
+	wait_for(&s.customer, "the drain", |e| matches!(e, Event::PaymentSuccessful { .. })).await;
+	let room_msat = channel_with(&s.provider, s.customer.node_id()).next_outbound_htlc_limit_msat;
+	let amount_msat = (room_msat / 1000 + 3_000) * 1000;
+	assert!(amount_msat < 300_000_000, "within the channel, so the payer has a route");
+	amount_msat
+}
+
 /// G7: a provider that sells at [`sale_rate`], with `policy` set if given, and a customer that
 /// can't pay a purchase's fee from its balance: it first pays the provider all it can but 4,000
 /// sats, which leaves it its 3,000-sat reserve and those, about 7,000. Then one payment offered
@@ -2568,16 +2599,7 @@ async fn offered_to_a_customer_that_cannot_pay(
 	let channel_with = |node: &TestNode, peer| {
 		node.list_channels().into_iter().find(|c| c.counterparty.node_id == peer).unwrap()
 	};
-	let limit_msat = channel_with(&s.customer, provider).next_outbound_htlc_limit_msat;
-	let description =
-		Bolt11InvoiceDescription::Direct(Description::new("drain".to_string()).unwrap());
-	let drain =
-		s.provider.bolt11_payment().receive(limit_msat - 4_000_000, &description, 3600).unwrap();
-	s.customer.bolt11_payment().send(&drain, None).unwrap();
-	wait_for(&s.customer, "the drain", |e| matches!(e, Event::PaymentSuccessful { .. })).await;
-	let room_msat = channel_with(&s.provider, s.customer.node_id()).next_outbound_htlc_limit_msat;
-	let amount_msat = (room_msat / 1000 + 3_000) * 1000;
-	assert!(amount_msat < 300_000_000, "within the channel, so the payer has a route");
+	let amount_msat = drain_customer(&s).await;
 	let payment_hash = s.pay(amount_msat);
 	until("the offer", || s.offers_received().len() == 1).await;
 	let part = s.parts(payment_hash)[0].0;
@@ -2641,5 +2663,116 @@ async fn a_customer_that_cannot_pay_is_refused_130_and_sold_128() {
 	})
 	.await;
 	assert_eq!(cancels_received(&s), 1, "the 128 negotiated, not refused");
+	s.stop();
+}
+
+/// The `NegotiationError` text of the customer's next failed splice round.
+async fn negotiation_error(s: &Setup) -> String {
+	match wait_for(&s.customer, "the customer's round to fail", |e| {
+		matches!(e, Event::SpliceNegotiationFailed { .. })
+	})
+	.await
+	{
+		Event::SpliceNegotiationFailed {
+			reason: Some(ldk_node::SpliceFailureReason::NegotiationError { msg }),
+			..
+		} => msg,
+		other => panic!("not a NegotiationError: {:?}", other),
+	}
+}
+
+/// G7 (Esra, 2026-12-09, option (a)): the wallet tells its own two aborts at `splice_ack` apart
+/// by rust-lightning's text. This pins both texts against the pinned rust-lightning: a renamed
+/// text fails here (and, unrecognised, ends the asks with no 128). Redo at every bump (patch
+/// inventory).
+/// - A seller that sells a 130 to a customer that can't pay (its balance check skipped): the
+///   customer's rust-lightning aborts for its reserve, `CantPayAtRealAmounts`.
+/// - A seller that adds less than the customer needs: it aborts on the answer, `BadWillFund`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_two_aborts_at_splice_ack_are_told_apart_by_rust_lightnings_text() {
+	let (s, payment_hash, _part, channel_id, floor, requested) =
+		offered_to_a_customer_that_cannot_pay(Some(true)).await;
+	let provider = s.provider.node_id();
+	s.provider.blip36_test_fault(Some(Blip36TestFault::SellBalanceUnchecked));
+	s.customer
+		.blip36_test_request_funding_from_balance(
+			&provider,
+			&channel_id,
+			payment_hash,
+			requested,
+			floor,
+		)
+		.unwrap();
+	let msg = negotiation_error(&s).await;
+	assert_eq!(s.customer.blip36_test_refusal_of(&msg), "CantPayAtRealAmounts", "{msg}");
+	s.stop();
+
+	let (s, payment_hash, _part, channel_id, floor) = offered_for_sale(Some(true)).await;
+	let provider = s.provider.node_id();
+	s.provider.blip36_test_fault(Some(Blip36TestFault::SellerAddsLess(1_000)));
+	s.customer
+		.blip36_test_request_funding_from_balance(
+			&provider,
+			&channel_id,
+			payment_hash,
+			150_000,
+			floor,
+		)
+		.unwrap();
+	let msg = negotiation_error(&s).await;
+	assert_eq!(s.customer.blip36_test_refusal_of(&msg), "BadWillFund", "{msg}");
+	assert_eq!(s.customer.blip36_test_refusal_of("Abort: renamed"), "Unrecognised");
+	s.stop();
+}
+
+/// G7 with F12: a wallet that can't pay from its balance (it paid the provider nearly all it
+/// had) buys with 128, and its record owes the fee from the payment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wallet_that_cannot_pay_from_its_balance_buys_with_128_and_owes_the_fee() {
+	let logs = Arc::new(CollectingLogWriter::new());
+	let (s, sold, asked) = wallet_and_seller(true, Arc::clone(&logs)).await;
+	let amount_msat = drain_customer(&s).await;
+	let payment_hash = s.pay(amount_msat);
+	wait_for(
+		&s.payer,
+		"the payment to fail at the provider's signing step",
+		is_failed(payment_hash),
+	)
+	.await;
+	let t128 = ldk_node::lightning::ln::liquidity_ads::PaymentType::FromFutureHtlc;
+	let asked = asked.lock().unwrap().clone();
+	let sold = sold.lock().unwrap().clone();
+	assert_eq!(asked.len(), 1, "{asked:?}");
+	assert_eq!(sold.len(), 1, "{sold:?}");
+	assert_eq!((asked[0].payment_type, sold[0].payment_type), (t128, t128));
+	let hash = payment_hash.to_string();
+	assert!(logs.contains(&format!("Signing the purchase for {}", hash)), "{:#?}", logs.lines());
+	assert!(
+		logs.contains(&format!(": {} msat, saved before signing", sold[0].fee_msat)),
+		"the provider's fee is owed: {:#?}",
+		logs.lines()
+	);
+	s.stop();
+}
+
+/// G7 with F12, option (ii) (Esra's strict rule; coordinator, 2026-12-09): a provider that
+/// refuses a 130 for the balance while the wallet's figure says it can pay is a disagreement:
+/// the wallet logs it and asks once more with 130, never with 128 (line 219), then no more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_130_refused_for_the_balance_while_the_wallet_can_pay_is_asked_again_with_130_never_128()
+{
+	let logs = Arc::new(CollectingLogWriter::new());
+	let (s, _sold, _asked) = wallet_and_seller(true, Arc::clone(&logs)).await;
+	s.provider.blip36_test_fault(Some(Blip36TestFault::SellBalanceRefused));
+	s.customer.blip36_test_set_offer_deadline(Duration::from_secs(40));
+	let payment_hash = s.pay(150_000_000);
+	until("two cancels", || cancels_received(&s) == 2).await;
+	wait_for(&s.payer, "the payment to fail at the wallet's deadline", is_failed(payment_hash))
+		.await;
+	assert_eq!(cancels_received(&s), 2, "no third request");
+	assert!(cancelled_for(&s, "channel balance cannot pay the liquidity fees"));
+	assert_eq!(logs.count("with type 130"), 2, "{:#?}", logs.lines());
+	assert_eq!(logs.count("with type 128"), 0, "never a 128");
+	assert_eq!(logs.count("provider and wallet disagree on can_buy"), 1, "{:#?}", logs.lines());
 	s.stop();
 }
