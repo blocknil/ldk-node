@@ -51,7 +51,8 @@ pub struct SellerPolicyRequest {
 /// The weight a splice's initiator pays for when it adds no inputs or outputs of its own: the
 /// transaction's common fields, the new funding output (P2WSH) and the input spending the old
 /// funding output, with the 2-of-2 witness. As rust-lightning counts it for an initiator's
-/// contribution (`funding.rs`, `estimate_transaction_fee`): 42 + 172 + 160 + 4 + 222.
+/// contribution (`funding.rs`, `estimate_transaction_fee`, at rust-lightning `6a656105`): 42 +
+/// 172 + 160 + 4 + 222. Exact to those weights: a buyer whose estimate runs higher is refused.
 pub(crate) const INITIATOR_FEE_SHARE_WEIGHT: u64 = 600;
 
 /// The most a customer that initiates the splice and adds nothing of its own pays toward its fee
@@ -243,8 +244,13 @@ pub(crate) fn decide(s: &Snapshot) -> Decision {
 	// finding 4). It may pay its share of the on-chain fee as the splice's initiator, a negative
 	// contribution of at most that share at the round's feerate (stage F design §10 J; Esra,
 	// 2026-12-09, option a). Any output of its own would take at least the dust limit more.
+	// Paying less than 95% of the share fails the round later, at `tx_complete`, on the fee
+	// check of the initiator's side (BOLT 2's tolerance as rust-lightning applies it), after our
+	// coins are in it: refused here instead (review of the F8 fix, finding 1).
 	let share_sats = initiator_fee_share_sats(s.funding_feerate_per_kw) as i64;
-	if s.their_contribution_sats > 0 || s.their_contribution_sats < -share_sats {
+	let least_sats = share_sats * 95 / 100;
+	let pays = s.their_contribution_sats;
+	if pays != 0 && !(-share_sats..=-least_sats).contains(&pays) {
 		return reject(Reason::TheirContribution);
 	}
 	// 2. One hash (§10 S; eclair: "we only support funding a single payment_hash").
@@ -480,9 +486,9 @@ mod tests {
 		);
 		let r = with(rate(), 1_000_000);
 		assert_ne!(reason(decide_with(&r, two_parts(), |_| ())), Some(Reason::Rate));
-		// §10 J: a negative contribution up to the initiator's fee share at the round's
-		// feerate, and none, are not refused for it; one sat past the share, or any funds
-		// added, are.
+		// §10 J: none, or a negative contribution from 95% of the initiator's fee share at the
+		// round's feerate up to the share, is not refused for it; one sat past either end, or
+		// any funds added, are.
 		let r = request_128(150_000);
 		for feerate in [253, 1_000, 2_501] {
 			let share = initiator_fee_share_sats(feerate) as i64;
@@ -492,10 +498,11 @@ mod tests {
 					s.their_contribution_sats = contribution;
 				}))
 			};
-			for contribution in [0, -1, -share] {
+			let least = share * 95 / 100;
+			for contribution in [0, -least, -share] {
 				assert_ne!(with(contribution), Some(Reason::TheirContribution), "{}", contribution);
 			}
-			for contribution in [-share - 1, 1, i64::MIN, i64::MAX] {
+			for contribution in [-share - 1, -least + 1, -1, 1, i64::MIN, i64::MAX] {
 				assert_eq!(with(contribution), Some(Reason::TheirContribution), "{}", contribution);
 			}
 		}
