@@ -972,7 +972,9 @@ impl Node {
 				loop {
 					tokio::select! {
 						_ = stop_owed.changed() => return,
-						_ = interval.tick() => on_the_fly.reconcile_owed().await,
+						_ = interval.tick() => {
+							let _ = on_the_fly.reconcile_owed().await;
+						},
 					}
 				}
 			});
@@ -4301,6 +4303,12 @@ impl Node {
 		max_cltv_expiry: u32,
 	) {
 		self.on_the_fly.test_owe_at_next_signing((payment_hash, fee_msat, max_cltv_expiry))
+	}
+
+	/// F14: with `fail`, every write of the fees owed fails (saves, moves, removals), as a store
+	/// that refuses them would.
+	pub fn blip36_test_fail_owed_writes(&self, fail: bool) {
+		self.on_the_fly.owed().test_fail_saves(fail)
 	}
 
 	/// F13: with `paused`, the check of the fees owed against the channels (at start, every 5 s,

@@ -39,7 +39,6 @@ impl FundingFee {
 
 	/// Reads a record's value; `None` if it isn't 40 bytes (rust-lightning refuses those on read,
 	/// so it doesn't reach us).
-	#[cfg_attr(not(test), allow(dead_code))]
 	pub(crate) fn from_value(value: &[u8]) -> Option<Self> {
 		if value.len() != BLIP36_FUNDING_FEE_TLV_LEN {
 			return None;

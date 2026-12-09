@@ -28,6 +28,7 @@
 //! Nothing here takes `held`, and nothing takes the records' lock under the state lock.
 
 pub(crate) mod buyer;
+pub(crate) mod claim;
 pub(crate) mod funding_fee;
 pub(crate) mod manager_writes;
 pub(crate) mod msgs;
@@ -325,6 +326,13 @@ pub(crate) struct OnTheFly {
 	/// nothing, so a test sees what the events alone do.
 	#[cfg(feature = "blip36-test-peer")]
 	test_owed_check_paused: std::sync::atomic::AtomicBool,
+	/// F14 (review finding 4): what each claim checked at `PaymentClaimable` pays, by hash: the
+	/// txid of the record it pays, or `None` for a claim that pays no record (a zero total). Read
+	/// at `PaymentClaimed`, which names neither, so only that record is marked paid. In memory
+	/// only: after a restart between the two events, every locked record of the hash is marked
+	/// (`OwedRecords::paid_for_payment`). An entry whose payment fails later stays until a
+	/// claim of the same hash replaces it.
+	claims: Mutex<HashMap<PaymentHash, Option<bitcoin::Txid>>>,
 	logger: Arc<Logger>,
 }
 
@@ -437,6 +445,7 @@ impl OnTheFly {
 			test_owe_next: Mutex::new(None),
 			#[cfg(feature = "blip36-test-peer")]
 			test_owed_check_paused: std::sync::atomic::AtomicBool::new(false),
+			claims: Mutex::new(HashMap::new()),
 			logger,
 		}
 	}
@@ -813,15 +822,17 @@ impl OnTheFly {
 
 	/// bLIP-36 F13: checks the fees owed that are not final against the channels, as they are
 	/// once any save before it is done (see [`owed::OwedRecords::reconcile`]). At start, on a tick
-	/// and at `SpliceNegotiationFailed`. The channels are listed only if a record needs them.
-	pub(crate) async fn reconcile_owed(&self) {
+	/// at `SpliceNegotiationFailed`, and at F14's `PaymentClaimable`, which needs its error
+	/// (review finding 1); the others only log it. The channels are listed only if a record needs
+	/// them.
+	pub(crate) async fn reconcile_owed(&self) -> Result<(), lightning::io::Error> {
 		#[cfg(feature = "blip36-test-peer")]
 		if self.test_owed_check_paused.load(std::sync::atomic::Ordering::Acquire) {
-			return;
+			return Ok(());
 		}
 		let context = match self.context.get() {
 			Some(context) => context,
-			None => return,
+			None => return Ok(()),
 		};
 		let channels: OnceLock<HashMap<ChannelId, owed::ChannelView>> = OnceLock::new();
 		let view = |channel_id: &ChannelId| {
@@ -837,9 +848,38 @@ impl OnTheFly {
 				.get(channel_id)
 				.cloned()
 		};
-		if let Err(e) = self.owed.reconcile(view, now_secs()).await {
+		let checked = self.owed.reconcile(view, now_secs()).await;
+		if let Err(e) = &checked {
 			log_error!(self.logger, "Failed to check the bLIP-36 fees owed: {}", e);
 		}
+		checked
+	}
+
+	/// F14: a claim of `payment_hash` checked at `PaymentClaimable` pays the record of `paying`
+	/// (`None`: no record). See [`Self::claims`].
+	pub(crate) fn note_claim(&self, payment_hash: PaymentHash, paying: Option<bitcoin::Txid>) {
+		self.claims.lock().expect("lock").insert(payment_hash, paying);
+	}
+
+	/// F14, at `PaymentClaimed`: marks paid the record the claim of `payment_hash` paid. With no
+	/// claim noted (a restart between the events), every locked record of the hash. Returns how
+	/// many records moved. The note is kept, so a replay of the event marks the same record (and
+	/// moves nothing); [`Self::forget_claim`] drops it once the event is handled (re-check N2).
+	pub(crate) async fn paid(
+		&self, payment_hash: PaymentHash,
+	) -> Result<usize, lightning::io::Error> {
+		let noted = self.claims.lock().expect("lock").get(&payment_hash).copied();
+		let moved = match noted {
+			Some(Some(txid)) => self.owed.paid(payment_hash, txid, now_secs()).await?,
+			Some(None) => 0,
+			None => self.owed.paid_for_payment(payment_hash, now_secs()).await?,
+		};
+		Ok(moved)
+	}
+
+	/// F14: the claim of `payment_hash` is handled; its note goes (see [`Self::paid`]).
+	pub(crate) fn forget_claim(&self, payment_hash: &PaymentHash) {
+		self.claims.lock().expect("lock").remove(payment_hash);
 	}
 
 	/// Adds bit 561 to our `init`, with the config on.
@@ -3404,5 +3444,42 @@ mod tests {
 		assert!(matches!(read(false, msgs::CANCEL_ON_THE_FLY_FUNDING_TYPE), Ok(None)));
 		assert!(matches!(read(true, 41045), Ok(None)));
 		assert!(matches!(read(true, 41040), Ok(None)));
+	}
+
+	/// F14 (re-check N1, N2): two locked records for one hash, a purchase left unpaid and a later
+	/// one. The claim pays the later one: only it is marked paid, on the event and on its replay;
+	/// once the event is handled, the note goes.
+	#[test]
+	fn only_the_record_a_claim_paid_is_marked_paid_and_its_replay_marks_no_other() {
+		use bitcoin::hashes::Hash;
+		use bitcoin::Txid;
+		let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+		let on_the_fly = OnTheFly::new(true, test_store(), logger());
+		let hash = PaymentHash([7; 32]);
+		let channel = ChannelId([1; 32]);
+		let provider = PublicKey::from_secret_key(
+			&bitcoin::secp256k1::Secp256k1::new(),
+			&bitcoin::secp256k1::SecretKey::from_slice(&[3; 32]).unwrap(),
+		);
+		let (first, later) = (Txid::from_byte_array([1; 32]), Txid::from_byte_array([2; 32]));
+		for txid in [first, later] {
+			let owed = on_the_fly.owed();
+			rt.block_on(owed.save_provisional(hash, txid, channel, provider, 5_000, 900, 1))
+				.unwrap();
+			assert_eq!(rt.block_on(owed.locked(channel, txid, 2)).unwrap(), 1);
+		}
+		let state = |txid: Txid| {
+			let all = on_the_fly.owed().test_all();
+			all.into_iter().find(|o| o.funding_txid == txid).map(|o| o.state)
+		};
+		on_the_fly.note_claim(hash, Some(later));
+		assert_eq!(rt.block_on(on_the_fly.paid(hash)).unwrap(), 1);
+		assert_eq!(state(later), Some(owed::OwedState::Paid));
+		assert_eq!(state(first), Some(owed::OwedState::Locked), "N1: not the one paid");
+		// The event replayed (a later write in its handler failed): nothing else moves.
+		assert_eq!(rt.block_on(on_the_fly.paid(hash)).unwrap(), 0);
+		assert_eq!(state(first), Some(owed::OwedState::Locked), "N2: the replay marks no other");
+		on_the_fly.forget_claim(&hash);
+		assert!(on_the_fly.claims.lock().unwrap().is_empty());
 	}
 }

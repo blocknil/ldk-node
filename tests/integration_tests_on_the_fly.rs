@@ -1944,7 +1944,7 @@ async fn signed_saved_in_d_and_locked(pays_its_share: bool) {
 	let mempool = s._bitcoind.client.get_raw_mempool().unwrap().into_model().unwrap();
 	assert_eq!(mempool.0, vec![txid], "the splice is the funding sold");
 	assert_eq!(cancels_received(&s), 0);
-	allow_fee(&s, payment_hash, fee_owed_msat);
+	owe(&s, payment_hash, txid, fee_owed_msat);
 
 	// The part is kept until the lock, then relayed (F10's); the fee collected ends it paid.
 	generate_blocks_and_wait(&s._bitcoind.client, &s.electrsd.client, 6).await;
@@ -1978,7 +1978,7 @@ async fn an_open_purchase_refuses_the_customers_next_request() {
 	s.payer.bolt11_payment().send(&invoice, None).unwrap();
 	until("the part offered", || s.parts(payment_hash).len() == 1).await;
 	let (txid, fee_msat) = buy(&s, payment_hash, 150_000).await;
-	allow_fee(&s, payment_hash, fee_msat);
+	owe(&s, payment_hash, txid, fee_msat);
 	lock_purchase(&s, &s.provider, txid).await;
 	let claimable = wait_for(&s.customer, "the part claimable", |e| {
 		matches!(e, Event::PaymentClaimable { .. })
@@ -2205,10 +2205,29 @@ fn purchase_state(provider: &TestNode, txid: bitcoin::Txid) -> String {
 	provider.blip36_test_purchases().into_iter().find(|p| p.1 == txid).unwrap().3
 }
 
-/// The customer lets its provider keep `fee_msat` of `payment_hash`, as F14's check will.
-fn allow_fee(s: &Setup, payment_hash: PaymentHash, fee_msat: u64) {
+/// The customer owes its provider `fee_msat` for `payment_hash` in the splice `txid`, as F12's
+/// signing step will record (F13's record, saved provisional). F14's check reads it; the channel
+/// check moves it to locked, since `txid` is the channel's funding by then.
+fn owe(s: &Setup, payment_hash: PaymentHash, txid: bitcoin::Txid, fee_msat: u64) {
+	// The provider is the wallet's fee provider, so its channel takes a part short of its amount
+	// (`accept_underpaying_htlcs`, design §F14); no quote-path allowance is given.
 	s.customer.set_fee_provider(Some(s.provider.node_id()));
-	s.customer.allow_provider_fee(payment_hash, fee_msat).unwrap();
+	let (channel_id, _) = customer_channel(s);
+	let height = s.customer.status().current_best_block.height;
+	s.customer.blip36_test_save_owed(
+		payment_hash,
+		txid,
+		channel_id,
+		s.provider.node_id(),
+		fee_msat,
+		height + 1_000,
+	);
+}
+
+/// The customer's fee owed for `payment_hash`: its txid, state and fee.
+fn owed(s: &Setup, payment_hash: PaymentHash) -> Vec<(bitcoin::Txid, String, u64)> {
+	let all = s.customer.blip36_test_owed();
+	all.into_iter().filter(|o| o.0 == payment_hash).map(|o| (o.1, o.2, o.3)).collect()
 }
 
 fn relay_state(
@@ -2236,7 +2255,7 @@ async fn a_locked_purchase_is_relayed_with_funding_fee_and_credited_by_identity(
 	until("the part offered", || s.parts(payment_hash).len() == 1).await;
 	let (txid, fee_msat) = buy(&s, payment_hash, 150_000).await;
 	assert!(fee_msat > 0);
-	allow_fee(&s, payment_hash, fee_msat);
+	owe(&s, payment_hash, txid, fee_msat);
 	assert!(s.provider.blip36_test_next_hop(s.parts(payment_hash)[0].0).is_some(), "still held");
 	lock_purchase(&s, &s.provider, txid).await;
 
@@ -2247,6 +2266,9 @@ async fn a_locked_purchase_is_relayed_with_funding_fee_and_credited_by_identity(
 		s.customer.blip36_test_funding_fees(&payment_hash),
 		Some(vec![Some((fee_msat, txid))])
 	);
+	// F14: claimed against the fee owed, which is now paid, and kept.
+	until("the fee owed paid", || owed(&s, payment_hash) == vec![(txid, "Paid".into(), fee_msat)])
+		.await;
 	let settled = format!("Some(Settled {{ skimmed_msat: {fee_msat} }})");
 	until("credited, back in B", || {
 		let (phase, funded, parts) = relay_state(&s, payment_hash);
@@ -2258,6 +2280,104 @@ async fn a_locked_purchase_is_relayed_with_funding_fee_and_credited_by_identity(
 	})
 	.await;
 	until("the purchase paid", || purchase_state(&s.provider, txid) == "Paid").await;
+	s.stop();
+}
+
+/// F14 (bLIP-36 line 230): a `funding_fee` total above the fee owed fails the payment. The
+/// provider keeps F9's fee where the customer owes 1 msat less: the customer fails the part, the
+/// payer's payment fails, and the fee owed stays locked, unpaid. (Sold by F9, merged into F9.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_funding_fee_above_the_fee_owed_fails_the_payment() {
+	let s = selling_setup(false, sale_rate()).await;
+	let payment_hash = s.pay(150_000_000);
+	until("the part offered", || s.parts(payment_hash).len() == 1).await;
+	// F9 sells for real; the customer owes 1 msat less than the fee the provider keeps.
+	let (txid, fee_msat) = buy(&s, payment_hash, 150_000).await;
+	assert!(fee_msat > 1);
+	owe(&s, payment_hash, txid, fee_msat - 1);
+	lock_purchase(&s, &s.provider, txid).await;
+	wait_for(&s.payer, "its failure", |e| matches!(e, Event::PaymentFailed { .. })).await;
+	assert_eq!(
+		s.customer.blip36_test_funding_fees(&payment_hash),
+		Some(vec![Some((fee_msat, txid))]),
+		"the part reached the customer with its fee"
+	);
+	let (_, _, parts) = relay_state(&s, payment_hash);
+	assert!(parts[0].2.contains("Failed { seen: true }"), "failed by the customer: {parts:?}");
+	assert_eq!(owed(&s, payment_hash), vec![(txid, "Locked".to_string(), fee_msat - 1)]);
+	s.stop();
+}
+
+/// The customer's received payment `payment_hash`, if it has succeeded.
+fn received(s: &Setup, payment_hash: PaymentHash) -> bool {
+	let page = s.customer.list_payments(None).unwrap();
+	page.payments.iter().any(|p| {
+		p.status == ldk_node::payment::PaymentStatus::Succeeded
+			&& matches!(&p.kind, ldk_node::payment::PaymentKind::Bolt11 { hash, .. } if hash == &payment_hash)
+	})
+}
+
+/// F14 review finding 1: the check of the fees owed at `PaymentClaimable` can't write the lock
+/// (the store refuses it). The payment is neither failed nor claimed: the event is replayed, the
+/// parts held, until the write goes through; then it is claimed and the fee owed paid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fee_owed_whose_lock_cant_be_written_holds_the_claim_until_it_can() {
+	let s = selling_setup(false, sale_rate()).await;
+	let payment_hash = s.pay(150_000_000);
+	until("the part offered", || s.parts(payment_hash).len() == 1).await;
+	let (txid, fee_msat) = buy(&s, payment_hash, 150_000).await;
+	// Saved provisional; the 5 s check would lock it before the relay, so it is paused first.
+	s.customer.blip36_test_pause_owed_check(true);
+	owe(&s, payment_hash, txid, fee_msat);
+	s.customer.blip36_test_fail_owed_writes(true);
+	s.customer.blip36_test_pause_owed_check(false);
+	lock_purchase(&s, &s.provider, txid).await;
+	until("the part at the customer", || {
+		s.customer.blip36_test_funding_fees(&payment_hash).is_some()
+	})
+	.await;
+	tokio::time::sleep(Duration::from_secs(15)).await;
+	assert_eq!(owed(&s, payment_hash), vec![(txid, "Provisional".to_string(), fee_msat)]);
+	assert!(!received(&s, payment_hash), "not claimed while the lock can't be written");
+	assert!(!has_failed(&s.payer, payment_hash), "not failed either");
+
+	s.customer.blip36_test_fail_owed_writes(false);
+	wait_for(&s.payer, "its success", |e| matches!(e, Event::PaymentSuccessful { .. })).await;
+	until("received", || received(&s, payment_hash)).await;
+	until("the fee owed paid", || owed(&s, payment_hash) == vec![(txid, "Paid".into(), fee_msat)])
+		.await;
+	s.stop();
+}
+
+/// F14 review finding 2: the paid mark can't be written at `PaymentClaimed`. The event is
+/// replayed: the record stays locked while the store refuses, and is paid once it doesn't.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_paid_mark_that_cant_be_written_is_written_on_the_replay() {
+	let s = selling_setup(false, sale_rate()).await;
+	let payment_hash = s.pay(150_000_000);
+	until("the part offered", || s.parts(payment_hash).len() == 1).await;
+	let (txid, fee_msat) = buy(&s, payment_hash, 150_000).await;
+	owe(&s, payment_hash, txid, fee_msat);
+	// The relay saves its record before the hand-off (F10): held, so the part waits at the
+	// provider while the customer's check locks the fee owed and its writes are made to fail.
+	s.provider.blip36_test_hold_saves(true);
+	generate_blocks_and_wait(&s._bitcoind.client, &s.electrsd.client, 6).await;
+	s.provider.sync_wallets().unwrap();
+	s.customer.sync_wallets().unwrap();
+	until("the fee owed locked", || {
+		owed(&s, payment_hash) == vec![(txid, "Locked".into(), fee_msat)]
+	})
+	.await;
+	assert!(!received(&s, payment_hash), "nothing relayed while the relay's save is held");
+	s.customer.blip36_test_fail_owed_writes(true);
+	s.provider.blip36_test_hold_saves(false);
+	wait_for(&s.payer, "its success", |e| matches!(e, Event::PaymentSuccessful { .. })).await;
+	tokio::time::sleep(Duration::from_secs(10)).await;
+	assert_eq!(owed(&s, payment_hash), vec![(txid, "Locked".to_string(), fee_msat)]);
+
+	s.customer.blip36_test_fail_owed_writes(false);
+	until("the fee owed paid", || owed(&s, payment_hash) == vec![(txid, "Paid".into(), fee_msat)])
+		.await;
 	s.stop();
 }
 
@@ -2291,7 +2411,7 @@ async fn another_payment_that_fits_waits_until_the_purchase_is_relayed() {
 	let payment_hash = s.pay(150_000_000);
 	until("the part offered", || s.parts(payment_hash).len() == 1).await;
 	let (txid, fee_msat) = buy(&s, payment_hash, 150_000).await;
-	allow_fee(&s, payment_hash, fee_msat);
+	owe(&s, payment_hash, txid, fee_msat);
 
 	// A new part that fits: held, not forwarded.
 	let other = s.pay(10_000_000);
@@ -2323,7 +2443,7 @@ async fn a_customer_away_at_the_lock_is_relayed_to_after_the_reconnect() {
 	let payment_hash = s.pay(150_000_000);
 	until("the part offered", || s.parts(payment_hash).len() == 1).await;
 	let (txid, fee_msat) = buy(&s, payment_hash, 150_000).await;
-	allow_fee(&s, payment_hash, fee_msat);
+	owe(&s, payment_hash, txid, fee_msat);
 	let customer = s.customer.node_id();
 	s.customer.stop().unwrap();
 	until("the customer gone", || {
@@ -2363,7 +2483,7 @@ async fn two_equal_parts_are_told_apart_by_identity_one_settled_one_failed() {
 	second_payer.bolt11_payment().send(&invoice, None).unwrap();
 	until("the second part", || s.parts(payment_hash).len() == 2).await;
 	let (txid, fee_msat) = buy(&s, payment_hash, 300_000).await;
-	allow_fee(&s, payment_hash, fee_msat);
+	owe(&s, payment_hash, txid, fee_msat);
 	lock_purchase(&s, &s.provider, txid).await;
 
 	until_within("both outcomes", Duration::from_secs(60), || {
@@ -2395,7 +2515,7 @@ async fn a_part_of_a_purchase_is_kept_across_a_restart_and_relayed_with_its_fee(
 	let payment_hash = s.pay(150_000_000);
 	until("the part offered", || s.parts(payment_hash).len() == 1).await;
 	let (txid, fee_msat) = buy(&s, payment_hash, 150_000).await;
-	allow_fee(&s, payment_hash, fee_msat);
+	owe(&s, payment_hash, txid, fee_msat);
 	let customer = s.customer.node_id();
 	s.provider.stop().unwrap();
 	let provider = rebuild_provider(&s).await;
