@@ -12,7 +12,8 @@
 //! was paid for, MUST set `funding_fee` on each even when 0, SHOULD split the fee across them.
 //!
 //! - **When:** a record whose funding is `locked` with parts not yet handed off, at `ChannelReady`
-//!   for its channel, when its customer connects, and on the 5 s tick.
+//!   for its channel, and on the 5 s tick (which covers a customer reconnecting: their channel
+//!   is usable only once reestablished).
 //! - **All of a hash's parts, or none** (review B3). A hand-off to rust-lightning can't be taken
 //!   back: `forward_intercepted_htlc_with_custom_tlvs` takes the part out of its held set before
 //!   it forwards, and a forward that then fails is failed back to the payer. So the parts are
@@ -86,6 +87,10 @@ enum Check {
 	/// Rust-lightning no longer holds a part that was never handed off: it failed it itself.
 	/// All or none: the hash is failed.
 	PartGone,
+	/// A part has no fee share, or its share leaves less than the customer's HTLC minimum (or 0)
+	/// to forward: rust-lightning would refuse it only after the hand-off. F9 never saves one
+	/// (review F10, finding 2); if one is seen, the hash is failed before anything goes out.
+	BadShare,
 }
 
 impl OnTheFly {
@@ -100,7 +105,7 @@ impl OnTheFly {
 	}
 
 	/// bLIP-36 F10: relays every locked purchase of `only` (or of every customer) that may go now.
-	/// Called at `ChannelReady` (before `held_payments`' release), when a customer connects, and
+	/// Called at `ChannelReady` (before `held_payments`' release; F9 sets `locked` before it), and
 	/// on the tick. Each purchase goes on its own task: its record is saved in phase E before its
 	/// first part is handed off.
 	pub(crate) fn relay(self: &Arc<Self>, only: Option<PublicKey>) {
@@ -121,7 +126,7 @@ impl OnTheFly {
 					);
 					continue;
 				},
-				Check::PartGone => {
+				Check::PartGone | Check::BadShare => {
 					self.fail_unrelayed(context, &key);
 					continue;
 				},
@@ -146,18 +151,6 @@ impl OnTheFly {
 		}
 	}
 
-	/// bLIP-36 F10: `customer` connected. Called from the peer handler, so the relay is checked
-	/// on a task, outside it; their channel is reestablished after this, so the tick usually
-	/// relays.
-	pub(crate) fn relay_soon(self: &Arc<Self>, customer: PublicKey) {
-		if let Some(context) = self.context.get() {
-			let this = Arc::clone(self);
-			context.runtime.spawn_cancellable_background_task(async move {
-				this.relay(Some(customer));
-			});
-		}
-	}
-
 	/// The checks before a hand-off, all read now (stage F design §F10, "All of a hash's parts,
 	/// or none").
 	fn check_relay(
@@ -175,12 +168,19 @@ impl OnTheFly {
 		if self.connection(customer).is_none() {
 			return Check::Wait(Wait::Offline);
 		}
-		let usable = cm
-			.list_channels_with_counterparty(customer)
-			.iter()
-			.any(|c| c.channel_id == funding.channel_id && c.is_usable);
-		if !usable {
+		let channels = cm.list_channels_with_counterparty(customer);
+		let Some(channel) =
+			channels.iter().find(|c| c.channel_id == funding.channel_id && c.is_usable)
+		else {
 			return Check::Wait(Wait::ChannelNotUsable);
+		};
+		// Every part's share is set and leaves at least the customer's HTLC minimum (and 1 msat)
+		// to forward: checked before anything goes out, so a bad share can't split the hash.
+		let minimum = channel.next_outbound_htlc_minimum_msat.max(1);
+		let share_ok =
+			|p: &Part| p.fee_msat.is_some_and(|fee| p.amount_msat.saturating_sub(fee) >= minimum);
+		if !parts.iter().all(share_ok) {
+			return Check::BadShare;
 		}
 		let height = cm.current_best_block().height;
 		if parts.iter().any(|p| near_its_expiry(p.cltv_expiry, height)) {
@@ -201,10 +201,10 @@ impl OnTheFly {
 		}
 	}
 
-	/// Saves the record in phase E, then hands each part off with its `funding_fee`. A failed
-	/// save hands nothing off: the record stays E in memory, and the next trigger saves and
-	/// tries again.
-	async fn hand_off(&self, key: Key, funding: Funding, parts: Vec<Part>) {
+	/// Saves the record in phase E, then checks again and hands each part off with its
+	/// `funding_fee`, with no await between the check and the last hand-off. A failed save hands
+	/// nothing off: the record stays E in memory, and the next trigger saves and tries again.
+	async fn hand_off(self: &Arc<Self>, key: Key, funding: Funding, parts: Vec<Part>) {
 		let context = match self.context.get() {
 			Some(context) => context,
 			None => return,
@@ -217,6 +217,27 @@ impl OnTheFly {
 				key.1
 			);
 			return;
+		}
+		// The save can take minutes (a store's retries): what was checked before it may no longer
+		// hold (the customer gone, a part near its expiry, the room taken), and a part handed off
+		// now could not come back (§10 B). So everything is checked again, and nothing below
+		// awaits (review F10, finding 1).
+		match self.check_relay(context, &key, &funding, &parts) {
+			Check::Go => {},
+			Check::Wait(why) => {
+				log_debug!(
+					self.logger,
+					"Not relaying customer {}'s payment {} after its save: {:?}",
+					key.0,
+					key.1,
+					why
+				);
+				return;
+			},
+			Check::PartGone | Check::BadShare => {
+				self.fail_unrelayed(context, &key);
+				return;
+			},
 		}
 		let cm = &context.channel_manager;
 		// The payer's HTLC of each part, for the backstop's expiry: found by identity among the
@@ -394,14 +415,8 @@ impl OnTheFly {
 	/// expiry wasn't found at the hand-off uses its own expiry plus [`BACKSTOP_NO_INCOMING`]
 	/// blocks.
 	pub(crate) fn backstop(self: &Arc<Self>, height: u32) {
-		for (key, part) in self.records.handed_off() {
-			let expiry = match part.relay {
-				Some(Relay::HandedOff { incoming_cltv_expiry: Some(expiry), .. }) => expiry,
-				_ => part.cltv_expiry.saturating_add(BACKSTOP_NO_INCOMING),
-			};
-			if height <= expiry {
-				continue;
-			}
+		for (key, intercept_id, expiry) in self.records.past_backstop(height, BACKSTOP_NO_INCOMING)
+		{
 			log_warn!(
 				self.logger,
 				"A relayed part of customer {}'s payment {} has no outcome past its payer's \
@@ -411,7 +426,7 @@ impl OnTheFly {
 				expiry,
 				height
 			);
-			self.resolved(part.intercept_id, Relay::Failed { seen: false });
+			self.resolved(intercept_id, Relay::Failed { seen: false });
 		}
 	}
 

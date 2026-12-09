@@ -931,8 +931,8 @@ impl OnTheFly {
 			state.warnings.retain(|(to, _, _)| *to != peer);
 			state.peers.insert(peer, Peer { connection, supports });
 		});
-		// bLIP-36 F10: a purchase locked while the customer was away is relayed now.
-		self.relay_soon(peer);
+		// bLIP-36 F10: a purchase locked while the customer was away is relayed by the tick
+		// once their channel is reestablished (after this), not here (review F10, finding 3).
 	}
 
 	/// `peer` disconnected: ends its offers (bLIP-36 7/8), forgets it, and drops what is still
@@ -1054,7 +1054,11 @@ impl OnTheFly {
 	/// too: it is relayed with its fee once the purchase is locked, never by `held_payments`
 	/// (stage F design §F10, "Restart in D or E").
 	pub(crate) fn intercepted(self: &Arc<Self>, intercept_id: InterceptId) -> bool {
-		let key = match self.records.take_back_or_keep(&intercept_id, now_secs()) {
+		let held = self
+			.context
+			.get()
+			.map_or(true, |c| c.channel_manager.is_intercepted_htlc_pending(intercept_id));
+		let key = match self.records.take_back_or_keep(&intercept_id, now_secs(), held) {
 			Some((key, store::TakenBack::Fail)) => key,
 			Some((key, _keep)) => {
 				log_info!(
