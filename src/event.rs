@@ -3441,6 +3441,10 @@ where
 				counterparty_node_id,
 				..
 			} if self.sells_in_round_being_signed(&counterparty_node_id, &channel_id) => {
+				#[cfg(feature = "blip36-test-peer")]
+				if let Some(delay) = self.on_the_fly.test_sale_cancel_delay() {
+					tokio::time::sleep(delay).await;
+				}
 				log_error!(
 					self.logger,
 					"Not signing the funding round on channel {}: it sells funds, which this build \

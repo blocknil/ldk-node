@@ -2070,6 +2070,8 @@ fn is_received_amount(amount: u64) -> impl Fn(&Event) -> bool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_locked_purchase_is_relayed_with_funding_fee_and_credited_by_identity() {
 	let s = setup_timeout(true, true, false, None, Some(3600)).await;
+	// F10 stands in for F9 with the provider's own splice: the wallet doesn't ask (F12).
+	s.customer.blip36_test_hold_asks(true);
 	let payment_hash = s.pay(150_000_000);
 	until("the part offered", || s.parts(payment_hash).len() == 1).await;
 	let fee_msat = 2_345_000;
@@ -2213,6 +2215,8 @@ async fn a_customer_away_at_the_lock_is_relayed_to_after_the_reconnect() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_equal_parts_are_told_apart_by_identity_one_settled_one_failed() {
 	let s = setup_timeout(true, true, true, None, Some(3600)).await;
+	// F10 stands in for F9 with the provider's own splice: the wallet doesn't ask (F12).
+	s.customer.blip36_test_hold_asks(true);
 	let second_payer = s.second_payer.as_ref().unwrap();
 	let invoice = s.invoice(150_000_000);
 	let payment_hash = invoice.payment_hash();
@@ -2336,6 +2340,9 @@ async fn wallet_and_seller(
 	let s = setup_rate(true, true, false, Some(logs), None, Some(sale_rate())).await;
 	let sold = Arc::new(std::sync::Mutex::new(Vec::new()));
 	let seen = Arc::clone(&sold);
+	// Until F9 the provider cancels every sale at its signing step: it waits so that the
+	// wallet's own signing step runs first.
+	s.provider.blip36_test_delay_sale_cancel(Some(Duration::from_secs(5)));
 	s.provider.set_on_the_fly_funding_seller_policy(Arc::new(move |request| {
 		seen.lock().unwrap().push(request.clone());
 		sell
@@ -2375,7 +2382,12 @@ async fn the_wallet_asks_at_its_providers_rate_and_signs_only_once_its_record_is
 	wait_for(&s.payer, "the second payment to fail at the signing step", is_failed(second)).await;
 	// Past the wallet's deadline: offers signed for are never refused (bLIP-36 line 226).
 	tokio::time::sleep(Duration::from_secs(25)).await;
-	assert!(refusals_received(&s).is_empty(), "no will_fail after signing");
+	assert!(
+		refusals_received(&s).is_empty(),
+		"no will_fail after signing: {:?} {:#?}",
+		refusals_received(&s),
+		logs.lines().iter().filter(|l| !l.contains("Fee rate") && !l.contains("ync")).collect::<Vec<_>>()
+	);
 	assert!(logs.contains(&format!("Signing the purchase for {}", second)), "{:#?}", logs.lines());
 	let asked = asked.lock().unwrap().clone();
 	let sold = sold.lock().unwrap().clone();
@@ -2419,7 +2431,7 @@ async fn a_cancelled_request_is_taken_back_and_asked_once_more_then_the_deadline
 	until("two cancels", || cancels_received(&s) == 2).await;
 	wait_for(&s.payer, "the payment to fail at the wallet's deadline", is_failed(payment_hash))
 		.await;
-	assert_eq!(asked.lock().unwrap().len(), 2, "asked twice");
+	assert_eq!(asked.lock().unwrap().len(), 1, "the policy is shown the same cost once");
 	assert_eq!(sold.lock().unwrap().len(), 2, "the provider saw both: {:?}", cancel_reasons(&s));
 	assert_eq!(cancels_received(&s), 2, "no third request");
 	assert_eq!(logs.count("taking our request back"), 2, "{:#?}", logs.lines());

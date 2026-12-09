@@ -32,8 +32,8 @@ pub(crate) mod funding_fee;
 pub(crate) mod manager_writes;
 pub(crate) mod msgs;
 pub(crate) mod owed;
-pub(crate) mod relay;
 pub mod purchase;
+pub(crate) mod relay;
 pub(crate) mod seller;
 pub(crate) mod send_only;
 pub(crate) mod store;
@@ -286,6 +286,11 @@ pub(crate) struct OnTheFly {
 	/// as gathered, and the wallet's deadline alone ends them.
 	#[cfg(feature = "blip36-test-peer")]
 	test_hold_asks: std::sync::atomic::AtomicBool,
+	/// Test only (`blip36-test-peer`): as a provider, how long F8 waits before it cancels a
+	/// sale at its signing step, so that F12's tests see the wallet's signing step first (until
+	/// F9 signs sales).
+	#[cfg(feature = "blip36-test-peer")]
+	test_sale_cancel_delay: Mutex<Option<Duration>>,
 	/// Test only (`blip36-test-peer`): every bLIP-36 message received, in order.
 	#[cfg(feature = "blip36-test-peer")]
 	test_received: Mutex<Vec<(PublicKey, OnTheFlyMessage)>>,
@@ -357,6 +362,8 @@ impl OnTheFly {
 			seller_policy: RwLock::new(None),
 			#[cfg(feature = "blip36-test-peer")]
 			test_hold_asks: std::sync::atomic::AtomicBool::new(false),
+			#[cfg(feature = "blip36-test-peer")]
+			test_sale_cancel_delay: Mutex::new(None),
 			#[cfg(feature = "blip36-test-peer")]
 			test_received: Mutex::new(Vec::new()),
 			#[cfg(feature = "blip36-test-peer")]
@@ -1073,8 +1080,9 @@ impl OnTheFly {
 	/// bLIP-36 5/7 (F12, design §7 F12 step 11): at `FundingTransactionReadyForSigning` for
 	/// `funding_txid` on `channel_id`, whether the wallet signs.
 	///
-	/// - A fee record exists for the txid (F13; the event is raised again after a restart):
-	///   sign again, never cancel (review B1). The provider may hold our `commitment_signed`.
+	/// - Not a round of this run, but a fee record exists for the txid and this payment (F13;
+	///   the event is raised again after a restart): sign again, never cancel (review B1). The
+	///   provider may hold our `commitment_signed`.
 	/// - The round being signed carries no request of ours paid with type 128: not a purchase;
 	///   the usual signing goes on.
 	/// - A purchase that is a round of this run, still asked, whose offers still make the
@@ -1092,10 +1100,6 @@ impl OnTheFly {
 	) -> Signing {
 		use lightning::ln::channel_state::SpliceCandidateStatus;
 		use lightning::ln::liquidity_ads::PaymentDetails;
-		if !self.owed.for_txid(funding_txid).is_empty() {
-			log_info!(self.logger, "Signing {} again: its fee owed is on record", funding_txid);
-			return Signing::Sign;
-		}
 		let context = match self.context.get() {
 			Some(context) => context,
 			None => return Signing::NotAPurchase,
@@ -1145,6 +1149,21 @@ impl OnTheFly {
 		// One lock each: the round is now Signing, the offers left alone by the deadline, until
 		// the step ends (review of F12, M1).
 		if !self.rounds.begin_signing(&payment_hash, channel_id, provider) {
+			// No round of this run asked for it: the event raised again after a restart, for a
+			// round whose fee for this very payment is on record (F13). Sign again, never
+			// cancel: the provider may hold our commitment_signed (review B1). A record for the
+			// txid alone is not enough: a later round can have the same txid, for another
+			// payment or a retry of this one (locktime 0, same coins), and a round of this run
+			// goes through the steps below (review of F12, the regtest's second payment).
+			if self.owed.for_txid(funding_txid).iter().any(|o| o.payment_hash == payment_hash) {
+				log_info!(
+					self.logger,
+					"Signing {} again: its fee owed for {} is on record",
+					funding_txid,
+					hash
+				);
+				return Signing::Sign;
+			}
 			log_info!(
 				self.logger,
 				"Cancelling the purchase for {} in {}: not a request of this run still asked",
@@ -2165,6 +2184,14 @@ impl OnTheFly {
 	/// bLIP-36 5/7: holds F12's asks (`true`) or lets them go.
 	pub(crate) fn test_hold_asks(&self, hold: bool) {
 		self.test_hold_asks.store(hold, std::sync::atomic::Ordering::Release);
+	}
+
+	pub(crate) fn set_test_sale_cancel_delay(&self, delay: Option<Duration>) {
+		*self.test_sale_cancel_delay.lock().expect("lock") = delay;
+	}
+
+	pub(crate) fn test_sale_cancel_delay(&self) -> Option<Duration> {
+		*self.test_sale_cancel_delay.lock().expect("lock")
 	}
 
 	pub(crate) fn test_received(&self) -> Vec<Blip36TestMessage> {

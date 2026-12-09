@@ -160,7 +160,6 @@ pub use funding_signer::FundingInputSigner;
 use gossip::GossipSource;
 use graph::NetworkGraph;
 pub use held_payments::{GatedPayment, HoldRecord, OnHeld, OnShortOfRoom, ShortOfRoom};
-pub use on_the_fly::purchase::{OnTheFlyFundingPolicy, OnTheFlyFundingRequest};
 use io::utils::update_and_persist_node_metrics;
 pub use lightning;
 use lightning::chain::BlockLocator;
@@ -183,6 +182,7 @@ pub use lsps_extension::{LspsExtensionHandler, LspsExtensionMessageKind};
 pub use message_handler::{
 	AppMessageHandler, APP_MESSAGES_FEATURE_BIT, APP_MESSAGE_TYPE, MAX_APP_MESSAGE_LEN,
 };
+pub use on_the_fly::purchase::{OnTheFlyFundingPolicy, OnTheFlyFundingRequest};
 pub use on_the_fly::seller::{SellerPolicy, SellerPolicyRequest};
 /// Blocknil patch (bLIP-36 4/8): test only (`blip36-test-peer`).
 #[cfg(feature = "blip36-test-peer")]
@@ -4191,13 +4191,18 @@ impl Node {
 	) -> Option<(String, bool, Vec<(lightning::ln::channelmanager::InterceptId, String, String)>)>
 	{
 		self.on_the_fly.test_relay_state(customer, payment_hash)
-
 	}
 
 	/// Stage F 5/7: holds the wallet's asks for room (`true`), so the offers it gathers stay
 	/// open until its deadline, or lets them go.
 	pub fn blip36_test_hold_asks(&self, hold: bool) {
 		self.on_the_fly.test_hold_asks(hold);
+	}
+
+	/// Stage F 5/7: as a provider, waits `delay` before F8 cancels a sale at its signing step
+	/// (until F9 signs sales), so that the wallet's signing step runs first.
+	pub fn blip36_test_delay_sale_cancel(&self, delay: Option<Duration>) {
+		self.on_the_fly.set_test_sale_cancel_delay(delay);
 	}
 
 	/// Every bLIP-36 message this node received, in order (4/8).
