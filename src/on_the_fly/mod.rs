@@ -241,6 +241,10 @@ pub(crate) struct OnTheFly {
 	/// (payment hash, fee, max CLTV expiry), standing in for F12 until it is built.
 	#[cfg(feature = "blip36-test-peer")]
 	test_owe_next: Mutex<Option<(PaymentHash, u64, u32)>>,
+	/// Test only (`blip36-test-peer`), F13: the check of the fees owed against the channels does
+	/// nothing, so a test sees what the events alone do.
+	#[cfg(feature = "blip36-test-peer")]
+	test_owed_check_paused: std::sync::atomic::AtomicBool,
 	logger: Arc<Logger>,
 }
 
@@ -298,6 +302,8 @@ impl OnTheFly {
 			test_funding_fees: Mutex::new(HashMap::new()),
 			#[cfg(feature = "blip36-test-peer")]
 			test_owe_next: Mutex::new(None),
+			#[cfg(feature = "blip36-test-peer")]
+			test_owed_check_paused: std::sync::atomic::AtomicBool::new(false),
 			logger,
 		}
 	}
@@ -651,6 +657,10 @@ impl OnTheFly {
 	/// once any save before it is done (see [`owed::OwedRecords::reconcile`]). At start, on a tick
 	/// and at `SpliceNegotiationFailed`. The channels are listed only if a record needs them.
 	pub(crate) async fn reconcile_owed(&self) {
+		#[cfg(feature = "blip36-test-peer")]
+		if self.test_owed_check_paused.load(std::sync::atomic::Ordering::Acquire) {
+			return;
+		}
 		let context = match self.context.get() {
 			Some(context) => context,
 			None => return,
@@ -784,15 +794,11 @@ impl OnTheFly {
 		// `temporary_node_failure` and not gathered: from the signing step until their HTLCs
 		// arrive, the signed-for offers are neither open nor held, so the check would count too
 		// little for the payment. The onion is still read (no offers before it) only to build
-		// the failure; one that doesn't read gets the check's own failure.
+		// the failure; an offer the check refuses gets the check's own failure
+		// ([`buyer::refuse_bought_for`]).
 		let height = context.channel_manager.current_best_block().height;
 		if self.owed.signed_unsettled(&msg.payment_hash, height) {
-			use buyer::{Checker, Offered};
-			let failure = match Checker::check(&*context.channel_manager, &peer, &msg, &[]).0 {
-				Ok(offer) => offer.busy_failure(),
-				Err(failure) => failure,
-			};
-			let answer = buyer::answer(msg.id, msg.payment_hash, failure);
+			let answer = buyer::refuse_bought_for(&*context.channel_manager, &peer, &msg);
 			log_info!(
 				self.logger,
 				"Refused an offer of payment {} from our provider, already bought for: {}",
@@ -1736,6 +1742,10 @@ impl OnTheFly {
 
 	pub(crate) fn test_owe_at_next_signing(&self, owe: (PaymentHash, u64, u32)) {
 		*self.test_owe_next.lock().expect("lock") = Some(owe);
+	}
+
+	pub(crate) fn test_pause_owed_check(&self, paused: bool) {
+		self.test_owed_check_paused.store(paused, std::sync::atomic::Ordering::Release);
 	}
 
 	pub(crate) fn test_take_owe_next(&self) -> Option<(PaymentHash, u64, u32)> {

@@ -4272,6 +4272,12 @@ impl Node {
 		self.on_the_fly.test_owe_at_next_signing((payment_hash, fee_msat, max_cltv_expiry))
 	}
 
+	/// F13: with `paused`, the check of the fees owed against the channels (at start, every 5 s,
+	/// at `SpliceNegotiationFailed`) does nothing, so only the events move a record.
+	pub fn blip36_test_pause_owed_check(&self, paused: bool) {
+		self.on_the_fly.test_pause_owed_check(paused)
+	}
+
 	/// F13: saves a fee owed directly, provisional, as if F12's signing step had.
 	pub fn blip36_test_save_owed(
 		&self, payment_hash: lightning::types::payment::PaymentHash, funding_txid: bitcoin::Txid,

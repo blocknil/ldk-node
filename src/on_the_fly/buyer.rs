@@ -21,8 +21,9 @@
 //!
 //! **A divergence, approved by Esra (2026-12-09, stage F design §10 Y, option 1; to be looked at
 //! again in stage G):** a new offer for a payment hash whose purchase the wallet has signed for,
-//! and which is not yet settled, is refused with `temporary_node_failure` without the check, where
-//! bLIP-36 says to process it as a normal HTLC (lines 211, 213). Between the signing step and the
+//! and which is not yet settled, is refused with `temporary_node_failure` and not gathered, where
+//! bLIP-36 says to process it as a normal HTLC (lines 211, 213). The onion is read only to build
+//! that failure ([`refuse_bought_for`]). Between the signing step and the
 //! arrival of the HTLCs the signed-for offers are neither open nor held, so the check would count
 //! too little for that hash and could accept a part beyond its total. "Settled" is read from the
 //! fee record (F13): the payment claimed, the record removed, or the chain past the highest
@@ -171,9 +172,7 @@ pub(crate) struct Buyer<O> {
 }
 
 /// The answer that refuses offer `id` of `payment_hash` with `failure`.
-pub(crate) fn answer(
-	id: [u8; 32], payment_hash: PaymentHash, failure: OfferedHtlcFailure,
-) -> OnTheFlyMessage {
+fn answer(id: [u8; 32], payment_hash: PaymentHash, failure: OfferedHtlcFailure) -> OnTheFlyMessage {
 	match failure {
 		OfferedHtlcFailure::Fail { reason, attribution_data } => {
 			OnTheFlyMessage::WillFailHtlc(WillFailHtlc {
@@ -192,6 +191,21 @@ pub(crate) fn answer(
 			})
 		},
 	}
+}
+
+/// The answer to an offer of a payment the wallet has already bought for and that isn't settled
+/// (stage F design §10 Y, option 1; the divergence is described at the top of this module and at
+/// its caller, `OnTheFly::will_add`): `temporary_node_failure`, never gathered. Building any
+/// failure needs the onion read, so `msg` goes through the check with no offers before it, and an
+/// offer the check refuses gets the check's own failure instead.
+pub(crate) fn refuse_bought_for<C: Checker>(
+	checker: &C, provider: &PublicKey, msg: &WillAddHtlc,
+) -> OnTheFlyMessage {
+	let failure = match checker.check(provider, msg, &[]).0 {
+		Ok(offer) => offer.busy_failure(),
+		Err(failure) => failure,
+	};
+	answer(msg.id, msg.payment_hash, failure)
 }
 
 impl<O: Offered> Buyer<O> {
@@ -664,6 +678,24 @@ mod tests {
 		assert_eq!(refused(&d.answers), vec![(1, REFUSED)]);
 		assert!(buyer.open_offers(&PaymentHash([9; 32])).is_empty());
 		assert!(buyer.gathering.lock().unwrap().is_empty(), "forgotten");
+	}
+
+	#[test]
+	fn an_offer_of_a_payment_bought_for_gets_temporary_node_failure_or_the_checks_own_failure() {
+		// §10 Y: an offer that passes the check is refused with `temporary_node_failure`.
+		let checker = FakeChecker::default();
+		let answer = refuse_bought_for(&checker, &provider(), &offer(1, 9, 400, 1_000));
+		assert_eq!(refused(&[answer]), vec![(1, BUSY)]);
+		assert_eq!(checker.passed.borrow().len(), 1, "checked once");
+		assert!(checker.passed.borrow()[0].is_empty(), "with no offers before it");
+		// One the check refuses gets the check's failure.
+		let answer = refuse_bought_for(&checker, &provider(), &offer(2, 9, 400, 0));
+		assert_eq!(refused(&[answer]), vec![(2, REFUSED)]);
+		let checker = FakeChecker { malformed: true, ..Default::default() };
+		match refuse_bought_for(&checker, &provider(), &offer(3, 9, 400, 1_000)) {
+			OnTheFlyMessage::WillFailMalformedHtlc(m) => assert_eq!(m.failure_code, 0xc005),
+			other => panic!("{other:?}"),
+		}
 	}
 
 	#[test]

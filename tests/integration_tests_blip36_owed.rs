@@ -58,7 +58,8 @@ async fn wait_for(node: &TestNode, what: &str, want: impl Fn(&Event) -> bool) ->
 }
 
 /// A fee owed saved at the wallet's signing step is signed by the splice's
-/// `SpliceCommitmentsSigned` and locked by its `ChannelReady`, with the fee as saved. It stays
+/// `SpliceCommitmentsSigned` and locked by its `ChannelReady`, with the fee as saved: the check
+/// against the channel is paused meanwhile, so the events alone move it (review of F13b). It stays
 /// locked through a stop and start and through a later splice that locks (review B4). A record
 /// whose events were missed is read from the channel at start: one for the channel's funding is
 /// locked, one for a round the channel never had is removed.
@@ -90,7 +91,9 @@ async fn a_fee_owed_follows_its_splice_and_is_read_from_the_channel_when_events_
 	let channel_id = wallet.list_channels()[0].channel_id;
 	let height = wallet.status().current_best_block.height;
 
-	// The first splice, with a fee owed saved at our signing step.
+	// The first splice, with a fee owed saved at our signing step. The check is paused, so the
+	// events alone move the record.
+	wallet.blip36_test_pause_owed_check(true);
 	let hash = PaymentHash([1; 32]);
 	wallet.blip36_test_owe_at_next_signing(hash, 7_000, height + 500);
 	wallet.splice_in(&user_channel_id, provider.node_id(), 100_000, None).unwrap();
@@ -111,6 +114,7 @@ async fn a_fee_owed_follows_its_splice_and_is_read_from_the_channel_when_events_
 	wait_for(&wallet, "the splice locked", ready).await;
 	wait_for(&provider, "the splice locked", ready).await;
 	assert_eq!(owed(&wallet, hash, txid), Some(("Locked".to_string(), 7_000)));
+	wallet.blip36_test_pause_owed_check(false);
 
 	wallet.stop().unwrap();
 	wallet.start().unwrap();
