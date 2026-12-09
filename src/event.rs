@@ -2276,7 +2276,13 @@ where
 				// replay does no harm.
 				self.on_the_fly.payment_claimed(&payment_hash);
 				match self.event_queue.add_event(event).await {
-					Ok(_) => return Ok(()),
+					Ok(_) => {
+						// Blocknil patch (bLIP-36 F14): the claim's note is forgotten only now, so
+						// a replay of this event (any write above failing) still marks only the
+						// record it paid (re-check N2).
+						self.on_the_fly.forget_claim(&payment_hash);
+						return Ok(());
+					},
 					Err(e) => {
 						log_error!(self.logger, "Failed to push to event queue: {}", e);
 						return Err(ReplayEvent());
