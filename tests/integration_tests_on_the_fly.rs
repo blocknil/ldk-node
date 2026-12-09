@@ -1990,7 +1990,7 @@ async fn signed_saved_in_d_and_locked(pays_its_share: bool) -> (u64, u64) {
 /// request is refused (one open purchase per customer), and its hash failed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_open_purchase_refuses_the_customers_next_request() {
-	let s = selling_setup(false, sale_rate()).await;
+	let (s, amount_msat) = poor_selling_setup(false, sale_rate()).await;
 	let provider = s.provider.node_id();
 	// The customer doesn't claim the first payment at once: its part is relayed and held there,
 	// so its purchase stays locked, open, with no outcome yet.
@@ -2001,11 +2001,11 @@ async fn an_open_purchase_refuses_the_customers_next_request() {
 	let invoice = s
 		.customer
 		.bolt11_payment()
-		.receive_for_hash(150_000_000, &description, 3600, payment_hash)
+		.receive_for_hash(amount_msat, &description, 3600, payment_hash)
 		.unwrap();
 	s.payer.bolt11_payment().send(&invoice, None).unwrap();
 	until("the part offered", || s.parts(payment_hash).len() == 1).await;
-	let (txid, fee_msat) = buy(&s, payment_hash, 150_000).await;
+	let (txid, fee_msat) = buy(&s, payment_hash, amount_msat / 1000).await;
 	owe(&s, payment_hash, txid, fee_msat);
 	lock_purchase(&s, &s.provider, txid).await;
 	let claimable = wait_for(&s.customer, "the part claimable", |e| {
@@ -2021,9 +2021,19 @@ async fn an_open_purchase_refuses_the_customers_next_request() {
 	// Larger than the channel's room after the splice, so it is offered too.
 	let (channel_id, _) = customer_channel(&s);
 	let (floor, _) = s.provider.blip36_test_seller_feerate_bounds().unwrap();
-	let second = s.pay(200_000_000);
+	let room_msat = s
+		.provider
+		.list_channels()
+		.into_iter()
+		.find(|c| c.channel_id == channel_id)
+		.unwrap()
+		.next_outbound_htlc_limit_msat;
+	let second_msat = (room_msat / 1000 + 3_000) * 1000;
+	let second = s.pay(second_msat);
 	until("the second offer", || s.offers_received().len() == 2).await;
-	s.customer.blip36_test_request_funding(&provider, &channel_id, second, 200_000, floor).unwrap();
+	s.customer
+		.blip36_test_request_funding(&provider, &channel_id, second, second_msat / 1000, floor)
+		.unwrap();
 	until("the cancel", || cancels_received(&s) == 1).await;
 	s.customer.blip36_test_end_request(&provider, &channel_id).unwrap();
 	assert_eq!(s.provider.blip36_test_purchases().len(), 1, "no second purchase");
@@ -2063,11 +2073,11 @@ async fn an_open_purchase_refuses_the_customers_next_request() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sale_that_cant_be_saved_is_cancelled_before_our_signature() {
 	let (s, payment_hash, part, channel_id, floor) = offered_for_sale(Some(true)).await;
-	sells_128_to_any_customer(&s);
 	let coins_before = s.provider.list_balances().spendable_onchain_balance_sats;
 	s.provider.blip36_test_fail_purchase_saves(true);
+	// With 130: this customer can pay from its balance (G7, item 8a).
 	s.customer
-		.blip36_test_request_funding(
+		.blip36_test_request_funding_from_balance(
 			&s.provider.node_id(),
 			&channel_id,
 			payment_hash,
@@ -2092,9 +2102,9 @@ async fn a_sale_that_cant_be_saved_is_cancelled_before_our_signature() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_close_in_phase_d_fails_the_part_and_voids_the_purchase() {
 	let (s, payment_hash, part, channel_id, floor) = offered_for_sale(Some(true)).await;
-	sells_128_to_any_customer(&s);
+	// With 130: this customer can pay from its balance (G7, item 8a).
 	s.customer
-		.blip36_test_request_funding(
+		.blip36_test_request_funding_from_balance(
 			&s.provider.node_id(),
 			&channel_id,
 			payment_hash,
@@ -2182,17 +2192,19 @@ fn customer_channel(s: &Setup) -> (lightning::ln::types::ChannelId, ldk_node::Us
 async fn selling_setup(second_payer: bool, rate: ldk_node::config::LiquidityAdsRate) -> Setup {
 	let s = setup_rate(true, true, second_payer, None, Some(3600), Some(rate)).await;
 	s.provider.set_on_the_fly_funding_seller_policy(Arc::new(|_| true));
-	sells_128_to_any_customer(&s);
 	s
 }
 
-/// G7 (merging r13's F9, F10 and F14 tests): these tests buy with 128 for a customer that can pay
-/// from its balance, which item 8a now refuses (bLIP-36 line 184). They test the 128 sale, its
-/// shares and its relay, not 8a, so the provider takes every customer as unable to pay
-/// (`SellBalanceRefused`, which only 8a reads). 8a is tested on its own (G7's regtests and
-/// `seller.rs`).
-fn sells_128_to_any_customer(s: &Setup) {
-	s.provider.blip36_test_fault(Some(Blip36TestFault::SellBalanceRefused));
+/// G7 with r13's F9, F10 and F14 tests: [`selling_setup`] with a customer that can't pay a
+/// purchase's fee from its balance (see [`drain_customer`]), so item 8a itself has it buy with
+/// 128 (bLIP-36 lines 184 and 219; a 128 from a customer that can pay is refused). Returns the
+/// setup and a payment amount that doesn't fit the customer's channel, within it.
+async fn poor_selling_setup(
+	second_payer: bool, rate: ldk_node::config::LiquidityAdsRate,
+) -> (Setup, u64) {
+	let s = selling_setup(second_payer, rate).await;
+	let amount_msat = drain_customer(&s).await;
+	(s, amount_msat)
 }
 
 /// [`sale_rate`] with no fee at all: every share is zero.
@@ -2310,16 +2322,16 @@ fn is_received_amount(amount: u64) -> impl Fn(&Event) -> bool {
 /// skim, and the purchase is paid.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_locked_purchase_is_relayed_with_funding_fee_and_credited_by_identity() {
-	let s = selling_setup(false, sale_rate()).await;
-	let payment_hash = s.pay(150_000_000);
+	let (s, amount_msat) = poor_selling_setup(false, sale_rate()).await;
+	let payment_hash = s.pay(amount_msat);
 	until("the part offered", || s.parts(payment_hash).len() == 1).await;
-	let (txid, fee_msat) = buy(&s, payment_hash, 150_000).await;
+	let (txid, fee_msat) = buy(&s, payment_hash, amount_msat / 1000).await;
 	assert!(fee_msat > 0);
 	owe(&s, payment_hash, txid, fee_msat);
 	assert!(s.provider.blip36_test_next_hop(s.parts(payment_hash)[0].0).is_some(), "still held");
 	lock_purchase(&s, &s.provider, txid).await;
 
-	wait_for(&s.customer, "the relayed part", is_received_amount(150_000_000 - fee_msat)).await;
+	wait_for(&s.customer, "the relayed part", is_received_amount(amount_msat - fee_msat)).await;
 	wait_for(&s.provider, "its forward", is_forwarded_with_skim(fee_msat)).await;
 	wait_for(&s.payer, "its success", |e| matches!(e, Event::PaymentSuccessful { .. })).await;
 	assert_eq!(
@@ -2348,11 +2360,11 @@ async fn a_locked_purchase_is_relayed_with_funding_fee_and_credited_by_identity(
 /// payer's payment fails, and the fee owed stays locked, unpaid. (Sold by F9, merged into F9.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_funding_fee_above_the_fee_owed_fails_the_payment() {
-	let s = selling_setup(false, sale_rate()).await;
-	let payment_hash = s.pay(150_000_000);
+	let (s, amount_msat) = poor_selling_setup(false, sale_rate()).await;
+	let payment_hash = s.pay(amount_msat);
 	until("the part offered", || s.parts(payment_hash).len() == 1).await;
 	// F9 sells for real; the customer owes 1 msat less than the fee the provider keeps.
-	let (txid, fee_msat) = buy(&s, payment_hash, 150_000).await;
+	let (txid, fee_msat) = buy(&s, payment_hash, amount_msat / 1000).await;
 	assert!(fee_msat > 1);
 	owe(&s, payment_hash, txid, fee_msat - 1);
 	lock_purchase(&s, &s.provider, txid).await;
@@ -2382,10 +2394,10 @@ fn received(s: &Setup, payment_hash: PaymentHash) -> bool {
 /// parts held, until the write goes through; then it is claimed and the fee owed paid.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fee_owed_whose_lock_cant_be_written_holds_the_claim_until_it_can() {
-	let s = selling_setup(false, sale_rate()).await;
-	let payment_hash = s.pay(150_000_000);
+	let (s, amount_msat) = poor_selling_setup(false, sale_rate()).await;
+	let payment_hash = s.pay(amount_msat);
 	until("the part offered", || s.parts(payment_hash).len() == 1).await;
-	let (txid, fee_msat) = buy(&s, payment_hash, 150_000).await;
+	let (txid, fee_msat) = buy(&s, payment_hash, amount_msat / 1000).await;
 	// As in F14's own test, the funding is the channel's before the fee owed is saved: the lock
 	// write that fails is the claim's, not `ChannelReady`'s (which, failing, replays until it
 	// goes through and holds every event behind it, the claim included). The provider's relay
@@ -2429,10 +2441,10 @@ async fn a_fee_owed_whose_lock_cant_be_written_holds_the_claim_until_it_can() {
 /// replayed: the record stays locked while the store refuses, and is paid once it doesn't.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_paid_mark_that_cant_be_written_is_written_on_the_replay() {
-	let s = selling_setup(false, sale_rate()).await;
-	let payment_hash = s.pay(150_000_000);
+	let (s, amount_msat) = poor_selling_setup(false, sale_rate()).await;
+	let payment_hash = s.pay(amount_msat);
 	until("the part offered", || s.parts(payment_hash).len() == 1).await;
-	let (txid, fee_msat) = buy(&s, payment_hash, 150_000).await;
+	let (txid, fee_msat) = buy(&s, payment_hash, amount_msat / 1000).await;
 	owe(&s, payment_hash, txid, fee_msat);
 	// The relay saves its record before the hand-off (F10): held, so the part waits at the
 	// provider while the customer's check locks the fee owed and its writes are made to fail.
@@ -2464,7 +2476,8 @@ async fn a_zero_share_still_carries_funding_fee_and_nothing_goes_before_the_lock
 	let s = selling_setup(false, free_rate()).await;
 	let payment_hash = s.pay(150_000_000);
 	until("the part offered", || s.parts(payment_hash).len() == 1).await;
-	let (txid, fee_msat) = buy(&s, payment_hash, 150_000).await;
+	// Bought with 130 (G7): at a free rate this customer can pay, so item 8a refuses a 128.
+	let (txid, fee_msat) = buy_with(&s, payment_hash, 150_000, true).await;
 	assert_eq!(fee_msat, 0);
 	tokio::time::sleep(Duration::from_secs(12)).await;
 	let (phase, _, parts) = relay_state(&s, payment_hash);
@@ -2486,7 +2499,8 @@ async fn another_payment_that_fits_waits_until_the_purchase_is_relayed() {
 	let s = selling_setup(false, sale_rate()).await;
 	let payment_hash = s.pay(150_000_000);
 	until("the part offered", || s.parts(payment_hash).len() == 1).await;
-	let (txid, fee_msat) = buy(&s, payment_hash, 150_000).await;
+	// Bought with 130: this customer can pay from its balance (G7, item 8a).
+	let (txid, fee_msat) = buy_with(&s, payment_hash, 150_000, true).await;
 	owe(&s, payment_hash, txid, fee_msat);
 
 	// A new part that fits: held, not forwarded.
@@ -2515,10 +2529,10 @@ async fn another_payment_that_fits_waits_until_the_purchase_is_relayed() {
 /// lock, and only the relay waits for its return (lines 200-205).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_customer_away_at_the_lock_is_relayed_to_after_the_reconnect() {
-	let s = selling_setup(false, sale_rate()).await;
-	let payment_hash = s.pay(150_000_000);
+	let (s, amount_msat) = poor_selling_setup(false, sale_rate()).await;
+	let payment_hash = s.pay(amount_msat);
 	until("the part offered", || s.parts(payment_hash).len() == 1).await;
-	let (txid, fee_msat) = buy(&s, payment_hash, 150_000).await;
+	let (txid, fee_msat) = buy(&s, payment_hash, amount_msat / 1000).await;
 	owe(&s, payment_hash, txid, fee_msat);
 	let customer = s.customer.node_id();
 	// Stopped, not disconnected: nothing can redial it (F10's flake, r13 #143, came from the
@@ -2546,7 +2560,7 @@ async fn a_customer_away_at_the_lock_is_relayed_to_after_the_reconnect() {
 	s.customer.start().unwrap();
 	reconnect(&s.provider, &[&s.customer]).await;
 	s.customer.sync_wallets().unwrap();
-	wait_for(&s.customer, "the relayed part", is_received_amount(150_000_000 - fee_msat)).await;
+	wait_for(&s.customer, "the relayed part", is_received_amount(amount_msat - fee_msat)).await;
 	s.stop();
 }
 
@@ -2556,9 +2570,8 @@ async fn a_customer_away_at_the_lock_is_relayed_to_after_the_reconnect() {
 /// Back, the customer gets the part whole, with `funding_fee { 0, txid }`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_130_purchase_is_paid_at_the_lock_before_any_relay() {
+	// This customer can pay from its balance, so its 130 is sold (G7, item 8a).
 	let s = selling_setup(false, sale_rate()).await;
-	// Item 8a as it runs: this customer can pay from its balance, so its 130 is sold.
-	s.provider.blip36_test_fault(None);
 	let payment_hash = s.pay(150_000_000);
 	until("the part offered", || s.parts(payment_hash).len() == 1).await;
 	let (txid, fee_owed_msat) = buy_with(&s, payment_hash, 150_000, true).await;
@@ -2600,15 +2613,15 @@ async fn a_130_purchase_is_paid_at_the_lock_before_any_relay() {
 /// the whole fee.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_equal_parts_are_told_apart_by_identity_one_settled_one_failed() {
-	let s = selling_setup(true, sale_rate()).await;
+	let (s, amount_msat) = poor_selling_setup(true, sale_rate()).await;
 	let second_payer = s.second_payer.as_ref().unwrap();
-	let invoice = s.invoice(150_000_000);
+	let invoice = s.invoice(amount_msat);
 	let payment_hash = invoice.payment_hash();
 	s.payer.bolt11_payment().send(&invoice, None).unwrap();
 	until("the first part", || s.parts(payment_hash).len() == 1).await;
 	second_payer.bolt11_payment().send(&invoice, None).unwrap();
 	until("the second part", || s.parts(payment_hash).len() == 2).await;
-	let (txid, fee_msat) = buy(&s, payment_hash, 300_000).await;
+	let (txid, fee_msat) = buy(&s, payment_hash, 2 * amount_msat / 1000).await;
 	owe(&s, payment_hash, txid, fee_msat);
 	lock_purchase(&s, &s.provider, txid).await;
 
@@ -2637,10 +2650,10 @@ async fn two_equal_parts_are_told_apart_by_identity_one_settled_one_failed() {
 /// purchase is checked at start and kept; after the lock it is relayed with its fee.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_part_of_a_purchase_is_kept_across_a_restart_and_relayed_with_its_fee() {
-	let s = selling_setup(false, sale_rate()).await;
-	let payment_hash = s.pay(150_000_000);
+	let (s, amount_msat) = poor_selling_setup(false, sale_rate()).await;
+	let payment_hash = s.pay(amount_msat);
 	until("the part offered", || s.parts(payment_hash).len() == 1).await;
-	let (txid, fee_msat) = buy(&s, payment_hash, 150_000).await;
+	let (txid, fee_msat) = buy(&s, payment_hash, amount_msat / 1000).await;
 	owe(&s, payment_hash, txid, fee_msat);
 	let customer = s.customer.node_id();
 	s.provider.stop().unwrap();
@@ -2655,7 +2668,7 @@ async fn a_part_of_a_purchase_is_kept_across_a_restart_and_relayed_with_its_fee(
 	assert_eq!(purchase_state(&provider, txid), "Signed", "kept at start");
 
 	lock_purchase(&s, &provider, txid).await;
-	wait_for(&s.customer, "the relayed part", is_received_amount(150_000_000 - fee_msat)).await;
+	wait_for(&s.customer, "the relayed part", is_received_amount(amount_msat - fee_msat)).await;
 	assert_eq!(
 		s.customer.blip36_test_funding_fees(&payment_hash),
 		Some(vec![Some((fee_msat, txid))])
@@ -2680,15 +2693,15 @@ async fn held_sale(
 	at: Held, wait: Duration,
 ) -> (Setup, PaymentHash, InterceptId, ldk_node::lightning::ln::types::ChannelId, u64) {
 	let (s, payment_hash, part, channel_id, floor) = offered_for_sale(Some(true)).await;
-	sells_128_to_any_customer(&s);
 	tokio::time::sleep(wait).await;
 	match at {
 		Held::BeforeTheAccept => s.provider.blip36_test_hold_sales_before_accept(true),
 		Held::AtSigning => s.provider.blip36_test_hold_sales_at_signing(true),
 	}
 	let coins_before = s.provider.list_balances().spendable_onchain_balance_sats;
+	// With 130: this customer can pay from its balance (G7, item 8a).
 	s.customer
-		.blip36_test_request_funding(
+		.blip36_test_request_funding_from_balance(
 			&s.provider.node_id(),
 			&channel_id,
 			payment_hash,

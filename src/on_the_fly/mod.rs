@@ -409,8 +409,7 @@ pub enum Blip36TestFault {
 	/// comes between the queueing and the drain.
 	KeepQueued,
 	/// G7, as a provider: item 8a takes every customer as unable to pay, so a 130 is refused
-	/// for the balance ("channel balance cannot pay the liquidity fees") and a 128 is never
-	/// refused for it (r13's F9, F10 and F14 tests, which buy with 128 for customers that can).
+	/// for the balance ("channel balance cannot pay the liquidity fees").
 	SellBalanceRefused,
 	/// G7, as a provider: a sale adds this many sats less than it would (never under the
 	/// rate's minimum), so the customer's rust-lightning aborts it at `splice_ack` for adding
