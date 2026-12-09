@@ -1076,7 +1076,8 @@ impl OnTheFly {
 			// our balance; with the figure absent we then take it we can't pay (no 130). Left:
 			// a narrow band where the figure says we can pay (its margin is our dust limit, not
 			// `DUST_LIMIT_SATS`): no 128 then either (line 219), so the payment is refused, and
-			// no money moves (review of the G7 wiring, re-check R3; for Esra).
+			// no money moves (review of the G7 wiring, re-check R3b; *Accepted:* Esra, 2026-12-09;
+			// stage G design, G7).
 			Ok(PaymentType::FromChannelBalanceForFutureHtlc) if adds_nothing => {
 				log_warn!(
 					self.logger,
