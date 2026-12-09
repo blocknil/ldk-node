@@ -80,8 +80,9 @@ pub(crate) enum Refusal {
 /// seller added: `ChannelError::Abort(AbortReason::InvalidContribution(..))` as it reaches us,
 /// in `NegotiationFailureReason::NegotiationError`'s text (`Debug` of `ChannelError`, then
 /// `Display` of `AbortReason`). Neither type is public, so the text is all we have (Esra,
-/// 2026-12-09, option (a)); the patch inventory has it checked again at every rust-lightning
-/// bump. Only a foreign seller can cause this abort: our provider's rust-lightning runs the
+/// 2026-12-09, option (a')). The rust-lightning fork pins it
+/// (`blip36_invalid_contribution_abort_text`, and the initiator-aborts-at-`splice_ack` test);
+/// at every rust-lightning bump this constant is kept in step with them (patch inventory). Only a foreign seller can cause this abort: our provider's rust-lightning runs the
 /// same check when it accepts, and refuses first.
 pub(crate) const INVALID_CONTRIBUTION: &str = "Abort: Invalid contribution: ";
 
