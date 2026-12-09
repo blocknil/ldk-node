@@ -235,20 +235,20 @@ impl Purchases {
 		// The same sale again (a replayed signing) is saved already. A void one is overwritten:
 		// a round rebuilt from the same coins at the same feerate can have the same txid (review
 		// of F9, finding 2). Any other is refused: that funding is sold already.
-		match self.records.lock().expect("lock").get(&purchase.key()).map(|p| p.state) {
-			None | Some(PurchaseState::Void) => {},
+		// One look under the lock, released before the match: the guard must not live through it.
+		let stored = self.records.lock().expect("lock").get(&purchase.key()).map(|p| {
+			(
+				p.state,
+				p.payment_hash == purchase.payment_hash && p.channel_id == purchase.channel_id,
+			)
+		});
+		match stored {
+			None | Some((PurchaseState::Void, _)) => {},
 			// Only the same sale: a signed purchase for another hash or channel (its void write
 			// failed) isn't this one, and is refused (review of F9, re-check N1).
-			Some(PurchaseState::Signed) => {
-				let same =
-					self.records.lock().expect("lock").get(&purchase.key()).map_or(false, |p| {
-						p.payment_hash == purchase.payment_hash
-							&& p.channel_id == purchase.channel_id
-					});
-				if same {
-					return Ok(());
-				}
-				return Err(io::Error::new(io::ErrorKind::AlreadyExists, "another signed sale"));
+			Some((PurchaseState::Signed, true)) => return Ok(()),
+			Some((PurchaseState::Signed, false)) => {
+				return Err(io::Error::new(io::ErrorKind::AlreadyExists, "another signed sale"))
 			},
 			Some(_) => {
 				return Err(io::Error::new(io::ErrorKind::AlreadyExists, "a final purchase"))
