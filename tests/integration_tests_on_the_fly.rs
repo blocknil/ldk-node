@@ -1885,9 +1885,16 @@ async fn a_request_not_funded_is_cancelled_and_its_hash_failed_or_kept_by_cause(
 /// bLIP-36 F8, lines 153-159 and 184-187: a request the provider funds is answered with
 /// `splice_ack` and its `will_fund`, the round is negotiated, and at signing (F8 never signs a
 /// sale: F9 does) it is cancelled and the hash failed: nothing is broadcast, and the provider's
-/// coins are free again.
+/// coins are free again. With the customer adding nothing, and paying its share of the
+/// on-chain fee as the splice's initiator (stage F design §10 J; Esra, 2026-12-09).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_funded_request_is_negotiated_then_cancelled_at_signing_and_its_hash_failed() {
+	for pays_its_share in [false, true] {
+		negotiated_then_cancelled_at_signing(pays_its_share).await;
+	}
+}
+
+async fn negotiated_then_cancelled_at_signing(pays_its_share: bool) {
 	let (s, payment_hash, part, channel_id, floor) = offered_for_sale(Some(true)).await;
 	let provider = s.provider.node_id();
 	let value = |node: &TestNode| {
@@ -1901,7 +1908,14 @@ async fn a_funded_request_is_negotiated_then_cancelled_at_signing_and_its_hash_f
 	let coins_before = s.provider.list_balances().spendable_onchain_balance_sats;
 
 	s.customer
-		.blip36_test_request_funding(&provider, &channel_id, payment_hash, 150_000, floor)
+		.blip36_test_request_funding_with(
+			&provider,
+			&channel_id,
+			payment_hash,
+			150_000,
+			floor,
+			pays_its_share,
+		)
 		.unwrap();
 	wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
 	assert_eq!(s.parts(payment_hash)[0].2, "Ended");

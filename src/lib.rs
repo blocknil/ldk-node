@@ -4079,6 +4079,24 @@ impl Node {
 		payment_hash: lightning::types::payment::PaymentHash, requested_sats: u64,
 		feerate_per_kw: u32,
 	) -> Result<(), String> {
+		self.blip36_test_request_funding_with(
+			provider,
+			channel_id,
+			payment_hash,
+			requested_sats,
+			feerate_per_kw,
+			false,
+		)
+	}
+
+	/// bLIP-36 F8: [`Self::blip36_test_request_funding`], with the customer paying its share of
+	/// the on-chain fee as the splice's initiator if `pays_its_share` (a fee-only contribution:
+	/// no inputs or outputs, stage F design §10 J).
+	pub fn blip36_test_request_funding_with(
+		&self, provider: &PublicKey, channel_id: &lightning::ln::types::ChannelId,
+		payment_hash: lightning::types::payment::PaymentHash, requested_sats: u64,
+		feerate_per_kw: u32, pays_its_share: bool,
+	) -> Result<(), String> {
 		use lightning::ln::liquidity_ads::{PaymentDetails, RequestFunds};
 		let rates = self.channel_manager.peer_will_fund_rates(provider).ok_or("no rates")?;
 		let request = RequestFunds {
@@ -4086,11 +4104,17 @@ impl Node {
 			funding_rate: rates.funding_rates[0],
 			payment_details: PaymentDetails::FromFutureHtlc { payment_hashes: vec![payment_hash] },
 		};
-		let contribution = self
+		let template = self
 			.channel_manager
 			.splice_channel(channel_id, provider)
-			.map_err(|e| format!("{:?}", e))?
-			.nothing(bitcoin::FeeRate::from_sat_per_kwu(feerate_per_kw as u64))
+			.map_err(|e| format!("{:?}", e))?;
+		let feerate = bitcoin::FeeRate::from_sat_per_kwu(feerate_per_kw as u64);
+		let contribution = if pays_its_share {
+			template.fee_only(feerate, feerate)
+		} else {
+			template.nothing(feerate)
+		};
+		let contribution = contribution
 			.and_then(|c| c.with_funding_request(request, requested_sats))
 			.map_err(|e| format!("{:?}", e))?;
 		self.channel_manager
