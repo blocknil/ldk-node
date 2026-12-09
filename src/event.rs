@@ -2196,6 +2196,10 @@ where
 						.map(|cf| cf.custom_tlvs().into_iter().map(|tlv| tlv.into()).collect())
 						.unwrap_or_default(),
 				};
+				// Blocknil patch (bLIP-36 5/7, F12): a purchase for this payment is over, and
+				// the next one with the same provider may ask. Forgetting is idempotent, so a
+				// replay does no harm.
+				self.on_the_fly.payment_claimed(&payment_hash);
 				match self.event_queue.add_event(event).await {
 					Ok(_) => return Ok(()),
 					Err(e) => {
@@ -3667,6 +3671,8 @@ where
 				// The event names no txid, so the records are checked against the channel.
 				self.on_the_fly.reconcile_owed().await;
 
+				// Blocknil patch (bLIP-36 5/7, F12): kept for the wallet's round, below.
+				let failure_reason = reason.clone();
 				let parameters =
 					contribution.as_ref().map(|c| SpliceParameters::from(c.contribution()));
 				let event = Event::SpliceNegotiationFailed {
@@ -3684,6 +3690,9 @@ where
 						return Err(ReplayEvent());
 					},
 				};
+				// Blocknil patch (bLIP-36 5/7, F12): the wallet's round there, if any, ends.
+				// After the last replay point, so a replay never ends a round asked since.
+				self.on_the_fly.splice_failed(&channel_id, &failure_reason);
 			},
 			// Blocknil patch (blip36-c11): passed on as it is, if the application asked for it
 			// (see `Event::SpliceCommitmentsSigned`).

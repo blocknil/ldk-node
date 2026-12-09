@@ -9,8 +9,38 @@
 //! what the wallet asks its provider for, worked out from the provider's latest rates, before
 //! anything is sent. Pure: the node's state comes in as numbers, so each rule has a unit test.
 
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use bitcoin::secp256k1::PublicKey;
 use bitcoin::FeeRate;
 use lightning::ln::liquidity_ads::{fees, FundingRate, PaymentType, WillFundRates};
+use lightning::ln::types::ChannelId;
+use lightning::types::payment::PaymentHash;
+
+/// What the application's policy is shown before the wallet asks its provider for room
+/// ([`crate::Node::set_on_the_fly_funding_policy`]; stage F design §7 F12 step 6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OnTheFlyFundingRequest {
+	/// The payment the room is for.
+	pub payment_hash: PaymentHash,
+	/// What the provider offers to forward, in all (the `will_add_htlc` amounts).
+	pub amount_msat: u64,
+	/// The room asked for.
+	pub requested_sats: u64,
+	/// The most the provider can keep out of the payment for the room: the liquidity fee and
+	/// its share of the on-chain fee.
+	pub fee_msat: u64,
+	/// The wallet's own share of the splice's on-chain fee, paid from its channel balance; 0
+	/// when the wallet has too little to pay it and contributes nothing (design §10 J).
+	pub onchain_share_sat: u64,
+	/// The feerate the wallet proposes for the splice, in sats per 1000 weight units.
+	pub feerate_per_kw: u32,
+}
+
+/// The policy: `true` lets the wallet ask. With none set the answer is no.
+pub type OnTheFlyFundingPolicy =
+	std::sync::Arc<dyn Fn(&OnTheFlyFundingRequest) -> bool + Send + Sync>;
 
 /// The invoice must still be valid this long from now when the wallet asks for room, so it is
 /// still valid when the HTLCs arrive (review H2). Approved by Esra as a divergence (2026-12-08,
@@ -103,6 +133,206 @@ pub(crate) fn plan(
 	// for a limit that coins don't cure (the HTLC count) has no deficit; the provider rejects it.
 	let min_funding_sats = needed_sats.clamp(1, requested_sats);
 	Ok(Ask { rate, requested_sats, min_funding_sats, fee_msat })
+}
+
+/// How many times the wallet asks for one payment's room: once, and once more inside the
+/// deadline after a round fails (design §7 F12 step 9; the provider keeps the hash offered after
+/// some rejections, F8).
+pub(crate) const MAX_ASKS: u8 = 2;
+
+/// Where the wallet's purchase for one payment stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Phase {
+	/// Handed on by the buyer, and waiting to ask: the first time, again after a round that
+	/// failed, or behind another purchase from the same provider.
+	Waiting,
+	/// Asked on this channel: the request is with LDK and the provider, not yet signed.
+	Asked(ChannelId),
+	/// Signed on this channel (with F13's record): from here no `will_fail_htlc` may follow
+	/// (bLIP-36). Kept until the payment is claimed.
+	Signed(ChannelId),
+	/// Asked [`MAX_ASKS`] times: nothing more to do; the offers wait for the deadline.
+	Done,
+}
+
+/// How a hand-in (`funding_contributed`) or a round ended, for the next step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ended {
+	/// A splice is pending (`CannotInitiateRbf`): ask again when it is over, without counting
+	/// this one (design §7 F12 steps 8 and 9).
+	Busy,
+	/// The provider is gone (`PeerDisconnected`): it has failed the offers; forget the round.
+	Gone,
+	/// Any other end: the round is over and counts as an ask.
+	Over,
+}
+
+struct Round {
+	provider: PublicKey,
+	phase: Phase,
+	asks: u8,
+}
+
+/// The wallet's purchases, one per payment hash, in memory: what F12 was handed by the buyer
+/// and where each stands. Kept apart from the buyer's gathering, which a change of provider
+/// forgets (F11 re-check, finding B).
+pub(crate) struct Rounds {
+	rounds: Mutex<HashMap<PaymentHash, Round>>,
+}
+
+impl Rounds {
+	pub(crate) fn new() -> Self {
+		Self { rounds: Mutex::new(HashMap::new()) }
+	}
+
+	/// The buyer handed on `payment_hash`, complete. A hash already here is left as it is.
+	pub(crate) fn handed(&self, payment_hash: PaymentHash, provider: PublicKey) {
+		self.rounds.lock().expect("lock").entry(payment_hash).or_insert(Round {
+			provider,
+			phase: Phase::Waiting,
+			asks: 0,
+		});
+	}
+
+	/// The rounds to ask for now: those waiting whose provider has no other purchase asked or
+	/// signed. One request at a time per provider, so per channel (the wallet has one with its
+	/// provider): a second hash waits until the first purchase's payment is claimed, as the
+	/// provider takes no second purchase before the first is paid (design §7 F12, F8 item 11).
+	pub(crate) fn to_ask(&self) -> Vec<(PaymentHash, PublicKey)> {
+		let rounds = self.rounds.lock().expect("lock");
+		let busy: Vec<PublicKey> = rounds
+			.values()
+			.filter(|r| matches!(r.phase, Phase::Asked(_) | Phase::Signed(_)))
+			.map(|r| r.provider)
+			.collect();
+		let mut ask: Vec<(PaymentHash, PublicKey)> = Vec::new();
+		for (hash, r) in rounds.iter() {
+			if r.phase == Phase::Waiting
+				&& !busy.contains(&r.provider)
+				&& !ask.iter().any(|(_, p)| *p == r.provider)
+			{
+				ask.push((*hash, r.provider));
+			}
+		}
+		ask
+	}
+
+	/// The request for `payment_hash` was handed in on `channel_id`.
+	pub(crate) fn asked(&self, payment_hash: &PaymentHash, channel_id: ChannelId) {
+		if let Some(r) = self.rounds.lock().expect("lock").get_mut(payment_hash) {
+			r.phase = Phase::Asked(channel_id);
+			r.asks = r.asks.saturating_add(1);
+		}
+	}
+
+	/// The hand-in for `payment_hash` was refused, or its round ended as `ended`. `counted`:
+	/// whether it was counted as an ask (a round that was handed in), so that `Busy` takes it
+	/// back.
+	fn end(r: &mut Round, ended: Ended, counted: bool) -> bool {
+		match ended {
+			Ended::Gone => return false,
+			Ended::Busy => {
+				if counted {
+					r.asks = r.asks.saturating_sub(1);
+				}
+				r.phase = Phase::Waiting;
+			},
+			Ended::Over => {
+				if !counted {
+					r.asks = r.asks.saturating_add(1);
+				}
+				r.phase = if r.asks < MAX_ASKS { Phase::Waiting } else { Phase::Done };
+			},
+		}
+		true
+	}
+
+	/// The wallet signed the purchase for `payment_hash` (the signing step, with F13's record).
+	pub(crate) fn signed(&self, payment_hash: &PaymentHash) {
+		if let Some(r) = self.rounds.lock().expect("lock").get_mut(payment_hash) {
+			if let Phase::Asked(channel_id) = r.phase {
+				r.phase = Phase::Signed(channel_id);
+			}
+		}
+	}
+
+	/// `funding_contributed` refused the request for `payment_hash`.
+	pub(crate) fn refused(&self, payment_hash: &PaymentHash, ended: Ended) {
+		let mut rounds = self.rounds.lock().expect("lock");
+		if let Some(r) = rounds.get_mut(payment_hash) {
+			if r.phase == Phase::Waiting && !Self::end(r, ended, false) {
+				rounds.remove(payment_hash);
+			}
+		}
+	}
+
+	/// A splice negotiation on `channel_id` failed: our round there, if one was asked and not
+	/// signed, ends as `ended`. Returns its hash.
+	pub(crate) fn negotiation_failed(
+		&self, channel_id: &ChannelId, ended: Ended,
+	) -> Option<PaymentHash> {
+		let mut rounds = self.rounds.lock().expect("lock");
+		let hash = *rounds.iter().find(|(_, r)| r.phase == Phase::Asked(*channel_id))?.0;
+		let r = rounds.get_mut(&hash).expect("found");
+		if !Self::end(r, ended, true) {
+			rounds.remove(&hash);
+		}
+		Some(hash)
+	}
+
+	/// The provider sent `cancel_on_the_fly_funding` for `payment_hashes` on `channel_id`
+	/// (bLIP-36 line 233: the attempt failed). Returns the hash of our round there if it was
+	/// asked and not signed: the caller takes the contribution back
+	/// (`cancel_funding_contributed`, the `tx_abort` Q3 asks for). Its end comes with
+	/// `SpliceNegotiationFailed`.
+	pub(crate) fn cancelled(
+		&self, channel_id: &ChannelId, payment_hashes: &[PaymentHash],
+	) -> Option<PaymentHash> {
+		let rounds = self.rounds.lock().expect("lock");
+		payment_hashes
+			.iter()
+			.find(|h| rounds.get(*h).map_or(false, |r| r.phase == Phase::Asked(*channel_id)))
+			.copied()
+	}
+
+	/// Forgets `payment_hash`: its offers ended (the deadline, the provider gone) or it was
+	/// claimed. Returns the phase it was in, so the caller takes back a request still asked.
+	pub(crate) fn forget(&self, payment_hash: &PaymentHash) -> Option<Phase> {
+		self.rounds.lock().expect("lock").remove(payment_hash).map(|r| r.phase)
+	}
+
+	/// Forgets every round with `provider`, which disconnected: it fails the offers itself. A
+	/// round signed is kept: the splice goes on after a reconnect, and the payment is still to
+	/// be claimed. Returns the node and channel of each round asked, whose request the caller
+	/// takes back.
+	pub(crate) fn provider_gone(&self, provider: &PublicKey) -> Vec<(PublicKey, ChannelId)> {
+		self.keep(|r| r.provider != *provider)
+	}
+
+	/// Forgets every round with a node other than `provider`, our provider now
+	/// (`Node::set_fee_provider`), except those signed. Returns the node and channel of each
+	/// round asked.
+	pub(crate) fn keep_provider(&self, provider: Option<PublicKey>) -> Vec<(PublicKey, ChannelId)> {
+		self.keep(|r| Some(r.provider) == provider)
+	}
+
+	fn keep(&self, keep: impl Fn(&Round) -> bool) -> Vec<(PublicKey, ChannelId)> {
+		let mut asked = Vec::new();
+		self.rounds.lock().expect("lock").retain(|_, r| {
+			if keep(r) || matches!(r.phase, Phase::Signed(_)) {
+				return true;
+			}
+			if let Phase::Asked(channel_id) = r.phase {
+				asked.push((r.provider, channel_id));
+			}
+			false
+		});
+		asked
+	}
+
+	pub(crate) fn phase(&self, payment_hash: &PaymentHash) -> Option<Phase> {
+		self.rounds.lock().expect("lock").get(payment_hash).map(|r| r.phase)
+	}
 }
 
 #[cfg(test)]
@@ -202,5 +432,115 @@ mod tests {
 		assert!(invoice_lasts(None, 1_000));
 		assert!(invoice_lasts(Some(1_600), 1_000), "exactly ten minutes");
 		assert!(!invoice_lasts(Some(1_599), 1_000));
+	}
+
+	fn node(b: u8) -> PublicKey {
+		let secp = bitcoin::secp256k1::Secp256k1::new();
+		let key = bitcoin::secp256k1::SecretKey::from_slice(&[b; 32]).unwrap();
+		PublicKey::from_secret_key(&secp, &key)
+	}
+	const CH: ChannelId = ChannelId([5; 32]);
+	fn h(b: u8) -> PaymentHash {
+		PaymentHash([b; 32])
+	}
+
+	#[test]
+	fn a_handed_hash_is_asked_once_per_provider_at_a_time() {
+		let rounds = Rounds::new();
+		rounds.handed(h(1), node(1));
+		rounds.handed(h(2), node(1));
+		rounds.handed(h(3), node(2));
+		let mut ask = rounds.to_ask();
+		ask.sort_by_key(|(hash, _)| hash.0);
+		assert_eq!(ask.len(), 2, "one per provider: {ask:?}");
+		assert!(ask.iter().any(|(_, p)| *p == node(2)));
+		let first = ask.iter().find(|(_, p)| *p == node(1)).unwrap().0;
+		rounds.asked(&first, CH);
+		assert!(rounds.to_ask().iter().all(|(_, p)| *p != node(1)), "the provider is busy");
+		// Handed again: left as it is.
+		rounds.handed(first, node(1));
+		assert_eq!(rounds.phase(&first), Some(Phase::Asked(CH)));
+		// Claimed: the second is asked.
+		rounds.forget(&first);
+		let second = if first == h(1) { h(2) } else { h(1) };
+		assert!(rounds.to_ask().contains(&(second, node(1))));
+	}
+
+	#[test]
+	fn a_busy_channel_is_asked_again_without_counting() {
+		let rounds = Rounds::new();
+		rounds.handed(h(1), node(1));
+		rounds.refused(&h(1), Ended::Busy);
+		assert_eq!(rounds.phase(&h(1)), Some(Phase::Waiting));
+		rounds.asked(&h(1), CH);
+		// The provider started its own splice first.
+		assert_eq!(rounds.negotiation_failed(&CH, Ended::Busy), Some(h(1)));
+		assert_eq!(rounds.phase(&h(1)), Some(Phase::Waiting));
+		// Two real failures still allowed.
+		rounds.asked(&h(1), CH);
+		rounds.negotiation_failed(&CH, Ended::Over);
+		assert_eq!(rounds.phase(&h(1)), Some(Phase::Waiting), "asked once more");
+		rounds.asked(&h(1), CH);
+		rounds.negotiation_failed(&CH, Ended::Over);
+		assert_eq!(rounds.phase(&h(1)), Some(Phase::Done), "asked twice");
+		assert!(rounds.to_ask().is_empty());
+	}
+
+	#[test]
+	fn a_refusal_at_hand_in_counts_and_a_gone_provider_forgets() {
+		let rounds = Rounds::new();
+		rounds.handed(h(1), node(1));
+		rounds.refused(&h(1), Ended::Over);
+		rounds.refused(&h(1), Ended::Over);
+		assert_eq!(rounds.phase(&h(1)), Some(Phase::Done));
+		rounds.handed(h(2), node(1));
+		rounds.refused(&h(2), Ended::Gone);
+		assert_eq!(rounds.phase(&h(2)), None);
+		rounds.handed(h(3), node(1));
+		rounds.asked(&h(3), CH);
+		assert_eq!(rounds.negotiation_failed(&CH, Ended::Gone), Some(h(3)));
+		assert_eq!(rounds.phase(&h(3)), None);
+		rounds.handed(h(4), node(2));
+		rounds.handed(h(5), node(2));
+		rounds.asked(&h(5), CH);
+		assert_eq!(rounds.provider_gone(&node(2)), vec![(node(2), CH)], "asked: taken back");
+		assert_eq!(rounds.phase(&h(4)), None);
+		assert_eq!(rounds.phase(&h(5)), None);
+		rounds.handed(h(6), node(3));
+		rounds.handed(h(7), node(1));
+		assert!(rounds.keep_provider(Some(node(1))).is_empty());
+		assert_eq!(rounds.phase(&h(6)), None, "not our provider now");
+		assert_eq!(rounds.phase(&h(7)), Some(Phase::Waiting));
+		// A failure on a channel with no round of ours.
+		assert_eq!(rounds.negotiation_failed(&CH, Ended::Over), None);
+	}
+
+	#[test]
+	fn a_signed_round_outlives_a_disconnect_and_a_provider_change_and_ends_when_claimed() {
+		let rounds = Rounds::new();
+		rounds.handed(h(1), node(1));
+		rounds.asked(&h(1), CH);
+		rounds.signed(&h(1));
+		assert!(rounds.provider_gone(&node(1)).is_empty());
+		assert!(rounds.keep_provider(None).is_empty());
+		assert_eq!(rounds.phase(&h(1)), Some(Phase::Signed(CH)));
+		assert_eq!(rounds.cancelled(&CH, &[h(1)]), None, "never cancelled once signed");
+		assert_eq!(rounds.negotiation_failed(&CH, Ended::Over), None);
+		rounds.handed(h(2), node(1));
+		assert!(rounds.to_ask().is_empty(), "the second waits for the first to be claimed");
+		assert_eq!(rounds.forget(&h(1)), Some(Phase::Signed(CH)));
+		assert_eq!(rounds.to_ask(), vec![(h(2), node(1))]);
+	}
+
+	#[test]
+	fn a_cancel_names_only_a_round_asked_on_its_channel() {
+		let rounds = Rounds::new();
+		rounds.handed(h(1), node(1));
+		assert_eq!(rounds.cancelled(&CH, &[h(1)]), None, "not asked");
+		rounds.asked(&h(1), CH);
+		assert_eq!(rounds.cancelled(&ChannelId([6; 32]), &[h(1)]), None, "another channel");
+		assert_eq!(rounds.cancelled(&CH, &[h(9)]), None, "another hash");
+		assert_eq!(rounds.cancelled(&CH, &[h(9), h(1)]), Some(h(1)));
+		assert_eq!(rounds.forget(&h(1)), Some(Phase::Asked(CH)));
 	}
 }

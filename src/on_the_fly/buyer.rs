@@ -141,6 +141,8 @@ impl Checker for ChannelManager {
 /// One open offer: accepted by the check, not yet answered or bought for.
 struct Open<O> {
 	id: [u8; 32],
+	/// The `will_add_htlc` amount: what the provider forwards, its fee taken out of it (F12).
+	amount_msat: u64,
 	offer: O,
 }
 
@@ -266,7 +268,7 @@ impl<O: Offered> Buyer<O> {
 				if over_hashes || entry.offers.len() >= MAX_OFFERS_PER_HASH {
 					decided.answers.push(answer(msg.id, payment_hash, offer.busy_failure()));
 				} else {
-					entry.offers.push(Open { id: msg.id, offer });
+					entry.offers.push(Open { id: msg.id, amount_msat: msg.amount_msat, offer });
 					entry.last_offer = now;
 				}
 			},
@@ -377,6 +379,35 @@ impl<O: Offered> Buyer<O> {
 	/// them (bLIP-36 lines 196-200). Forgotten without an answer.
 	pub(crate) fn peer_gone(&self, peer: &PublicKey) {
 		self.gathering.lock().expect("lock").retain(|_, g| g.provider != *peer);
+	}
+
+	/// F12: the open offers of a payment handed on (complete), each with its `will_add_htlc`
+	/// amount, and the connection they came on. `None` if it is not complete, or no longer
+	/// gathered (its deadline, a disconnect, a change of provider).
+	pub(crate) fn complete_offers(
+		&self, payment_hash: &PaymentHash,
+	) -> Option<(Connection, Vec<(u64, O)>)>
+	where
+		O: Clone,
+	{
+		let gathering = self.gathering.lock().expect("lock");
+		let g = gathering.get(payment_hash).filter(|g| g.complete)?;
+		Some((g.connection, g.offers.iter().map(|o| (o.amount_msat, o.offer.clone())).collect()))
+	}
+
+	/// F12: refuses every open offer of `payment_hash`, each with `failure(offer)`, and
+	/// forgets the payment. Returns the answers, each with the provider and the connection to
+	/// send it on. Only while the offers are open: never after the wallet signed for them
+	/// (bLIP-36: no `will_fail_htlc` after `commitment_signed`), which is F12's to keep to.
+	pub(crate) fn refuse_all(
+		&self, payment_hash: &PaymentHash, failure: impl Fn(&O) -> OfferedHtlcFailure,
+	) -> Vec<(PublicKey, Connection, OnTheFlyMessage)> {
+		let mut gathering = self.gathering.lock().expect("lock");
+		let Some(g) = gathering.remove(payment_hash) else { return Vec::new() };
+		g.offers
+			.iter()
+			.map(|o| (g.provider, g.connection, answer(o.id, *payment_hash, failure(&o.offer))))
+			.collect()
 	}
 
 	/// The ids of the open offers of `payment_hash`, in the order they were accepted.

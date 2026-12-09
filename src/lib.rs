@@ -160,6 +160,7 @@ pub use funding_signer::FundingInputSigner;
 use gossip::GossipSource;
 use graph::NetworkGraph;
 pub use held_payments::{GatedPayment, HoldRecord, OnHeld, OnShortOfRoom, ShortOfRoom};
+pub use on_the_fly::purchase::{OnTheFlyFundingPolicy, OnTheFlyFundingRequest};
 use io::utils::update_and_persist_node_metrics;
 pub use lightning;
 use lightning::chain::BlockLocator;
@@ -4190,6 +4191,13 @@ impl Node {
 	) -> Option<(String, bool, Vec<(lightning::ln::channelmanager::InterceptId, String, String)>)>
 	{
 		self.on_the_fly.test_relay_state(customer, payment_hash)
+
+	}
+
+	/// Stage F 5/7: holds the wallet's asks for room (`true`), so the offers it gathers stay
+	/// open until its deadline, or lets them go.
+	pub fn blip36_test_hold_asks(&self, hold: bool) {
+		self.on_the_fly.test_hold_asks(hold);
 	}
 
 	/// Every bLIP-36 message this node received, in order (4/8).
@@ -4530,6 +4538,16 @@ impl Node {
 	/// `accept_underpaying_htlcs`). `None` refuses every such fee again (the default).
 	pub fn set_fee_provider(&self, provider: Option<PublicKey>) {
 		self.provider_fees.set_fee_provider(provider);
+	}
+
+	/// Blocknil patch (bLIP-36 5/7, stage F's F12): the policy that answers yes or no before the
+	/// wallet asks its provider for room for a payment it was offered (`will_add_htlc`), shown
+	/// the amount, the room, the most the provider can keep and the wallet's on-chain share.
+	/// `None` (the default) answers no: every such payment is refused
+	/// (`temporary_node_failure`). Called on the node's background tick; keep it quick.
+	#[cfg(not(feature = "uniffi"))]
+	pub fn set_on_the_fly_funding_policy(&self, policy: Option<OnTheFlyFundingPolicy>) {
+		self.on_the_fly.set_policy(policy);
 	}
 
 	/// Our provider may keep up to `fee_msat` out of the payment `payment_hash` (all its parts
