@@ -78,6 +78,7 @@ use crate::types::DynStore;
 pub(crate) const OWED_NAMESPACE: &str = "owed";
 
 /// bLIP-36's payment type 128, `from_future_htlc`: the fee is taken from the payment's HTLCs.
+#[cfg_attr(not(feature = "blip36-test-peer"), allow(dead_code))]
 pub(crate) const PAYMENT_TYPE_FROM_FUTURE_HTLC: u16 = 128;
 
 /// A record's identity: the payment and the funding transaction it was bought with.
@@ -304,6 +305,9 @@ pub(crate) struct OwedRecords {
 	/// Test only: every write fails while set.
 	#[cfg(any(test, feature = "blip36-test-peer"))]
 	test_fail_saves: std::sync::atomic::AtomicBool,
+	/// Unit tests only: every removal fails while set (writes don't).
+	#[cfg(test)]
+	test_fail_removals: std::sync::atomic::AtomicBool,
 	/// Unit tests only: while set, every write and removal waits here until it is let go.
 	#[cfg(test)]
 	test_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
@@ -318,6 +322,8 @@ impl OwedRecords {
 			changing: tokio::sync::Mutex::new(()),
 			#[cfg(any(test, feature = "blip36-test-peer"))]
 			test_fail_saves: std::sync::atomic::AtomicBool::new(false),
+			#[cfg(test)]
+			test_fail_removals: std::sync::atomic::AtomicBool::new(false),
 			#[cfg(test)]
 			test_gate: Mutex::new(None),
 			logger,
@@ -425,6 +431,8 @@ impl OwedRecords {
 		let refused = self.test_fail_saves.load(std::sync::atomic::Ordering::Acquire);
 		#[cfg(not(any(test, feature = "blip36-test-peer")))]
 		let refused = false;
+		#[cfg(test)]
+		let refused = refused || self.test_fail_removals.load(std::sync::atomic::Ordering::Acquire);
 		let result = if refused {
 			Err(io::Error::new(io::ErrorKind::Other, "test: saves fail"))
 		} else {
@@ -442,6 +450,8 @@ impl OwedRecords {
 	/// signs. An `Err` means it is not on disk, and the wallet must cancel the round. A record that
 	/// exists already is kept as it is, whatever its state: the signing step is raised again after
 	/// a restart, and a record is never moved back.
+	// Called by F12 (signing) and F14 (claim), not yet merged; only test builds call it now.
+	#[cfg_attr(not(feature = "blip36-test-peer"), allow(dead_code))]
 	pub(crate) async fn save_provisional(
 		&self, payment_hash: PaymentHash, funding_txid: Txid, channel_id: ChannelId,
 		counterparty_node_id: PublicKey, fee_msat: u64, max_cltv_expiry: u32, now: u64,
@@ -529,6 +539,8 @@ impl OwedRecords {
 	/// F14: the payment `payment_hash` was claimed against the record of `funding_txid`, which must
 	/// be locked. A record not locked is left alone. Returns how many records moved (0 or 1), so
 	/// the caller can tell "marked" from "nothing to mark" (review F1).
+	// Called by F12 (signing) and F14 (claim), not yet merged; only test builds call it now.
+	#[cfg_attr(not(feature = "blip36-test-peer"), allow(dead_code))]
 	pub(crate) async fn paid(
 		&self, payment_hash: PaymentHash, funding_txid: Txid, now: u64,
 	) -> Result<usize, io::Error> {
@@ -545,6 +557,8 @@ impl OwedRecords {
 	/// `payment_hash` is paid. In stage F a hash has at most one purchase that locks: the provider
 	/// takes no second purchase from a customer before the first is paid (design F8 item 11), and
 	/// a request names one hash (§10 S). Returns how many moved.
+	// Called by F12 (signing) and F14 (claim), not yet merged; only test builds call it now.
+	#[cfg_attr(not(feature = "blip36-test-peer"), allow(dead_code))]
 	pub(crate) async fn paid_for_payment(
 		&self, payment_hash: PaymentHash, now: u64,
 	) -> Result<usize, io::Error> {
@@ -596,12 +610,16 @@ impl OwedRecords {
 
 	/// F12 step 11: the records saved for `funding_txid`. One exists: the wallet signs again and
 	/// never cancels (design §7, review B1).
+	// Called by F12 (signing) and F14 (claim), not yet merged; only test builds call it now.
+	#[cfg_attr(not(feature = "blip36-test-peer"), allow(dead_code))]
 	pub(crate) fn for_txid(&self, funding_txid: &Txid) -> Vec<Owed> {
 		let records = self.records.lock().expect("lock");
 		records.values().filter(|o| &o.funding_txid == funding_txid).cloned().collect()
 	}
 
 	/// F14: the records of `payment_hash`.
+	// Called by F12 (signing) and F14 (claim), not yet merged; only test builds call it now.
+	#[cfg_attr(not(feature = "blip36-test-peer"), allow(dead_code))]
 	pub(crate) fn for_payment(&self, payment_hash: &PaymentHash) -> Vec<Owed> {
 		let records = self.records.lock().expect("lock");
 		records.values().filter(|o| &o.payment_hash == payment_hash).cloned().collect()
@@ -732,13 +750,15 @@ mod tests {
 		// A locked record of the txid is a fact, never dropped (it can't be signed again).
 		save(&records, 4, 2).unwrap();
 		assert_eq!(state(&records, 2, 2), Some(OwedState::Locked));
-		// If the store refuses the removal, nothing is saved: the round is cancelled.
+		// If the store refuses the removal (and only that), nothing is saved: the round is
+		// cancelled, and the given-up record stays for the next try.
 		save(&records, 5, 6).unwrap();
-		records.test_fail_saves(true);
+		records.test_fail_removals.store(true, std::sync::atomic::Ordering::Release);
 		assert!(save(&records, 6, 6).is_err());
-		records.test_fail_saves(false);
+		records.test_fail_removals.store(false, std::sync::atomic::Ordering::Release);
 		assert_eq!(state(&records, 5, 6), Some(OwedState::Provisional));
 		assert_eq!(state(&records, 6, 6), None);
+		assert_eq!(state(&reopened(&store), 6, 6), None, "not in the store either");
 	}
 
 	#[test]
