@@ -4155,6 +4155,28 @@ impl Node {
 		)
 	}
 
+	/// bLIP-36 G7: as a provider, item 8a's figure for `customer` buying `requested_sats` on
+	/// `channel_id` at `feerate_per_kw` and our first rate, with `added_sats` added: whether the
+	/// customer can pay from its balance, `None` if it can't be computed.
+	pub fn blip36_test_seller_can_buy(
+		&self, customer: &PublicKey, channel_id: &lightning::ln::types::ChannelId,
+		requested_sats: u64, added_sats: u64, feerate_per_kw: u32,
+	) -> Result<Option<bool>, String> {
+		let rate = self.on_the_fly.test_our_rates().into_iter().next().ok_or("no rates")?;
+		self.channel_manager
+			.can_buy_from_balance(
+				channel_id,
+				customer,
+				false,
+				&rate,
+				feerate_per_kw,
+				requested_sats,
+				added_sats,
+				crate::on_the_fly::seller::initiator_fee_share_sats(feerate_per_kw),
+			)
+			.map_err(|e| format!("{:?}", e))
+	}
+
 	/// bLIP-36 G7: as a customer, whether we can pay for `requested_sats` from our balance on
 	/// `channel_id` at the provider's first rate and `feerate_per_kw` (the provider adding what
 	/// was requested): rust-lightning's `can_buy_from_balance`, as the wallet will ask it.

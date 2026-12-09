@@ -2870,19 +2870,15 @@ impl OnTheFly {
 					// waits for the record's `locked`, set only after the purchase's lock: the
 					// funding locked with nothing to collect. A purchase locked earlier is ended
 					// only by its outcome (review of F9, finding 1).
-					// A 130 ends not delivered, its fee collected all the same (G7).
 					let ended_before = purchase.state == purchases::PurchaseState::Signed
 						&& !self
 							.records
 							.get(&key)
 							.is_some_and(|r| r.funding.is_some_and(|f| f.funding_txid == txid));
 					if ended_before {
-						let (end, fee_collected_msat) = seller::purchase_end(
+						let (end, fee_collected_msat) = seller::purchase_end_unrelayed(
 							&purchase.request,
 							purchase.funding_feerate_per_kw,
-							false,
-							0,
-							false,
 						);
 						self.purchases.end(&purchase.key(), end, fee_collected_msat).await;
 					}
@@ -3080,6 +3076,11 @@ impl OnTheFly {
 		&self, customer: PublicKey, payment_hash: PaymentHash,
 	) -> Option<bitcoin::Txid> {
 		self.records.test_stored_funding(&(customer, payment_hash)).await
+	}
+
+	/// The rates we sell at, as the seller checks a request against them (G7's tests).
+	pub(crate) fn test_our_rates(&self) -> Vec<lightning::ln::liquidity_ads::FundingRate> {
+		self.context.get().map(|c| c.our_rates.clone()).unwrap_or_default()
 	}
 
 	/// Sends `peer` a `will_fail_htlc` (`malformed`: `None`) or a `will_fail_malformed_htlc`

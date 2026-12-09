@@ -2496,7 +2496,13 @@ async fn a_zero_share_still_carries_funding_fee_and_nothing_goes_before_the_lock
 	assert_eq!(
 		s.customer.blip36_test_can_buy(&s.provider.node_id(), &channel_id, 150_000, floor),
 		Ok(None),
-		"the figure is absent"
+		"the figure is absent, the customer's"
+	);
+	let customer = s.customer.node_id();
+	assert_eq!(
+		s.provider.blip36_test_seller_can_buy(&customer, &channel_id, 150_000, 150_000, floor),
+		Ok(None),
+		"and the provider's (item 8a)"
 	);
 	zero_share_relayed(&s, false).await;
 	s.stop();

@@ -157,6 +157,15 @@ pub(crate) fn purchase_end(
 	}
 }
 
+/// How a locked purchase of `request` ends when every part ended before the lock, so nothing was
+/// relayed: with 128 unpaid, nothing collected; with 130 (G7) not delivered, with the fee paid in
+/// the splice ([`purchase_end`] with nothing settled or collected).
+pub(crate) fn purchase_end_unrelayed(
+	request: &RequestFunds, funding_feerate_per_kw: u32,
+) -> (super::purchases::PurchaseEnd, Option<u64>) {
+	purchase_end(request, funding_feerate_per_kw, false, 0, false)
+}
+
 /// bLIP-36 F9, stage F design §10 J: whether `tx`, a splice we sign as the seller, holds nothing
 /// of the customer's: every input is one of `ours` but exactly one (the shared input, the
 /// channel's funding), and every output is one of `ours` (each counted once) but exactly one
@@ -815,6 +824,9 @@ mod tests {
 		assert_eq!(purchase_end(&t128, FEERATE, true, FEE_MSAT, true), (Paid, Some(FEE_MSAT)));
 		assert_eq!(purchase_end(&t128, FEERATE, true, FEE_MSAT, false), (Paid, Some(FEE_MSAT)));
 		assert_eq!(purchase_end(&t128, FEERATE, false, 1_000, true), (Unpaid, Some(1_000)));
+		// Every part ended before the lock: nothing relayed.
+		assert_eq!(purchase_end_unrelayed(&t130, FEERATE), (NotDelivered, Some(FEE_MSAT)));
+		assert_eq!(purchase_end_unrelayed(&t128, FEERATE), (Unpaid, Some(0)));
 	}
 
 	#[test]
