@@ -237,6 +237,14 @@ pub(crate) struct OnTheFly {
 	/// one per part, as read from its `update_add_htlc`s.
 	#[cfg(feature = "blip36-test-peer")]
 	test_funding_fees: Mutex<HashMap<PaymentHash, Vec<Option<funding_fee::FundingFee>>>>,
+	/// Test only (`blip36-test-peer`), F13: a fee owed to save at this node's next signing step
+	/// (payment hash, fee, max CLTV expiry), standing in for F12 until it is built.
+	#[cfg(feature = "blip36-test-peer")]
+	test_owe_next: Mutex<Option<(PaymentHash, u64, u32)>>,
+	/// Test only (`blip36-test-peer`), F13: the check of the fees owed against the channels does
+	/// nothing, so a test sees what the events alone do.
+	#[cfg(feature = "blip36-test-peer")]
+	test_owed_check_paused: std::sync::atomic::AtomicBool,
 	logger: Arc<Logger>,
 }
 
@@ -292,6 +300,10 @@ impl OnTheFly {
 			test_fault: Mutex::new(None),
 			#[cfg(feature = "blip36-test-peer")]
 			test_funding_fees: Mutex::new(HashMap::new()),
+			#[cfg(feature = "blip36-test-peer")]
+			test_owe_next: Mutex::new(None),
+			#[cfg(feature = "blip36-test-peer")]
+			test_owed_check_paused: std::sync::atomic::AtomicBool::new(false),
 			logger,
 		}
 	}
@@ -636,10 +648,40 @@ impl OnTheFly {
 		self.owed.load().await
 	}
 
-	/// bLIP-36 F13: the fees the wallet owes. Read by F12, F13b and F14, not yet built.
-	#[allow(dead_code)]
+	/// bLIP-36 F13: the fees the wallet owes.
 	pub(crate) fn owed(&self) -> &owed::OwedRecords {
 		&self.owed
+	}
+
+	/// bLIP-36 F13: checks the fees owed that are not final against the channels, as they are
+	/// once any save before it is done (see [`owed::OwedRecords::reconcile`]). At start, on a tick
+	/// and at `SpliceNegotiationFailed`. The channels are listed only if a record needs them.
+	pub(crate) async fn reconcile_owed(&self) {
+		#[cfg(feature = "blip36-test-peer")]
+		if self.test_owed_check_paused.load(std::sync::atomic::Ordering::Acquire) {
+			return;
+		}
+		let context = match self.context.get() {
+			Some(context) => context,
+			None => return,
+		};
+		let channels: OnceLock<HashMap<ChannelId, owed::ChannelView>> = OnceLock::new();
+		let view = |channel_id: &ChannelId| {
+			channels
+				.get_or_init(|| {
+					context
+						.channel_manager
+						.list_channels()
+						.iter()
+						.map(|c| (c.channel_id, owed::ChannelView::from_details(c)))
+						.collect()
+				})
+				.get(channel_id)
+				.cloned()
+		};
+		if let Err(e) = self.owed.reconcile(view, now_secs()).await {
+			log_error!(self.logger, "Failed to check the bLIP-36 fees owed: {}", e);
+		}
 	}
 
 	/// Adds bit 561 to our `init`, with the config on.
@@ -743,6 +785,27 @@ impl OnTheFly {
 				"Dropped a will_add_htlc from our provider {} for another chain",
 				peer
 			);
+			return;
+		}
+		// bLIP-36 F13, §10 Y (Esra, 2026-12-09, option 1, "refuse until settled"): an approved
+		// divergence from lines 211 and 213, to be looked at again in stage G. Once the wallet has
+		// signed for a purchase for this payment and it isn't settled (paid, its record removed,
+		// or past the offers' expiry), a new offer of it is refused with
+		// `temporary_node_failure` and not gathered: from the signing step until their HTLCs
+		// arrive, the signed-for offers are neither open nor held, so the check would count too
+		// little for the payment. The onion is still read (no offers before it) only to build
+		// the failure; an offer the check refuses gets the check's own failure
+		// ([`buyer::refuse_bought_for`]).
+		let height = context.channel_manager.current_best_block().height;
+		if self.owed.signed_unsettled(&msg.payment_hash, height) {
+			let answer = buyer::refuse_bought_for(&*context.channel_manager, &peer, &msg);
+			log_info!(
+				self.logger,
+				"Refused an offer of payment {} from our provider, already bought for: {}",
+				crate::hex_utils::to_string(&msg.payment_hash.0),
+				describe(&answer)
+			);
+			let _ = self.send(peer, connection, answer);
 			return;
 		}
 		let id = crate::hex_utils::to_string(&msg.id);
@@ -1675,6 +1738,18 @@ impl OnTheFly {
 			.map(|p| (p.intercept_id, format!("{:?}", p.state), format!("{:?}", p.relay)))
 			.collect();
 		Some((format!("{:?}", record.phase), record.funding.is_some(), parts))
+	}
+
+	pub(crate) fn test_owe_at_next_signing(&self, owe: (PaymentHash, u64, u32)) {
+		*self.test_owe_next.lock().expect("lock") = Some(owe);
+	}
+
+	pub(crate) fn test_pause_owed_check(&self, paused: bool) {
+		self.test_owed_check_paused.store(paused, std::sync::atomic::Ordering::Release);
+	}
+
+	pub(crate) fn test_take_owe_next(&self) -> Option<(PaymentHash, u64, u32)> {
+		self.test_owe_next.lock().expect("lock").take()
 	}
 
 	pub(crate) fn test_fault(&self, fault: Option<Blip36TestFault>) {

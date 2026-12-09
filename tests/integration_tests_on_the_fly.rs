@@ -2219,3 +2219,44 @@ async fn a_part_of_a_purchase_is_kept_across_a_restart_and_relayed_with_its_fee(
 	let _ = provider.stop();
 	s.stop();
 }
+
+/// F13, §10 Y (Esra, 2026-12-09, option 1, "refuse until settled"; an approved divergence from
+/// bLIP-36 lines 211 and 213): the wallet has signed for a purchase for a payment, and it isn't
+/// settled. A new offer of that payment is refused with `will_fail_htlc` and not gathered (its
+/// onion is read only to build the failure), and the payment fails at the payer. The record here is locked, on the channel's
+/// own funding, so the 5 s check keeps it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_offer_for_a_payment_already_bought_for_is_refused_and_not_gathered() {
+	let s = setup_wallet(false, Duration::from_secs(600)).await;
+	let invoice = s.invoice(150_000_000);
+	let payment_hash = invoice.payment_hash();
+	let channel = s
+		.customer
+		.list_channels()
+		.into_iter()
+		.find(|c| c.counterparty.node_id == s.provider.node_id())
+		.unwrap();
+	let txid = channel.funding_txo.unwrap().txid;
+	let height = s.customer.status().current_best_block.height;
+	s.customer.blip36_test_save_owed(
+		payment_hash,
+		txid,
+		channel.channel_id,
+		s.provider.node_id(),
+		1_000,
+		height + 500,
+	);
+	s.payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("the offer refused", || refusals_received(&s).len() == 1).await;
+	assert_eq!(refusals_received(&s), vec![s.offers_received()[0].id]);
+	assert!(s.customer.blip36_test_open_offers(payment_hash).is_empty(), "not gathered");
+	assert!(s.customer.blip36_test_offers_complete().is_empty());
+	wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
+	assert_eq!(
+		s.customer.blip36_test_owed().len(),
+		1,
+		"the record stays: {:?}",
+		s.customer.blip36_test_owed()
+	);
+	s.stop();
+}
