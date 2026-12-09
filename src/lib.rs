@@ -958,6 +958,25 @@ impl Node {
 			});
 		}
 
+		{
+			// Blocknil patch (bLIP-36 F13): the fees owed that are not final are checked against
+			// the channels at start and every 5 s, whatever the config, so a state an event
+			// didn't bring is read from the channel and a round that is gone loses its record
+			// (`on_the_fly::owed`). Lists the channels only while such a record exists.
+			let on_the_fly = Arc::clone(&self.on_the_fly);
+			let mut stop_owed = self.stop_sender.subscribe();
+			self.runtime.spawn_cancellable_background_task(async move {
+				let mut interval = tokio::time::interval(held_payments::FALLBACK_TICK);
+				interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+				loop {
+					tokio::select! {
+						_ = stop_owed.changed() => return,
+						_ = interval.tick() => on_the_fly.reconcile_owed().await,
+					}
+				}
+			});
+		}
+
 		if self.config.hold_private_forwards {
 			// Blocknil patch: held payments go out as soon as their client is back (a reconnect,
 			// then retries while the channel is reestablished, which LDK signals with no event) or
@@ -4242,6 +4261,47 @@ impl Node {
 	/// How many bLIP-36 record saves are held back (4/8).
 	pub fn blip36_test_saves_waiting(&self) -> usize {
 		self.on_the_fly.test_saves_waiting()
+	}
+
+	/// F13: at this node's next signing step, saves a fee owed of `fee_msat` for `payment_hash`
+	/// in the transaction being signed, as F12 will.
+	pub fn blip36_test_owe_at_next_signing(
+		&self, payment_hash: lightning::types::payment::PaymentHash, fee_msat: u64,
+		max_cltv_expiry: u32,
+	) {
+		self.on_the_fly.test_owe_at_next_signing((payment_hash, fee_msat, max_cltv_expiry))
+	}
+
+	/// F13: saves a fee owed directly, provisional, as if F12's signing step had.
+	pub fn blip36_test_save_owed(
+		&self, payment_hash: lightning::types::payment::PaymentHash, funding_txid: bitcoin::Txid,
+		channel_id: lightning::ln::types::ChannelId, counterparty_node_id: PublicKey,
+		fee_msat: u64, max_cltv_expiry: u32,
+	) {
+		self.runtime
+			.block_on(self.on_the_fly.owed().save_provisional(
+				payment_hash,
+				funding_txid,
+				channel_id,
+				counterparty_node_id,
+				fee_msat,
+				max_cltv_expiry,
+				crate::held_payments::now_secs(),
+			))
+			.expect("test: the fee owed is saved")
+	}
+
+	/// F13: every fee owed this node holds: payment hash, funding txid, state (`Provisional`,
+	/// `Signed`, `Locked`, `Paid`), fee.
+	pub fn blip36_test_owed(
+		&self,
+	) -> Vec<(lightning::types::payment::PaymentHash, bitcoin::Txid, String, u64)> {
+		self.on_the_fly
+			.owed()
+			.test_all()
+			.into_iter()
+			.map(|o| (o.payment_hash, o.funding_txid, format!("{:?}", o.state), o.fee_msat))
+			.collect()
 	}
 }
 

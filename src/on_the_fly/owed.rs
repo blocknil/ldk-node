@@ -55,16 +55,13 @@
 //! [`OwedRecords::reconcile`] reads the channels under that lock too, so a record saved at the
 //! signing step can't be judged against a view of the channel from before it.
 
-// F13a: the record and its API only; its callers come with F13b (the events and the check), F12
-// (the signing step) and F14 (the claim). Removed with F13b.
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use bitcoin::hashes::{sha256, Hash, HashEngine};
 use bitcoin::secp256k1::PublicKey;
 use bitcoin::Txid;
+use lightning::ln::channel_state::{ChannelDetails, SpliceCandidateStatus};
 use lightning::ln::msgs::DecodeError;
 use lightning::ln::types::ChannelId;
 use lightning::types::payment::PaymentHash;
@@ -215,8 +212,7 @@ fn decode(mut bytes: &[u8]) -> Result<Owed, DecodeError> {
 	})
 }
 
-/// What a channel says about a funding txid, read from its `ChannelDetails` (design F9a; the
-/// reading is F13b's).
+/// What a channel says about a funding txid, read from its [`ChannelDetails`] (design F9a).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ChannelView {
 	/// The channel's funding: a purchase whose txid it is has locked.
@@ -231,6 +227,31 @@ pub(crate) struct ChannelView {
 	/// The negotiated candidates that have not locked: each is past the `tx_signatures`
 	/// exchange, so past the exchange of `commitment_signed`.
 	pub(crate) negotiated: Vec<Txid>,
+}
+
+impl ChannelView {
+	pub(crate) fn from_details(details: &ChannelDetails) -> Self {
+		let mut view = ChannelView {
+			funding_txid: details.funding_txo.map(|outpoint| outpoint.txid),
+			..Default::default()
+		};
+		let candidates =
+			details.splice_details.as_ref().map(|d| d.candidates.as_slice()).unwrap_or(&[]);
+		for candidate in candidates {
+			match &candidate.status {
+				SpliceCandidateStatus::AwaitingSignatures { txid, .. } => {
+					let both = details
+						.pending_splice_signing
+						.as_ref()
+						.map_or(false, |s| s.we_signed && s.they_signed);
+					view.signing = Some((*txid, both));
+				},
+				SpliceCandidateStatus::Negotiated { txid, .. } => view.negotiated.push(*txid),
+				_ => {},
+			}
+		}
+		view
+	}
 }
 
 /// What [`judge`] makes of a record that is not final.
@@ -397,22 +418,22 @@ impl OwedRecords {
 	async fn remove(&self, key: &OwedKey) -> Result<(), io::Error> {
 		#[cfg(test)]
 		self.test_wait_at_write().await;
-		#[cfg(any(test, feature = "blip36-test-peer"))]
-		if self.test_fail_saves.load(std::sync::atomic::Ordering::Acquire) {
-			return Err(io::Error::new(io::ErrorKind::Other, "test: saves fail"));
-		}
 		let store_key = owed_store_key(key);
-		KVStore::remove(&*self.store, NAMESPACE, OWED_NAMESPACE, &store_key, false).await.map_err(
-			|e| {
-				log_error!(
-					self.logger,
-					"Failed to remove the bLIP-36 fee owed {}: {}",
-					store_key,
-					e
-				);
-				e
-			},
-		)?;
+		// Test only: the injected failure stands exactly where the store's own would, so a test
+		// of a refused removal also pins that memory changes only after the store (review N1).
+		#[cfg(any(test, feature = "blip36-test-peer"))]
+		let refused = self.test_fail_saves.load(std::sync::atomic::Ordering::Acquire);
+		#[cfg(not(any(test, feature = "blip36-test-peer")))]
+		let refused = false;
+		let result = if refused {
+			Err(io::Error::new(io::ErrorKind::Other, "test: saves fail"))
+		} else {
+			KVStore::remove(&*self.store, NAMESPACE, OWED_NAMESPACE, &store_key, false).await
+		};
+		result.map_err(|e| {
+			log_error!(self.logger, "Failed to remove the bLIP-36 fee owed {}: {}", store_key, e);
+			e
+		})?;
 		self.records.lock().expect("lock").remove(key);
 		Ok(())
 	}

@@ -237,6 +237,10 @@ pub(crate) struct OnTheFly {
 	/// one per part, as read from its `update_add_htlc`s.
 	#[cfg(feature = "blip36-test-peer")]
 	test_funding_fees: Mutex<HashMap<PaymentHash, Vec<Option<funding_fee::FundingFee>>>>,
+	/// Test only (`blip36-test-peer`), F13: a fee owed to save at this node's next signing step
+	/// (payment hash, fee, max CLTV expiry), standing in for F12 until it is built.
+	#[cfg(feature = "blip36-test-peer")]
+	test_owe_next: Mutex<Option<(PaymentHash, u64, u32)>>,
 	logger: Arc<Logger>,
 }
 
@@ -292,6 +296,8 @@ impl OnTheFly {
 			test_fault: Mutex::new(None),
 			#[cfg(feature = "blip36-test-peer")]
 			test_funding_fees: Mutex::new(HashMap::new()),
+			#[cfg(feature = "blip36-test-peer")]
+			test_owe_next: Mutex::new(None),
 			logger,
 		}
 	}
@@ -636,10 +642,36 @@ impl OnTheFly {
 		self.owed.load().await
 	}
 
-	/// bLIP-36 F13: the fees the wallet owes. Read by F12, F13b and F14, not yet built.
-	#[allow(dead_code)]
+	/// bLIP-36 F13: the fees the wallet owes.
 	pub(crate) fn owed(&self) -> &owed::OwedRecords {
 		&self.owed
+	}
+
+	/// bLIP-36 F13: checks the fees owed that are not final against the channels, as they are
+	/// once any save before it is done (see [`owed::OwedRecords::reconcile`]). At start, on a tick
+	/// and at `SpliceNegotiationFailed`. The channels are listed only if a record needs them.
+	pub(crate) async fn reconcile_owed(&self) {
+		let context = match self.context.get() {
+			Some(context) => context,
+			None => return,
+		};
+		let channels: OnceLock<HashMap<ChannelId, owed::ChannelView>> = OnceLock::new();
+		let view = |channel_id: &ChannelId| {
+			channels
+				.get_or_init(|| {
+					context
+						.channel_manager
+						.list_channels()
+						.iter()
+						.map(|c| (c.channel_id, owed::ChannelView::from_details(c)))
+						.collect()
+				})
+				.get(channel_id)
+				.cloned()
+		};
+		if let Err(e) = self.owed.reconcile(view, now_secs()).await {
+			log_error!(self.logger, "Failed to check the bLIP-36 fees owed: {}", e);
+		}
 	}
 
 	/// Adds bit 561 to our `init`, with the config on.
@@ -1675,6 +1707,14 @@ impl OnTheFly {
 			.map(|p| (p.intercept_id, format!("{:?}", p.state), format!("{:?}", p.relay)))
 			.collect();
 		Some((format!("{:?}", record.phase), record.funding.is_some(), parts))
+	}
+
+	pub(crate) fn test_owe_at_next_signing(&self, owe: (PaymentHash, u64, u32)) {
+		*self.test_owe_next.lock().expect("lock") = Some(owe);
+	}
+
+	pub(crate) fn test_take_owe_next(&self) -> Option<(PaymentHash, u64, u32)> {
+		self.test_owe_next.lock().expect("lock").take()
 	}
 
 	pub(crate) fn test_fault(&self, fault: Option<Blip36TestFault>) {
