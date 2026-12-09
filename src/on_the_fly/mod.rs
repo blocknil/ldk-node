@@ -409,7 +409,8 @@ pub enum Blip36TestFault {
 	/// comes between the queueing and the drain.
 	KeepQueued,
 	/// G7, as a provider: item 8a takes every customer as unable to pay, so a 130 is refused
-	/// for the balance ("channel balance cannot pay the liquidity fees").
+	/// for the balance ("channel balance cannot pay the liquidity fees") and a 128 is never
+	/// refused for it (r13's F9, F10 and F14 tests, which buy with 128 for customers that can).
 	SellBalanceRefused,
 	/// G7, as a provider: a sale adds this many sats less than it would (never under the
 	/// rate's minimum), so the customer's rust-lightning aborts it at `splice_ack` for adding
@@ -2585,21 +2586,23 @@ impl OnTheFly {
 			None => return self.refuse_to_sign(&channel_id, "no payment is negotiated there"),
 		};
 		let (request, sold_sats) = sold;
-		let names_the_hash = matches!(
-			&request.payment_details,
-			lightning::ln::liquidity_ads::PaymentDetails::FromFutureHtlc { payment_hashes }
-				if payment_hashes == &vec![key.1]
-		);
-		if key.0 != customer || !names_the_hash || sold_sats < request.requested_sats {
-			log_error!(
-				self.logger,
-				"The sale being signed on channel {} doesn't match customer {}'s payment {}",
-				channel_id,
-				key.0,
-				key.1
-			);
-			return self.refuse_to_sign(&channel_id, "the sale doesn't match the payment");
-		}
+		// 128, or (G7) 130, naming the hash alone.
+		let sale_type = seller::sale_type(&request, &key.1);
+		let sale_type = match sale_type {
+			Some(sale_type) if key.0 == customer && sold_sats >= request.requested_sats => {
+				sale_type
+			},
+			_ => {
+				log_error!(
+					self.logger,
+					"The sale being signed on channel {} doesn't match customer {}'s payment {}",
+					channel_id,
+					key.0,
+					key.1
+				);
+				return self.refuse_to_sign(&channel_id, "the sale doesn't match the payment");
+			},
+		};
 		// Items 3-5 again: the parts still offered on this connection, held, not near their
 		// expiry, the timer not run out; and they still fit once `sold_sats` is added.
 		let parts =
@@ -2632,7 +2635,10 @@ impl OnTheFly {
 			.counterparty
 			.outbound_htlc_minimum_msat
 			.unwrap_or(channel.next_outbound_htlc_minimum_msat);
+		// G7: with 130 the fee is paid in the splice, so the parts owe nothing and every share is
+		// 0 (stage G design §10 G7); with 128 they owe it all.
 		let shares = seller::fee_owed_msat(&request, feerate).and_then(|fee_msat| {
+			let fee_msat = seller::owed_from_parts_msat(sale_type, fee_msat);
 			Some((fee_msat, seller::split_fee(&amounts, htlc_minimum_msat, fee_msat)?))
 		});
 		let (fee_msat, shares) = match shares {
@@ -2683,12 +2689,13 @@ impl OnTheFly {
 		}
 		log_info!(
 			self.logger,
-			"Signing the sale of {} sats to customer {} for payment {} on channel {} ({}): a fee of {} msat over {} part(s)",
+			"Signing the sale of {} sats to customer {} for payment {} on channel {} ({}), type {}: a fee of {} msat from {} part(s)",
 			sold_sats,
 			customer,
 			key.1,
 			channel_id,
 			txid,
+			sale_type.number(),
 			fee_msat,
 			shares.len()
 		);
@@ -2701,14 +2708,30 @@ impl OnTheFly {
 	/// Whether nothing is left to do for `outcome`: its purchase ended now, or isn't locked (a
 	/// purchase still signed is ended by its funding's fate; a final one stays as it is).
 	async fn end_purchase(&self, key: &Key, outcome: &store::Outcome) -> bool {
-		let end = if outcome.paid() {
-			purchases::PurchaseEnd::Paid
-		} else {
-			purchases::PurchaseEnd::Unpaid
-		};
 		let purchase = (key.0, outcome.funding.funding_txid);
-		self.purchases.end(&purchase, end, Some(outcome.fee_collected_msat)).await
-			|| self.purchases.state(&purchase) != Some(purchases::PurchaseState::Locked)
+		// Only an open purchase is ended; a final one stays as it is.
+		let open = self.purchases.open().into_iter().find(|p| p.key() == purchase);
+		let ended = match open {
+			Some(p) => {
+				let (end, fee_collected_msat) = seller::purchase_end(
+					&p.request,
+					p.funding_feerate_per_kw,
+					outcome.paid(),
+					outcome.fee_collected_msat,
+				);
+				self.purchases.end(&purchase, end, fee_collected_msat).await
+			},
+			None => false,
+		};
+		ended || self.purchases.state(&purchase) != Some(purchases::PurchaseState::Locked)
+	}
+
+	/// bLIP-36 G7: ends a locked 130 purchase paid, with the fee paid in its splice as collected
+	/// ([`seller::purchase_end`]). Whether it ended here.
+	async fn end_paid_in_splice(&self, purchase: &purchases::Purchase) -> bool {
+		let (end, fee_collected_msat) =
+			seller::purchase_end(&purchase.request, purchase.funding_feerate_per_kw, true, 0);
+		self.purchases.end(&purchase.key(), end, fee_collected_msat).await
 	}
 
 	/// A record left D or E with `outcome` (F10's relay, or the margin): its purchase is ended,
@@ -2834,6 +2857,12 @@ impl OnTheFly {
 							txid
 						);
 					}
+					// G7: a 130's fee was paid in its splice, so the lock pays it (stage G design
+					// §10 G7: "once locked it is paid"), before the relay can end it: what the
+					// relay collects is 0 by design. Tried again on the tick if the write fails.
+					if seller::paid_in_splice(&purchase.request) {
+						self.end_paid_in_splice(&purchase).await;
+					}
 					if self.records.mark_funding(&key, &txid, now, |f| {
 						let changed = !f.locked || !f.exchanged;
 						f.locked = true;
@@ -2847,15 +2876,20 @@ impl OnTheFly {
 					// waits for the record's `locked`, set only after the purchase's lock: the
 					// funding locked with nothing to collect. A purchase locked earlier is ended
 					// only by its outcome (review of F9, finding 1).
+					// A 130 is paid all the same (G7: its fee was paid in the splice).
 					let ended_before = purchase.state == purchases::PurchaseState::Signed
 						&& !self
 							.records
 							.get(&key)
 							.is_some_and(|r| r.funding.is_some_and(|f| f.funding_txid == txid));
 					if ended_before {
-						self.purchases
-							.end(&purchase.key(), purchases::PurchaseEnd::Unpaid, Some(0))
-							.await;
+						let (end, fee_collected_msat) = seller::purchase_end(
+							&purchase.request,
+							purchase.funding_feerate_per_kw,
+							false,
+							0,
+						);
+						self.purchases.end(&purchase.key(), end, fee_collected_msat).await;
 					}
 				},
 				Some(FundingPlace::Negotiated) => {
@@ -2866,8 +2900,12 @@ impl OnTheFly {
 					}
 				},
 				Some(FundingPlace::BeingSigned) => {},
-				// A later splice moved the channel's funding on: the lock is a saved fact.
+				// A later splice moved the channel's funding on: the lock is a saved fact. A 130
+				// whose end at the lock wasn't written is paid now (G7).
 				Some(FundingPlace::Gone) if purchase.state == purchases::PurchaseState::Locked => {
+					if seller::paid_in_splice(&purchase.request) {
+						self.end_paid_in_splice(&purchase).await;
+					}
 				},
 				Some(FundingPlace::Gone) | None => {
 					let funded = self

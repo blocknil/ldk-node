@@ -4332,6 +4332,15 @@ impl Node {
 			.collect()
 	}
 
+	/// bLIP-36 G7: the fee collected for the purchase of `funding_txid`, in msat, once final.
+	pub fn blip36_test_purchase_fee_collected(&self, funding_txid: bitcoin::Txid) -> Option<u64> {
+		self.on_the_fly
+			.test_purchases()
+			.into_iter()
+			.find(|p| p.funding_txid == funding_txid)
+			.and_then(|p| p.fee_collected_msat)
+	}
+
 	/// bLIP-36 F9: every save of a purchase fails before its write while set.
 	pub fn blip36_test_fail_purchase_saves(&self, fail: bool) {
 		self.on_the_fly.test_fail_purchase_saves(fail)

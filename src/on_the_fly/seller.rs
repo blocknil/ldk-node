@@ -92,6 +92,57 @@ pub(crate) fn fee_owed_msat(request: &RequestFunds, funding_feerate_per_kw: u32)
 	.map(|fees| fees.total_sat().saturating_mul(1000))
 }
 
+/// bLIP-36 G7 (stage G design §10 G7), at the signing step: the type of the sale `request`
+/// buys for `payment_hash`, 128 or 130 naming that hash alone; `None` for anything else.
+pub(crate) fn sale_type(request: &RequestFunds, payment_hash: &PaymentHash) -> Option<PaymentType> {
+	match &request.payment_details {
+		PaymentDetails::FromFutureHtlc { payment_hashes } if payment_hashes == &[*payment_hash] => {
+			Some(PaymentType::FromFutureHtlc)
+		},
+		PaymentDetails::FromChannelBalanceForFutureHtlc { payment_hashes }
+			if payment_hashes == &[*payment_hash] =>
+		{
+			Some(PaymentType::FromChannelBalanceForFutureHtlc)
+		},
+		_ => None,
+	}
+}
+
+/// bLIP-36 G7 (stage G design §10 G7): what the parts owe of a sale's `fee_msat`: all of it with
+/// 128; nothing with 130, whose fee the customer pays in the splice, so every part's share is 0
+/// and the relay sends `funding_fee { 0, txid }` (bLIP-36 lines 191, 219-221 and 251-253).
+pub(crate) fn owed_from_parts_msat(payment_type: PaymentType, fee_msat: u64) -> u64 {
+	if payment_type == PaymentType::FromChannelBalanceForFutureHtlc {
+		0
+	} else {
+		fee_msat
+	}
+}
+
+/// bLIP-36 G7 (stage G design §10 G7): whether a sale's fee is paid in its splice (130), so its
+/// purchase is paid once the splice locks, whatever the relay collects.
+pub(crate) fn paid_in_splice(request: &RequestFunds) -> bool {
+	matches!(request.payment_details, PaymentDetails::FromChannelBalanceForFutureHtlc { .. })
+}
+
+/// How a locked purchase of `request` ends, and the fee collected it records: with 128 what the
+/// relay collected, paid if it covers the fee owed (`relay_paid`); with 130 (G7, stage G design
+/// §10 G7: "once locked it is paid") paid, with the fee paid in the splice, whatever the relay
+/// collected (0 by design).
+pub(crate) fn purchase_end(
+	request: &RequestFunds, funding_feerate_per_kw: u32, relay_paid: bool,
+	relay_collected_msat: u64,
+) -> (super::purchases::PurchaseEnd, Option<u64>) {
+	use super::purchases::PurchaseEnd;
+	if paid_in_splice(request) {
+		(PurchaseEnd::Paid, fee_owed_msat(request, funding_feerate_per_kw))
+	} else if relay_paid {
+		(PurchaseEnd::Paid, Some(relay_collected_msat))
+	} else {
+		(PurchaseEnd::Unpaid, Some(relay_collected_msat))
+	}
+}
+
 /// bLIP-36 F9, stage F design §10 J: whether `tx`, a splice we sign as the seller, holds nothing
 /// of the customer's: every input is one of `ours` but exactly one (the shared input, the
 /// channel's funding), and every output is one of `ours` (each counted once) but exactly one
@@ -701,6 +752,51 @@ mod tests {
 			requested_sats,
 			PaymentDetails::FromChannelBalanceForFutureHtlc { payment_hashes: vec![HASH] },
 		)
+	}
+
+	/// G7 at the signing step (stage G design §10 G7): a sale of 128 or 130 naming the hash alone
+	/// is signed with its type; any other hash, two hashes, or another type is not.
+	#[test]
+	fn a_sale_is_signed_as_128_or_130_naming_its_hash_alone() {
+		use PaymentType::{FromChannelBalanceForFutureHtlc as T130, FromFutureHtlc as T128};
+		let other = PaymentHash([2; 32]);
+		assert_eq!(sale_type(&request_128(150_000), &HASH), Some(T128));
+		assert_eq!(sale_type(&request_130(150_000), &HASH), Some(T130));
+		assert_eq!(sale_type(&request_128(150_000), &other), None);
+		assert_eq!(sale_type(&request_130(150_000), &other), None);
+		let two = vec![HASH, other];
+		let t128_two = PaymentDetails::FromFutureHtlc { payment_hashes: two.clone() };
+		let t130_two = PaymentDetails::FromChannelBalanceForFutureHtlc { payment_hashes: two };
+		assert_eq!(sale_type(&request(150_000, t128_two), &HASH), None);
+		assert_eq!(sale_type(&request(150_000, t130_two), &HASH), None);
+		assert_eq!(sale_type(&request(150_000, PaymentDetails::FromChannelBalance), &HASH), None);
+	}
+
+	/// G7 (stage G design §10 G7): with 130 the parts owe nothing, so every share is 0, and the
+	/// purchase is paid in the splice; with 128 the parts owe the whole fee.
+	#[test]
+	fn a_130_owes_nothing_from_the_parts_and_is_paid_in_the_splice() {
+		use PaymentType::{FromChannelBalanceForFutureHtlc as T130, FromFutureHtlc as T128};
+		assert_eq!(owed_from_parts_msat(T128, FEE_MSAT), FEE_MSAT);
+		assert_eq!(owed_from_parts_msat(T130, FEE_MSAT), 0);
+		assert_eq!(split_fee(&[5_000, 3_000], 1_000, owed_from_parts_msat(T130, FEE_MSAT)), {
+			Some(vec![0, 0])
+		});
+		assert!(paid_in_splice(&request_130(150_000)));
+		assert!(!paid_in_splice(&request_128(150_000)));
+	}
+
+	/// G7: a locked 130 ends paid with the fee paid in the splice, whatever the relay collected;
+	/// a 128 ends as its relay did, with what it collected.
+	#[test]
+	fn a_locked_130_ends_paid_with_the_fee_paid_in_the_splice() {
+		use super::super::purchases::PurchaseEnd::{Paid, Unpaid};
+		let t130 = request_130(150_000);
+		assert_eq!(purchase_end(&t130, FEERATE, true, 0), (Paid, Some(FEE_MSAT)));
+		assert_eq!(purchase_end(&t130, FEERATE, false, 0), (Paid, Some(FEE_MSAT)));
+		let t128 = request_128(150_000);
+		assert_eq!(purchase_end(&t128, FEERATE, true, FEE_MSAT), (Paid, Some(FEE_MSAT)));
+		assert_eq!(purchase_end(&t128, FEERATE, false, 1_000), (Unpaid, Some(1_000)));
 	}
 
 	#[test]
