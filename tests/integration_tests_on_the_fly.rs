@@ -2471,25 +2471,62 @@ async fn a_paid_mark_that_cant_be_written_is_written_on_the_replay() {
 }
 
 /// F10: a zero share still carries `funding_fee` (line 191), and nothing is relayed before the
-/// lock.
+/// lock. A 128 at a free rate, sold on the absent-figure path (stage H §5, decision 1 (b)): the
+/// provider, the channel's funder, has given its whole side to the customer, so neither side's
+/// balance figure can be computed, and the provider never refuses a 128 on an absent figure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_zero_share_still_carries_funding_fee_and_nothing_goes_before_the_lock() {
 	let s = selling_setup(false, free_rate()).await;
+	let (channel_id, _) = customer_channel(&s);
+	let room_msat = s
+		.provider
+		.list_channels()
+		.into_iter()
+		.find(|c| c.channel_id == channel_id)
+		.unwrap()
+		.next_outbound_htlc_limit_msat;
+	let emptying = s.pay(room_msat);
+	wait_for(
+		&s.customer,
+		"the provider's side paid out",
+		move |e| matches!(e, Event::PaymentReceived { payment_hash, .. } if *payment_hash == emptying),
+	)
+	.await;
+	let (floor, _) = s.provider.blip36_test_seller_feerate_bounds().unwrap();
+	assert_eq!(
+		s.customer.blip36_test_can_buy(&s.provider.node_id(), &channel_id, 150_000, floor),
+		Ok(None),
+		"the figure is absent"
+	);
+	zero_share_relayed(&s, false).await;
+	s.stop();
+}
+
+/// G7: [`a_zero_share_still_carries_funding_fee_and_nothing_goes_before_the_lock`] with 130,
+/// whose every share is 0 (bLIP-36 lines 251-253), for a customer that can pay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_130s_zero_share_carries_funding_fee_and_nothing_goes_before_the_lock() {
+	let s = selling_setup(false, free_rate()).await;
+	zero_share_relayed(&s, true).await;
+	s.stop();
+}
+
+/// Buys a 150,000-sat payment with 130 if `from_balance`, else 128, at a fee of 0; checks nothing
+/// is relayed before the lock, then the part is relayed whole with `funding_fee { 0, txid }`.
+async fn zero_share_relayed(s: &Setup, from_balance: bool) {
 	let payment_hash = s.pay(150_000_000);
 	until("the part offered", || s.parts(payment_hash).len() == 1).await;
-	// Bought with 130 (G7): at a free rate this customer can pay, so item 8a refuses a 128.
-	let (txid, fee_msat) = buy_with(&s, payment_hash, 150_000, true).await;
+	let (txid, fee_msat) = buy_with(s, payment_hash, 150_000, from_balance).await;
 	assert_eq!(fee_msat, 0);
 	tokio::time::sleep(Duration::from_secs(12)).await;
-	let (phase, _, parts) = relay_state(&s, payment_hash);
+	let (phase, _, parts) = relay_state(s, payment_hash);
 	assert_eq!(phase, "Signed");
 	assert_eq!(parts[0].2, "None", "not relayed before the lock");
 	assert!(s.provider.blip36_test_next_hop(parts[0].0).is_some());
 
-	lock_purchase(&s, &s.provider, txid).await;
+	lock_purchase(s, &s.provider, txid).await;
 	wait_for(&s.customer, "the relayed part", is_received_amount(150_000_000)).await;
 	assert_eq!(s.customer.blip36_test_funding_fees(&payment_hash), Some(vec![Some((0, txid))]));
-	s.stop();
 }
 
 /// F10 (S20): while a purchase waits for its relay, another payment of the customer's that fits
