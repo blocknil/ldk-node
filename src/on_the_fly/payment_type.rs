@@ -106,6 +106,16 @@ pub(crate) const DISAGREE_ON_CAN_BUY: &str = "provider refused our 130 while our
 ///
 /// Only for [`Refusal::Cancelled`] and [`Refusal::CantPayAtRealAmounts`], and only if the
 /// provider lists the other type.
+///
+/// Two limits, accepted by Esra (2026-12-09, G7's re-check R1):
+/// - a seller that adds more than requested where we can't pay at that, so our own LDK aborts
+///   ([`Refusal::CantPayAtRealAmounts`]), ends the payment: `can_buy` is read at the amount
+///   requested and still says we can pay;
+/// - our provider decides 130 at the amount it would add, `can_buy` here is at the amount
+///   requested: where the customer keeps a reserve, one between the two has its 130 refused and
+///   this says [`Retry::Disagree`], and the payment fails between our own nodes. Customer
+///   channels keep no reserve (the provider refuses a config that gives one), so the band is
+///   empty; allowing a reserve needs `can_buy` read at the amount the provider adds first.
 pub(crate) fn retry_type(
 	listed: &PaymentTypes, first: PaymentType, refusal: Refusal, can_buy: Option<bool>,
 	we_funded: bool,
