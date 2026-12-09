@@ -1798,6 +1798,9 @@ async fn a_payment_in_three_parts_is_complete_once() {
 	assert_eq!(open.len(), offers.len(), "every offer gathered");
 	assert!(refusals_received(&s).is_empty(), "none refused");
 	let _ = split_payer.stop();
+	s.stop();
+}
+
 /// bLIP-36 F8: the provider's rate in the funding tests: 0.5 % of the amount, plus 668 weight
 /// units at the round's feerate.
 fn sale_rate() -> ldk_node::config::LiquidityAdsRate {
