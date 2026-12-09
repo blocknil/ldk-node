@@ -15,6 +15,8 @@ use std::sync::Mutex;
 use bitcoin::secp256k1::PublicKey;
 use bitcoin::{FeeRate, Txid};
 use lightning::ln::liquidity_ads::{fees, FundingRate, PaymentType, WillFundRates};
+
+use super::payment_type::Refusal;
 use lightning::ln::types::ChannelId;
 use lightning::types::payment::PaymentHash;
 
@@ -36,6 +38,10 @@ pub struct OnTheFlyFundingRequest {
 	pub onchain_share_sat: u64,
 	/// The feerate the wallet proposes for the splice, in sats per 1000 weight units.
 	pub feerate_per_kw: u32,
+	/// How the fee is paid (bLIP-36 stage G, G7): `FromFutureHtlc` (128), out of the payment;
+	/// `FromChannelBalanceForFutureHtlc` (130), out of the wallet's channel balance inside the
+	/// splice, so it is spent once the splice locks, whether or not the payment then arrives.
+	pub payment_type: PaymentType,
 }
 
 /// The policy: `true` lets the wallet ask. With none set the answer is no.
@@ -59,20 +65,28 @@ pub(crate) struct Ask {
 	pub(crate) min_funding_sats: u64,
 	/// `fees(rate, feerate, requested, requested)` in msat: the most the wallet can owe. A
 	/// smaller contribution costs less; a larger one costs the same (the fee is on
-	/// `min(added, requested)`).
+	/// `min(added, requested)`). With type 128 it must fit in the offers ([`fee_fits`]).
 	pub(crate) fee_msat: u64,
 }
 
 /// Why the wallet doesn't ask.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum NoAsk {
-	/// The provider sent no rates, or doesn't list type 128 (`from_future_htlc`).
+	/// The provider sent no rates, or lists neither type 128 (`from_future_htlc`) nor 130
+	/// (`from_channel_balance_for_future_htlc`).
 	NoRates,
+	/// No type the provider lists suits the wallet (bLIP-36 stage G, G7): it lists only 130 and
+	/// the wallet can't pay from its balance, or only 128 and it can (line 219).
+	NoType,
 	/// No rate's range can hold the amount.
 	NoRate,
-	/// The fee doesn't fit in the offers: the provider would reject the request (bLIP-36 lines
-	/// 153-154, stage F's F8 item 7), and bLIP-36 lines 216-217: a fee too high MUST fail.
+	/// With type 128, the fee doesn't fit in the offers: the provider would reject the request
+	/// (bLIP-36 lines 153-154, stage F's F8 item 7), and bLIP-36 lines 216-217: a fee too high
+	/// MUST fail.
 	FeeTooHigh { fee_msat: u64, limit_msat: u64 },
+	/// The provider refused our 130 while our fresh figure says we can pay (Esra, 2026-12-09,
+	/// "strict"; [`super::payment_type::Retry::Disagree`]): no 128 is sent (line 219).
+	Disagree,
 }
 
 /// The wallet's bid for the splice's feerate: 1.25 times its own funding estimate, so a small
@@ -126,7 +140,8 @@ pub(crate) fn purchase_fee(
 }
 
 /// The request for offers of `offers_msat` in all (the `will_add_htlc` amounts), stage F design
-/// §7 F12 steps 1, 2 and 4:
+/// §7 F12 steps 1, 2 and 4 (the type, and with it whether the fee must fit in the offers, is
+/// chosen after, from the fee and the wallet's share: [`fee_fits`]):
 ///
 /// - `needed` is what the channel lacks for the offers to fit as the wallet reads it: the offers
 ///   less `room_msat` (what the provider can still send us), grown so that the reserve we ask
@@ -135,14 +150,17 @@ pub(crate) fn purchase_fee(
 /// - `requested_sats` is the larger of the offers' total (rounded up to a sat: lines 154-155, the
 ///   provider must reject less) and `needed`, raised to the rate's minimum, at the first rate
 ///   whose range holds it;
-/// - the fee at `feerate_per_kw` for `requested_sats` must fit in `fee_limit_msat`, the sum over
-///   the offers of `amount - htlc_minimum`.
+/// - the fee is at `feerate_per_kw` for `requested_sats`.
 pub(crate) fn plan(
 	rates: Option<&WillFundRates>, offers_msat: u64, room_msat: u64, their_reserve_ppm: u64,
-	fee_limit_msat: u64, feerate_per_kw: u32,
+	feerate_per_kw: u32,
 ) -> Result<Ask, NoAsk> {
+	let sold = |rates: &WillFundRates| {
+		rates.payment_types.supports(PaymentType::FromFutureHtlc)
+			|| rates.payment_types.supports(PaymentType::FromChannelBalanceForFutureHtlc)
+	};
 	let rates = match rates {
-		Some(rates) if rates.payment_types.supports(PaymentType::FromFutureHtlc) => rates,
+		Some(rates) if sold(rates) => rates,
 		_ => return Err(NoAsk::NoRates),
 	};
 	let deficit_sats = offers_msat.saturating_sub(room_msat).div_ceil(1000);
@@ -162,13 +180,22 @@ pub(crate) fn plan(
 		.map_err(|()| NoAsk::NoRate)?
 		.total_sat()
 		.saturating_mul(1000);
-	if fee_msat > fee_limit_msat {
-		return Err(NoAsk::FeeTooHigh { fee_msat, limit_msat: fee_limit_msat });
-	}
 	// At least 1: a request with no minimum is refused (`with_funding_request`). An offer made
 	// for a limit that coins don't cure (the HTLC count) has no deficit; the provider rejects it.
 	let min_funding_sats = needed_sats.clamp(1, requested_sats);
 	Ok(Ask { rate, requested_sats, min_funding_sats, fee_msat })
+}
+
+/// Whether `ask`'s fee, paid with `payment_type`, fits: with type 128 it is taken from the offers
+/// and must fit in `fee_limit_msat`, the sum over them of `amount - htlc_minimum` (stage F's F8
+/// item 7); with 130 it is paid from the channel balance, which `can_buy` has checked.
+pub(crate) fn fee_fits(
+	ask: &Ask, payment_type: PaymentType, fee_limit_msat: u64,
+) -> Result<(), NoAsk> {
+	if payment_type == PaymentType::FromFutureHtlc && ask.fee_msat > fee_limit_msat {
+		return Err(NoAsk::FeeTooHigh { fee_msat: ask.fee_msat, limit_msat: fee_limit_msat });
+	}
+	Ok(())
 }
 
 /// How many times the wallet asks for one payment's room: once, and once more inside the
@@ -218,6 +245,12 @@ struct Round {
 	/// What the policy said yes to (fee and on-chain share, msat): an ask that costs no more
 	/// isn't shown to it again (review of F12, M3).
 	approved_msat: Option<u64>,
+	/// The type of the counted ask before this one, and how its round ended (bLIP-36 stage G,
+	/// G7): what the next ask's type follows ([`super::payment_type::retry_type`]). `None`
+	/// before a counted ask ended.
+	before: Option<(Option<PaymentType>, Refusal)>,
+	/// The type of the ask in flight.
+	asked_type: Option<PaymentType>,
 }
 
 /// The wallet's purchases, one per payment hash, in memory: what F12 was handed by the buyer
@@ -239,6 +272,8 @@ impl Rounds {
 			phase: Phase::Waiting,
 			asks: 0,
 			approved_msat: None,
+			before: None,
+			asked_type: None,
 		});
 	}
 
@@ -265,18 +300,37 @@ impl Rounds {
 		ask
 	}
 
-	/// The request for `payment_hash` was handed in on `channel_id`.
-	pub(crate) fn asked(&self, payment_hash: &PaymentHash, channel_id: ChannelId) {
+	/// The request for `payment_hash`, with `payment_type`, was handed in on `channel_id`.
+	pub(crate) fn asked(
+		&self, payment_hash: &PaymentHash, channel_id: ChannelId, payment_type: PaymentType,
+	) {
 		if let Some(r) = self.rounds.lock().expect("lock").get_mut(payment_hash) {
 			r.phase = Phase::Asked(channel_id);
 			r.asks = r.asks.saturating_add(1);
+			r.asked_type = Some(payment_type);
 		}
 	}
 
-	/// The hand-in for `payment_hash` was refused, or its round ended as `ended`. `counted`:
-	/// whether it was counted as an ask (a round that was handed in), so that `Busy` takes it
-	/// back.
-	fn end(r: &mut Round, ended: Ended, counted: bool) -> bool {
+	/// The counted ask before the next one for `payment_hash`: its type (`None` if it was
+	/// refused at hand-in) and how its round ended. `None` for a first ask.
+	pub(crate) fn before(
+		&self, payment_hash: &PaymentHash,
+	) -> Option<(Option<PaymentType>, Refusal)> {
+		self.rounds.lock().expect("lock").get(payment_hash).and_then(|r| r.before)
+	}
+
+	/// No more asks for `payment_hash`: its offers wait for the deadline.
+	pub(crate) fn done(&self, payment_hash: &PaymentHash) {
+		if let Some(r) = self.rounds.lock().expect("lock").get_mut(payment_hash) {
+			r.phase = Phase::Done;
+		}
+	}
+
+	/// The hand-in for `payment_hash` was refused, or its round ended as `ended`, `refusal` as
+	/// far as the type goes. `counted`: whether it was counted as an ask (a round that was
+	/// handed in), so that `Busy` takes it back.
+	fn end(r: &mut Round, ended: Ended, refusal: Refusal, counted: bool) -> bool {
+		let asked_type = r.asked_type.take();
 		match ended {
 			Ended::Gone => return false,
 			Ended::Busy => {
@@ -289,6 +343,7 @@ impl Rounds {
 				if !counted {
 					r.asks = r.asks.saturating_add(1);
 				}
+				r.before = Some((asked_type, refusal));
 				r.phase = if r.asks < MAX_ASKS { Phase::Waiting } else { Phase::Done };
 			},
 		}
@@ -358,18 +413,19 @@ impl Rounds {
 	pub(crate) fn refused(&self, payment_hash: &PaymentHash, ended: Ended) {
 		let mut rounds = self.rounds.lock().expect("lock");
 		if let Some(r) = rounds.get_mut(payment_hash) {
-			if r.phase == Phase::Waiting && !Self::end(r, ended, false) {
+			if r.phase == Phase::Waiting && !Self::end(r, ended, Refusal::Interrupted, false) {
 				rounds.remove(payment_hash);
 			}
 		}
 	}
 
 	/// A splice negotiation on `channel_id` failed: our round there, if one was asked and not
-	/// signed, ends as `ended`. A round signed there whose txid is not among `live_txids` (the
+	/// signed, ends as `ended`, and as `refusal` unless the provider had cancelled it
+	/// ([`Refusal::Cancelled`]). A round signed there whose txid is not among `live_txids` (the
 	/// channel's candidates that can still confirm) is forgotten: its splice is gone, and the
 	/// provider may be asked for the next payment (review of F12, B2). Returns its hash.
 	pub(crate) fn negotiation_failed(
-		&self, channel_id: &ChannelId, ended: Ended, live_txids: &[Txid],
+		&self, channel_id: &ChannelId, ended: Ended, refusal: Refusal, live_txids: &[Txid],
 	) -> Option<PaymentHash> {
 		let mut rounds = self.rounds.lock().expect("lock");
 		let signed_gone = rounds.iter().find_map(|(hash, r)| match r.phase {
@@ -393,7 +449,9 @@ impl Rounds {
 			})?
 			.0;
 		let r = rounds.get_mut(&hash).expect("found");
-		if !Self::end(r, ended, true) {
+		let refusal =
+			if r.phase == Phase::Cancelling(*channel_id) { Refusal::Cancelled } else { refusal };
+		if !Self::end(r, ended, refusal, true) {
 			rounds.remove(&hash);
 		}
 		Some(hash)
@@ -484,20 +542,24 @@ mod tests {
 	const T128: &[PaymentType] = &[PaymentType::FromFutureHtlc];
 
 	#[test]
-	fn no_rates_or_no_type_128_is_no_ask() {
-		assert_eq!(plan(None, 150_000_000, 0, 0, u64::MAX, 253), Err(NoAsk::NoRates));
+	fn no_rates_or_neither_type_128_nor_130_is_no_ask() {
+		assert_eq!(plan(None, 150_000_000, 0, 0, 253), Err(NoAsk::NoRates));
 		let only_130 = rates(
 			vec![rate(10_000, 1_000_000, 100, 0)],
 			&[PaymentType::FromChannelBalanceForFutureHtlc],
 		);
-		assert_eq!(plan(Some(&only_130), 150_000_000, 0, 0, u64::MAX, 253), Err(NoAsk::NoRates));
+		// G7: a provider that sells 130 only is asked (the type is chosen after the plan).
+		assert!(plan(Some(&only_130), 150_000_000, 0, 0, 253).is_ok());
+		let neither =
+			rates(vec![rate(10_000, 1_000_000, 100, 0)], &[PaymentType::FromChannelBalance]);
+		assert_eq!(plan(Some(&neither), 150_000_000, 0, 0, 253), Err(NoAsk::NoRates));
 	}
 
 	#[test]
 	fn the_amount_is_the_offers_total_rounded_up_at_the_first_rate_that_holds_it() {
 		let r = rates(vec![rate(10_000, 100_000, 100, 0), rate(100_000, 1_000_000, 50, 0)], T128);
 		// 150,000.001 sats offered, 50,000 sats of room: 100,001 needed, 150,001 asked.
-		let ask = plan(Some(&r), 150_000_001, 50_000_000, 0, u64::MAX, 253).unwrap();
+		let ask = plan(Some(&r), 150_000_001, 50_000_000, 0, 253).unwrap();
 		assert_eq!(ask.rate, r.funding_rates[1], "the first rate whose range holds it");
 		assert_eq!(ask.requested_sats, 150_001);
 		assert_eq!(ask.min_funding_sats, 100_001);
@@ -508,7 +570,7 @@ mod tests {
 	#[test]
 	fn the_amount_is_raised_to_the_rates_minimum() {
 		let r = rates(vec![rate(200_000, 1_000_000, 0, 0)], T128);
-		let ask = plan(Some(&r), 150_000_000, 0, 0, u64::MAX, 253).unwrap();
+		let ask = plan(Some(&r), 150_000_000, 0, 0, 253).unwrap();
 		assert_eq!(ask.requested_sats, 200_000);
 		assert_eq!(ask.min_funding_sats, 150_000, "the minimum is what the channel lacks");
 	}
@@ -517,7 +579,7 @@ mod tests {
 	fn the_reserve_asked_of_the_provider_grows_what_is_needed() {
 		let r = rates(vec![rate(1, 10_000_000, 0, 0)], T128);
 		// 1% reserve: 99,000 sats short needs 100,000 added.
-		let ask = plan(Some(&r), 99_000_000, 0, 10_000, u64::MAX, 253).unwrap();
+		let ask = plan(Some(&r), 99_000_000, 0, 10_000, 253).unwrap();
 		assert_eq!(ask.min_funding_sats, 100_000);
 		assert_eq!(ask.requested_sats, 100_000, "more than the offers' total");
 	}
@@ -525,25 +587,30 @@ mod tests {
 	#[test]
 	fn no_rate_holds_it() {
 		let r = rates(vec![rate(10_000, 100_000, 0, 0)], T128);
-		assert_eq!(plan(Some(&r), 150_000_000, 0, 0, u64::MAX, 253), Err(NoAsk::NoRate));
+		assert_eq!(plan(Some(&r), 150_000_000, 0, 0, 253), Err(NoAsk::NoRate));
 	}
 
 	#[test]
 	fn a_fee_over_what_the_offers_can_pay_is_no_ask_at_the_boundary() {
 		let r = rates(vec![rate(1, 1_000_000, 0, 1_000)], T128);
 		// 1,000 base + 400 * 253 / 1,000 = 101: 1,101,000 msat.
-		let ok = plan(Some(&r), 150_000_000, 0, 0, 1_101_000, 253).unwrap();
-		assert_eq!(ok.fee_msat, 1_101_000, "equal: asks");
+		let ok = plan(Some(&r), 150_000_000, 0, 0, 253).unwrap();
+		assert_eq!(ok.fee_msat, 1_101_000);
+		let t128 = PaymentType::FromFutureHtlc;
+		assert_eq!(fee_fits(&ok, t128, 1_101_000), Ok(()), "equal: asks");
 		assert_eq!(
-			plan(Some(&r), 150_000_000, 0, 0, 1_100_999, 253),
+			fee_fits(&ok, t128, 1_100_999),
 			Err(NoAsk::FeeTooHigh { fee_msat: 1_101_000, limit_msat: 1_100_999 })
 		);
+		// G7: with 130 the fee is paid from the balance, not the offers: no limit from them.
+		let t130 = PaymentType::FromChannelBalanceForFutureHtlc;
+		assert_eq!(fee_fits(&ok, t130, 0), Ok(()));
 	}
 
 	#[test]
 	fn room_enough_still_asks_with_a_minimum_of_one() {
 		let r = rates(vec![rate(1, 1_000_000, 0, 0)], T128);
-		let ask = plan(Some(&r), 150_000_000, 200_000_000, 0, u64::MAX, 253).unwrap();
+		let ask = plan(Some(&r), 150_000_000, 200_000_000, 0, 253).unwrap();
 		assert_eq!((ask.requested_sats, ask.min_funding_sats), (150_000, 1));
 	}
 
@@ -585,7 +652,7 @@ mod tests {
 		assert_eq!(ask.len(), 2, "one per provider: {ask:?}");
 		assert!(ask.iter().any(|(_, p)| *p == node(2)));
 		let first = ask.iter().find(|(_, p)| *p == node(1)).unwrap().0;
-		rounds.asked(&first, CH);
+		rounds.asked(&first, CH, PaymentType::FromFutureHtlc);
 		assert!(rounds.to_ask().iter().all(|(_, p)| *p != node(1)), "the provider is busy");
 		// Handed again: left as it is.
 		rounds.handed(first, node(1));
@@ -602,16 +669,19 @@ mod tests {
 		rounds.handed(h(1), node(1));
 		rounds.refused(&h(1), Ended::Busy);
 		assert_eq!(rounds.phase(&h(1)), Some(Phase::Waiting));
-		rounds.asked(&h(1), CH);
+		rounds.asked(&h(1), CH, PaymentType::FromFutureHtlc);
 		// The provider started its own splice first.
-		assert_eq!(rounds.negotiation_failed(&CH, Ended::Busy, &[]), Some(h(1)));
+		assert_eq!(
+			rounds.negotiation_failed(&CH, Ended::Busy, Refusal::Interrupted, &[]),
+			Some(h(1))
+		);
 		assert_eq!(rounds.phase(&h(1)), Some(Phase::Waiting));
 		// Two real failures still allowed.
-		rounds.asked(&h(1), CH);
-		rounds.negotiation_failed(&CH, Ended::Over, &[]);
+		rounds.asked(&h(1), CH, PaymentType::FromFutureHtlc);
+		rounds.negotiation_failed(&CH, Ended::Over, Refusal::Interrupted, &[]);
 		assert_eq!(rounds.phase(&h(1)), Some(Phase::Waiting), "asked once more");
-		rounds.asked(&h(1), CH);
-		rounds.negotiation_failed(&CH, Ended::Over, &[]);
+		rounds.asked(&h(1), CH, PaymentType::FromFutureHtlc);
+		rounds.negotiation_failed(&CH, Ended::Over, Refusal::Interrupted, &[]);
 		assert_eq!(rounds.phase(&h(1)), Some(Phase::Done), "asked twice");
 		assert!(rounds.to_ask().is_empty());
 	}
@@ -627,12 +697,15 @@ mod tests {
 		rounds.refused(&h(2), Ended::Gone);
 		assert_eq!(rounds.phase(&h(2)), None);
 		rounds.handed(h(3), node(1));
-		rounds.asked(&h(3), CH);
-		assert_eq!(rounds.negotiation_failed(&CH, Ended::Gone, &[]), Some(h(3)));
+		rounds.asked(&h(3), CH, PaymentType::FromFutureHtlc);
+		assert_eq!(
+			rounds.negotiation_failed(&CH, Ended::Gone, Refusal::Interrupted, &[]),
+			Some(h(3))
+		);
 		assert_eq!(rounds.phase(&h(3)), None);
 		rounds.handed(h(4), node(2));
 		rounds.handed(h(5), node(2));
-		rounds.asked(&h(5), CH);
+		rounds.asked(&h(5), CH, PaymentType::FromFutureHtlc);
 		assert_eq!(rounds.provider_gone(&node(2)), vec![(node(2), CH)], "asked: taken back");
 		assert_eq!(rounds.phase(&h(4)), None);
 		assert_eq!(rounds.phase(&h(5)), None);
@@ -642,14 +715,14 @@ mod tests {
 		assert_eq!(rounds.phase(&h(6)), None, "not our provider now");
 		assert_eq!(rounds.phase(&h(7)), Some(Phase::Waiting));
 		// A failure on a channel with no round of ours.
-		assert_eq!(rounds.negotiation_failed(&CH, Ended::Over, &[]), None);
+		assert_eq!(rounds.negotiation_failed(&CH, Ended::Over, Refusal::Interrupted, &[]), None);
 	}
 
 	#[test]
 	fn a_signed_round_outlives_a_disconnect_and_a_provider_change_and_ends_when_claimed() {
 		let rounds = Rounds::new();
 		rounds.handed(h(1), node(1));
-		rounds.asked(&h(1), CH);
+		rounds.asked(&h(1), CH, PaymentType::FromFutureHtlc);
 		assert!(rounds.begin_signing(&h(1), &CH, &node(1)));
 		assert!(rounds.signed(&h(1), tx(), 900));
 		let signed = Phase::Signed { channel_id: CH, txid: tx(), max_cltv_expiry: 900 };
@@ -657,7 +730,11 @@ mod tests {
 		assert!(rounds.keep_provider(None).is_empty());
 		assert_eq!(rounds.phase(&h(1)), Some(signed));
 		assert_eq!(rounds.cancelled(&CH, &[h(1)]), None, "never cancelled once signed");
-		assert_eq!(rounds.negotiation_failed(&CH, Ended::Over, &[tx()]), None, "tx() may confirm");
+		assert_eq!(
+			rounds.negotiation_failed(&CH, Ended::Over, Refusal::Interrupted, &[tx()]),
+			None,
+			"tx() may confirm"
+		);
 		rounds.handed(h(2), node(1));
 		assert!(rounds.to_ask().is_empty(), "the second waits for the first to be claimed");
 		assert_eq!(rounds.forget(&h(1)), Some(signed));
@@ -669,12 +746,15 @@ mod tests {
 		let rounds = Rounds::new();
 		for b in [1, 2] {
 			rounds.handed(h(b), node(b));
-			rounds.asked(&h(b), ChannelId([b; 32]));
+			rounds.asked(&h(b), ChannelId([b; 32]), PaymentType::FromFutureHtlc);
 			assert!(rounds.begin_signing(&h(b), &ChannelId([b; 32]), &node(b)));
 			assert!(rounds.signed(&h(b), tx(), 900));
 		}
 		// The splice failed after we signed: tx() is no longer a candidate.
-		assert_eq!(rounds.negotiation_failed(&ChannelId([1; 32]), Ended::Over, &[]), Some(h(1)));
+		assert_eq!(
+			rounds.negotiation_failed(&ChannelId([1; 32]), Ended::Over, Refusal::Interrupted, &[]),
+			Some(h(1))
+		);
 		assert_eq!(rounds.phase(&h(1)), None);
 		rounds.handed(h(3), node(1));
 		assert_eq!(rounds.to_ask(), vec![(h(3), node(1))], "the provider is free again");
@@ -689,7 +769,7 @@ mod tests {
 		let rounds = Rounds::new();
 		rounds.handed(h(1), node(1));
 		assert!(!rounds.begin_signing(&h(1), &CH, &node(1)), "not asked");
-		rounds.asked(&h(1), CH);
+		rounds.asked(&h(1), CH, PaymentType::FromFutureHtlc);
 		assert!(!rounds.begin_signing(&h(1), &CH, &node(2)), "another provider");
 		assert!(!rounds.begin_signing(&h(1), &ChannelId([6; 32]), &node(1)), "another channel");
 		assert!(rounds.begin_signing(&h(1), &CH, &node(1)));
@@ -698,16 +778,22 @@ mod tests {
 		assert!(rounds.to_ask().is_empty(), "busy while signing");
 		assert_eq!(rounds.cancelled(&CH, &[h(1)]), Some(h(1)), "the cancel still lands");
 		assert!(!rounds.signed(&h(1), tx(), 900), "so the step cancels");
-		assert_eq!(rounds.negotiation_failed(&CH, Ended::Over, &[]), Some(h(1)));
+		assert_eq!(
+			rounds.negotiation_failed(&CH, Ended::Over, Refusal::Interrupted, &[]),
+			Some(h(1))
+		);
 		assert_eq!(rounds.phase(&h(1)), Some(Phase::Waiting));
 		// A cancel from the step itself (its fee, its save): the failure ends the round while
 		// it is still Signing, and the provider is free (re-check of F12, m2).
-		rounds.asked(&h(1), CH);
+		rounds.asked(&h(1), CH, PaymentType::FromFutureHtlc);
 		assert!(rounds.begin_signing(&h(1), &CH, &node(1)));
-		assert_eq!(rounds.negotiation_failed(&CH, Ended::Over, &[]), Some(h(1)));
+		assert_eq!(
+			rounds.negotiation_failed(&CH, Ended::Over, Refusal::Interrupted, &[]),
+			Some(h(1))
+		);
 		assert_eq!(rounds.phase(&h(1)), Some(Phase::Done), "its second ask");
 		// Forgotten while saving (the deadline, a change of provider): not signed either.
-		rounds.asked(&h(1), CH);
+		rounds.asked(&h(1), CH, PaymentType::FromFutureHtlc);
 		assert!(rounds.begin_signing(&h(1), &CH, &node(1)));
 		assert_eq!(rounds.keep_provider(None), vec![(node(1), CH)]);
 		assert!(!rounds.signed(&h(1), tx(), 900));
@@ -750,12 +836,45 @@ mod tests {
 		);
 	}
 
+	/// G7: what the next ask's type follows is the counted ask before it: its type and how it
+	/// ended, a cancel by the provider counting as [`Refusal::Cancelled`] whatever LDK's reason.
+	#[test]
+	fn a_round_remembers_its_type_and_how_it_ended() {
+		let rounds = Rounds::new();
+		let (t128, t130) =
+			(PaymentType::FromFutureHtlc, PaymentType::FromChannelBalanceForFutureHtlc);
+		rounds.handed(h(1), node(1));
+		assert_eq!(rounds.before(&h(1)), None, "a first ask");
+		// A busy round is not counted, and leaves nothing to follow.
+		rounds.asked(&h(1), CH, t130);
+		rounds.negotiation_failed(&CH, Ended::Busy, Refusal::Interrupted, &[]);
+		assert_eq!(rounds.before(&h(1)), None);
+		// Cancelled by the provider: Cancelled, whatever reason LDK gave the end.
+		rounds.asked(&h(1), CH, t130);
+		assert_eq!(rounds.cancelled(&CH, &[h(1)]), Some(h(1)));
+		rounds.negotiation_failed(&CH, Ended::Over, Refusal::Interrupted, &[]);
+		assert_eq!(rounds.before(&h(1)), Some((Some(t130), Refusal::Cancelled)));
+		assert_eq!(rounds.phase(&h(1)), Some(Phase::Waiting));
+		// The second ask, ended by our own abort: recorded as given, and no third.
+		rounds.asked(&h(1), CH, t128);
+		rounds.negotiation_failed(&CH, Ended::Over, Refusal::CantPayAtRealAmounts, &[]);
+		assert_eq!(rounds.before(&h(1)), Some((Some(t128), Refusal::CantPayAtRealAmounts)));
+		assert_eq!(rounds.phase(&h(1)), Some(Phase::Done));
+		// Refused at hand-in: counted, with no type.
+		rounds.handed(h(2), node(1));
+		rounds.refused(&h(2), Ended::Over);
+		assert_eq!(rounds.before(&h(2)), Some((None, Refusal::Interrupted)));
+		// Done: no more asks.
+		rounds.done(&h(2));
+		assert_eq!(rounds.phase(&h(2)), Some(Phase::Done));
+	}
+
 	#[test]
 	fn a_cancel_names_only_a_round_asked_on_its_channel() {
 		let rounds = Rounds::new();
 		rounds.handed(h(1), node(1));
 		assert_eq!(rounds.cancelled(&CH, &[h(1)]), None, "not asked");
-		rounds.asked(&h(1), CH);
+		rounds.asked(&h(1), CH, PaymentType::FromFutureHtlc);
 		assert_eq!(rounds.cancelled(&ChannelId([6; 32]), &[h(1)]), None, "another channel");
 		assert_eq!(rounds.cancelled(&CH, &[h(9)]), None, "another hash");
 		assert_eq!(rounds.cancelled(&CH, &[h(9), h(1)]), Some(h(1)));
@@ -764,7 +883,10 @@ mod tests {
 		assert_eq!(rounds.cancelled(&CH, &[h(1)]), None, "once");
 		rounds.handed(h(2), node(1));
 		assert!(rounds.to_ask().is_empty(), "the provider is busy while it is taken back");
-		assert_eq!(rounds.negotiation_failed(&CH, Ended::Over, &[]), Some(h(1)));
+		assert_eq!(
+			rounds.negotiation_failed(&CH, Ended::Over, Refusal::Interrupted, &[]),
+			Some(h(1))
+		);
 		assert_eq!(rounds.phase(&h(1)), Some(Phase::Waiting), "may ask once more");
 	}
 }
