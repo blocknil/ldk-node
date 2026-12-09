@@ -2204,4 +2204,206 @@ async fn a_part_of_a_purchase_is_kept_across_a_restart_and_relayed_with_its_fee(
 	);
 	let _ = provider.stop();
 	s.stop();
+
+/// bLIP-36 F9's gate: where a test holds a sale in phase C.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Held {
+	/// The request answered, our coins not yet chosen, rust-lightning not yet told.
+	BeforeTheAccept,
+	/// Accepted and negotiated, at the signing step, not signed.
+	AtSigning,
+}
+
+/// A sale held in phase C at `at`: the provider sells (policy yes), the customer asks for 150,000
+/// sats for its offered payment `wait` after the offer, and the provider waits at `at`. The setup, the hash, its part,
+/// the customer's channel and the provider's spendable on-chain balance before the request.
+async fn held_sale(
+	at: Held, wait: Duration,
+) -> (Setup, PaymentHash, InterceptId, ldk_node::lightning::ln::types::ChannelId, u64) {
+	let (s, payment_hash, part, channel_id, floor) = offered_for_sale(Some(true)).await;
+	tokio::time::sleep(wait).await;
+	match at {
+		Held::BeforeTheAccept => s.provider.blip36_test_hold_sales_before_accept(true),
+		Held::AtSigning => s.provider.blip36_test_hold_sales_at_signing(true),
+	}
+	let coins_before = s.provider.list_balances().spendable_onchain_balance_sats;
+	s.customer
+		.blip36_test_request_funding(
+			&s.provider.node_id(),
+			&channel_id,
+			payment_hash,
+			150_000,
+			floor,
+		)
+		.unwrap();
+	until("the sale to be held", || s.provider.blip36_test_sales_held() == 1).await;
+	(s, payment_hash, part, channel_id, coins_before)
+}
+
+/// Lets a held sale go (while it is held, the provider's event handling waits, and with it the
+/// fail-backs to the payer), then checks what every way out of phase C leaves: nothing broadcast, the
+/// provider's coins free again, and the channel usable (a payment that fits goes through).
+async fn released_and_clean(
+	s: &Setup, at: Held, channel_id: &ldk_node::lightning::ln::types::ChannelId, coins_before: u64,
+	connected: bool,
+) {
+	s.provider.blip36_test_hold_sales_before_accept(false);
+	s.provider.blip36_test_hold_sales_at_signing(false);
+	until("the held sale to go", || s.provider.blip36_test_sales_held() == 0).await;
+	if at == Held::BeforeTheAccept && connected {
+		// The accept finds the hash gone: rejected, with the cancel, and never accepted. The
+		// customer then gives its request up (its `tx_abort`), which ends the quiescence.
+		until("the cancel", || cancels_received(s) >= 1).await;
+		s.customer.blip36_test_end_request(&s.provider.node_id(), channel_id).unwrap();
+	}
+	until("the provider's coins to be released", || {
+		s.provider.list_balances().spendable_onchain_balance_sats == coins_before
+	})
+	.await;
+	let mempool = s._bitcoind.client.get_raw_mempool().unwrap().into_model().unwrap();
+	assert!(mempool.0.is_empty(), "nothing broadcast: {:?}", mempool);
+	reconnect(&s.provider, &[&s.customer]).await;
+	let fits = s.pay(10_000_000);
+	wait_for_within(
+		&s.customer,
+		"a payment that fits",
+		Duration::from_secs(60),
+		|e| matches!(e, Event::PaymentReceived { payment_hash, .. } if *payment_hash == fits),
+	)
+	.await;
+}
+
+/// bLIP-36 F9's gate, lines 164-167: the hash's timer runs out while its sale is in phase C,
+/// before our accept and at the signing step. The payment fails back, the round is never signed,
+/// and the coins and the channel are free again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_timer_in_phase_c_fails_the_hash_and_the_sale() {
+	for at in [Held::BeforeTheAccept, Held::AtSigning] {
+		// The request is sent 75 s into the 90 s timer, so that the timer runs out while the
+		// sale is held, before the customer's own wait for our answer ends (about 60 s of
+		// quiescence, then it disconnects).
+		let (s, payment_hash, part, channel_id, coins_before) =
+			held_sale(at, Duration::from_secs(75)).await;
+		until_within("the timer to fail the part", Duration::from_secs(150), || {
+			s.provider.blip36_test_next_hop(part).is_none()
+		})
+		.await;
+		assert_eq!(s.parts(payment_hash)[0].2, "Ended", "{:?}", at);
+		released_and_clean(&s, at, &channel_id, coins_before, true).await;
+		wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
+		s.stop();
+	}
+}
+
+/// bLIP-36 F9's gate, lines 200-202: the customer disconnects while its sale is in phase C.
+/// Every offered part fails back, and the sale ends as above.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disconnect_in_phase_c_fails_the_hash_and_the_sale() {
+	for at in [Held::BeforeTheAccept, Held::AtSigning] {
+		let (s, payment_hash, part, channel_id, coins_before) = held_sale(at, Duration::ZERO).await;
+		s.provider.disconnect(s.customer.node_id()).unwrap();
+		until("the disconnect to fail the part", || {
+			s.provider.blip36_test_next_hop(part).is_none()
+		})
+		.await;
+		assert_eq!(s.parts(payment_hash)[0].2, "Ended", "{:?}", at);
+		released_and_clean(&s, at, &channel_id, coins_before, false).await;
+		wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
+		s.stop();
+	}
+}
+
+/// bLIP-36 F9's gate, lines 140-144 and 226: the customer refuses its part with `will_fail_htlc`
+/// while the sale is in phase C (before its own `commitment_signed`, where it still may). The part
+/// fails back and the sale ends as above.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_will_fail_in_phase_c_fails_the_part_and_the_sale() {
+	for at in [Held::BeforeTheAccept, Held::AtSigning] {
+		let (s, payment_hash, part, channel_id, coins_before) = held_sale(at, Duration::ZERO).await;
+		let offer = offer_for(&s, payment_hash, part);
+		assert!(s.customer.blip36_test_send_will_fail(
+			s.provider.node_id(),
+			offer.id,
+			payment_hash,
+			vec![1; 32],
+			None
+		));
+		until("the refusal to fail the part", || s.provider.blip36_test_next_hop(part).is_none())
+			.await;
+		assert_eq!(s.parts(payment_hash)[0].2, "Ended", "{:?}", at);
+		released_and_clean(&s, at, &channel_id, coins_before, true).await;
+		wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
+		s.stop();
+	}
+}
+
+/// bLIP-36 F9's gate, lines 200-202: the provider closes the customer's channel while the sale is
+/// in phase C. Every offered part fails back, nothing but the close is broadcast, and the coins
+/// chosen for the sale (at the signing step) are free again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_close_in_phase_c_fails_the_hash_and_the_sale() {
+	for at in [Held::BeforeTheAccept, Held::AtSigning] {
+		let (s, payment_hash, part, _, coins_before) = held_sale(at, Duration::ZERO).await;
+		let channel = s
+			.provider
+			.list_channels()
+			.into_iter()
+			.find(|c| c.counterparty.node_id == s.customer.node_id())
+			.unwrap();
+		s.provider
+			.force_close_channel(&channel.user_channel_id, s.customer.node_id(), None)
+			.unwrap();
+		// The close's `ChannelClosed` is an event, handled once the held one lets go.
+		s.provider.blip36_test_hold_sales_before_accept(false);
+		s.provider.blip36_test_hold_sales_at_signing(false);
+		until("the held sale to go", || s.provider.blip36_test_sales_held() == 0).await;
+		until("the close to fail the part", || s.provider.blip36_test_next_hop(part).is_none())
+			.await;
+		assert_eq!(s.parts(payment_hash)[0].2, "Ended", "{:?}", at);
+		until("the provider's coins to be released", || {
+			s.provider.list_balances().spendable_onchain_balance_sats == coins_before
+		})
+		.await;
+		let mempool = s._bitcoind.client.get_raw_mempool().unwrap().into_model().unwrap();
+		assert_eq!(mempool.0.len(), 1, "{:?}: only the close is broadcast: {:?}", at, mempool);
+		wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
+		s.stop();
+	}
+}
+
+/// bLIP-36 F9's gate, lines 200-202 and design §10 (what was offered is failed at restart): the
+/// provider stops while the sale is in phase C, which is saved as phase B. The held handling is
+/// let go during the stop. At start every part is ended, the payment fails back, and the coins
+/// and the channel are free again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_in_phase_c_fails_the_hash_and_the_sale() {
+	for at in [Held::BeforeTheAccept, Held::AtSigning] {
+		let (s, payment_hash, _, channel_id, coins_before) = held_sale(at, Duration::ZERO).await;
+		tokio::task::block_in_place(|| {
+			std::thread::scope(|scope| {
+				scope.spawn(|| {
+					// Once the stop has begun (its peers disconnected), the held handling may go on.
+					std::thread::sleep(Duration::from_secs(3));
+					s.provider.blip36_test_hold_sales_before_accept(false);
+					s.provider.blip36_test_hold_sales_at_signing(false);
+				});
+				s.provider.stop().unwrap();
+			})
+		});
+		s.provider.start().unwrap();
+		assert!(
+			s.parts(payment_hash).iter().all(|(_, _, state)| state == "Ended"),
+			"{:?}: ended by start at the latest",
+			at
+		);
+		reconnect(&s.provider, &[&s.payer, &s.customer]).await;
+		until("the channels to be usable again", || {
+			s.payer.list_channels().iter().all(|c| c.is_usable)
+				&& s.customer.list_channels().iter().all(|c| c.is_usable)
+		})
+		.await;
+		released_and_clean(&s, at, &channel_id, coins_before, false).await;
+		wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
+		s.stop();
+	}
 }
