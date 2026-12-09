@@ -9,8 +9,8 @@
 //! (stage D; infra `docs/notes/blip36-stage-d-design.md` §13). Needs the `blip36-test-peer`
 //! feature, which no release build has:
 //! `cargo test --features blip36-test-peer --test integration_tests_on_the_fly`.
-//! Runs side by side (other sessions' regtests) pick their node ports apart by process id; to be
-//! sure, give each session its own `LDK_NODE_TEST_PORT_BASE`, a multiple of 2000 from 20000 to 46000.
+//! Runs side by side (other sessions' regtests) each claim their own block of node ports
+//! (`tests/common/mod.rs`, `first_test_port`); `LDK_NODE_TEST_PORT_BASE` only says which block to try first.
 
 #![cfg(all(feature = "blip36-test-peer", not(feature = "uniffi")))]
 
@@ -292,6 +292,18 @@ async fn wait_for_within(
 		}
 		println!("{} skipping {:?} while waiting for {}", node.node_id(), event, what);
 	}
+}
+
+/// Two runs side by side never share a block of node ports: a claimed block is held until its
+/// listener is dropped, and the next claim moves on.
+#[test]
+fn two_claims_of_regtest_ports_never_share_a_block() {
+	let (first, held) = common::claim_port_block(3, 6);
+	let (second, _) = common::claim_port_block(3, 6);
+	assert_ne!(first, second, "a held block is not claimed again");
+	drop(held);
+	let (again, _) = common::claim_port_block((first / 2000 - 10) as u16, 6);
+	assert_eq!(again, first, "a block let go can be claimed");
 }
 
 /// A payer with a channel of 1,000,000 sats to the provider; the provider with a channel of

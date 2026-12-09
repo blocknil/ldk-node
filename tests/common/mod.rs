@@ -21,11 +21,12 @@ pub(crate) mod lnd;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::future::Future;
+use std::net::TcpListener;
 use std::path::PathBuf;
 #[cfg(hrn_tests)]
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use bitcoin::hashes::hex::FromHex;
@@ -435,33 +436,75 @@ pub(crate) fn random_storage_path() -> PathBuf {
 
 static NEXT_PORT: AtomicU16 = AtomicU16::new(0);
 
-/// Blocknil (test-only): the first listening port this process hands out. From
-/// `LDK_NODE_TEST_PORT_BASE` if set; otherwise a block of [`PORT_BLOCK`] ports picked by the
-/// process id, so test binaries running side by side (two sessions' regtests) start apart
-/// instead of all at 20000, where their nodes failed to start with `InvalidSocketAddress`. The
-/// blocks stay below 48000, under the OS's ephemeral ports (macOS: 49152 and up), which
-/// bitcoind, electrs and outgoing connections use.
+/// Blocknil (test-only): node listening ports for regtests running side by side (other
+/// sessions' runs, each test binary of one `cargo test` its own process). Each process claims a
+/// block of [`PORT_BLOCK`] ports for its whole life by listening on the block's first port, and
+/// hands out pairs above it, so two runs never share a block (before this, every run started at
+/// 20000 and nodes failed `start()` with `InvalidSocketAddress`). The first block tried is
+/// `LDK_NODE_TEST_PORT_BASE` if set (a block start: 20000 plus a multiple of 2000, below the
+/// last), else one picked by the process id; a taken block moves the claim to the next. The
+/// blocks start at 20000, above anything we run on this machine, and stay below the OS's
+/// ephemeral ports (Linux: 32768 and up; macOS: 49152), which bitcoind, electrs and outgoing
+/// connections use. Only listeners on 127.0.0.1 are seen: on macOS a node may still bind under a
+/// foreign `0.0.0.0` listener.
 fn first_test_port() -> u16 {
-	if let Some(base) = std::env::var("LDK_NODE_TEST_PORT_BASE").ok().and_then(|v| v.parse().ok()) {
-		return base;
-	}
-	20000 + (std::process::id() % PORT_BLOCKS) as u16 * PORT_BLOCK
+	static CLAIM: OnceLock<(u16, TcpListener)> = OnceLock::new();
+	let blocks = port_blocks();
+	let start = match std::env::var("LDK_NODE_TEST_PORT_BASE") {
+		Ok(base) => pinned_block(&base, blocks),
+		Err(_) => std::process::id() % u32::from(blocks),
+	};
+	CLAIM.get_or_init(|| claim_port_block(start as u16, blocks)).0 + 2
 }
 
+const FIRST_PORT: u16 = 20000;
 const PORT_BLOCK: u16 = 2000;
-const PORT_BLOCKS: u32 = 14;
 
-/// Whether `port` is free on 127.0.0.1 now: a pair another run's node already listens on is
-/// skipped (two runs whose blocks meet). A port can still be taken between this check and the
-/// node's own bind; the blocks make that rare.
+/// How many blocks: up to the OS's ephemeral ports.
+fn port_blocks() -> u16 {
+	if cfg!(target_os = "linux") {
+		6 // 20000..32000
+	} else {
+		14 // 20000..48000
+	}
+}
+
+/// The block `LDK_NODE_TEST_PORT_BASE` names, or a panic saying what it must be.
+fn pinned_block(base: &str, blocks: u16) -> u32 {
+	let index = base
+		.parse::<u16>()
+		.ok()
+		.and_then(|b| b.checked_sub(FIRST_PORT))
+		.filter(|offset| offset % PORT_BLOCK == 0 && offset / PORT_BLOCK < blocks)
+		.map(|offset| offset / PORT_BLOCK);
+	match index {
+		Some(index) => u32::from(index),
+		None => panic!(
+			"LDK_NODE_TEST_PORT_BASE={base}: must be {FIRST_PORT} plus a multiple of {PORT_BLOCK}, below {}",
+			FIRST_PORT + blocks * PORT_BLOCK
+		),
+	}
+}
+
+/// Claims the first free block from `start` on (wrapping): its base, and the listener that holds
+/// it for as long as it is kept.
+pub(crate) fn claim_port_block(start: u16, blocks: u16) -> (u16, TcpListener) {
+	(0..blocks)
+		.map(|i| FIRST_PORT + (start + i) % blocks * PORT_BLOCK)
+		.find_map(|base| TcpListener::bind(("127.0.0.1", base)).ok().map(|l| (base, l)))
+		.unwrap_or_else(|| panic!("every regtest port block is taken"))
+}
+
+/// Whether `port` is free on 127.0.0.1 now: a pair something else listens on is skipped.
 fn port_is_free(port: u16) -> bool {
-	std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+	TcpListener::bind(("127.0.0.1", port)).is_ok()
 }
 
 pub(crate) fn generate_listening_addresses() -> Vec<SocketAddress> {
 	let _ = NEXT_PORT.compare_exchange(0, first_test_port(), Ordering::Relaxed, Ordering::Relaxed);
 	let port = loop {
 		let port = NEXT_PORT.fetch_add(2, Ordering::Relaxed);
+		assert!(port % PORT_BLOCK != 0, "this run used up its block of regtest ports");
 		if port_is_free(port) && port_is_free(port + 1) {
 			break port;
 		}
@@ -1954,7 +1997,8 @@ pub(crate) async fn do_channel_full_cycle<E: ElectrumApi>(
 		+ manual_cltv_amount_msat
 		+ determined_amount_msat
 		+ keysend_amount_msat)
-		/ 1000 - splice_out_sat;
+		/ 1000
+		- splice_out_sat;
 	let node_a_upper_bound_sat =
 		(premine_amount_sat - funding_amount_sat) + (funding_amount_sat - sum_of_all_payments_sat);
 	let node_a_lower_bound_sat = node_a_upper_bound_sat - onchain_fee_buffer_sat;
@@ -2108,7 +2152,8 @@ impl TestSyncStoreInner {
 	) -> lightning::io::Result<Vec<String>> {
 		let fs_res = KVStore::list(&self.fs_store, primary_namespace, secondary_namespace).await;
 		#[cfg(feature = "storage-sqlite")]
-		let sqlite_res = KVStore::list(&self.sqlite_store, primary_namespace, secondary_namespace).await;
+		let sqlite_res =
+			KVStore::list(&self.sqlite_store, primary_namespace, secondary_namespace).await;
 		let test_res =
 			KVStore::list(&self.test_store, primary_namespace, secondary_namespace).await;
 
