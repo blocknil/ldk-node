@@ -28,6 +28,7 @@
 //! Nothing here takes `held`, and nothing takes the records' lock under the state lock.
 
 pub(crate) mod buyer;
+pub(crate) mod claim;
 pub(crate) mod funding_fee;
 pub(crate) mod manager_writes;
 pub(crate) mod msgs;
@@ -309,6 +310,13 @@ pub(crate) struct OnTheFly {
 	/// nothing, so a test sees what the events alone do.
 	#[cfg(feature = "blip36-test-peer")]
 	test_owed_check_paused: std::sync::atomic::AtomicBool,
+	/// F14 (review finding 4): what each claim checked at `PaymentClaimable` pays, by hash: the
+	/// txid of the record it pays, or `None` for a claim that pays no record (a zero total). Read
+	/// at `PaymentClaimed`, which names neither, so only that record is marked paid. In memory
+	/// only: after a restart between the two events, every locked record of the hash is marked
+	/// (`OwedRecords::paid_for_payment`). An entry whose payment fails later stays until a
+	/// claim of the same hash replaces it.
+	claims: Mutex<HashMap<PaymentHash, Option<bitcoin::Txid>>>,
 	logger: Arc<Logger>,
 }
 
@@ -374,6 +382,7 @@ impl OnTheFly {
 			test_owe_next: Mutex::new(None),
 			#[cfg(feature = "blip36-test-peer")]
 			test_owed_check_paused: std::sync::atomic::AtomicBool::new(false),
+			claims: Mutex::new(HashMap::new()),
 			logger,
 		}
 	}
@@ -725,15 +734,17 @@ impl OnTheFly {
 
 	/// bLIP-36 F13: checks the fees owed that are not final against the channels, as they are
 	/// once any save before it is done (see [`owed::OwedRecords::reconcile`]). At start, on a tick
-	/// and at `SpliceNegotiationFailed`. The channels are listed only if a record needs them.
-	pub(crate) async fn reconcile_owed(&self) {
+	/// at `SpliceNegotiationFailed`, and at F14's `PaymentClaimable`, which needs its error
+	/// (review finding 1); the others only log it. The channels are listed only if a record needs
+	/// them.
+	pub(crate) async fn reconcile_owed(&self) -> Result<(), lightning::io::Error> {
 		#[cfg(feature = "blip36-test-peer")]
 		if self.test_owed_check_paused.load(std::sync::atomic::Ordering::Acquire) {
-			return;
+			return Ok(());
 		}
 		let context = match self.context.get() {
 			Some(context) => context,
-			None => return,
+			None => return Ok(()),
 		};
 		let channels: OnceLock<HashMap<ChannelId, owed::ChannelView>> = OnceLock::new();
 		let view = |channel_id: &ChannelId| {
@@ -749,9 +760,34 @@ impl OnTheFly {
 				.get(channel_id)
 				.cloned()
 		};
-		if let Err(e) = self.owed.reconcile(view, now_secs()).await {
+		let checked = self.owed.reconcile(view, now_secs()).await;
+		if let Err(e) = &checked {
 			log_error!(self.logger, "Failed to check the bLIP-36 fees owed: {}", e);
 		}
+		checked
+	}
+
+	/// F14: a claim of `payment_hash` checked at `PaymentClaimable` pays the record of `paying`
+	/// (`None`: no record). See [`Self::claims`].
+	pub(crate) fn note_claim(&self, payment_hash: PaymentHash, paying: Option<bitcoin::Txid>) {
+		self.claims.lock().expect("lock").insert(payment_hash, paying);
+	}
+
+	/// F14, at `PaymentClaimed`: marks paid the record the claim of `payment_hash` paid, and
+	/// forgets the claim once that is written. With no claim noted (a restart between the events),
+	/// every locked record of the hash. Returns how many records moved; on a failed write the
+	/// claim is kept, for the replay.
+	pub(crate) async fn paid(
+		&self, payment_hash: PaymentHash,
+	) -> Result<usize, lightning::io::Error> {
+		let noted = self.claims.lock().expect("lock").get(&payment_hash).copied();
+		let moved = match noted {
+			Some(Some(txid)) => self.owed.paid(payment_hash, txid, now_secs()).await?,
+			Some(None) => 0,
+			None => self.owed.paid_for_payment(payment_hash, now_secs()).await?,
+		};
+		self.claims.lock().expect("lock").remove(&payment_hash);
+		Ok(moved)
 	}
 
 	/// Adds bit 561 to our `init`, with the config on.
