@@ -191,8 +191,10 @@ impl From<LdkNegotiationFailureReason> for SpliceFailureReason {
 			LdkNegotiationFailureReason::ChannelClosing => Self::ChannelClosing,
 			LdkNegotiationFailureReason::FeeRateTooLow => Self::FeeRateTooLow,
 			LdkNegotiationFailureReason::CannotInitiateRbf => Self::CannotInitiateRbf,
-			// Blocknil patch (bLIP-36 6/6): only a contribution that requested funds fails this
-			// way, and LDK Node makes none yet; until it does, it is reported as the negotiation
+			// Blocknil patch (bLIP-36 6/6): a splice fails this way when the funds it requested
+			// were not met, or when the peer's `splice_ack` carries `will_fund` though nothing
+			// was requested (liquidity ads: the receiver MUST fail then). LDK Node requests no
+			// funds yet, so only the second can happen today; it is reported as the negotiation
 			// error it is, with LDK's message.
 			LdkNegotiationFailureReason::FundingRequestNotMet { msg } => {
 				Self::NegotiationError { msg }

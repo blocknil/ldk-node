@@ -775,8 +775,12 @@ async fn node_killed_right_after_its_wallet_signs_a_splice_completes_it_after_a_
 	)
 	.await;
 
-	// Node B adds nothing, so it signs at `tx_complete` and sends its `commitment_signed` then;
-	// node A's, the one under test, follows its wallet's signatures. The peers stay connected.
+	// Node B adds nothing, so it signs at `tx_complete`; its `commitment_signed` too waits for
+	// its own write (rust-lightning#65), and in practice reaches node A just after A's wallet
+	// signed, so A holds its own behind the zero-step barrier update. This test covers that
+	// path; the one where the peer's stashed `commitment_signed` is the barrier is covered by
+	// rust-lightning's `splicing_kill_tests`. Node A's message is the one under test. The peers
+	// stay connected.
 	node_a
 		.splice_in_with_inputs(
 			&user_channel_id,
