@@ -45,6 +45,9 @@ pub struct SellerPolicyRequest {
 	pub funding_feerate_per_kw: u32,
 	/// The customer's purchases that ended unpaid.
 	pub unpaid_purchases: u64,
+	/// The customer's purchases saved in the last 24 hours, whatever their state but void (a
+	/// void one was never funded): for a daily cap (stage H, H9a rule 3). This request isn't one.
+	pub purchases_last_day: u64,
 }
 
 /// The weight a splice's initiator pays for when it adds no inputs or outputs of its own: the
@@ -71,6 +74,8 @@ pub(crate) struct PurchaseCounts {
 	pub(crate) open: u64,
 	/// Ended `unpaid`.
 	pub(crate) unpaid: u64,
+	/// Saved in the last 24 hours and not `void` (stage H, H9a rule 3).
+	pub(crate) last_day: u64,
 }
 
 /// The fee the customer owes for `request` at `funding_feerate_per_kw`, in msat (item 7): on
@@ -374,6 +379,7 @@ pub(crate) fn decide(s: &Snapshot) -> Decision {
 		fee_msat,
 		funding_feerate_per_kw: s.funding_feerate_per_kw,
 		unpaid_purchases: s.purchases.unpaid,
+		purchases_last_day: s.purchases.last_day,
 	};
 	if !s.policy.map_or(false, |policy| policy(&policy_request)) {
 		return reject(Reason::Policy);
@@ -766,7 +772,7 @@ mod tests {
 	#[test]
 	fn an_open_purchase_or_no_policy_or_a_no_rejects_and_the_policy_sees_the_sale() {
 		let r = request_128(150_000);
-		let open = PurchaseCounts { open: 1, unpaid: 0 };
+		let open = PurchaseCounts { open: 1, unpaid: 0, last_day: 1 };
 		assert_eq!(
 			reason(decide_with(&r, two_parts(), |s| s.purchases = open)),
 			Some(Reason::OpenPurchase)
@@ -784,7 +790,7 @@ mod tests {
 			true
 		});
 		let fits = |added: u64| added >= 150_010;
-		let unpaid = PurchaseCounts { open: 0, unpaid: 3 };
+		let unpaid = PurchaseCounts { open: 0, unpaid: 3, last_day: 5 };
 		decide_with(&r, two_parts(), |s| {
 			s.policy = Some(&record);
 			s.fits_after = &fits;
@@ -802,6 +808,7 @@ mod tests {
 				fee_msat: FEE_MSAT,
 				funding_feerate_per_kw: FEERATE,
 				unpaid_purchases: 3,
+				purchases_last_day: 5,
 			})
 		);
 		assert!(!Reason::OpenPurchase.fails_the_hash());
