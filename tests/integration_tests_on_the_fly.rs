@@ -11,6 +11,8 @@
 //! `cargo test --features blip36-test-peer --test integration_tests_on_the_fly`.
 //! Runs side by side (other sessions' regtests) each claim their own block of node ports
 //! (`tests/common/mod.rs`, `first_test_port`); `LDK_NODE_TEST_PORT_BASE` only says which block to try first.
+//! The fix removes only the port clashes: two full suites at once on a 12-core laptop still fail on
+//! electrs catching up (CPU), so full suites take turns.
 
 #![cfg(all(feature = "blip36-test-peer", not(feature = "uniffi")))]
 
