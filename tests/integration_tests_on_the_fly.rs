@@ -2763,7 +2763,9 @@ async fn a_130_refused_for_the_balance_is_followed_by_one_128_when_the_wallet_no
 async fn a_bad_answer_to_a_130_is_asked_once_more_with_130_never_128() {
 	let logs = Arc::new(CollectingLogWriter::new());
 	let (s, _sold, _asked) = wallet_and_seller(true, Arc::clone(&logs)).await;
-	s.provider.blip36_test_fault(Some(Blip36TestFault::SellerAddsLess(1_000)));
+	// The wallet's minimum is what its channel lacks (about 101k sats), not the 150k it
+	// requests: the seller adds the rate's least, 50k, under it (re-check R1).
+	s.provider.blip36_test_fault(Some(Blip36TestFault::SellerAddsLess(u64::MAX)));
 	s.customer.blip36_test_set_offer_deadline(Duration::from_secs(40));
 	let payment_hash = s.pay(150_000_000);
 	wait_for(&s.payer, "the payment to fail at the wallet's deadline", is_failed(payment_hash))

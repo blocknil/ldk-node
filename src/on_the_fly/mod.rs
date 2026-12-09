@@ -1069,10 +1069,14 @@ impl OnTheFly {
 			&ask,
 			feerate_per_kw,
 			seller::initiator_fee_share_sats(feerate_per_kw),
+			adds_nothing,
 		) {
-			// A contribution that adds nothing can't carry a 130 (`with_funding_request`), and
-			// is built only when our balance can't pay our share: `can_buy`, which needs the
-			// share too, then says no. Refused rather than asked with 128 (line 219).
+			// A contribution that adds nothing can't carry a 130 (`with_funding_request`). It
+			// is built when our fee-only one, with the dust margin kept above it, doesn't fit
+			// our balance; with the figure absent we then take it we can't pay (no 130). Left:
+			// a narrow band where the figure says we can pay (its margin is our dust limit, not
+			// `DUST_LIMIT_SATS`): no 128 then either (line 219), so the payment is refused, and
+			// no money moves (review of the G7 wiring, re-check R3; for Esra).
 			Ok(PaymentType::FromChannelBalanceForFutureHtlc) if adds_nothing => {
 				log_warn!(
 					self.logger,
@@ -1150,7 +1154,7 @@ impl OnTheFly {
 					"Asked our provider for {} sats of room for {} with type {} (fee up to {} msat)",
 					ask.requested_sats,
 					hash,
-					payment_type as u16,
+					payment_type.number(),
 					ask.fee_msat
 				);
 				self.rounds.asked(&payment_hash, channel.channel_id, payment_type);
@@ -1165,14 +1169,17 @@ impl OnTheFly {
 
 	/// bLIP-36 stage G, G7: the type of the ask for `payment_hash` on `channel` with `provider`.
 	/// `can_buy` is read now (fresh, for a second ask too): our side of the channel, at the ask's
-	/// rate and feerate, the amount we request added, and `onchain_share_sat`. A first ask takes
+	/// rate and feerate, the amount we request added, and the provider's share `share_sat`. When
+	/// the figure is absent and our contribution adds nothing (`adds_nothing`: our balance can't
+	/// pay even our share), we can't pay: no 130 is called for (review of the G7 wiring, re-check
+	/// R3). A first ask takes
 	/// [`payment_type::first_type`]; one after a counted ask that ended takes what
 	/// [`payment_type::retry_type`] says, and where that calls for no change of type, picks as a
 	/// first ask does: F12's one more ask (design §7 F12 step 9).
 	fn payment_type(
 		&self, payment_hash: &PaymentHash, cm: &ChannelManager, channel: &ChannelDetails,
 		provider: &PublicKey, rates: Option<&lightning::ln::liquidity_ads::WillFundRates>,
-		ask: &purchase::Ask, feerate_per_kw: u32, onchain_share_sat: u64,
+		ask: &purchase::Ask, feerate_per_kw: u32, share_sat: u64, adds_nothing: bool,
 	) -> Result<lightning::ln::liquidity_ads::PaymentType, purchase::NoAsk> {
 		use payment_type::Retry;
 		let listed = match rates {
@@ -1187,7 +1194,7 @@ impl OnTheFly {
 			feerate_per_kw,
 			ask.requested_sats,
 			ask.requested_sats,
-			onchain_share_sat,
+			share_sat,
 		) {
 			Ok(can_buy) => can_buy,
 			Err(e) => {
@@ -1195,6 +1202,7 @@ impl OnTheFly {
 				None
 			},
 		};
+		let can_buy = can_buy.or(adds_nothing.then_some(false));
 		#[cfg(feature = "blip36-test-peer")]
 		let can_buy = if self.test_fault_is(Blip36TestFault::WalletFigureFlips) {
 			Some(self.rounds.before(payment_hash).is_none())
