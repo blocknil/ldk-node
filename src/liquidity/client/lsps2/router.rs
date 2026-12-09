@@ -438,6 +438,8 @@ mod tests {
 			funding_redeem_script: None,
 			current_dust_exposure_msat: None,
 			splice_details: None,
+			pending_splice_signing: None,
+			splice_balance_floor: None,
 		}
 	}
 

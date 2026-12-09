@@ -191,6 +191,14 @@ impl From<LdkNegotiationFailureReason> for SpliceFailureReason {
 			LdkNegotiationFailureReason::ChannelClosing => Self::ChannelClosing,
 			LdkNegotiationFailureReason::FeeRateTooLow => Self::FeeRateTooLow,
 			LdkNegotiationFailureReason::CannotInitiateRbf => Self::CannotInitiateRbf,
+			// Blocknil patch (bLIP-36 6/6): a splice fails this way when the funds it requested
+			// were not met, or when the peer's `splice_ack` carries `will_fund` though nothing
+			// was requested (liquidity ads: the receiver MUST fail then). LDK Node requests no
+			// funds yet, so only the second can happen today; it is reported as the negotiation
+			// error it is, with LDK's message.
+			LdkNegotiationFailureReason::FundingRequestNotMet { msg } => {
+				Self::NegotiationError { msg }
+			},
 		}
 	}
 }
@@ -3493,6 +3501,30 @@ where
 						return Err(ReplayEvent());
 					},
 				};
+			},
+			// Blocknil patch (bLIP-36 1/6 and 3/6): raised only on a node with liquidity ads rates
+			// set (`on_the_fly_funding` with a rate), when a buyer's `splice_init` requests funds.
+			// LDK Node has no seller yet (bLIP-36 stage F), so the request is left unanswered: LDK
+			// ends it at the quiescence timeout (two timer ticks), as the event's documentation
+			// says, and raises `SpliceFundingRequestCancelled`.
+			LdkEvent::SpliceFundingRequested { channel_id, counterparty_node_id, .. } => {
+				log_info!(
+					self.logger,
+					"Not answering the funding request of counterparty {} on channel {}: this \
+					node does not sell liquidity yet",
+					counterparty_node_id,
+					channel_id,
+				);
+			},
+			LdkEvent::SpliceFundingRequestCancelled {
+				channel_id, counterparty_node_id, ..
+			} => {
+				log_debug!(
+					self.logger,
+					"The funding request of counterparty {} on channel {} ended",
+					counterparty_node_id,
+					channel_id,
+				);
 			},
 		}
 		Ok(())

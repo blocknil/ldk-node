@@ -35,7 +35,8 @@ use common::{
 use electrsd::electrum_client::ElectrumApi;
 use electrsd::ElectrsD;
 use ldk_node::lightning::util::persist::{
-	KVStore, PageToken, PaginatedKVStore, PaginatedListResponse,
+	KVStore, PageToken, PaginatedKVStore, PaginatedListResponse, CHANNEL_MANAGER_PERSISTENCE_KEY,
+	CHANNEL_MANAGER_PERSISTENCE_PRIMARY_NAMESPACE, CHANNEL_MANAGER_PERSISTENCE_SECONDARY_NAMESPACE,
 };
 use ldk_node::lightning::util::wallet_utils::ConfirmedUtxo;
 use ldk_node::payment::PaymentKind;
@@ -400,21 +401,63 @@ async fn refused_external_splice_is_abandoned_without_holding_coins() {
 struct KillableStore {
 	inner: Arc<InMemoryStore>,
 	killed: Arc<AtomicBool>,
+	/// Set by [`Self::die_at_next_manager_write`].
+	dies_at_manager_write: Arc<AtomicBool>,
+	/// Set when the store died: every write and removal asked for since never completes.
+	dead: Arc<AtomicBool>,
 }
 
 impl KillableStore {
 	fn new() -> Self {
-		Self { inner: Arc::new(InMemoryStore::new()), killed: Arc::new(AtomicBool::new(false)) }
+		Self {
+			inner: Arc::new(InMemoryStore::new()),
+			killed: Arc::new(AtomicBool::new(false)),
+			dies_at_manager_write: Arc::new(AtomicBool::new(false)),
+			dead: Arc::new(AtomicBool::new(false)),
+		}
 	}
 
-	/// From now on, every write and removal is dropped.
+	/// From now on, every write and removal is dropped, and answered Ok.
 	fn kill(&self) {
 		self.killed.store(true, Ordering::Release);
 	}
 
+	/// The process dies when the node next writes its `ChannelManager`: that write, and every
+	/// write and removal after it, is never written and never completes, so the node can't count
+	/// it done, nor act on it (infra `docs/notes/blip36-stage-f-f9-0-design.md` §9, finding 4: a
+	/// write answered Ok lets a "killed" node go on). Writes before it go through.
+	fn die_at_next_manager_write(&self) {
+		self.dies_at_manager_write.store(true, Ordering::Release);
+	}
+
+	/// Whether the store died at a `ChannelManager` write.
+	fn is_dead(&self) -> bool {
+		self.dead.load(Ordering::Acquire)
+	}
+
+	/// Whether a write of `key` never completes: the store is dead, or dies at this write.
+	fn hangs(&self, primary_namespace: &str, secondary_namespace: &str, key: &str) -> bool {
+		if self.dead.load(Ordering::Acquire) {
+			return true;
+		}
+		let is_manager = primary_namespace == CHANNEL_MANAGER_PERSISTENCE_PRIMARY_NAMESPACE
+			&& secondary_namespace == CHANNEL_MANAGER_PERSISTENCE_SECONDARY_NAMESPACE
+			&& key == CHANNEL_MANAGER_PERSISTENCE_KEY;
+		if is_manager && self.dies_at_manager_write.load(Ordering::Acquire) {
+			self.dead.store(true, Ordering::Release);
+			return true;
+		}
+		false
+	}
+
 	/// The same records, written to again: the node's state as the killed process left it.
 	fn restarted(&self) -> Self {
-		Self { inner: Arc::clone(&self.inner), killed: Arc::new(AtomicBool::new(false)) }
+		Self {
+			inner: Arc::clone(&self.inner),
+			killed: Arc::new(AtomicBool::new(false)),
+			dies_at_manager_write: Arc::new(AtomicBool::new(false)),
+			dead: Arc::new(AtomicBool::new(false)),
+		}
 	}
 }
 
@@ -428,11 +471,16 @@ impl KVStore for KillableStore {
 	fn write(
 		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, buf: Vec<u8>,
 	) -> impl Future<Output = Result<(), lightning::io::Error>> + 'static + Send {
-		// The inner store writes as soon as it is asked, so a dropped write is never asked for.
-		let write = (!self.killed.load(Ordering::Acquire)).then(|| {
+		// The inner store writes as soon as it is asked, so a dropped or hung write is never
+		// asked for.
+		let hangs = self.hangs(primary_namespace, secondary_namespace, key);
+		let write = (!hangs && !self.killed.load(Ordering::Acquire)).then(|| {
 			KVStore::write(&*self.inner, primary_namespace, secondary_namespace, key, buf)
 		});
 		async move {
+			if hangs {
+				return std::future::pending().await;
+			}
 			match write {
 				Some(write) => write.await,
 				None => Ok(()),
@@ -443,10 +491,14 @@ impl KVStore for KillableStore {
 	fn remove(
 		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, lazy: bool,
 	) -> impl Future<Output = Result<(), lightning::io::Error>> + 'static + Send {
-		let remove = (!self.killed.load(Ordering::Acquire)).then(|| {
+		let hangs = self.dead.load(Ordering::Acquire);
+		let remove = (!hangs && !self.killed.load(Ordering::Acquire)).then(|| {
 			KVStore::remove(&*self.inner, primary_namespace, secondary_namespace, key, lazy)
 		});
 		async move {
+			if hangs {
+				return std::future::pending().await;
+			}
 			match remove {
 				Some(remove) => remove.await,
 				None => Ok(()),
@@ -529,38 +581,23 @@ async fn kill_node_while_its_wallet_signs_a_splice(
 ) -> (KillableStore, TestConfig, TestNode, u64) {
 	let config_a = random_config();
 	let store = KillableStore::new();
-	let node_a = build_node_with_store(chain_source, &config_a, store.clone());
 	let (asked_sender, asked) = mpsc::channel();
 	let (resume, resume_receiver) = mpsc::channel();
+	let node_a = build_node_with_store(chain_source, &config_a, store.clone());
 	node_a.set_funding_input_signer(Arc::new(KilledWhileSigning {
 		asked: Mutex::new(asked_sender),
 		resume: Mutex::new(resume_receiver),
 	}));
 	node_a.start().unwrap();
-	let node_b = setup_node(chain_source, random_config());
-
-	let address_a = node_a.onchain_payment().new_address().unwrap();
-	premine_and_distribute_funds(
-		&bitcoind.client,
-		&electrsd.client,
-		vec![address_a],
-		Amount::from_sat(2_000_000),
+	let (node_b, user_channel_id, coins, value_before) = setup_pushed_channel_and_coins(
+		bitcoind,
+		electrsd,
+		chain_source,
+		wallet,
+		&node_a,
+		random_config(),
 	)
 	.await;
-	let coins = vec![
-		fund_wallet(&bitcoind.client, electrsd, wallet, Amount::from_sat(300_000)).await,
-		fund_wallet(&bitcoind.client, electrsd, wallet, Amount::from_sat(200_000)).await,
-	];
-	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
-	node_a.sync_wallets().unwrap();
-	node_b.sync_wallets().unwrap();
-	open_channel_push_amt(&node_a, &node_b, 1_000_000, Some(300_000_000), false, electrsd).await;
-	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
-	node_a.sync_wallets().unwrap();
-	node_b.sync_wallets().unwrap();
-	let user_channel_id = expect_channel_ready_event!(node_a, node_b.node_id());
-	expect_channel_ready_event!(node_b, node_a.node_id());
-	let value_before = channel_value_sats(&node_a);
 
 	node_a
 		.splice_in_with_inputs(
@@ -581,6 +618,41 @@ async fn kill_node_while_its_wallet_signs_a_splice(
 	node_a.stop().unwrap();
 	drop(node_a);
 	(store, config_a, node_b, value_before)
+}
+
+/// Starts node B with `config_b` and gives started node A a confirmed channel to it of
+/// 1,000,000 sats, of which node B holds 300,000, and `wallet` two confirmed coins of 300,000
+/// and 200,000 sats. Returns node B, the channel, the coins and the channel's value.
+async fn setup_pushed_channel_and_coins(
+	bitcoind: &electrsd::corepc_node::Node, electrsd: &ElectrsD,
+	chain_source: &TestChainSource<'_>, wallet: &TaprootWallet, node_a: &TestNode,
+	config_b: TestConfig,
+) -> (TestNode, UserChannelId, Vec<(Transaction, u32)>, u64) {
+	let node_b = setup_node(chain_source, config_b);
+
+	let address_a = node_a.onchain_payment().new_address().unwrap();
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![address_a],
+		Amount::from_sat(2_000_000),
+	)
+	.await;
+	let coins = vec![
+		fund_wallet(&bitcoind.client, electrsd, wallet, Amount::from_sat(300_000)).await,
+		fund_wallet(&bitcoind.client, electrsd, wallet, Amount::from_sat(200_000)).await,
+	];
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	open_channel_push_amt(node_a, &node_b, 1_000_000, Some(300_000_000), false, electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	let user_channel_id = expect_channel_ready_event!(node_a, node_b.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
+	let value_before = channel_value_sats(node_a);
+	(node_b, user_channel_id, coins, value_before)
 }
 
 /// The app is killed while its wallet signs a splice, and the next start is the notification
@@ -644,6 +716,148 @@ async fn external_splice_regenerated_with_a_signer_is_signed_on_start() {
 	assert_eq!(wallet.calls.lock().unwrap().len(), 1);
 	confirm_splice(&bitcoind, &electrsd, &node_a, &node_b, txo.txid).await;
 	assert_eq!(channel_value_sats(&node_a), value_before + 400_000);
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+/// A signer that signs as `wallet` does, after making `store` die at the node's next
+/// `ChannelManager` write: the process killed right after its wallet signed.
+struct KilledOnceSigned {
+	wallet: Arc<TaprootWallet>,
+	store: KillableStore,
+}
+
+impl FundingInputSigner for KilledOnceSigned {
+	fn sign_funding_inputs(
+		&self, tx: Transaction, known_prevouts: Vec<(OutPoint, TxOut)>,
+	) -> Result<Transaction, ()> {
+		// The event handler runs inside the background processor, which writes the manager only
+		// after the handler returns, so the write that dies is the first one after
+		// `funding_transaction_signed` (infra `docs/notes/blip36-stage-f-f9-0-design.md` §3, P1).
+		self.store.die_at_next_manager_write();
+		self.wallet.sign_funding_inputs(tx, known_prevouts)
+	}
+}
+
+/// Blocknil patch (F9-0 option B, rust-lightning#65): node A's process is killed right after its
+/// wallet signs a splice, in the write of the `ChannelManager` that follows, which never
+/// completes. A splice's initial `commitment_signed` waits for a monitor update, which ldk-node's
+/// deferred monitors complete only after that write, so node B never gets it: a node killed then
+/// comes back with a round its peer can't have committed to (BOLT 2: the sender of a splice's
+/// `commitment_signed` "MUST remember the details of this splice transaction"). Node A, restarted
+/// from what it had written, signs the round again, and the splice completes with no close on
+/// either side. Before the fix our `commitment_signed` left before any write, and node B
+/// processed it within a second.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn node_killed_right_after_its_wallet_signs_a_splice_completes_it_after_a_restart() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+	let wallet = Arc::new(TaprootWallet::new());
+	let config_a = random_config();
+	let store = KillableStore::new();
+	let node_a = build_node_with_store(&chain_source, &config_a, store.clone());
+	node_a.set_funding_input_signer(Arc::new(KilledOnceSigned {
+		wallet: Arc::clone(&wallet),
+		store: store.clone(),
+	}));
+	node_a.start().unwrap();
+	// Node B tells when it has processed node A's `commitment_signed` for the round.
+	let mut config_b = random_config();
+	config_b.node_config.splice_commitments_signed_events = true;
+	let (node_b, user_channel_id, coins, value_before) = setup_pushed_channel_and_coins(
+		&bitcoind,
+		&electrsd,
+		&chain_source,
+		&wallet,
+		&node_a,
+		config_b,
+	)
+	.await;
+
+	// Node B adds nothing, so it signs at `tx_complete`; its `commitment_signed` too waits for
+	// its own write (rust-lightning#65), and in practice reaches node A just after A's wallet
+	// signed, so A holds its own behind the zero-step barrier update. This test covers that
+	// path; the one where the peer's stashed `commitment_signed` is the barrier is covered by
+	// rust-lightning's `splicing_kill_tests`. Node A's message is the one under test. The peers
+	// stay connected.
+	node_a
+		.splice_in_with_inputs(
+			&user_channel_id,
+			node_b.node_id(),
+			400_000,
+			confirmed_utxos(&coins),
+			wallet.script_pubkey(),
+			SPLICE_FEE_RATE,
+		)
+		.unwrap();
+	tokio::time::timeout(Duration::from_secs(60), async {
+		while !store.is_dead() {
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.expect("node A never wrote its ChannelManager after its wallet signed");
+	assert_eq!(wallet.calls.lock().unwrap().len(), 1);
+
+	// Node A has signed and is connected, and its write hangs: its `commitment_signed` must not
+	// reach node B. Node B, which has sent its own, raises `SpliceCommitmentsSigned` as soon as it
+	// has processed node A's.
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+	while let Ok(event) = tokio::time::timeout_at(deadline, node_b.next_event_async()).await {
+		println!("{} got event {:?}", node_b.node_id(), event);
+		assert!(
+			!matches!(
+				event,
+				Event::SpliceCommitmentsSigned { .. }
+					| Event::SpliceNegotiated { .. }
+					| Event::ChannelClosed { .. }
+			),
+			"node B got node A's commitment_signed, or closed, while node A's write hung: {event:?}"
+		);
+		node_b.event_handled().unwrap();
+	}
+
+	// The process is gone. `stop` disconnects node B first and calls nothing that writes; its wait
+	// for the background processor, stuck in the hung write, ends at its timeout
+	// (`LDK_EVENT_HANDLER_SHUTDOWN_TIMEOUT_SECS`) with the task aborted, so its result is not
+	// node A's to report.
+	let _ = node_a.stop();
+	drop(node_a);
+	assert_eq!(node_b.list_channels().len(), 1, "node B closed the channel");
+
+	// Node A from what it had written: the round, unsigned. LDK asks its wallet again.
+	let node_a = build_node_with_store(&chain_source, &config_a, store.restarted());
+	node_a.set_funding_input_signer(Arc::clone(&wallet) as Arc<dyn FundingInputSigner>);
+	node_a.start().unwrap();
+	let txo = expect_splice_negotiated_event!(node_a, node_b.node_id());
+	assert_eq!(wallet.calls.lock().unwrap().len(), 2);
+	assert_eq!(wallet.calls.lock().unwrap()[1].0.compute_txid(), txo.txid);
+	match next_event_matching(&node_b, |event| {
+		matches!(event, Event::SpliceCommitmentsSigned { .. } | Event::ChannelClosed { .. })
+	})
+	.await
+	{
+		Event::SpliceCommitmentsSigned { counterparty_node_id, new_funding_txo, .. } => {
+			assert_eq!(counterparty_node_id, node_a.node_id());
+			assert_eq!(new_funding_txo, txo);
+		},
+		event => panic!("node B closed the channel: {event:?}"),
+	}
+	confirm_splice(&bitcoind, &electrsd, &node_a, &node_b, txo.txid).await;
+	assert_eq!(channel_value_sats(&node_a), value_before + 400_000);
+	assert_eq!(channel_value_sats(&node_b), value_before + 400_000);
+
+	// A payment each way on the spliced channel.
+	wait_for_channel_ready_to_send(&node_a, &node_b, 100_000_000).await;
+	let payment_id =
+		node_a.spontaneous_payment().send(100_000_000, node_b.node_id(), None).unwrap();
+	expect_payment_successful_event!(node_a, payment_id, None);
+	expect_payment_received_event!(node_b, 100_000_000);
+	wait_for_channel_ready_to_send(&node_b, &node_a, 50_000_000).await;
+	let payment_id = node_b.spontaneous_payment().send(50_000_000, node_a.node_id(), None).unwrap();
+	expect_payment_successful_event!(node_b, payment_id, None);
+	expect_payment_received_event!(node_a, 50_000_000);
 
 	node_a.stop().unwrap();
 	node_b.stop().unwrap();

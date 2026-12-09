@@ -21,15 +21,15 @@
 //! fail, the write numbered `started + 1` may carry a copy encoded before the fail, but the write
 //! numbered `started + 2` was encoded after `started + 1` was called, so after the fail: once it
 //! has completed, the fail is on disk ([`ManagerWrites::on_disk_since`]). That rests on three
-//! premises, at `cdd157cf` (review of the part cap, finding 1):
+//! premises, at `cdd157cf` (review of the part cap, finding 1), re-checked at `aff5bcd63`:
 //!
 //! 1. **One task makes every `ChannelManager` write, through this wrapper:** the background
 //!    processor (`lightning-background-processor` `lib.rs:1133-1146`, and its final write at
 //!    `1390-1397`). Nothing else in ldk-node writes the key; `builder.rs` only reads it.
 //! 2. **Each write is called right after its encode** (`encode()` is an argument of `write`), and
 //!    the encode can't interleave with our fail: `ChannelManager::write` takes
-//!    `total_consistency_lock` for writing (`channelmanager.rs:19207`), the fail holds it for
-//!    reading (`7958-7972`).
+//!    `total_consistency_lock` for writing (`channelmanager.rs:20467`), the fail holds it for
+//!    reading (`8427-8441`).
 //! 3. **The store never lets an earlier-called write land over a later one, and answers Ok only
 //!    once that write, or a newer one, is durable.** The background processor doesn't always
 //!    await a write before the next encode: a stop signal at the `break`s at `lib.rs:1185`,
