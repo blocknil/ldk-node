@@ -361,7 +361,6 @@ async fn setup_rate(
 	provider_config.store_type = TestStoreType::Sqlite;
 	provider_config.node_config.hold_private_forwards = true;
 	provider_config.node_config.on_the_fly_funding = provider_on_the_fly;
-	provider_config.node_config.on_the_fly_funding_rate = provider_rate;
 	if let Some(timeout_secs) = timeout_secs {
 		provider_config.node_config.will_add_htlc_timeout_secs = timeout_secs;
 	}
@@ -1811,29 +1810,6 @@ async fn a_payment_in_three_parts_is_complete_once() {
 /// units at the round's feerate.
 fn sale_rate() -> ldk_node::config::LiquidityAdsRate {
 	ldk_node::config::LiquidityAdsRate {
-/// F12: with no policy set (the default), the wallet never asks. The complete payment's offer
-/// is refused at the next tick (`temporary_node_failure`, design §7 F12 step 6), long before
-/// the wallet's deadline, and no splice is started.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn without_a_policy_the_wallet_refuses_the_offers_and_asks_nothing() {
-	let s = setup_wallet(false, Duration::from_secs(600)).await;
-	s.customer.blip36_test_hold_asks(false);
-	let payment_hash = s.pay(150_000_000);
-	let started = tokio::time::Instant::now();
-	wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
-	assert!(started.elapsed() < Duration::from_secs(60), "refused, not left to the deadline");
-	assert_eq!(s.customer.blip36_test_offers_complete(), vec![payment_hash]);
-	assert_eq!(refusals_received(&s).len(), 1);
-	assert!(s.customer.blip36_test_open_offers(payment_hash).is_empty(), "forgotten");
-	assert!(s.customer.list_channels().iter().all(|c| c.pending_splice_txids.is_empty()), "nothing asked");
-	s.stop();
-}
-
-/// F12: a policy is shown what the wallet would ask for, and its no refuses the offers as no
-/// policy does.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_policy_that_says_no_is_shown_the_request_and_the_offers_are_refused() {
-	let rate = ldk_node::config::LiquidityAdsRate {
 		min_funding_amount_sat: 50_000,
 		max_funding_amount_sat: 2_000_000,
 		funding_weight: 668,
@@ -1865,6 +1841,17 @@ async fn offered_for_sale(
 		.channel_id;
 	let (floor, _) = s.provider.blip36_test_seller_feerate_bounds().unwrap();
 	(s, payment_hash, part, channel_id, floor)
+}
+
+/// The reasons of the `cancel_on_the_fly_funding`s the customer received, as text: what follows
+/// the channel id, the hashes and the reason's length.
+fn cancel_reasons(s: &Setup) -> Vec<String> {
+	s.customer
+		.blip36_test_peer_received()
+		.iter()
+		.filter(|m| m.message_type == 41044)
+		.map(|m| String::from_utf8_lossy(&m.body).into_owned())
+		.collect()
 }
 
 /// The `cancel_on_the_fly_funding`s the customer received.
@@ -1959,18 +1946,44 @@ async fn negotiated_then_cancelled_at_signing(pays_its_share: bool) {
 		s.provider.list_balances().spendable_onchain_balance_sats == coins_before
 	})
 	.await;
-	};
-	let s = setup_rate(true, true, false, None, None, Some(rate)).await;
+	s.stop();
+}
+
+/// F12: with no policy set (the default), the wallet never asks. The complete payment's offer
+/// is refused at the next tick (`temporary_node_failure`, design §7 F12 step 6), long before
+/// the wallet's deadline, and no splice is started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_a_policy_the_wallet_refuses_the_offers_and_asks_nothing() {
+	let s = setup_wallet(false, Duration::from_secs(600)).await;
+	s.customer.blip36_test_hold_asks(false);
+	let payment_hash = s.pay(150_000_000);
+	let started = tokio::time::Instant::now();
+	wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
+	assert!(started.elapsed() < Duration::from_secs(60), "refused, not left to the deadline");
+	assert_eq!(s.customer.blip36_test_offers_complete(), vec![payment_hash]);
+	assert_eq!(refusals_received(&s).len(), 1);
+	assert!(s.customer.blip36_test_open_offers(payment_hash).is_empty(), "forgotten");
+	assert!(
+		s.customer.list_channels().iter().all(|c| c.pending_splice_txids.is_empty()),
+		"nothing asked"
+	);
+	s.stop();
+}
+
+/// F12: a policy is shown what the wallet would ask for, and its no refuses the offers as no
+/// policy does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_policy_that_says_no_is_shown_the_request_and_the_offers_are_refused() {
+	let s = setup_rate(true, true, false, None, None, Some(sale_rate())).await;
 	s.customer.set_fee_provider(Some(s.provider.node_id()));
-	let shown = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-	let seen = std::sync::Arc::clone(&shown);
-	s.customer.set_on_the_fly_funding_policy(Some(std::sync::Arc::new(
+	let shown = Arc::new(std::sync::Mutex::new(Vec::new()));
+	let seen = Arc::clone(&shown);
+	s.customer.set_on_the_fly_funding_policy(Some(Arc::new(
 		move |request: &ldk_node::OnTheFlyFundingRequest| {
 			seen.lock().unwrap().push(request.clone());
 			false
 		},
 	)));
-	s.customer.blip36_test_hold_asks(false);
 	let payment_hash = s.pay(150_000_000);
 	wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
 	let shown = shown.lock().unwrap().clone();
@@ -2308,5 +2321,100 @@ async fn an_offer_for_a_payment_already_bought_for_is_refused_and_not_gathered()
 		"the record stays: {:?}",
 		s.customer.blip36_test_owed()
 	);
+	s.stop();
+}
+
+/// A provider that sells at [`sale_rate`] (its policy `sell`), and a customer whose provider it
+/// is, with a policy that says yes, logging to `logs`: what each policy was shown is recorded.
+async fn wallet_and_seller(
+	sell: bool, logs: Arc<CollectingLogWriter>,
+) -> (
+	Setup,
+	Arc<std::sync::Mutex<Vec<ldk_node::SellerPolicyRequest>>>,
+	Arc<std::sync::Mutex<Vec<ldk_node::OnTheFlyFundingRequest>>>,
+) {
+	let s = setup_rate(true, true, false, Some(logs), None, Some(sale_rate())).await;
+	let sold = Arc::new(std::sync::Mutex::new(Vec::new()));
+	let seen = Arc::clone(&sold);
+	s.provider.set_on_the_fly_funding_seller_policy(Arc::new(move |request| {
+		seen.lock().unwrap().push(request.clone());
+		sell
+	}));
+	s.customer.set_fee_provider(Some(s.provider.node_id()));
+	let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+	let seen = Arc::clone(&asked);
+	s.customer.set_on_the_fly_funding_policy(Some(Arc::new(
+		move |request: &ldk_node::OnTheFlyFundingRequest| {
+			seen.lock().unwrap().push(request.clone());
+			true
+		},
+	)));
+	(s, sold, asked)
+}
+
+/// F12 with F8's seller, design §7 F12 steps 1-7 and 11: the wallet asks its provider for room
+/// with type 128 and one hash, at the provider's rate, for at least the offer, at its own bid
+/// feerate; the provider funds it; at the signing step the wallet saves its fee owed (F13)
+/// before it signs, and the fee it saved is the one the provider computed. (Until F9 the
+/// provider cancels every sale at signing, and fails the hash: the payment then fails.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_wallet_asks_at_its_providers_rate_and_signs_only_once_its_record_is_saved() {
+	let logs = Arc::new(CollectingLogWriter::new());
+	let (s, sold, asked) = wallet_and_seller(true, Arc::clone(&logs)).await;
+	let payment_hash = s.pay(150_000_000);
+	wait_for(
+		&s.payer,
+		"the payment to fail at the provider's signing step",
+		is_failed(payment_hash),
+	)
+	.await;
+	let asked = asked.lock().unwrap().clone();
+	let sold = sold.lock().unwrap().clone();
+	assert_eq!(asked.len(), 1, "asked once: {asked:?}");
+	assert_eq!(sold.len(), 1, "the provider saw one request: {sold:?}");
+	let (asked, sold) = (&asked[0], &sold[0]);
+	assert_eq!((sold.payment_hash, sold.customer), (payment_hash, s.customer.node_id()));
+	assert_eq!(sold.requested_sats, asked.requested_sats);
+	assert!(asked.requested_sats >= asked.amount_msat.div_ceil(1000), "{asked:?}");
+	assert_eq!(sold.funding_feerate_per_kw, asked.feerate_per_kw, "the wallet's bid");
+	assert!(sold.added_sats >= sold.requested_sats);
+	assert_eq!(sold.fee_msat, asked.fee_msat, "the fee on the amount asked: {sold:?} {asked:?}");
+	// The record before the signature, with the provider's fee.
+	let hash = payment_hash.to_string();
+	let saved = logs
+		.lines()
+		.iter()
+		.position(|l| l.contains(&format!("fee owed for payment {}", hash)) && l.contains("saved"));
+	let signing =
+		logs.lines().iter().position(|l| l.contains(&format!("Signing the purchase for {}", hash)));
+	assert!(saved.is_some() && signing.is_some(), "{:#?}", logs.lines());
+	assert!(saved < signing, "saved before signing");
+	assert!(
+		logs.contains(&format!("{} msat, saved before signing", sold.fee_msat)),
+		"the provider's fee: {:#?}",
+		logs.lines()
+	);
+	s.stop();
+}
+
+/// F12 with F8's seller, design §7 F12 steps 9 and 10 (bLIP-36 lines 233-234): a provider that
+/// won't sell answers with `cancel_on_the_fly_funding` and keeps the hash offered. The wallet
+/// takes its request back, asks once more inside its deadline, and after the second cancel
+/// asks no more: the wallet's deadline ends the offer (`mpp_timeout`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_request_is_taken_back_and_asked_once_more_then_the_deadline_ends_it() {
+	let logs = Arc::new(CollectingLogWriter::new());
+	let (s, sold, asked) = wallet_and_seller(false, Arc::clone(&logs)).await;
+	s.customer.blip36_test_set_offer_deadline(Duration::from_secs(40));
+	let payment_hash = s.pay(150_000_000);
+	until("two cancels", || cancels_received(&s) == 2).await;
+	wait_for(&s.payer, "the payment to fail at the wallet's deadline", is_failed(payment_hash))
+		.await;
+	assert_eq!(asked.lock().unwrap().len(), 2, "asked twice");
+	assert_eq!(sold.lock().unwrap().len(), 2, "the provider saw both: {:?}", cancel_reasons(&s));
+	assert_eq!(cancels_received(&s), 2, "no third request");
+	assert_eq!(logs.count("taking our request back"), 2, "{:#?}", logs.lines());
+	assert_eq!(refusals_received(&s).len(), 1, "the deadline's answer");
+	assert!(s.customer.blip36_test_open_offers(payment_hash).is_empty());
 	s.stop();
 }
