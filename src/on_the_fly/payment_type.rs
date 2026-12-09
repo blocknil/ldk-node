@@ -73,37 +73,63 @@ pub(crate) enum Refusal {
 	Interrupted,
 }
 
-/// The type of the one more request after the first, with `first`, was refused, or `None`.
-/// Never more than two requests per offer (Esra, 2026-12-02 and 2026-12-08, §14 item 4): call
-/// this for the first request only.
+/// What follows a refused first request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Retry {
+	/// One more request, with this type.
+	With(PaymentType),
+	/// No more requests: the offer waits for its deadline and the payment fails.
+	Stop,
+	/// No more requests, because the provider refused our 130 while our fresh figure says we
+	/// can pay. With both sides on rust-lightning's `can_buy_from_balance` that is a bug, or an
+	/// update in flight, or a provider that counts differently: the caller logs it with
+	/// [`DISAGREE_ON_CAN_BUY`], and the payment fails.
+	Disagree,
+}
+
+/// The log line for [`Retry::Disagree`] (Esra, 2026-12-09).
+pub(crate) const DISAGREE_ON_CAN_BUY: &str =
+	"provider and wallet disagree on can_buy: our 130 was refused while our figure says we can pay; no 128 is sent (bLIP-36 line 219)";
+
+/// What follows the first request, with `first`, refused as `refusal`. Never more than two
+/// requests per offer (Esra, 2026-12-02 and 2026-12-08, §14 item 4): call this for the first
+/// request only. `can_buy` is our fresh figure, rust-lightning's `can_buy_from_balance` read
+/// again now; `we_funded` as for [`first_type`].
 ///
-/// Our figure and the provider's can differ while the channel is quiescent (G3's review, N3),
-/// and the provider decides at what it would add, which can be more than requested. So:
-/// - after a refused 130, one 128, as the design writes it for any refused 130 (Esra,
-///   2026-12-02; stage G design G7, "What counts as a rejected 130"), whatever our figure says
-///   now: the provider found we can't pay at its amounts;
-/// - after a refused 128, one 130 only if our fresh figure, `can_buy` read again now, says we
-///   can pay (Esra, 2026-12-08, §14 item 4 (b): "once more with 130 if the wallet's fresh
-///   figure now says it can pay"). With it absent, the funder rule of [`first_type`].
+/// - After a refused 130, one 128 only if our fresh figure says we can't pay (Esra,
+///   2026-12-09, "strict"): line 219 says the wallet "MUST NOT" ask with 128 when it has the
+///   balance, and both sides compute it with the same function, so a refusal while ours says
+///   yes is [`Retry::Disagree`]. With the figure absent, one 128: the provider always accepts
+///   it then (stage H decision 1 (b)).
+/// - After a refused 128, one 130 only if our fresh figure says we can pay (Esra, 2026-12-08,
+///   §14 item 4 (b): "once more with 130 if the wallet's fresh figure now says it can pay").
+///   With it absent, the funder rule of [`first_type`].
 ///
 /// Only for [`Refusal::Cancelled`] and [`Refusal::CantPayAtRealAmounts`], and only if the
 /// provider lists the other type.
 pub(crate) fn retry_type(
 	listed: &PaymentTypes, first: PaymentType, refusal: Refusal, can_buy: Option<bool>,
 	we_funded: bool,
-) -> Option<PaymentType> {
+) -> Retry {
 	match refusal {
 		Refusal::Cancelled | Refusal::CantPayAtRealAmounts => {},
-		Refusal::BadWillFund | Refusal::Interrupted => return None,
+		Refusal::BadWillFund | Refusal::Interrupted => return Retry::Stop,
 	}
 	let other = match first {
+		PaymentType::FromChannelBalanceForFutureHtlc if can_buy == Some(true) => {
+			return Retry::Disagree
+		},
 		PaymentType::FromChannelBalanceForFutureHtlc => PaymentType::FromFutureHtlc,
 		PaymentType::FromFutureHtlc if can_buy.unwrap_or(!we_funded) => {
 			PaymentType::FromChannelBalanceForFutureHtlc
 		},
-		PaymentType::FromFutureHtlc | PaymentType::FromChannelBalance => return None,
+		PaymentType::FromFutureHtlc | PaymentType::FromChannelBalance => return Retry::Stop,
 	};
-	listed.supports(other).then_some(other)
+	if listed.supports(other) {
+		Retry::With(other)
+	} else {
+		Retry::Stop
+	}
 }
 
 /// Whether a part of a payment we bought funds for with `payment_type` may be claimed with the
@@ -164,34 +190,36 @@ mod tests {
 
 	#[test]
 	fn a_refused_type_is_followed_by_the_other_once_and_only_for_a_refusal_on_the_amounts() {
-		let figures = [Some(true), Some(false), None];
+		use Retry::{Disagree, Stop, With};
 		for refusal in [Refusal::Cancelled, Refusal::CantPayAtRealAmounts] {
 			for we_funded in [false, true] {
-				// A refused 130: one 128, whatever the fresh figure.
-				for can_buy in figures {
-					assert_eq!(retry_type(&both(), T130, refusal, can_buy, we_funded), Some(T128));
-				}
+				// A refused 130 (strict, Esra 2026-12-09): one 128 only if the fresh figure says
+				// we can't pay, or is absent; if it says we can, no 128 and a disagreement.
+				assert_eq!(retry_type(&both(), T130, refusal, Some(false), we_funded), With(T128));
+				assert_eq!(retry_type(&both(), T130, refusal, None, we_funded), With(T128));
+				assert_eq!(retry_type(&both(), T130, refusal, Some(true), we_funded), Disagree);
 				// A refused 128: one 130 only if the fresh figure says we can pay.
-				assert_eq!(retry_type(&both(), T128, refusal, Some(true), we_funded), Some(T130));
-				assert_eq!(retry_type(&both(), T128, refusal, Some(false), we_funded), None);
+				assert_eq!(retry_type(&both(), T128, refusal, Some(true), we_funded), With(T130));
+				assert_eq!(retry_type(&both(), T128, refusal, Some(false), we_funded), Stop);
 			}
-			// With the figure absent, the funder rule.
-			assert_eq!(retry_type(&both(), T128, refusal, None, false), Some(T130));
-			assert_eq!(retry_type(&both(), T128, refusal, None, true), None);
+			// With the figure absent after a refused 128, the funder rule.
+			assert_eq!(retry_type(&both(), T128, refusal, None, false), With(T130));
+			assert_eq!(retry_type(&both(), T128, refusal, None, true), Stop);
 			// Never a type the provider doesn't list.
 			let only_130 = PaymentTypes::new(&[T130]);
 			let only_128 = PaymentTypes::new(&[T128]);
-			assert_eq!(retry_type(&only_130, T130, refusal, Some(false), false), None);
-			assert_eq!(retry_type(&only_128, T128, refusal, Some(true), false), None);
+			assert_eq!(retry_type(&only_130, T130, refusal, Some(false), false), Stop);
+			assert_eq!(retry_type(&only_128, T128, refusal, Some(true), false), Stop);
 		}
 		for refusal in [Refusal::BadWillFund, Refusal::Interrupted] {
-			for can_buy in figures {
-				assert_eq!(retry_type(&both(), T130, refusal, can_buy, false), None);
-				assert_eq!(retry_type(&both(), T128, refusal, can_buy, false), None);
+			for can_buy in [Some(true), Some(false), None] {
+				assert_eq!(retry_type(&both(), T130, refusal, can_buy, false), Stop);
+				assert_eq!(retry_type(&both(), T128, refusal, can_buy, false), Stop);
 			}
 		}
 		let t0 = PaymentType::FromChannelBalance;
-		assert_eq!(retry_type(&both(), t0, Refusal::Cancelled, Some(true), false), None);
+		assert_eq!(retry_type(&both(), t0, Refusal::Cancelled, Some(true), false), Stop);
+		assert!(DISAGREE_ON_CAN_BUY.contains("provider and wallet disagree on can_buy"));
 	}
 
 	#[test]
