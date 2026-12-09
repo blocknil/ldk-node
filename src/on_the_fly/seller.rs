@@ -290,7 +290,8 @@ pub(crate) fn decide(s: &Snapshot) -> Decision {
 	}
 	// 1b. The customer adds no funds of its own: type 128 pays from the payment, and a purchase
 	// inside a splice-in or splice-out of the customer's is not sold in stage F (review of F8,
-	// finding 4). It may pay its share of the on-chain fee as the splice's initiator, a negative
+	// finding 4): a divergence from liquidity ads ("Otherwise: MUST send `will_fund`"),
+	// approved by Esra on 2026-12-09 (`bitcoin-wallet/docs/specs.md`, "Stage F in ldk-node: F8"). It may pay its share of the on-chain fee as the splice's initiator, a negative
 	// contribution of at most that share at the round's feerate (stage F design §10 J; Esra,
 	// 2026-12-09, option a). Any output of its own would take at least the dust limit more.
 	// Paying less than 95% of the share fails the round later, at `tx_complete`, on the fee
