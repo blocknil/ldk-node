@@ -2707,11 +2707,13 @@ impl OnTheFly {
 		// Parts of an earlier run that rust-lightning no longer holds: tombstones, failed back.
 		self.fail_all(context, &stale);
 		if self.records.save(&key).await.is_err() {
-			// Nothing signed yet: back to B with its parts ended, and the round cancelled.
+			// Nothing signed yet: back to B with its parts ended (once the purchase is void), and
+			// the round cancelled.
 			let (ended, _) = self.records.end_unrelayed(&key, now_secs());
 			self.fail_all(context, &ended);
 			let _ = self.records.save(&key).await;
 			self.purchases.end(&(customer, txid), purchases::PurchaseEnd::Void, None).await;
+			self.finish_ends_checked().await;
 			self.cancel_round(context, &channel_id, &customer);
 			return false;
 		}
@@ -2802,8 +2804,10 @@ impl OnTheFly {
 		}
 	}
 
+	/// Whether the tick checks the sales: a purchase is open, or a record still holds an
+	/// outcome whose end or return to B wasn't saved (F9 checkpoint item 1).
 	fn has_open_purchases(&self) -> bool {
-		!self.purchases.open().is_empty()
+		!self.purchases.open().is_empty() || !self.records.outcomes().is_empty()
 	}
 
 	/// Cancels the round on `channel_id` at the signing step and fails its hash, as F8 did:
