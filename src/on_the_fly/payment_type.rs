@@ -77,12 +77,20 @@ pub(crate) enum Refusal {
 /// Never more than two requests per offer (Esra, 2026-12-02 and 2026-12-08, §14 item 4): call
 /// this for the first request only.
 ///
-/// After a refused 130, one 128 (Esra, 2026-12-02); after a refused 128, one 130 (the mirror,
-/// §14 item 4): our figure and the provider's can differ while the channel is quiescent (G3's
-/// review, N3). Only for [`Refusal::Cancelled`] and [`Refusal::CantPayAtRealAmounts`], and only
-/// if the provider lists the other type.
+/// Our figure and the provider's can differ while the channel is quiescent (G3's review, N3),
+/// and the provider decides at what it would add, which can be more than requested. So:
+/// - after a refused 130, one 128, as the design writes it for any refused 130 (Esra,
+///   2026-12-02; stage G design G7, "What counts as a rejected 130"), whatever our figure says
+///   now: the provider found we can't pay at its amounts;
+/// - after a refused 128, one 130 only if our fresh figure, `can_buy` read again now, says we
+///   can pay (Esra, 2026-12-08, §14 item 4 (b): "once more with 130 if the wallet's fresh
+///   figure now says it can pay"). With it absent, the funder rule of [`first_type`].
+///
+/// Only for [`Refusal::Cancelled`] and [`Refusal::CantPayAtRealAmounts`], and only if the
+/// provider lists the other type.
 pub(crate) fn retry_type(
-	listed: &PaymentTypes, first: PaymentType, refusal: Refusal,
+	listed: &PaymentTypes, first: PaymentType, refusal: Refusal, can_buy: Option<bool>,
+	we_funded: bool,
 ) -> Option<PaymentType> {
 	match refusal {
 		Refusal::Cancelled | Refusal::CantPayAtRealAmounts => {},
@@ -90,8 +98,10 @@ pub(crate) fn retry_type(
 	}
 	let other = match first {
 		PaymentType::FromChannelBalanceForFutureHtlc => PaymentType::FromFutureHtlc,
-		PaymentType::FromFutureHtlc => PaymentType::FromChannelBalanceForFutureHtlc,
-		PaymentType::FromChannelBalance => return None,
+		PaymentType::FromFutureHtlc if can_buy.unwrap_or(!we_funded) => {
+			PaymentType::FromChannelBalanceForFutureHtlc
+		},
+		PaymentType::FromFutureHtlc | PaymentType::FromChannelBalance => return None,
 	};
 	listed.supports(other).then_some(other)
 }
@@ -154,17 +164,34 @@ mod tests {
 
 	#[test]
 	fn a_refused_type_is_followed_by_the_other_once_and_only_for_a_refusal_on_the_amounts() {
+		let figures = [Some(true), Some(false), None];
 		for refusal in [Refusal::Cancelled, Refusal::CantPayAtRealAmounts] {
-			assert_eq!(retry_type(&both(), T130, refusal), Some(T128));
-			assert_eq!(retry_type(&both(), T128, refusal), Some(T130));
-			assert_eq!(retry_type(&PaymentTypes::new(&[T130]), T130, refusal), None);
-			assert_eq!(retry_type(&PaymentTypes::new(&[T128]), T128, refusal), None);
+			for we_funded in [false, true] {
+				// A refused 130: one 128, whatever the fresh figure.
+				for can_buy in figures {
+					assert_eq!(retry_type(&both(), T130, refusal, can_buy, we_funded), Some(T128));
+				}
+				// A refused 128: one 130 only if the fresh figure says we can pay.
+				assert_eq!(retry_type(&both(), T128, refusal, Some(true), we_funded), Some(T130));
+				assert_eq!(retry_type(&both(), T128, refusal, Some(false), we_funded), None);
+			}
+			// With the figure absent, the funder rule.
+			assert_eq!(retry_type(&both(), T128, refusal, None, false), Some(T130));
+			assert_eq!(retry_type(&both(), T128, refusal, None, true), None);
+			// Never a type the provider doesn't list.
+			let only_130 = PaymentTypes::new(&[T130]);
+			let only_128 = PaymentTypes::new(&[T128]);
+			assert_eq!(retry_type(&only_130, T130, refusal, Some(false), false), None);
+			assert_eq!(retry_type(&only_128, T128, refusal, Some(true), false), None);
 		}
 		for refusal in [Refusal::BadWillFund, Refusal::Interrupted] {
-			assert_eq!(retry_type(&both(), T130, refusal), None);
-			assert_eq!(retry_type(&both(), T128, refusal), None);
+			for can_buy in figures {
+				assert_eq!(retry_type(&both(), T130, refusal, can_buy, false), None);
+				assert_eq!(retry_type(&both(), T128, refusal, can_buy, false), None);
+			}
 		}
-		assert_eq!(retry_type(&both(), PaymentType::FromChannelBalance, Refusal::Cancelled), None);
+		let t0 = PaymentType::FromChannelBalance;
+		assert_eq!(retry_type(&both(), t0, Refusal::Cancelled, Some(true), false), None);
 	}
 
 	#[test]

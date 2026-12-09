@@ -162,11 +162,11 @@ pub(crate) enum Reason {
 	RequestTooSmall,
 	/// 7: the parts can't pay the fee (line 154).
 	CantPayFee,
-	/// 7a (G7): type 128 from a customer that can pay the fee from its channel balance
-	/// (bLIP-36 line 184: "SHOULD reject `from_future_htlc` if the remote node has enough
-	/// channel balance"). The hash is kept: the customer asks again with 130.
+	/// 8a (G7): type 128 from a customer that can pay the fee from its channel balance at what
+	/// we would add (bLIP-36 line 184: "SHOULD reject `from_future_htlc` if the remote node
+	/// has enough channel balance"). The hash is kept: the customer asks again with 130.
 	CanPayFromBalance,
-	/// 7b (G7): type 130 from a customer that can't pay the fee from its channel balance, at
+	/// 8a (G7): type 130 from a customer that can't pay the fee from its channel balance at
 	/// what we would add. The hash is kept: the customer asks again with 128.
 	CantPayFromBalance,
 	/// 8: adding funds doesn't let the parts fit (the HTLC count, dust), or would need more
@@ -315,30 +315,23 @@ pub(crate) fn decide(s: &Snapshot) -> Decision {
 		Ok(fees) => fees.total_sat().saturating_mul(1000),
 		Err(()) => return reject(Reason::CantPayFee),
 	};
+	// 6. `request_funding` no smaller than the parts' total (lines 154-155). Kept for 130 too
+	// (review of G7, B3): it also bounds what item 8 adds (up to the request plus the parts),
+	// and the fee is charged on the amount requested only, so a 130 asking for little would get
+	// room the size of the parts for a fee on little. Our wallet always asks for at least the
+	// parts (F12). A seller may refuse a request (liquidity ads); not a divergence.
+	if request.requested_sats.saturating_mul(1000) < parts_msat {
+		return reject(Reason::RequestTooSmall);
+	}
+	// 7. The parts can pay the fee (line 154): what each can carry above the customer's
+	// minimum, as eclair's `maxFees`. Type 128 only: with 130 the fee is paid in the splice
+	// (stage G design G7).
 	if from_parts {
-		// 6. `request_funding` no smaller than the parts' total (lines 154-155). Type 128
-		// only: the line is about the fee "taken from the HTLCs" (stage G design G7).
-		if request.requested_sats.saturating_mul(1000) < parts_msat {
-			return reject(Reason::RequestTooSmall);
-		}
-		// 7. The parts can pay the fee (line 154): what each can carry above the customer's
-		// minimum, as eclair's `maxFees`.
 		let payable_msat: u64 =
 			parts.iter().map(|p| p.amount_msat.saturating_sub(s.customer_htlc_minimum_msat)).sum();
 		if fee_msat > payable_msat {
 			return reject(Reason::CantPayFee);
 		}
-		// 7a (G7). Line 184: 128 from a customer that has the balance to pay is rejected.
-		// While its figure is absent, never: we can't know it has the balance, and a customer
-		// whose 130 was refused asks with 128 (Esra, 2026-12-08, stage H decision 1 (b)).
-		if (s.can_buy)(request.requested_sats) == Some(true) {
-			return reject(Reason::CanPayFromBalance);
-		}
-	} else if (s.can_buy)(request.requested_sats) == Some(false) {
-		// 7b (G7). 130 from a customer that can't pay: a clean rejection before rust-lightning's
-		// own check at the accept (G4), which would refuse it too. While its figure is absent,
-		// that check decides.
-		return reject(Reason::CantPayFromBalance);
 	}
 	// 8. Adding funds lets the parts fit (stage D §11 item 12): `requested`, or more.
 	let added_sats = match added_for_room(
@@ -350,10 +343,23 @@ pub(crate) fn decide(s: &Snapshot) -> Decision {
 		Some(added_sats) => added_sats,
 		None => return reject(Reason::NotCured),
 	};
-	// 8a (G7). On 130 we add more than requested only while the customer can still pay: more
-	// funds raise its reserve, and its rust-lightning would abort at `splice_ack`. Not with its
-	// figure absent. The hash is kept: with 128 the fee comes from the parts.
-	if !from_parts && added_sats > request.requested_sats && (s.can_buy)(added_sats) != Some(true) {
+	// 8a (G7). The customer's balance, at what we would add: more funds raise its reserve, so a
+	// customer that can pay for the amount requested may not for more. Both types are decided
+	// at that same amount, so a customer refused one type for its balance is never refused the
+	// other for it too (review of G7, B2). The hash is kept either way, for the other type.
+	let can_buy = (s.can_buy)(added_sats);
+	if from_parts {
+		// Line 184: 128 from a customer that has the balance to pay is rejected. While its
+		// figure is absent, never: we can't know it has the balance, and a customer whose 130
+		// was refused asks with 128 (Esra, 2026-12-08, stage H decision 1 (b)).
+		if can_buy == Some(true) {
+			return reject(Reason::CanPayFromBalance);
+		}
+	} else if can_buy == Some(false) || (can_buy.is_none() && added_sats > request.requested_sats) {
+		// 130 from a customer that can't pay: a clean rejection before rust-lightning's own
+		// check at the accept (G4), which would refuse it too, or its own rust-lightning at
+		// `splice_ack` once we add more than requested. While its figure is absent, that check
+		// decides for the amount requested; we add no more than that.
 		return reject(Reason::CantPayFromBalance);
 	}
 	// 9. Nothing else under way on the channel.
@@ -829,7 +835,7 @@ mod tests {
 		assert_eq!(reason(decide_with(&r, two_parts(), |s| s.can_buy = &no_at_requested)), None);
 		// No figure (stage H decision 1 (b)): never rejected for the balance.
 		assert_eq!(reason(decide_with(&r, two_parts(), |_| {})), None);
-		// Asked at the amount requested, even when we would add more for the parts to fit.
+		// Asked at what we would add for the parts to fit, not at the amount requested.
 		let asked = std::cell::RefCell::new(Vec::new());
 		let record = |added: u64| {
 			asked.borrow_mut().push(added);
@@ -840,7 +846,7 @@ mod tests {
 			s.can_buy = &record;
 			s.fits_after = &fits;
 		});
-		assert_eq!(*asked.borrow(), vec![150_000]);
+		assert_eq!(*asked.borrow(), vec![150_500]);
 		assert!(!Reason::CanPayFromBalance.fails_the_hash());
 	}
 
@@ -872,14 +878,26 @@ mod tests {
 
 	#[test]
 	fn a_130_skips_the_checks_on_the_parts_paying_the_fee() {
-		// Items 6 and 7 are for 128 only: a request smaller than the parts, and parts that
-		// can't carry the fee above the customer's minimum, are sold on 130.
+		// Item 7 is for 128 only: parts that can't carry the fee above the customer's minimum
+		// are sold on 130. Item 6 holds for both (review of G7, B3): a request smaller than
+		// the parts is refused, and the hash failed, whatever the type.
 		let can = |_: u64| Some(true);
 		let parts = offered(vec![part(1, 75_000_000), part(2, 75_000_001)]);
 		let r = request_130(150_000);
-		assert_eq!(reason(decide_with(&r, parts.clone(), |s| s.can_buy = &can)), None);
+		for small in [request_130(150_000), request_128(150_000)] {
+			assert_eq!(
+				reason(decide_with(&small, parts.clone(), |s| s.can_buy = &can)),
+				Some(Reason::RequestTooSmall)
+			);
+		}
+		// A 130 asking for the rate's minimum against 150,000 sats of parts would otherwise
+		// get room the size of the parts for the fee on 1 sat.
+		let fits = |added: u64| added >= 150_000;
 		assert_eq!(
-			reason(decide_with(&request_128(150_000), parts, |_| {})),
+			reason(decide_with(&request_130(1), two_parts(), |s| {
+				s.can_buy = &can;
+				s.fits_after = &fits;
+			})),
 			Some(Reason::RequestTooSmall)
 		);
 		assert_eq!(
@@ -966,6 +984,55 @@ mod tests {
 			s.fits_after = &fits;
 		});
 		assert!(matches!(decision, Decision::Accept { added_sats: 150_500, .. }));
+	}
+
+	#[test]
+	fn a_customer_refused_one_type_for_its_balance_is_never_refused_the_other_for_it() {
+		// Review of G7, B2. The parts fit from 150,500 sats on; the customer can pay for
+		// 150,000 but not for 150,500 (its reserve rises with the funds). Both types are decided
+		// at 150,500: its 130 is refused, and the 128 that follows is sold.
+		let fits = |added: u64| added >= 150_500;
+		let band = can_buy_up_to(150_499);
+		let t130 = decide_with(&request_130(150_000), two_parts(), |s| {
+			s.can_buy = &band;
+			s.fits_after = &fits;
+		});
+		assert_eq!(reason(t130), Some(Reason::CantPayFromBalance));
+		let t128 = decide_with(&request_128(150_000), two_parts(), |s| {
+			s.can_buy = &band;
+			s.fits_after = &fits;
+		});
+		assert!(matches!(t128, Decision::Accept { added_sats: 150_500, .. }), "{:?}", t128);
+		// And the other way: one that can pay at what we add is refused 128, and sold 130.
+		let can = can_buy_up_to(150_500);
+		let t128 = decide_with(&request_128(150_000), two_parts(), |s| {
+			s.can_buy = &can;
+			s.fits_after = &fits;
+		});
+		assert_eq!(reason(t128), Some(Reason::CanPayFromBalance));
+		let t130 = decide_with(&request_130(150_000), two_parts(), |s| {
+			s.can_buy = &can;
+			s.fits_after = &fits;
+		});
+		assert!(matches!(t130, Decision::Accept { added_sats: 150_500, .. }), "{:?}", t130);
+		// Every answer, for every edge: never both refused for the balance.
+		for most in [149_999, 150_000, 150_499, 150_500, 150_501] {
+			let at = can_buy_up_to(most);
+			let refused = |r: &RequestFunds| {
+				matches!(
+					reason(decide_with(r, two_parts(), |s| {
+						s.can_buy = &at;
+						s.fits_after = &fits;
+					})),
+					Some(Reason::CanPayFromBalance | Reason::CantPayFromBalance)
+				)
+			};
+			assert!(
+				!(refused(&request_128(150_000)) && refused(&request_130(150_000))),
+				"{}",
+				most
+			);
+		}
 	}
 
 	#[test]
