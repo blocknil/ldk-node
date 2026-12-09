@@ -4157,6 +4157,23 @@ impl Node {
 		self.held_payments.test_held(&payment_hash)
 	}
 
+	/// bLIP-36 F9's gate: holds this provider's next sales in phase C before its accept (the
+	/// request answered, coins not yet chosen), or lets them go. Event handling waits meanwhile.
+	pub fn blip36_test_hold_sales_before_accept(&self, hold: bool) {
+		self.on_the_fly.test_hold_accept.hold(hold)
+	}
+
+	/// bLIP-36 F9's gate: holds this provider's sales in phase C at the signing step (accepted
+	/// and negotiated, not signed), or lets them go. Event handling waits meanwhile.
+	pub fn blip36_test_hold_sales_at_signing(&self, hold: bool) {
+		self.on_the_fly.test_hold_signing.hold(hold)
+	}
+
+	/// bLIP-36 F9's gate: how many sales wait at either hold.
+	pub fn blip36_test_sales_held(&self) -> usize {
+		self.on_the_fly.test_hold_accept.waiting() + self.on_the_fly.test_hold_signing.waiting()
+	}
+
 	/// Holds this node's bLIP-36 record saves back before their write, or lets them go (4/8).
 	pub fn blip36_test_hold_saves(&self, hold: bool) {
 		self.on_the_fly.test_hold_saves(hold)

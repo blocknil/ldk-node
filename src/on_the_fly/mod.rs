@@ -231,7 +231,52 @@ pub(crate) struct OnTheFly {
 	/// Test only (`blip36-test-peer`): the fault `offer` meets, if any.
 	#[cfg(feature = "blip36-test-peer")]
 	test_fault: Mutex<Option<Blip36TestFault>>,
+	/// Test only (`blip36-test-peer`): holds a sale in phase C before our accept (F9's gate).
+	#[cfg(feature = "blip36-test-peer")]
+	pub(crate) test_hold_accept: TestGate,
+	/// Test only (`blip36-test-peer`): holds a sale in phase C at the signing step (F9's gate).
+	#[cfg(feature = "blip36-test-peer")]
+	pub(crate) test_hold_signing: TestGate,
 	logger: Arc<Logger>,
+}
+
+/// Test only (`blip36-test-peer`): a point the handling waits at while the test holds it.
+#[cfg(feature = "blip36-test-peer")]
+#[derive(Default)]
+pub(crate) struct TestGate {
+	held: std::sync::atomic::AtomicBool,
+	waiting: std::sync::atomic::AtomicUsize,
+	released: tokio::sync::Notify,
+}
+
+#[cfg(feature = "blip36-test-peer")]
+impl TestGate {
+	/// Holds whatever comes to the gate from now on, or lets everything held go.
+	pub(crate) fn hold(&self, hold: bool) {
+		self.held.store(hold, std::sync::atomic::Ordering::Release);
+		if !hold {
+			self.released.notify_waiters();
+		}
+	}
+
+	/// Waits here while the gate is held.
+	pub(crate) async fn pass(&self) {
+		use std::sync::atomic::Ordering;
+		loop {
+			let released = self.released.notified();
+			if !self.held.load(Ordering::Acquire) {
+				return;
+			}
+			self.waiting.fetch_add(1, Ordering::AcqRel);
+			released.await;
+			self.waiting.fetch_sub(1, Ordering::AcqRel);
+		}
+	}
+
+	/// How many wait at the gate.
+	pub(crate) fn waiting(&self) -> usize {
+		self.waiting.load(std::sync::atomic::Ordering::Acquire)
+	}
 }
 
 /// Test only (`blip36-test-peer`): a fault for `offer` to meet, so each of its fail-back paths is
@@ -284,6 +329,10 @@ impl OnTheFly {
 			test_received: Mutex::new(Vec::new()),
 			#[cfg(feature = "blip36-test-peer")]
 			test_fault: Mutex::new(None),
+			#[cfg(feature = "blip36-test-peer")]
+			test_hold_accept: TestGate::default(),
+			#[cfg(feature = "blip36-test-peer")]
+			test_hold_signing: TestGate::default(),
 			logger,
 		}
 	}
