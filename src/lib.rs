@@ -950,6 +950,8 @@ impl Node {
 							on_the_fly.expire();
 							// Stage F 4/7: the wallet's deadline for the offers it gathers.
 							on_the_fly.expire_offers();
+							// bLIP-36 F10: relay what is locked and may go now, and the backstop.
+							on_the_fly.relay_tick();
 						},
 					}
 				}
@@ -4110,6 +4112,41 @@ impl Node {
 		self.channel_manager
 			.cancel_funding_contributed(channel_id, provider)
 			.map_err(|e| format!("{:?}", e))
+	}
+
+	/// bLIP-36 F10: as a provider, stands in for F9's signing until it is built: `customer`'s
+	/// `payment_hash` is signed for `funding_txid` on `channel_id`, its live parts taking
+	/// `fees_msat` in order; with `locked`, its funding is locked and the relay is tried.
+	pub fn blip36_test_sign_purchase(
+		&self, customer: PublicKey, payment_hash: lightning::types::payment::PaymentHash,
+		channel_id: lightning::ln::types::ChannelId, funding_txid: bitcoin::Txid,
+		fees_msat: Vec<u64>, locked: bool,
+	) -> Result<(), String> {
+		self.runtime.block_on(self.on_the_fly.test_sign_purchase(
+			customer,
+			payment_hash,
+			channel_id,
+			funding_txid,
+			fees_msat,
+			locked,
+		))
+	}
+
+	/// bLIP-36 F10: as a wallet, the `funding_fee` (`fee_msat`, funding txid) each part of
+	/// `payment_hash` carried when it was last claimable, `None` for a part without one.
+	pub fn blip36_test_funding_fees(
+		&self, payment_hash: &lightning::types::payment::PaymentHash,
+	) -> Option<Vec<Option<(u64, bitcoin::Txid)>>> {
+		self.on_the_fly.test_funding_fees(payment_hash)
+	}
+
+	/// bLIP-36 F10: `customer`'s `payment_hash` record on this provider: its phase, whether it
+	/// pays for a funding, and each part's intercept id, state and relay.
+	pub fn blip36_test_relay_state(
+		&self, customer: PublicKey, payment_hash: lightning::types::payment::PaymentHash,
+	) -> Option<(String, bool, Vec<(lightning::ln::channelmanager::InterceptId, String, String)>)>
+	{
+		self.on_the_fly.test_relay_state(customer, payment_hash)
 	}
 
 	/// Every bLIP-36 message this node received, in order (4/8).
