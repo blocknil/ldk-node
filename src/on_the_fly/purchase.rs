@@ -196,8 +196,9 @@ pub(crate) fn can_buy_amounts(ask: &Ask) -> (u64, u64) {
 
 /// bLIP-36 G7: the on-chain share `can_buy` counts. The provider's
 /// ([`super::seller::initiator_fee_share_sats`], what its item 8a counts), not
-/// `our_estimate_sat`, our contribution's own estimate, which can be a sat under it: the two
-/// sides then compute the same (review of the G7 wiring, N1).
+/// `our_estimate_sat`, our contribution's own estimate, so the two sides compute the same
+/// (review of the G7 wiring, N1). Since the share counts rust-lightning's 599 weight units, the
+/// two are equal for a fee-only contribution; the provider's stays the rule.
 pub(crate) fn can_buy_share_sat(our_estimate_sat: u64, feerate_per_kw: u32) -> u64 {
 	let _ = our_estimate_sat;
 	super::seller::initiator_fee_share_sats(feerate_per_kw)
@@ -1054,10 +1055,10 @@ mod tests {
 	/// and the amount we request as both requested and added.
 	#[test]
 	fn can_buy_is_read_with_the_providers_share_at_the_amount_requested() {
-		// 312 sat/kw: our estimate (599 weight units) is 187 sats, the provider's 188.
-		assert_eq!(super::super::seller::initiator_fee_share_sats(312), 188);
-		assert_eq!(can_buy_share_sat(187, 312), 188);
-		assert_eq!(can_buy_share_sat(0, 312), 188, "a contribution that adds nothing");
+		// 312 sat/kw: our estimate (599 weight units) is 187 sats, and the provider's too.
+		assert_eq!(super::super::seller::initiator_fee_share_sats(312), 187);
+		assert_eq!(can_buy_share_sat(186, 312), 187, "the provider's, not ours");
+		assert_eq!(can_buy_share_sat(0, 312), 187, "a contribution that adds nothing");
 		let ask = Ask {
 			rate: rate(50_000, 200_000, 100, 0),
 			requested_sats: 150_000,

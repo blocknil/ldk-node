@@ -61,9 +61,17 @@ pub struct SellerPolicyRequest {
 /// The weight a splice's initiator pays for when it adds no inputs or outputs of its own: the
 /// transaction's common fields, the new funding output (P2WSH) and the input spending the old
 /// funding output, with the 2-of-2 witness. As rust-lightning counts it for an initiator's
-/// contribution (`funding.rs`, `estimate_transaction_fee`, at rust-lightning `6a656105`): 42 +
-/// 172 + 160 + 4 + 222. Exact to those weights: a buyer whose estimate runs higher is refused.
-pub(crate) const INITIATOR_FEE_SHARE_WEIGHT: u64 = 600;
+/// contribution (`funding.rs`, `estimate_transaction_fee`, at rust-lightning `89dcda3`): 42 +
+/// 172 + 160 + 4 + 222, less the 1 weight unit it takes off for a low-R signature under its
+/// `grind_signatures` feature (a default feature, on in our build). It rounds the fee up, as
+/// [`initiator_fee_share_sats`] does, so the share is exactly what the buyer's fee-only
+/// contribution pays; with 600 it was a sat over at some feerates (188 against 187 at 312
+/// sat/kw), which H2's report showed as covered by us. The regtest
+/// `the_sellers_fee_share_is_what_rust_lightning_charges_the_customer` pins it to
+/// rust-lightning's own estimate. No spec gives the figure: BOLT 2 says only who pays ("Fee
+/// Responsibility"; the splice initiator pays for the shared input and the new funding output),
+/// and bLIP-36 says nothing of it. A buyer whose estimate runs higher is refused.
+pub(crate) const INITIATOR_FEE_SHARE_WEIGHT: u64 = 599;
 
 /// The most a customer that initiates the splice and adds nothing of its own pays toward its fee
 /// at `funding_feerate_per_kw`: [`INITIATOR_FEE_SHARE_WEIGHT`] at that feerate, rounded up (152
@@ -753,7 +761,10 @@ mod tests {
 			}
 		}
 		assert_eq!(initiator_fee_share_sats(253), 152, "§10 J's figure");
-		assert_eq!(initiator_fee_share_sats(1_000), 600);
+		assert_eq!(initiator_fee_share_sats(1_000), 599);
+		// Where 599 and 600 weight units round apart: rust-lightning's figures.
+		assert_eq!(initiator_fee_share_sats(312), 187);
+		assert_eq!(initiator_fee_share_sats(317), 190);
 		assert_eq!(initiator_fee_share_sats(0), 0);
 		assert!(!Reason::Rate.fails_the_hash() && !Reason::TheirContribution.fails_the_hash());
 	}
