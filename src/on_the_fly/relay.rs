@@ -383,16 +383,21 @@ impl OnTheFly {
 		}
 	}
 
-	/// bLIP-36 F10: `PaymentForwarded` (stage H decision 3): credits the part it names, once.
+	/// bLIP-36 F10: `PaymentForwarded` (stage H decision 3): credits the part it names, once,
+	/// noting whether it was claimed on chain (H2).
 	/// A forward of anything else (one payer HTLC that isn't a part, or several: a trampoline
 	/// forward) changes nothing. `Err` if the part's record couldn't be saved: the event is then
 	/// replayed ([`Self::resolved`]).
 	pub(crate) async fn forwarded(
 		self: &Arc<Self>, prev_htlcs: &[InboundHTLCLocator], skimmed_fee_msat: Option<u64>,
+		claim_from_onchain_tx: bool,
 	) -> Result<(), ()> {
 		let [prev] = prev_htlcs else { return Ok(()) };
 		let Some(intercept_id) = intercept_id_of_locator(prev) else { return Ok(()) };
-		let outcome = Relay::Settled { skimmed_msat: skimmed_fee_msat.unwrap_or(0) };
+		let outcome = Relay::Settled {
+			skimmed_msat: skimmed_fee_msat.unwrap_or(0),
+			onchain: claim_from_onchain_tx,
+		};
 		self.resolved(intercept_id, outcome).await
 	}
 
