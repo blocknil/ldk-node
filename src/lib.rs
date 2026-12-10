@@ -2741,8 +2741,9 @@ impl Node {
 	/// estimate, which it has no chain source to read: `Some` is the channel-funding estimate the
 	/// wallet bids its bLIP-36 purchases from (×1.25; nothing else changes), `None` says there is
 	/// none, and such a purchase is refused (`temporary_node_failure`). Until either is given, a
-	/// purchase waits for it, at most 5 s from when it is ready to ask
-	/// ([`Node::needs_channel_funding_fee_rate`] says when), and is then refused as with `None`.
+	/// purchase waits for it ([`Node::needs_channel_funding_fee_rate`] says when) and is then
+	/// refused as with `None`: at the first check 5 s or more after it was ready to ask, checks
+	/// coming on the 5 s tick, so 5 to 10 s. A value set is used at once, not at the next tick.
 	/// Without this, the bid would be LDK's fallback, which a seller bounding the feerate by its
 	/// own estimate cancels.
 	///
@@ -4136,8 +4137,8 @@ impl Node {
 		self.on_the_fly.test_set_offer_deadline(deadline);
 	}
 
-	/// bLIP-36 1/2: moves the clock a claim-only purchase's wait for its funding estimate reads
-	/// by `ms` milliseconds (back if negative), so a test crosses the 5 s bound without waiting
+	/// bLIP-36 1/2: moves the time a claim-only purchase has waited for its funding estimate by
+	/// `ms` milliseconds (back if negative, to no less than none), so a test crosses the 5 s bound without waiting
 	/// it out, or keeps a purchase waiting past it.
 	pub fn blip36_test_move_feerate_clock(&self, ms: i64) {
 		self.on_the_fly.test_move_feerate_clock(ms);

@@ -322,9 +322,14 @@ pub(crate) struct OnTheFly {
 	claim_only_feerate: Mutex<crate::fee_estimator::ClaimOnlyFeerate>,
 	/// bLIP-36 1/2: a claim-only round is waiting for the application's estimate
 	/// (`Node::needs_channel_funding_fee_rate`). An atomic, as the application polls it often.
+	/// Best effort, never what decides a purchase (review of d7dea420, F7): a setter racing an
+	/// ask can leave it true after the estimate came (one extra fetch at most), and it stays true
+	/// after a waiting round is forgotten (its offers ended), until the next estimate is set.
+	/// Harmless: the estimate the application then sets is only read by a round that asks, and
+	/// a round refused meanwhile is never signed (`begin_signing` names only a round asked).
 	feerate_wanted: std::sync::atomic::AtomicBool,
-	/// Test only (`blip36-test-peer`): milliseconds added to (or, negative, taken from) the clock
-	/// the claim-only wait reads, so a test crosses [`purchase::CLAIM_ONLY_FEERATE_WAIT`] without
+	/// Test only (`blip36-test-peer`): milliseconds added to (or, negative, taken from) the time
+	/// a claim-only round has waited, so a test crosses [`purchase::CLAIM_ONLY_FEERATE_WAIT`] without
 	/// waiting it out, or keeps a round waiting past it.
 	#[cfg(feature = "blip36-test-peer")]
 	test_feerate_clock_ms: Mutex<i64>,
@@ -1152,20 +1157,23 @@ impl OnTheFly {
 		self.feerate_wanted.load(std::sync::atomic::Ordering::Acquire)
 	}
 
-	/// The clock the claim-only wait reads: the real one, ahead by the test's offset in tests.
-	fn feerate_now(&self) -> Instant {
-		let now = Instant::now();
+	/// How long a claim-only round waiting since `since` has waited: the real time, moved by the
+	/// test's offset in tests. The offset moves the time waited, not an `Instant`, which can't go
+	/// back past the machine's boot (review of d7dea420, F9: on a VM up less than an hour, an
+	/// hour back was silently ignored).
+	fn feerate_waited(&self, since: Instant) -> Duration {
+		let waited = Instant::now().saturating_duration_since(since);
 		#[cfg(feature = "blip36-test-peer")]
-		let now = {
+		let waited = {
 			let ms = *self.test_feerate_clock_ms.lock().expect("lock");
 			let by = Duration::from_millis(ms.unsigned_abs());
 			if ms >= 0 {
-				now + by
+				waited.saturating_add(by)
 			} else {
-				now.checked_sub(by).unwrap_or(now)
+				waited.saturating_sub(by)
 			}
 		};
-		now
+		waited
 	}
 
 	/// bLIP-36 5/7 (F12): asks for every round that can ask now (one per provider at a time).
@@ -1234,13 +1242,12 @@ impl OnTheFly {
 		// or the round waits for it (at most `CLAIM_ONLY_FEERATE_WAIT`), or is refused. Never
 		// LDK's fallback, which a seller bounding the feerate by its own estimate cancels.
 		if context.claim_only {
-			let now = self.feerate_now();
+			let now = Instant::now();
 			let since = self.rounds.feerate_wait_since(&payment_hash, now).unwrap_or(now);
 			let state = *self.claim_only_feerate.lock().expect("lock");
 			match purchase::claim_only_feerate_step(
 				state,
-				since,
-				now,
+				self.feerate_waited(since),
 				purchase::CLAIM_ONLY_FEERATE_WAIT,
 			) {
 				purchase::FeerateStep::Bid => {},
@@ -1263,7 +1270,7 @@ impl OnTheFly {
 						hash,
 						state
 					);
-					// bLIP-36 lines 216-217, and design §10 N: `temporary_node_failure`.
+					// bLIP-36 lines 213-217, and design §10 N: `temporary_node_failure`.
 					return self.refuse_payment(&payment_hash, |o| o.busy_failure());
 				},
 			}
@@ -1291,7 +1298,7 @@ impl OnTheFly {
 					asks,
 					feerate_per_kw
 				);
-				// bLIP-36 lines 216-217, and design §10 N: `temporary_node_failure`.
+				// bLIP-36 lines 213-217, and design §10 N: `temporary_node_failure`.
 				return self.refuse_payment(&payment_hash, |o| o.busy_failure());
 			}
 		}
@@ -1823,24 +1830,30 @@ impl OnTheFly {
 		let for_balance = msg.reason == seller::Reason::CantPayFromBalance.text().as_bytes();
 		// bLIP-36 2/2: or for our feerate (its item 10).
 		let for_feerate = msg.reason == seller::Reason::Feerate.text().as_bytes();
-		if let Some(payment_hash) =
-			self.rounds.cancelled(&msg.channel_id, &msg.payment_hashes, for_balance)
+		if let Some(cancel) =
+			self.rounds.cancelled(&msg.channel_id, &msg.payment_hashes, for_balance, for_feerate)
 		{
+			let payment_hash = cancel.payment_hash;
 			if for_feerate {
-				let before = self.rounds.cancelled_for_feerate(&payment_hash);
-				// A claim-only node asks the application for a new estimate once per round:
-				// back to `Unset`, so `needs_channel_funding_fee_rate` says so and the wait
-				// counts again.
+				// A claim-only node asks the application for a new estimate after the round's
+				// first such cancel, with an ask left (`refetch_after_feerate_cancel`): back to
+				// `Unset`, so `needs_channel_funding_fee_rate` says so, and every round's wait
+				// counts again, the estimate being the node's (review of d7dea420, F4).
 				let claim_only = self.context.get().map_or(false, |c| c.claim_only);
-				if claim_only && before == 0 {
+				if purchase::refetch_after_feerate_cancel(
+					claim_only,
+					cancel.feerate_cancels_before,
+					cancel.asks,
+				) {
 					*self.claim_only_feerate.lock().expect("lock") =
 						crate::fee_estimator::ClaimOnlyFeerate::Unset;
-					self.rounds.restart_feerate_wait(&payment_hash);
+					self.rounds.restart_feerate_waits();
 				}
 				log_info!(
 					self.logger,
-					"Our provider cancelled the funding for {} for its feerate",
-					crate::hex_utils::to_string(&payment_hash.0)
+					"Our provider cancelled the funding for {} for its feerate ({} time(s) for this payment)",
+					crate::hex_utils::to_string(&payment_hash.0),
+					cancel.feerate_cancels_before.saturating_add(1)
 				);
 			}
 			log_info!(
@@ -3324,8 +3337,8 @@ impl OnTheFly {
 		self.buyer.set_deadline(deadline);
 	}
 
-	/// bLIP-36 1/2: moves the clock the claim-only wait reads by `ms` milliseconds (back if
-	/// negative).
+	/// bLIP-36 1/2: moves the time a claim-only round has waited by `ms` milliseconds (back if
+	/// negative): [`Self::feerate_waited`].
 	pub(crate) fn test_move_feerate_clock(&self, ms: i64) {
 		*self.test_feerate_clock_ms.lock().expect("lock") += ms;
 	}

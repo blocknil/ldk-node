@@ -104,7 +104,7 @@ pub(crate) fn bid_feerate(estimate: FeeRate) -> FeeRate {
 /// the round is refused as with no estimate, never left to hang: the wallet sets a value (an
 /// estimate or none) within its cap in the usual case, so this is the backstop. It is checked on
 /// the asks (the 5 s tick and the events that ask), so a refusal comes at the first ask at or
-/// past it, inside the extension's 20 s run.
+/// past it: 5 to 10 s after the round was first ready, inside the extension's 20 s run.
 pub(crate) const CLAIM_ONLY_FEERATE_WAIT: Duration = Duration::from_secs(5);
 
 /// What a claim-only node's ask does with its funding estimate ([`claim_only_feerate_step`]).
@@ -118,22 +118,19 @@ pub(crate) enum FeerateStep {
 	Refuse,
 }
 
-/// Blocknil patch (bLIP-36 1/2): on a claim-only node, whether a round that has waited since
-/// `waiting_since` bids, waits or is refused at `now`, the estimate being `state`. A claim-only
+/// Blocknil patch (bLIP-36 1/2): on a claim-only node, whether a round that has waited `waited`
+/// bids, waits or is refused, the estimate being `state`. A claim-only
 /// node has no chain source, so without the application's estimate it would bid LDK's fallback
 /// (1000 sat/kw, ×1.25), which a seller bounding the feerate by its own estimate cancels: that
 /// bid is never sent.
 pub(crate) fn claim_only_feerate_step(
-	state: crate::fee_estimator::ClaimOnlyFeerate, waiting_since: Instant, now: Instant,
-	wait: Duration,
+	state: crate::fee_estimator::ClaimOnlyFeerate, waited: Duration, wait: Duration,
 ) -> FeerateStep {
 	use crate::fee_estimator::ClaimOnlyFeerate;
 	match state {
 		ClaimOnlyFeerate::Rate(_) => FeerateStep::Bid,
 		ClaimOnlyFeerate::NoEstimate => FeerateStep::Refuse,
-		ClaimOnlyFeerate::Unset if now.saturating_duration_since(waiting_since) >= wait => {
-			FeerateStep::Refuse
-		},
+		ClaimOnlyFeerate::Unset if waited >= wait => FeerateStep::Refuse,
 		ClaimOnlyFeerate::Unset => FeerateStep::Wait,
 	}
 }
@@ -152,6 +149,15 @@ pub(crate) fn may_ask_after_feerate_cancel(
 	cancelled_bid: u32, cancels: u8, asks: u8, bid: u32, claim_only: bool,
 ) -> bool {
 	bid != cancelled_bid && asks < MAX_ASKS && !(claim_only && cancels >= 2)
+}
+
+/// Blocknil patch (bLIP-36 2/2): whether a claim-only node asks the application for a new
+/// estimate after a cancel for its feerate (back to `Unset`): on the round's first such cancel
+/// (`cancels_before` 0), and only with an ask left (`asks` counted, under [`MAX_ASKS`]); a fetch
+/// for a round that can't ask again would only delay its refusal (review of d7dea420, F5). A
+/// second such cancel refuses ([`may_ask_after_feerate_cancel`]) without asking for anything.
+pub(crate) fn refetch_after_feerate_cancel(claim_only: bool, cancels_before: u8, asks: u8) -> bool {
+	claim_only && cancels_before == 0 && asks < MAX_ASKS
 }
 
 /// Whether an invoice whose payment expires at `expiry_secs` (from the payment secret; `None`
@@ -360,20 +366,33 @@ struct Round {
 	/// bLIP-36 1/2: on a claim-only node, when the round was first ready to ask with no funding
 	/// estimate given ([`CLAIM_ONLY_FEERATE_WAIT`] counts from here).
 	feerate_wait_since: Option<Instant>,
-	/// bLIP-36 2/2: the bid of the ask in flight, sat/kw.
+	/// bLIP-36 2/2: the bid of the ask in flight, sat/kw. Read only by the end of a counted ask
+	/// ([`Self::end`]), so a hand-in refused before it counted leaves it to the next ask.
 	asked_bid: Option<u32>,
 	/// bLIP-36 2/2: the provider cancelled the ask in flight for its feerate.
 	cancelled_for_feerate: bool,
 	/// bLIP-36 2/2: the bid last cancelled for its feerate, and how many asks were.
 	feerate_cancels: Option<(u32, u8)>,
-	/// bLIP-36 2/2: the provider cancelled the last ask: the next waits for the F12 tick
-	/// ([`Rounds::tick`]), never asked on the cancel's own events.
+	/// bLIP-36 2/2: the provider cancelled the last ask, not for our balance: the next (the same
+	/// request again) waits for the F12 tick ([`Rounds::tick`]), never asked on the cancel's own
+	/// events. A cancel for our balance isn't paced: the next ask is another type (130 to 128,
+	/// G7), a different request, and [`MAX_ASKS`] bounds it (review of d7dea420, F2).
 	paced: bool,
 }
 
 /// The wallet's purchases, one per payment hash, in memory: what F12 was handed by the buyer
 /// and where each stands. Kept apart from the buyer's gathering, which a change of provider
 /// forgets (F11 re-check, finding B).
+/// bLIP-36 2/2: a cancel that named our round ([`Rounds::cancelled`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Cancel {
+	pub(crate) payment_hash: PaymentHash,
+	/// How many of the round's asks were cancelled for their feerate before this one.
+	pub(crate) feerate_cancels_before: u8,
+	/// The round's counted asks, this one included.
+	pub(crate) asks: u8,
+}
+
 pub(crate) struct Rounds {
 	rounds: Mutex<HashMap<PaymentHash, Round>>,
 }
@@ -416,18 +435,6 @@ impl Rounds {
 		}
 	}
 
-	/// bLIP-36 2/2: the ask in flight for `payment_hash` was cancelled for its feerate. Returns
-	/// how many of the round's asks were before this one.
-	pub(crate) fn cancelled_for_feerate(&self, payment_hash: &PaymentHash) -> u8 {
-		match self.rounds.lock().expect("lock").get_mut(payment_hash) {
-			Some(r) => {
-				r.cancelled_for_feerate = true;
-				r.feerate_cancels.map_or(0, |(_, n)| n)
-			},
-			None => 0,
-		}
-	}
-
 	/// bLIP-36 2/2: the bid last cancelled for its feerate for `payment_hash`, how many asks
 	/// were, and the round's counted asks. `None` if none was.
 	pub(crate) fn feerate_cancelled(&self, payment_hash: &PaymentHash) -> Option<(u32, u8, u8)> {
@@ -436,10 +443,12 @@ impl Rounds {
 		r.feerate_cancels.map(|(bid, n)| (bid, n, r.asks))
 	}
 
-	/// bLIP-36 2/2: the claim-only wait for `payment_hash` starts again (a new estimate is asked
-	/// of the application after a feerate cancel).
-	pub(crate) fn restart_feerate_wait(&self, payment_hash: &PaymentHash) {
-		if let Some(r) = self.rounds.lock().expect("lock").get_mut(payment_hash) {
+	/// bLIP-36 2/2: the claim-only wait starts again for every round: the node's estimate went
+	/// back to `Unset` after a feerate cancel, and it is node-wide, so a round that began waiting
+	/// earlier waits for the new estimate too rather than being refused at once without the
+	/// application asked (review of d7dea420, F4).
+	pub(crate) fn restart_feerate_waits(&self) {
+		for r in self.rounds.lock().expect("lock").values_mut() {
 			r.feerate_wait_since = None;
 		}
 	}
@@ -515,13 +524,17 @@ impl Rounds {
 		// cancelled for its feerate is remembered with its bid, and the round stays to be
 		// refused by `ask` (`may_ask_after_feerate_cancel`) rather than left waiting for the
 		// deadline as `Done`.
-		let bid = r.asked_bid.take();
+		// The bid is the counted ask's: a hand-in refused before it counted leaves it be (review of
+		// d7dea420, F6). A cancel comes only for a round asked (`cancelled`), so it has one.
+		let bid = if counted { r.asked_bid.take() } else { None };
 		let feerate_cancel = std::mem::take(&mut r.cancelled_for_feerate);
-		if matches!(refusal, Refusal::Cancelled { .. }) {
+		if matches!(refusal, Refusal::Cancelled { for_balance: false }) {
 			r.paced = true;
-			if feerate_cancel {
+		}
+		if matches!(refusal, Refusal::Cancelled { .. }) && feerate_cancel {
+			if let Some(bid) = bid {
 				let n = r.feerate_cancels.map_or(0, |(_, n)| n).saturating_add(1);
-				r.feerate_cancels = Some((bid.unwrap_or(0), n));
+				r.feerate_cancels = Some((bid, n));
 			}
 		}
 		let feerate_cancel = feerate_cancel && matches!(refusal, Refusal::Cancelled { .. });
@@ -675,9 +688,13 @@ impl Rounds {
 	/// (`cancel_funding_contributed`, the `tx_abort` Q3 asks for). Its end comes with
 	/// `SpliceNegotiationFailed`. `for_balance`: the cancel's reason is that our balance can't
 	/// pay the fee.
+	///
+	/// bLIP-36 2/2: `for_feerate`, the reason is our feerate (the seller's item 10), recorded
+	/// under the same lock (review of d7dea420, F6), with what the caller decides a refetch on.
 	pub(crate) fn cancelled(
 		&self, channel_id: &ChannelId, payment_hashes: &[PaymentHash], for_balance: bool,
-	) -> Option<PaymentHash> {
+		for_feerate: bool,
+	) -> Option<Cancel> {
 		let mut rounds = self.rounds.lock().expect("lock");
 		let hash = *payment_hashes.iter().find(|h| {
 			rounds.get(*h).map_or(false, |r| {
@@ -687,7 +704,12 @@ impl Rounds {
 		let r = rounds.get_mut(&hash).expect("found");
 		r.phase = Phase::Cancelling(*channel_id);
 		r.cancelled_for_balance = for_balance;
-		Some(hash)
+		r.cancelled_for_feerate = for_feerate;
+		Some(Cancel {
+			payment_hash: hash,
+			feerate_cancels_before: r.feerate_cancels.map_or(0, |(_, n)| n),
+			asks: r.asks,
+		})
 	}
 
 	/// Forgets `payment_hash`: its offers ended (the deadline, the provider gone) or it was
@@ -759,22 +781,22 @@ mod tests {
 	#[test]
 	fn a_claim_only_round_bids_from_a_rate_refuses_without_one_and_waits_until_the_bound() {
 		use crate::fee_estimator::ClaimOnlyFeerate;
-		let since = Instant::now();
 		let wait = CLAIM_ONLY_FEERATE_WAIT;
+		let zero = Duration::ZERO;
 		assert_eq!(wait, Duration::from_secs(5), "the wallet's 3 s fetch cap plus 2 s");
 		let rate = ClaimOnlyFeerate::Rate(FeeRate::from_sat_per_kwu(253));
 		// A rate set before the bound is used, at any time.
-		assert_eq!(claim_only_feerate_step(rate, since, since, wait), FeerateStep::Bid);
-		assert_eq!(claim_only_feerate_step(rate, since, since + wait * 2, wait), FeerateStep::Bid);
+		assert_eq!(claim_only_feerate_step(rate, zero, wait), FeerateStep::Bid);
+		assert_eq!(claim_only_feerate_step(rate, wait * 2, wait), FeerateStep::Bid);
 		// No estimate: refused at once.
 		let none = ClaimOnlyFeerate::NoEstimate;
-		assert_eq!(claim_only_feerate_step(none, since, since, wait), FeerateStep::Refuse);
+		assert_eq!(claim_only_feerate_step(none, zero, wait), FeerateStep::Refuse);
 		// Nothing given: waits until the bound, not before; refused at it.
 		let unset = ClaimOnlyFeerate::Unset;
-		assert_eq!(claim_only_feerate_step(unset, since, since, wait), FeerateStep::Wait);
-		let just_before = since + wait - Duration::from_millis(1);
-		assert_eq!(claim_only_feerate_step(unset, since, just_before, wait), FeerateStep::Wait);
-		assert_eq!(claim_only_feerate_step(unset, since, since + wait, wait), FeerateStep::Refuse);
+		assert_eq!(claim_only_feerate_step(unset, zero, wait), FeerateStep::Wait);
+		let just_before = wait - Duration::from_millis(1);
+		assert_eq!(claim_only_feerate_step(unset, just_before, wait), FeerateStep::Wait);
+		assert_eq!(claim_only_feerate_step(unset, wait, wait), FeerateStep::Refuse);
 	}
 
 	#[test]
@@ -982,7 +1004,11 @@ mod tests {
 		assert!(rounds.provider_gone(&node(1)).is_empty());
 		assert!(rounds.keep_provider(None).is_empty());
 		assert_eq!(rounds.phase(&h(1)), Some(signed));
-		assert_eq!(rounds.cancelled(&CH, &[h(1)], false), None, "never cancelled once signed");
+		assert_eq!(
+			rounds.cancelled(&CH, &[h(1)], false, false).map(|c| c.payment_hash),
+			None,
+			"never cancelled once signed"
+		);
 		assert_eq!(
 			rounds.negotiation_failed(&CH, Ended::Over, Refusal::Interrupted, &[tx()]),
 			None,
@@ -1029,7 +1055,11 @@ mod tests {
 		assert!(!rounds.begin_signing(&h(1), &CH, &node(1)), "once");
 		rounds.handed(h(2), node(1));
 		assert!(rounds.to_ask().is_empty(), "busy while signing");
-		assert_eq!(rounds.cancelled(&CH, &[h(1)], false), Some(h(1)), "the cancel still lands");
+		assert_eq!(
+			rounds.cancelled(&CH, &[h(1)], false, false).map(|c| c.payment_hash),
+			Some(h(1)),
+			"the cancel still lands"
+		);
 		assert!(!rounds.signed(&h(1), tx(), 900), "so the step cancels");
 		assert_eq!(
 			rounds.negotiation_failed(&CH, Ended::Over, Refusal::Interrupted, &[]),
@@ -1123,10 +1153,10 @@ mod tests {
 		// Cancelled by the provider: Cancelled, whatever reason LDK gave the end, and whether
 		// for our balance.
 		rounds.asked(&h(1), CH, t130);
-		assert_eq!(rounds.cancelled(&CH, &[h(1)], true), Some(h(1)));
+		assert_eq!(rounds.cancelled(&CH, &[h(1)], true, false).map(|c| c.payment_hash), Some(h(1)));
 		rounds.negotiation_failed(&CH, Ended::Busy, Refusal::Interrupted, &[]);
 		rounds.asked(&h(1), CH, t130);
-		assert_eq!(rounds.cancelled(&CH, &[h(1)], true), Some(h(1)));
+		assert_eq!(rounds.cancelled(&CH, &[h(1)], true, false).map(|c| c.payment_hash), Some(h(1)));
 		rounds.negotiation_failed(&CH, Ended::Over, Refusal::Interrupted, &[]);
 		assert_eq!(
 			rounds.before(&h(1)),
@@ -1135,7 +1165,10 @@ mod tests {
 		rounds.forget(&h(1));
 		rounds.handed(h(1), node(1));
 		rounds.asked(&h(1), CH, t130);
-		assert_eq!(rounds.cancelled(&CH, &[h(1)], false), Some(h(1)));
+		assert_eq!(
+			rounds.cancelled(&CH, &[h(1)], false, false).map(|c| c.payment_hash),
+			Some(h(1))
+		);
 		rounds.negotiation_failed(&CH, Ended::Over, Refusal::Interrupted, &[]);
 		assert_eq!(
 			rounds.before(&h(1)),
@@ -1178,8 +1211,8 @@ mod tests {
 		rounds.handed(h(1), node(1));
 		rounds.bidding(&h(1), 1250);
 		rounds.asked(&h(1), CH, t128);
-		assert_eq!(rounds.cancelled(&CH, &[h(1)], false), Some(h(1)));
-		assert_eq!(rounds.cancelled_for_feerate(&h(1)), 0, "the first");
+		let first = Cancel { payment_hash: h(1), feerate_cancels_before: 0, asks: 1 };
+		assert_eq!(rounds.cancelled(&CH, &[h(1)], false, true), Some(first), "the first");
 		rounds.negotiation_failed(&CH, Ended::Over, Refusal::Interrupted, &[]);
 		assert_eq!(rounds.feerate_cancelled(&h(1)), Some((1250, 1, 1)));
 		assert_eq!(rounds.phase(&h(1)), Some(Phase::Waiting));
@@ -1189,8 +1222,8 @@ mod tests {
 		// The second ask, cancelled for its feerate too: at MAX_ASKS, still waiting.
 		rounds.bidding(&h(1), 1125);
 		rounds.asked(&h(1), CH, t128);
-		rounds.cancelled(&CH, &[h(1)], false);
-		assert_eq!(rounds.cancelled_for_feerate(&h(1)), 1);
+		let second = Cancel { payment_hash: h(1), feerate_cancels_before: 1, asks: 2 };
+		assert_eq!(rounds.cancelled(&CH, &[h(1)], false, true), Some(second));
 		rounds.negotiation_failed(&CH, Ended::Over, Refusal::Interrupted, &[]);
 		assert_eq!(rounds.feerate_cancelled(&h(1)), Some((1125, 2, 2)));
 		assert_eq!(rounds.phase(&h(1)), Some(Phase::Waiting), "to be refused, not Done");
@@ -1198,7 +1231,7 @@ mod tests {
 		rounds.handed(h(2), node(2));
 		rounds.bidding(&h(2), 317);
 		rounds.asked(&h(2), ChannelId([6; 32]), t128);
-		rounds.cancelled(&ChannelId([6; 32]), &[h(2)], true);
+		rounds.cancelled(&ChannelId([6; 32]), &[h(2)], false, false);
 		rounds.negotiation_failed(&ChannelId([6; 32]), Ended::Over, Refusal::Interrupted, &[]);
 		assert_eq!(rounds.feerate_cancelled(&h(2)), None);
 		assert!(!rounds.to_ask().iter().any(|(hash, _)| *hash == h(2)), "paced");
@@ -1211,18 +1244,92 @@ mod tests {
 		assert!(rounds.to_ask().iter().any(|(hash, _)| *hash == h(3)));
 	}
 
+	/// Review of d7dea420, F2: a cancel for our balance isn't paced. Its next ask is another
+	/// type (130 to 128, G7), a different request that `MAX_ASKS` bounds: asked on the cancel's
+	/// own events, without waiting for the tick.
+	#[test]
+	fn a_cancel_for_our_balance_is_asked_again_without_waiting_for_the_tick() {
+		let rounds = Rounds::new();
+		rounds.handed(h(1), node(1));
+		rounds.bidding(&h(1), 317);
+		rounds.asked(&h(1), CH, PaymentType::FromChannelBalanceForFutureHtlc);
+		rounds.cancelled(&CH, &[h(1)], true, false);
+		rounds.negotiation_failed(&CH, Ended::Over, Refusal::Interrupted, &[]);
+		assert_eq!(rounds.to_ask(), vec![(h(1), node(1))], "no tick needed");
+	}
+
+	/// Review of d7dea420, F6: the bid recorded for a feerate cancel is the cancelled ask's, even
+	/// when an earlier hand-in was refused before it counted (which once took the bid, and a
+	/// bid of 0 was recorded, letting the same bid through once).
+	#[test]
+	fn a_feerate_cancel_records_the_cancelled_asks_bid() {
+		let rounds = Rounds::new();
+		rounds.handed(h(1), node(1));
+		rounds.bidding(&h(1), 1250);
+		rounds.refused(&h(1), Ended::Busy);
+		rounds.asked(&h(1), CH, PaymentType::FromFutureHtlc);
+		rounds.cancelled(&CH, &[h(1)], false, true);
+		rounds.negotiation_failed(&CH, Ended::Over, Refusal::Interrupted, &[]);
+		assert_eq!(rounds.feerate_cancelled(&h(1)), Some((1250, 1, 1)));
+	}
+
+	/// Review of d7dea420, F1 and F5: a claim-only node asks for a new estimate after its first
+	/// feerate cancel only, and only with an ask left; never on a node with a chain source.
+	#[test]
+	fn a_claim_only_node_refetches_once_and_only_with_an_ask_left() {
+		assert!(refetch_after_feerate_cancel(true, 0, 1), "the first cancel, an ask left");
+		assert!(!refetch_after_feerate_cancel(true, 1, 1), "a second cancel");
+		assert!(!refetch_after_feerate_cancel(true, 0, MAX_ASKS), "no ask left");
+		assert!(!refetch_after_feerate_cancel(false, 0, 1), "a chain source");
+	}
+
+	/// Review of d7dea420, F4 and F8: going back to `Unset` restarts every round's wait, not only
+	/// the cancelled one's: a round that began waiting earlier counts again from its next wait.
+	#[test]
+	fn going_back_to_unset_restarts_every_rounds_wait() {
+		let rounds = Rounds::new();
+		let t0 = Instant::now();
+		let later = t0 + Duration::from_secs(8);
+		rounds.handed(h(1), node(1));
+		rounds.handed(h(2), node(2));
+		assert_eq!(rounds.feerate_wait_since(&h(1), t0), Some(t0));
+		assert_eq!(rounds.feerate_wait_since(&h(2), t0), Some(t0));
+		rounds.restart_feerate_waits();
+		assert_eq!(rounds.feerate_wait_since(&h(1), later), Some(later));
+		assert_eq!(rounds.feerate_wait_since(&h(2), later), Some(later), "the other round too");
+	}
+
 	#[test]
 	fn a_cancel_names_only_a_round_asked_on_its_channel() {
 		let rounds = Rounds::new();
 		rounds.handed(h(1), node(1));
-		assert_eq!(rounds.cancelled(&CH, &[h(1)], false), None, "not asked");
+		assert_eq!(
+			rounds.cancelled(&CH, &[h(1)], false, false).map(|c| c.payment_hash),
+			None,
+			"not asked"
+		);
 		rounds.asked(&h(1), CH, PaymentType::FromFutureHtlc);
-		assert_eq!(rounds.cancelled(&ChannelId([6; 32]), &[h(1)], false), None, "another channel");
-		assert_eq!(rounds.cancelled(&CH, &[h(9)], false), None, "another hash");
-		assert_eq!(rounds.cancelled(&CH, &[h(9), h(1)], false), Some(h(1)));
+		assert_eq!(
+			rounds.cancelled(&ChannelId([6; 32]), &[h(1)], false, false).map(|c| c.payment_hash),
+			None,
+			"another channel"
+		);
+		assert_eq!(
+			rounds.cancelled(&CH, &[h(9)], false, false).map(|c| c.payment_hash),
+			None,
+			"another hash"
+		);
+		assert_eq!(
+			rounds.cancelled(&CH, &[h(9), h(1)], false, false).map(|c| c.payment_hash),
+			Some(h(1))
+		);
 		assert_eq!(rounds.phase(&h(1)), Some(Phase::Cancelling(CH)));
 		assert!(!rounds.begin_signing(&h(1), &CH, &node(1)), "never signed once cancelled");
-		assert_eq!(rounds.cancelled(&CH, &[h(1)], false), None, "once");
+		assert_eq!(
+			rounds.cancelled(&CH, &[h(1)], false, false).map(|c| c.payment_hash),
+			None,
+			"once"
+		);
 		rounds.handed(h(2), node(1));
 		assert!(rounds.to_ask().is_empty(), "the provider is busy while it is taken back");
 		assert_eq!(

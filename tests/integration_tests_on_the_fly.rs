@@ -4892,5 +4892,11 @@ async fn a_claim_only_wallet_refuses_after_a_second_feerate_cancel() {
 	assert!(!s.customer.needs_channel_funding_fee_rate(), "no third estimate asked for");
 	assert_eq!(refusals_received(&s).len(), 1);
 	assert!(!logs.contains("The wallet's deadline ran out"), "refused, not left to the deadline");
+	// Refused for the second cancel itself, at once (review of d7dea420, F1): not set back to
+	// `Unset` and refused 5 to 10 s later as with no estimate.
+	assert!(logs.contains("for its feerate (2 time(s) for this payment)"), "{:#?}", logs.lines());
+	assert!(logs.contains("again: our bid"), "{:#?}", logs.lines());
+	assert!(!logs.contains("no funding estimate"), "{:#?}", logs.lines());
+	assert_eq!(logs.count("Waiting for a funding estimate"), 1, "the one refetch only");
 	s.stop();
 }
