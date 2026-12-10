@@ -3590,21 +3590,32 @@ async fn a_bad_answer_to_a_130_is_asked_once_more_with_130_never_128() {
 /// customer gone, so the round's signatures aren't exchanged and nothing is broadcast. Its
 /// funding txid and the fee owed.
 async fn signed_with_the_customer_away(
-	s: &Setup, payment_hash: PaymentHash, requested_sats: u64,
+	s: &Setup, payment_hash: PaymentHash, requested_sats: u64, from_balance: bool,
 ) -> (bitcoin::Txid, u64) {
 	s.customer.blip36_test_hold_asks(true);
 	let (channel_id, _) = customer_channel(s);
 	let (floor, _) = s.provider.blip36_test_seller_feerate_bounds().unwrap();
 	s.provider.blip36_test_hold_saves(true);
-	s.customer
-		.blip36_test_request_funding(
-			&s.provider.node_id(),
+	let provider = s.provider.node_id();
+	if from_balance {
+		// G7: a 130, its fee paid in the splice.
+		s.customer.blip36_test_request_funding_from_balance(
+			&provider,
 			&channel_id,
 			payment_hash,
 			requested_sats,
 			floor,
 		)
-		.unwrap();
+	} else {
+		s.customer.blip36_test_request_funding(
+			&provider,
+			&channel_id,
+			payment_hash,
+			requested_sats,
+			floor,
+		)
+	}
+	.unwrap();
 	until("the phase D save held", || {
 		s.provider.blip36_test_saves_waiting() >= 1
 			&& s.provider.blip36_test_purchases().iter().any(|p| p.3 == "Signed")
@@ -3794,7 +3805,7 @@ async fn a_restart_in_d_before_the_exchange_keeps_the_sale() {
 	let s = selling_setup(false, sale_rate()).await;
 	let payment_hash = s.pay(150_000_000);
 	until("the part offered", || s.parts(payment_hash).len() == 1).await;
-	let (txid, fee_msat) = signed_with_the_customer_away(&s, payment_hash, 150_000).await;
+	let (txid, fee_msat) = signed_with_the_customer_away(&s, payment_hash, 150_000, false).await;
 	let customer = s.customer.node_id();
 	s.provider.stop().unwrap();
 	let provider = rebuild_provider_without(&s, &[&s.payer]).await;
@@ -3828,18 +3839,34 @@ async fn rebuild_provider_without(s: &Setup, nodes: &[&TestNode]) -> TestNode {
 /// Item 3, "the margin in D, before the lock" and "the wallet aborting after the margin": the
 /// sale is signed with the customer away and nothing broadcast. Near the part's expiry the margin
 /// fails it back (bLIP-36 lines 203-205); the purchase stays signed, the record goes back to B.
-/// The customer comes back and tries to give the round up, but it can't: it had sent its
-/// `commitment_signed` before it went away, so at the reconnect the splice resumes (BOLT 2,
-/// `next_funding`) and the funding goes out. The design's "the wallet aborts: void" can't happen
-/// once the wallet has signed (an abort before that is the negotiation gone, voided as any
-/// funding gone). The funding locks with the part already failed back: the purchase ends unpaid,
-/// nothing collected, and the record stays in B.
+/// The customer comes back and tries to give the round up, but our wallet can't: it had sent its
+/// `commitment_signed` before it went away, so at the reconnect it must resume the splice (BOLT 2
+/// `channel_reestablish`, `next_funding`) and the funding goes out. (A buyer that hasn't sent its
+/// `tx_signatures` may still `tx_abort` under BOLT 2's interactive-tx rules; its funding is then
+/// gone and the purchase void, as any funding gone.) The funding locks with the part already
+/// failed back: the purchase ends unpaid, nothing collected, and the record stays in B.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_margin_in_d_before_the_lock_then_the_splice_resumes_and_ends_unpaid() {
+	margin_before_the_lock_then_the_splice_resumes(false, "Unpaid").await;
+}
+
+/// G7's note (c), the 130 counterpart of the test above, through the "ended before the lock"
+/// call site: the part is failed back at the margin before the lock is seen, so nothing is
+/// relayed or claimed. The purchase ends not delivered, with the fee paid in the splice
+/// collected (stage H §2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_130_whose_parts_end_before_the_lock_ends_not_delivered_with_its_fee() {
+	margin_before_the_lock_then_the_splice_resumes(true, "NotDelivered").await;
+}
+
+/// The two tests above: a 128 (`from_balance` false) or a 130 sale signed with the customer
+/// away, its part failed back at the margin, the splice resumed at the reconnect and locked; the
+/// purchase ends `end`.
+async fn margin_before_the_lock_then_the_splice_resumes(from_balance: bool, end: &str) {
 	let s = selling_setup(false, sale_rate()).await;
 	let payment_hash = s.pay(150_000_000);
 	until("the part offered", || s.parts(payment_hash).len() == 1).await;
-	let (txid, _) = signed_with_the_customer_away(&s, payment_hash, 150_000).await;
+	let (txid, _) = signed_with_the_customer_away(&s, payment_hash, 150_000, from_balance).await;
 	let part = s.parts(payment_hash)[0].0;
 	let cltv_expiry = s.provider.blip36_test_next_hop(part).unwrap().cltv_expiry;
 	mine_to(&s, cltv_expiry - 40).await;
@@ -3862,7 +3889,13 @@ async fn the_margin_in_d_before_the_lock_then_the_splice_resumes_and_ends_unpaid
 	common::wait_for_tx(&s.electrsd.client, txid).await;
 	assert_eq!(purchase_state(&s.provider, txid), "Signed");
 	lock_purchase(&s, &s.provider, txid).await;
-	until("the purchase unpaid", || purchase_state(&s.provider, txid) == "Unpaid").await;
+	until("the purchase's end", || purchase_state(&s.provider, txid) == end).await;
+	let collected = s.provider.blip36_test_purchase_fee_collected(txid);
+	if from_balance {
+		assert!(collected.is_some_and(|fee| fee > 0), "the fee paid in the splice: {collected:?}");
+	} else {
+		assert_eq!(collected, Some(0), "nothing collected");
+	}
 	let (phase, funded, parts) = relay_state(&s, payment_hash);
 	assert_eq!((phase.as_str(), funded, parts[0].1.as_str()), ("Offered", false, "Ended"));
 	s.stop();
@@ -3930,6 +3963,88 @@ async fn a_retry_after_an_unsold_part_ended_is_offered_again_and_its_sale_is_pai
 	wait_for(&s.payer, "the retry's success", |e| matches!(e, Event::PaymentSuccessful { .. }))
 		.await;
 	until("the purchase paid", || purchase_state(&s.provider, txid) == "Paid").await;
+	s.stop();
+}
+
+/// G7's re-check R1, the 130 counterpart of the test above: the first part is failed back
+/// unsold at the margin and stays as a tombstone; the payer's retry is offered beside it and
+/// sold with 130, its fee paid in the splice. The purchase ends delivered: only the parts sold
+/// in its funding make its outcome.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retry_after_an_unsold_part_ended_is_sold_with_130_and_delivered() {
+	let s = selling_setup(false, sale_rate()).await;
+	let invoice = s.invoice(150_000_000);
+	let payment_hash = invoice.payment_hash();
+	s.payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("the part offered", || s.parts(payment_hash).len() == 1).await;
+	let part = s.parts(payment_hash)[0].0;
+	let cltv_expiry = s.provider.blip36_test_next_hop(part).unwrap().cltv_expiry;
+	mine_to(&s, cltv_expiry - 40).await;
+	wait_for(&s.payer, "the first payment to fail", is_failed(payment_hash)).await;
+
+	s.payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("the retry offered", || s.parts(payment_hash).len() == 2).await;
+	let states: Vec<_> = s.parts(payment_hash).into_iter().map(|p| p.2).collect();
+	assert_eq!(states, vec!["Ended", "Offered"], "one record: the tombstone and the retry");
+	s.customer.blip36_test_hold_asks(true);
+	let (channel_id, _) = customer_channel(&s);
+	let (floor, _) = s.provider.blip36_test_seller_feerate_bounds().unwrap();
+	s.customer
+		.blip36_test_request_funding_from_balance(
+			&s.provider.node_id(),
+			&channel_id,
+			payment_hash,
+			150_000,
+			floor,
+		)
+		.unwrap();
+	let txid = sold_and_paid(&s, payment_hash, Some(0), "Delivered").await;
+	assert!(s.provider.blip36_test_purchase_fee_collected(txid).is_some_and(|fee| fee > 0));
+	s.stop();
+}
+
+/// Review of #399, B2b: the provider's record can't be saved at the signing step, after its
+/// purchase's save. Nothing is signed: the purchase is void, the part failed back, and the
+/// record is back in B at once (the void's outcome ended in the step), not at the next tick.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sale_whose_record_cant_be_saved_is_void_and_back_in_b_at_once() {
+	let s = selling_setup(false, sale_rate()).await;
+	let payment_hash = s.pay(150_000_000);
+	until("the part offered", || s.parts(payment_hash).len() == 1).await;
+	s.customer.blip36_test_hold_asks(true);
+	let (channel_id, _) = customer_channel(&s);
+	let (floor, _) = s.provider.blip36_test_seller_feerate_bounds().unwrap();
+	s.provider.blip36_test_hold_sales_after_purchase_save(true);
+	s.customer
+		.blip36_test_request_funding(
+			&s.provider.node_id(),
+			&channel_id,
+			payment_hash,
+			150_000,
+			floor,
+		)
+		.unwrap();
+	until("held after the purchase's save", || {
+		s.provider.blip36_test_sales_held_after_purchase_save() == 1
+	})
+	.await;
+	// The record's save at the signing step fails (and every one after it, until the end).
+	s.provider.blip36_test_fault(Some(Blip36TestFault::SaveFails));
+	s.provider.blip36_test_hold_sales_after_purchase_save(false);
+	until("the purchase void", || s.provider.blip36_test_purchases().iter().any(|p| p.3 == "Void"))
+		.await;
+	// Within half a second, well inside the 5 s tick that would otherwise return it.
+	let deadline = std::time::Instant::now() + Duration::from_millis(500);
+	loop {
+		let (phase, funded, parts) = relay_state(&s, payment_hash);
+		if phase == "Offered" && !funded && parts[0].1 == "Ended" {
+			break;
+		}
+		assert!(std::time::Instant::now() < deadline, "not back in B: {phase} {funded}");
+		tokio::time::sleep(Duration::from_millis(20)).await;
+	}
+	wait_for(&s.payer, "the part failed back", is_failed(payment_hash)).await;
+	s.provider.blip36_test_fault(None);
 	s.stop();
 }
 

@@ -1486,7 +1486,9 @@ impl Records {
 	/// (stage H decision 3), once: a part already settled is never credited again, so a replayed
 	/// `PaymentForwarded` changes nothing. Taken by a part handed off, or by one of a record in E
 	/// with no relay noted (it went out before a crash lost the note). `None` if no record in D
-	/// or E has the part; otherwise its record's key, and whether the outcome was taken here.
+	/// or E has the part, or the part had no outcome and takes none (our own fail of a part
+	/// never relayed, coming back as an event): nothing to save. Otherwise its record's key, and
+	/// whether the outcome was taken here or was already (`Again`: a replay, saved again).
 	pub(crate) fn resolve(
 		&self, intercept_id: &InterceptId, outcome: Relay, now: u64,
 	) -> Option<Resolved> {
@@ -1503,7 +1505,9 @@ impl Records {
 			_ => false,
 		};
 		if !takes {
-			return Some(Resolved::Again(*key));
+			// Already resolved: the event is a replay, its outcome perhaps unsaved (review of
+			// #399, A3).
+			return part.relay.is_some_and(Relay::resolved).then_some(Resolved::Again(*key));
 		}
 		part.relay = Some(outcome);
 		record.changed_at = now;
@@ -1836,8 +1840,16 @@ impl Records {
 	}
 }
 
+/// Test only: puts `record` at `key`, as a load would.
 #[cfg(test)]
-mod tests {
+impl Records {
+	pub(crate) fn test_insert(&self, key: Key, record: Record) {
+		self.state.lock().unwrap().records.insert(key, record);
+	}
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
 	use lightning::util::ser::Writer;
 
 	use super::*;
@@ -1846,7 +1858,7 @@ mod tests {
 
 	const NOW: u64 = 1_790_000_000;
 
-	fn customer(byte: u8) -> PublicKey {
+	pub(crate) fn customer(byte: u8) -> PublicKey {
 		let secret = bitcoin::secp256k1::SecretKey::from_slice(&[byte; 32]).unwrap();
 		PublicKey::from_secret_key(&bitcoin::secp256k1::Secp256k1::new(), &secret)
 	}
@@ -2060,7 +2072,7 @@ mod tests {
 	}
 
 	/// bLIP-36 F10: a record in D with its parts' shares, locked; one part has two shares.
-	fn purchase(locked: bool) -> Record {
+	pub(crate) fn purchase(locked: bool) -> Record {
 		let mut record = record(
 			Phase::Signed,
 			vec![part(1, PartState::Restored), part(2, PartState::Restored)],
@@ -2286,12 +2298,10 @@ mod tests {
 		};
 		assert!(outcome.paid());
 		assert_eq!(outcome.fee_collected_msat, 300);
-		// In D (no relay started) a part with no relay takes no outcome.
+		// In D (no relay started) a part with no relay takes no outcome, and there is nothing to
+		// save (review of #399, A3).
 		let records = records_with(key, purchase(true));
-		assert_eq!(
-			records.resolve(&InterceptId([1; 32]), Relay::Failed { seen: true }, NOW),
-			Some(Resolved::Again(key))
-		);
+		assert_eq!(records.resolve(&InterceptId([1; 32]), Relay::Failed { seen: true }, NOW), None);
 	}
 
 	#[test]
@@ -2341,12 +2351,25 @@ mod tests {
 		assert!(!loaded.back_to_b(&key, &outcome.funding.funding_txid, NOW), "once");
 	}
 
+	/// Review of #399, A3: our own fail of a part never relayed (a record in D, no relay noted)
+	/// comes back to us as an event: it takes no outcome, so there is nothing to save; once the
+	/// part has an outcome, the same event is a replay, saved again.
+	#[test]
+	fn a_part_never_relayed_takes_no_outcome_and_needs_no_save() {
+		let key = (customer(1), PaymentHash([1; 32]));
+		let records = records_with(key, purchase(false));
+		let failed = Relay::Failed { seen: true };
+		assert_eq!(records.resolve(&InterceptId([1; 32]), failed, NOW), None);
+		records.modify(&key, NOW, |r| r.parts[0].relay = Some(failed));
+		assert_eq!(records.resolve(&InterceptId([1; 32]), failed, NOW), Some(Resolved::Again(key)));
+	}
+
 	/// F9 checkpoint item 2 (N2; Esra, 2026-12-10): a hash bought for a second time keeps the
 	/// first round's parts as tombstones, one settled with a skim and a share. The second
-	/// purchase's outcome counts only its own part: its share owed, nothing collected.
+	/// purchase's outcome counts only its own part: its share owed, nothing collected; and, for
+	/// a 130 (G7's re-check, R1), the first round's settled part doesn't make it claimed.
 	#[test]
 	fn an_outcome_counts_only_the_parts_sold_in_its_funding() {
-		let key = (customer(1), PaymentHash([1; 32]));
 		let mut record = purchase(true);
 		record.parts[0].relay = Some(Relay::Settled { skimmed_msat: 100 });
 		record.parts[1].relay = Some(Relay::Failed { seen: true });
@@ -2366,6 +2389,7 @@ mod tests {
 		assert_eq!((outcome.fee_owed_msat, outcome.fee_collected_msat), (50, 0));
 		assert_eq!((outcome.settled, outcome.failed, outcome.failed_unseen), (0, 1, 0));
 		assert!(!outcome.paid());
+		assert!(!outcome.claimed(), "the first round's settled part is no claim of this one");
 	}
 
 	/// bLIP-36 F9, F10: a record in D or E with its funding, its parts' shares and their relay

@@ -412,18 +412,36 @@ impl OnTheFly {
 		let Some(context) = self.context.get() else { return Ok(()) };
 		let channels = context.channel_manager.list_channels();
 		for (channel_id, htlc_id) in prev_channel_ids.iter().zip(prev_htlc_ids) {
-			let intercept_id = match channels.iter().find(|c| &c.channel_id == channel_id) {
-				Some(channel) => {
-					intercept_id_of(*htlc_id, channel_id, &channel.counterparty.node_id)
-				},
-				None => match self.records.handed_off_by(channel_id, *htlc_id) {
-					Some(id) => id,
-					None => continue,
-				},
+			let payer = channels
+				.iter()
+				.find(|c| &c.channel_id == channel_id)
+				.map(|c| c.counterparty.node_id);
+			let Some(intercept_id) = self.failed_part(payer, channel_id, *htlc_id) else {
+				continue;
 			};
-			self.resolved(intercept_id, Relay::Failed { seen: true }).await?;
+			let htlc = (*channel_id, *htlc_id);
+			if self.resolved(intercept_id, Relay::Failed { seen: true }).await.is_err() {
+				self.fails_unsaved.lock().expect("lock").insert(htlc, intercept_id);
+				return Err(());
+			}
+			self.fails_unsaved.lock().expect("lock").remove(&htlc);
 		}
 		Ok(())
+	}
+
+	/// The part a failed payer HTLC (`htlc_id` on `channel_id`) was, if it was one of ours: by its
+	/// channel's counterparty `payer` while the channel is listed; else, the channel closed, by a
+	/// failure seen earlier whose save failed ([`OnTheFly::fails_unsaved`]), or by the payer
+	/// saved at the hand-off.
+	pub(crate) fn failed_part(
+		&self, payer: Option<PublicKey>, channel_id: &ChannelId, htlc_id: u64,
+	) -> Option<InterceptId> {
+		if let Some(payer) = payer {
+			return Some(intercept_id_of(htlc_id, channel_id, &payer));
+		}
+		let unsaved =
+			self.fails_unsaved.lock().expect("lock").get(&(*channel_id, htlc_id)).copied();
+		unsaved.or_else(|| self.records.handed_off_by(channel_id, htlc_id))
 	}
 
 	/// Takes a relayed part's outcome from an event, and saves its record before the event is
@@ -462,8 +480,11 @@ impl OnTheFly {
 			);
 			return Err(());
 		}
+		// Ended before the event is done with, not on a task: events are handled in order, so a
+		// payer's retry of the hash, intercepted next, finds the record back in B, not still in D
+		// or E with its end being saved, refused (review of #399, A4).
 		if done.is_some() {
-			self.finish_ends_soon();
+			self.finish_ends().await;
 		}
 		Ok(())
 	}

@@ -291,6 +291,12 @@ pub(crate) struct OnTheFly {
 	/// 4): their funding is not voided if it is no longer the channel's when the lock is tried
 	/// again. In memory only (see [`Self::check_sales`]).
 	lock_unsaved: Mutex<std::collections::HashSet<purchases::PurchaseKey>>,
+	/// bLIP-36 F10: the payer HTLCs (channel, HTLC id) whose `HTLCHandlingFailed` failed a part
+	/// whose record then couldn't be saved, with the part: a replay of the event matches it
+	/// even when the payer's channel is closed and the part, now failed, no longer holds its
+	/// payer (review of #399, A2). In memory only: after a crash the store still has the part
+	/// handed off with its payer.
+	fails_unsaved: Mutex<std::collections::HashMap<(ChannelId, u64), InterceptId>>,
 	/// bLIP-36 3/8: this run, drawn at each build. A part made in an earlier run is acted on only
 	/// by its `HTLCIntercepted` (design §10).
 	run: Run,
@@ -459,6 +465,7 @@ impl OnTheFly {
 			purchases,
 			sales_check: tokio::sync::Mutex::new(()),
 			lock_unsaved: Mutex::new(std::collections::HashSet::new()),
+			fails_unsaved: Mutex::new(std::collections::HashMap::new()),
 			run: Run::random(),
 			context: OnceLock::new(),
 			peer_manager: OnceLock::new(),
@@ -2589,9 +2596,9 @@ impl OnTheFly {
 		// even netted by its own change, or an output) are refused, a divergence from liquidity
 		// ads approved by Esra on 2026-12-09 (bitcoin-wallet `docs/specs.md`, "Stage F in
 		// ldk-node: F8"). Its share of the fee, out of its channel balance, is not such a fund
-		// (stage F design §10 J, Esra's option a: the bound F8 checks). Its contribution's amount can't show an input
-		// netted by its change, so the transaction is read here: every input but the shared one,
-		// and every output but the new funding one, must be ours.
+		// (stage F design §10 J, Esra's option a: the bound F8 checks). Its contribution's amount
+		// can't show an input netted by its change, so the transaction is read here: every input
+		// but the shared one, and every output but the new funding one, must be ours.
 		if unsigned_transaction.compute_txid() != txid
 			|| !seller::only_ours_and_shared(unsigned_transaction, ours.as_ref())
 		{
@@ -2776,16 +2783,6 @@ impl OnTheFly {
 		}
 	}
 
-	/// [`Self::finish_ends`] on a task.
-	pub(crate) fn finish_ends_soon(self: &Arc<Self>) {
-		if let Some(context) = self.context.get() {
-			let this = Arc::clone(self);
-			context.runtime.spawn_cancellable_background_task(async move {
-				this.finish_ends().await;
-			});
-		}
-	}
-
 	/// Ends the purchase of every record with an outcome, then returns the record to B and saves
 	/// it, in that order (see [`Self::ended`]).
 	async fn finish_ends(&self) {
@@ -2948,11 +2945,12 @@ impl OnTheFly {
 				// A later splice moved the channel's funding on: the lock is a saved fact.
 				Some(FundingPlace::Gone) if purchase.state == purchases::PurchaseState::Locked => {
 				},
-				// Seen locked, its lock not yet saved, and the channel has moved on (a later splice)
-				// or closed since: the funding happened, so it is never void (F9 checkpoint item 4;
-				// Esra, 2026-12-10). The lock is tried again; once saved, the record's funding is
-				// marked locked and its outcome ends the purchase. In memory only: after a crash
-				// with the lock unsaved, a funding no longer the channel's is taken as gone.
+				// Seen locked, its lock not yet saved, and the channel has moved on (a later
+				// splice) or closed since: the funding happened, so it is never void (F9
+				// checkpoint item 4; Esra, 2026-12-10). The lock is tried again; once saved, the
+				// record's funding is marked locked and its outcome ends the purchase. In memory
+				// only: after a crash with the lock unsaved, a funding no longer the channel's is
+				// taken as gone.
 				Some(FundingPlace::Gone) | None
 					if purchase.state == purchases::PurchaseState::Signed
 						&& self.lock_unsaved.lock().expect("lock").contains(&purchase.key()) =>
@@ -3277,6 +3275,47 @@ mod tests {
 
 	fn has_bit(features: &InitFeatures, bit: usize) -> bool {
 		features.le_flags().get(bit / 8).map_or(false, |byte| byte & (1 << (bit % 8)) != 0)
+	}
+
+	/// F9 checkpoint item 1 (review of #399, B2a): a record holding an outcome with no purchase
+	/// open (its end saved, its B save lost to a crash) still has the tick and `start` check the
+	/// sales, which return it to B; else it would stay funded for good, its hash refused.
+	#[test]
+	fn a_record_holding_an_outcome_is_checked_with_no_purchase_open() {
+		use super::store::{tests, Relay};
+		let on_the_fly = OnTheFly::new(true, test_store(), logger());
+		assert!(!on_the_fly.has_open_purchases());
+		let mut record = tests::purchase(true);
+		record.parts[0].relay = Some(Relay::Settled { skimmed_msat: 300 });
+		record.parts[1].relay = Some(Relay::Failed { seen: true });
+		assert!(record.finish_if_done().is_some());
+		on_the_fly.records.test_insert((tests::customer(1), PaymentHash([1; 32])), record);
+		assert!(on_the_fly.has_open_purchases());
+	}
+
+	/// Review of #399, A2: a payer HTLC failed on a channel since closed is matched by the payer
+	/// saved at the hand-off; once its failure is taken the part no longer holds the payer, so a
+	/// replay after a failed save is matched by the failure kept in memory.
+	#[test]
+	fn a_failed_payer_htlc_on_a_closed_channel_is_matched_again_after_its_save_failed() {
+		use super::store::{tests, Relay};
+		let on_the_fly = OnTheFly::new(true, test_store(), logger());
+		let (channel, htlc, payer) = (ChannelId([5; 32]), 7u64, peer(9));
+		let id = super::relay::intercept_id_of(htlc, &channel, &payer);
+		let key = (tests::customer(1), PaymentHash([1; 32]));
+		let mut record = tests::purchase(true);
+		record.parts[0].intercept_id = id;
+		record.parts[0].relay =
+			Some(Relay::HandedOff { incoming_cltv_expiry: None, payer: Some(payer) });
+		on_the_fly.records.test_insert(key, record);
+		assert_eq!(on_the_fly.failed_part(Some(payer), &channel, htlc), Some(id), "listed");
+		assert_eq!(on_the_fly.failed_part(None, &channel, htlc), Some(id), "the saved payer");
+		on_the_fly
+			.records
+			.modify(&key, 0, |r| r.parts[0].relay = Some(Relay::Failed { seen: true }));
+		assert_eq!(on_the_fly.failed_part(None, &channel, htlc), None, "the payer gone with it");
+		on_the_fly.fails_unsaved.lock().unwrap().insert((channel, htlc), id);
+		assert_eq!(on_the_fly.failed_part(None, &channel, htlc), Some(id), "kept in memory");
 	}
 
 	#[test]

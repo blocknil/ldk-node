@@ -176,10 +176,10 @@ pub(crate) fn purchase_end_unrelayed(
 	purchase_end(request, funding_feerate_per_kw, false, 0, false)
 }
 
-/// bLIP-36 F9, F8 item 1b checked again: whether `tx`, a splice we sign as the seller, holds nothing
-/// of the customer's: every input is one of `ours` but exactly one (the shared input, the
-/// channel's funding), and every output is one of `ours` (each counted once) but exactly one
-/// (the new funding output).
+/// bLIP-36 F9, F8 item 1b checked again: whether `tx`, a splice we sign as the seller, holds
+/// nothing of the customer's: every input is one of `ours` but exactly one (the shared input,
+/// the channel's funding), and every output is one of `ours` (each counted once) but exactly
+/// one (the new funding output).
 pub(crate) fn only_ours_and_shared(
 	tx: &bitcoin::Transaction, ours: Option<&lightning::ln::funding::FundingContribution>,
 ) -> bool {
