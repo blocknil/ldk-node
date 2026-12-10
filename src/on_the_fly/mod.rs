@@ -855,9 +855,8 @@ impl OnTheFly {
 	/// saves the record. Nothing if the part isn't offered any more (another path ended it).
 	/// `why`: the outcome its round's line names if this ends the round (stage H, H8).
 	async fn end_part(&self, key: &Key, intercept_id: InterceptId, why: store::RoundEnd) {
-		let ended = self.records.modify_ending(key, now_secs(), why, |r| {
-			r.end_offered(&intercept_id)
-		});
+		let ended =
+			self.records.modify_ending(key, now_secs(), why, |r| r.end_offered(&intercept_id));
 		if ended != Some(true) {
 			return;
 		}
@@ -2786,21 +2785,11 @@ impl OnTheFly {
 		#[cfg(feature = "blip36-test-peer")]
 		self.test_hold_after_purchase_save.pass().await;
 		let funding = Funding { channel_id, funding_txid: txid, exchanged: false, locked: false };
-		let stale = match self.records.sign(&key, now_secs(), funding, &shares) {
-			Some((stale, round)) => {
-				// Stage H (H8): the round is the sale's now, for its line when it ends. Noted only
-				// here, once the record is in D, under `sales_check`, so nothing ends the purchase
-				// in between (review of H8, findings 1 and 6).
-				self.purchases.note_round((customer, txid), round);
-				stale
-			},
-			None => {
-				// Stage H (H8): no outcome line for this void. The round never left B or C: it
-				// either ended meanwhile and logged its own line, or goes on and logs it later
-				// (review of H8, finding 1).
-				self.purchases.void_unsigned(&(customer, txid)).await;
-				return self.refuse_to_sign(&channel_id, "its parts changed");
-			},
+		// Stage H (H8): the round's start goes to the purchase only if the record moved to D, under
+		// `sales_check`; if it didn't, the purchase is voided with no outcome line (reviews of H8).
+		let signed = self.records.sign(&key, now_secs(), funding, &shares);
+		let Some(stale) = self.purchases.signed_or_void(&(customer, txid), signed).await else {
+			return self.refuse_to_sign(&channel_id, "its parts changed");
 		};
 		// Parts of an earlier run that rust-lightning no longer holds: tombstones, failed back.
 		self.fail_all(context, &stale);
@@ -3152,9 +3141,15 @@ impl OnTheFly {
 						}
 					}
 					if purchase.state == purchases::PurchaseState::Signed {
-						self.purchases
-							.end(&purchase.key(), purchases::PurchaseEnd::Void, None, &[])
-							.await;
+						if funded {
+							self.purchases
+								.end(&purchase.key(), purchases::PurchaseEnd::Void, None, &[])
+								.await;
+						} else {
+							// Stage H (H8): its record never reached D, so nothing was sold: no
+							// outcome line, its round logs its own (re-check of H8, finding C).
+							self.purchases.void_unsigned(&purchase.key()).await;
+						}
 					}
 				},
 			}

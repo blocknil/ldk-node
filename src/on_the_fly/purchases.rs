@@ -637,6 +637,27 @@ impl Purchases {
 		self.end_logged(key, end, fee_collected_msat, part_ends, true).await
 	}
 
+	/// Stage H (H8): after [`super::store::Records::sign`] on the record of the purchase at
+	/// `key`: if the record moved to D (`signed` is `Some`), its round's start becomes the
+	/// purchase's, for the line it logs when it ends, and the stale parts are returned; if it
+	/// didn't, the purchase is voided with no outcome line ([`Self::void_unsigned`]) and `None`
+	/// returned. Called under `sales_check`, so nothing ends the purchase in between (review of
+	/// H8, findings 1 and 6).
+	pub(crate) async fn signed_or_void(
+		&self, key: &PurchaseKey, signed: Option<(Vec<InterceptId>, Option<RoundStart>)>,
+	) -> Option<Vec<InterceptId>> {
+		match signed {
+			Some((stale, round)) => {
+				self.note_round(*key, round);
+				Some(stale)
+			},
+			None => {
+				self.void_unsigned(key).await;
+				None
+			},
+		}
+	}
+
 	/// Stage H (H8): voids the purchase at `key`, saved before its record moved to D, which then
 	/// didn't: as [`Self::end`] with `Void`, but with no outcome line, as the round never left B
 	/// or C and logs its own (review of H8, finding 1).
@@ -687,9 +708,13 @@ impl Purchases {
 			);
 			// Stage H (H8): the round's outcome line, once: only the call that ended it logs.
 			let round = self.rounds.lock().expect("lock").remove(key);
-			let sold = self.records.lock().expect("lock").get(key).filter(|_| outcome_line_too).map(|p| {
-				(p.payment_hash, if super::seller::paid_in_splice(&p.request) { 130 } else { 128 })
-			});
+			let sold =
+				self.records.lock().expect("lock").get(key).filter(|_| outcome_line_too).map(|p| {
+					(
+						p.payment_hash,
+						if super::seller::paid_in_splice(&p.request) { 130 } else { 128 },
+					)
+				});
 			if let Some((payment_hash, payment_type)) = sold {
 				let line = outcome_line(
 					end.outcome(),
@@ -1033,6 +1058,52 @@ mod tests {
 			assert_eq!(
 				got[1],
 				"blip36 outcome=void type=128 phase_a=0 secs=- hash=0404040404040404"
+			);
+		});
+	}
+
+	/// Stage H (H8): the sign's result decides the purchase's line: a record that moved to D
+	/// hands its round's start to the purchase, which logs it when it ends; one that didn't
+	/// (its round ended or changed while the purchase was saved) voids the purchase with no
+	/// line, so the round's own line is its only one (re-check of H8, finding B).
+	#[cfg(not(feature = "uniffi"))]
+	#[test]
+	fn the_signs_result_decides_whether_the_purchase_carries_the_round() {
+		use crate::logger::{LogRecord, LogWriter};
+		struct Keep(Arc<Mutex<Vec<String>>>);
+		impl LogWriter for Keep {
+			fn log<'a>(&self, record: LogRecord<'a>) {
+				let line = format!("{}", record.args);
+				if line.starts_with("blip36 outcome=") {
+					self.0.lock().unwrap().push(line);
+				}
+			}
+		}
+		within(|| {
+			let rt = runtime();
+			let lines = Arc::new(Mutex::new(Vec::new()));
+			let logger = Arc::new(Logger::new_custom_writer(Arc::new(Keep(Arc::clone(&lines)))));
+			let ps = Purchases::new(store(), logger);
+			let (lost, won) = (purchase(1, 7), purchase(2, 8));
+			rt.block_on(ps.save_signed(lost.clone())).unwrap();
+			rt.block_on(ps.save_signed(won.clone())).unwrap();
+			let round = RoundStart {
+				phase_a: true,
+				held_since: std::time::Instant::now() - std::time::Duration::from_secs(20),
+			};
+			assert_eq!(rt.block_on(ps.signed_or_void(&lost.key(), None)), None);
+			assert_eq!(ps.get(&lost.key()).unwrap().state, PurchaseState::Void);
+			let stale = vec![InterceptId([9; 32])];
+			let got =
+				rt.block_on(ps.signed_or_void(&won.key(), Some((stale.clone(), Some(round)))));
+			assert_eq!(got, Some(stale));
+			assert!(rt.block_on(ps.end(&won.key(), PurchaseEnd::Void, None, &[])));
+			let got = lines.lock().unwrap().clone();
+			assert_eq!(got.len(), 1, "{got:?}");
+			assert!(
+				got[0].starts_with("blip36 outcome=void type=128 phase_a=1 secs=2"),
+				"{}",
+				got[0]
 			);
 		});
 	}

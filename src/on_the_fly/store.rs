@@ -3959,7 +3959,8 @@ pub(crate) mod tests {
 		let (logger, lines) = outcome_logger();
 		let records = Records::new(store(), logger);
 		let key = (customer(1), PaymentHash([1; 32]));
-		let old = RoundStart { phase_a: true, held_since: Instant::now() - Duration::from_secs(60) };
+		let old =
+			RoundStart { phase_a: true, held_since: Instant::now() - Duration::from_secs(60) };
 		records.add_offered_round(key, NOW, offered(1), Some(old)).unwrap();
 		records.update(key, NOW, |r| {
 			r.phase = Phase::Negotiating;
@@ -3982,6 +3983,10 @@ pub(crate) mod tests {
 		records.begin_ending(&customer(1), NOW, || ());
 		let got = lines.lock().unwrap().clone();
 		assert_eq!(got.len(), 1, "{got:?}");
-		assert!(got[0].starts_with("blip36 outcome=disconnect_b type=- phase_a=0 secs=0 "), "{}", got[0]);
+		assert!(
+			got[0].starts_with("blip36 outcome=disconnect_b type=- phase_a=0 secs=0 "),
+			"{}",
+			got[0]
+		);
 	}
 }
