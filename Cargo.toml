@@ -260,18 +260,18 @@ harness = false
 # outbound_htlcs_fit_after_splice_in, the room a splice-in leaves for held payments.
 # Then at 6a6561052, r9 with bLIP-36 F10's LDK API (rust-lightning#69): the failed HTLCs' ids on
 # HTLCHandlingFailed, for matching a relayed part's failure by identity.
-# Now at the bLIP-36 G7 LDK API branch (00af0fa8f, on r9 6a6561052): can_buy_from_balance, until
-# its merge into r9.
+# Now at 89dcda35b, r9 with bLIP-36 G7's LDK API (rust-lightning#70): can_buy_from_balance, whether a
+# liquidity buyer can pay the fee from its balance.
 [patch."https://github.com/lightningdevkit/rust-lightning"]
-lightning = { git = "https://github.com/blocknil/rust-lightning", rev = "00af0fa8f2635c0920da770bf6b75fc95171c83c" }
-lightning-types = { git = "https://github.com/blocknil/rust-lightning", rev = "00af0fa8f2635c0920da770bf6b75fc95171c83c" }
-lightning-invoice = { git = "https://github.com/blocknil/rust-lightning", rev = "00af0fa8f2635c0920da770bf6b75fc95171c83c" }
-lightning-net-tokio = { git = "https://github.com/blocknil/rust-lightning", rev = "00af0fa8f2635c0920da770bf6b75fc95171c83c" }
-lightning-persister = { git = "https://github.com/blocknil/rust-lightning", rev = "00af0fa8f2635c0920da770bf6b75fc95171c83c" }
-lightning-background-processor = { git = "https://github.com/blocknil/rust-lightning", rev = "00af0fa8f2635c0920da770bf6b75fc95171c83c" }
-lightning-rapid-gossip-sync = { git = "https://github.com/blocknil/rust-lightning", rev = "00af0fa8f2635c0920da770bf6b75fc95171c83c" }
-lightning-block-sync = { git = "https://github.com/blocknil/rust-lightning", rev = "00af0fa8f2635c0920da770bf6b75fc95171c83c" }
-lightning-transaction-sync = { git = "https://github.com/blocknil/rust-lightning", rev = "00af0fa8f2635c0920da770bf6b75fc95171c83c" }
-lightning-liquidity = { git = "https://github.com/blocknil/rust-lightning", rev = "00af0fa8f2635c0920da770bf6b75fc95171c83c" }
-lightning-macros = { git = "https://github.com/blocknil/rust-lightning", rev = "00af0fa8f2635c0920da770bf6b75fc95171c83c" }
-lightning-dns-resolver = { git = "https://github.com/blocknil/rust-lightning", rev = "00af0fa8f2635c0920da770bf6b75fc95171c83c" }
+lightning = { git = "https://github.com/blocknil/rust-lightning", rev = "89dcda35b029b4d7f50ff8f53cd512f1938ee922" }
+lightning-types = { git = "https://github.com/blocknil/rust-lightning", rev = "89dcda35b029b4d7f50ff8f53cd512f1938ee922" }
+lightning-invoice = { git = "https://github.com/blocknil/rust-lightning", rev = "89dcda35b029b4d7f50ff8f53cd512f1938ee922" }
+lightning-net-tokio = { git = "https://github.com/blocknil/rust-lightning", rev = "89dcda35b029b4d7f50ff8f53cd512f1938ee922" }
+lightning-persister = { git = "https://github.com/blocknil/rust-lightning", rev = "89dcda35b029b4d7f50ff8f53cd512f1938ee922" }
+lightning-background-processor = { git = "https://github.com/blocknil/rust-lightning", rev = "89dcda35b029b4d7f50ff8f53cd512f1938ee922" }
+lightning-rapid-gossip-sync = { git = "https://github.com/blocknil/rust-lightning", rev = "89dcda35b029b4d7f50ff8f53cd512f1938ee922" }
+lightning-block-sync = { git = "https://github.com/blocknil/rust-lightning", rev = "89dcda35b029b4d7f50ff8f53cd512f1938ee922" }
+lightning-transaction-sync = { git = "https://github.com/blocknil/rust-lightning", rev = "89dcda35b029b4d7f50ff8f53cd512f1938ee922" }
+lightning-liquidity = { git = "https://github.com/blocknil/rust-lightning", rev = "89dcda35b029b4d7f50ff8f53cd512f1938ee922" }
+lightning-macros = { git = "https://github.com/blocknil/rust-lightning", rev = "89dcda35b029b4d7f50ff8f53cd512f1938ee922" }
+lightning-dns-resolver = { git = "https://github.com/blocknil/rust-lightning", rev = "89dcda35b029b4d7f50ff8f53cd512f1938ee922" }
