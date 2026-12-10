@@ -1742,6 +1742,9 @@ where
 						&self.on_the_fly.owed().for_payment(&payment_hash),
 					)
 				};
+				// The note is this check's, whatever it says: a stale one from an earlier attempt of
+				// the hash would decide which record the claim marks paid (H5 review, finding 3).
+				self.on_the_fly.note_check(payment_hash, &on_the_fly_claim);
 				match &on_the_fly_claim {
 					claim::Verdict::Fail(refusal) => {
 						log_info!(
@@ -1762,7 +1765,6 @@ where
 							fee_msat,
 							paying,
 						);
-						self.on_the_fly.note_claim(payment_hash, *paying);
 					},
 					claim::Verdict::NotOnTheFly => {},
 				}
