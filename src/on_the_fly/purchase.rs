@@ -217,15 +217,16 @@ pub(crate) type Approval = (u64, PaymentType, Instant);
 /// Whether the policy is shown an ask costing `cost_msat` with `payment_type` at `now`, given what
 /// it said yes to (`approved`): if it said nothing yet, or the ask costs more, or is of another
 /// type (review of the G7 wiring, B2: with 130 the fee is spent even if the payment never comes),
-/// or the yes is [`APPROVAL_MAX_AGE`] old (ldk-node#147). A busy channel retries on every tick, so
-/// the same ask within that age isn't shown again (review of F12, M3).
+/// or the yes is `max_age` old ([`APPROVAL_MAX_AGE`] but in tests; ldk-node#147). A busy channel
+/// retries on every tick, so the same ask within that age isn't shown again (review of F12, M3).
 pub(crate) fn policy_to_be_asked(
 	approved: Option<Approval>, cost_msat: u64, payment_type: PaymentType, now: Instant,
+	max_age: Duration,
 ) -> bool {
 	approved.map_or(true, |(yes, approved_type, at)| {
 		cost_msat > yes
 			|| approved_type != payment_type
-			|| now.saturating_duration_since(at) >= APPROVAL_MAX_AGE
+			|| now.saturating_duration_since(at) >= max_age
 	})
 }
 
@@ -1001,12 +1002,27 @@ mod tests {
 		let (t128, t130) =
 			(PaymentType::FromFutureHtlc, PaymentType::FromChannelBalanceForFutureHtlc);
 		let at = Instant::now();
-		assert!(policy_to_be_asked(None, 5, t130, at), "nothing said yet");
-		assert!(!policy_to_be_asked(Some((5, t130, at)), 5, t130, at), "the same ask");
-		assert!(!policy_to_be_asked(Some((5, t130, at)), 4, t130, at), "a cheaper one");
-		assert!(policy_to_be_asked(Some((5, t130, at)), 6, t130, at), "a dearer one");
-		assert!(policy_to_be_asked(Some((5, t128, at)), 5, t130, at), "128 approved, 130 asked");
-		assert!(policy_to_be_asked(Some((5, t130, at)), 5, t128, at), "130 approved, 128 asked");
+		assert!(policy_to_be_asked(None, 5, t130, at, APPROVAL_MAX_AGE), "nothing said yet");
+		assert!(
+			!policy_to_be_asked(Some((5, t130, at)), 5, t130, at, APPROVAL_MAX_AGE),
+			"the same ask"
+		);
+		assert!(
+			!policy_to_be_asked(Some((5, t130, at)), 4, t130, at, APPROVAL_MAX_AGE),
+			"a cheaper one"
+		);
+		assert!(
+			policy_to_be_asked(Some((5, t130, at)), 6, t130, at, APPROVAL_MAX_AGE),
+			"a dearer one"
+		);
+		assert!(
+			policy_to_be_asked(Some((5, t128, at)), 5, t130, at, APPROVAL_MAX_AGE),
+			"128 approved, 130 asked"
+		);
+		assert!(
+			policy_to_be_asked(Some((5, t130, at)), 5, t128, at, APPROVAL_MAX_AGE),
+			"130 approved, 128 asked"
+		);
 	}
 
 	/// ldk-node#147: a yes holds for the same ask until it is `APPROVAL_MAX_AGE` old, then the
@@ -1018,11 +1034,20 @@ mod tests {
 		let at = Instant::now();
 		let yes = Some((5, t130, at));
 		let just_under = at + APPROVAL_MAX_AGE - Duration::from_millis(1);
-		assert!(!policy_to_be_asked(yes, 5, t130, just_under), "still fresh");
-		assert!(policy_to_be_asked(yes, 5, t130, at + APPROVAL_MAX_AGE), "too old: asked again");
-		assert!(policy_to_be_asked(yes, 4, t130, at + APPROVAL_MAX_AGE), "a cheaper one too");
+		assert!(!policy_to_be_asked(yes, 5, t130, just_under, APPROVAL_MAX_AGE), "still fresh");
+		assert!(
+			policy_to_be_asked(yes, 5, t130, at + APPROVAL_MAX_AGE, APPROVAL_MAX_AGE),
+			"too old: asked again"
+		);
+		assert!(
+			policy_to_be_asked(yes, 4, t130, at + APPROVAL_MAX_AGE, APPROVAL_MAX_AGE),
+			"a cheaper one too"
+		);
 		let earlier = Some((5, t130, at + Duration::from_secs(10)));
-		assert!(!policy_to_be_asked(earlier, 5, t130, at), "a yes from the future is fresh");
+		assert!(
+			!policy_to_be_asked(earlier, 5, t130, at, APPROVAL_MAX_AGE),
+			"a yes from the future is fresh"
+		);
 	}
 
 	/// Review of the G7 wiring, N1: `can_buy` counts the provider's share, not our own estimate,

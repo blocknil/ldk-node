@@ -3309,14 +3309,14 @@ async fn a_cancelled_request_is_taken_back_and_asked_once_more_then_the_deadline
 	let logs = Arc::new(CollectingLogWriter::new());
 	let (s, sold, asked) = wallet_and_seller(false, Arc::clone(&logs)).await;
 	s.customer.blip36_test_set_offer_deadline(Duration::from_secs(40));
+	// The yes outlasts the test, so a second showing here could only be M3's guard failing;
+	// ldk-node#147's age is tested on its own (review of #147, N1).
+	s.customer.blip36_test_set_approval_age(Duration::from_secs(600));
 	let payment_hash = s.pay(150_000_000);
 	until("two cancels", || cancels_received(&s) == 2).await;
 	wait_for(&s.payer, "the payment to fail at the wallet's deadline", is_failed(payment_hash))
 		.await;
-	// The same cost is shown once, or once more if the second attempt came after the yes was
-	// `APPROVAL_MAX_AGE` old (ldk-node#147): never more than once per attempt.
-	let shown = asked.lock().unwrap().len();
-	assert!((1..=2).contains(&shown), "shown at most once per attempt: {shown}");
+	assert_eq!(asked.lock().unwrap().len(), 1, "the policy is shown the same cost once");
 	assert_eq!(sold.lock().unwrap().len(), 2, "the provider saw both: {:?}", cancel_reasons(&s));
 	// G7, option (ii): a 130 refused by policy while the wallet can pay is asked once more
 	// with 130, never 128 (line 219).
