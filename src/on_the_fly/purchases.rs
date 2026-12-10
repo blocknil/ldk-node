@@ -1232,6 +1232,13 @@ mod tests {
 		assert_eq!(read(old_funding, Some(theirs_first)), (true, true, false), "theirs first");
 		let ours_first = details(vec![negotiated(ours)], Some(confirmed(true)), None);
 		assert_eq!(read(old_funding, Some(ours_first)), (true, false, true), "waiting on theirs");
+		let elsewhere = ConfirmedSpliceCandidate { txid: other, ..confirmed(true) };
+		let ours_elsewhere = details(vec![negotiated(ours)], Some(elsewhere), None);
+		assert_eq!(
+			read(old_funding, Some(ours_elsewhere)),
+			(true, false, false),
+			"ours for another"
+		);
 		let reorg = details(vec![negotiated(ours), negotiated(other)], None, Some(other));
 		assert_eq!(read(old_funding, Some(reorg)), (true, false, false), "theirs names another");
 		let another_signed = details(vec![negotiated(other)], None, None);
