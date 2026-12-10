@@ -628,8 +628,11 @@ pub(crate) fn added_for_room(
 /// amount and not beyond: the parts fit better with more funds (as [`added_for_room`]
 /// assumes), and a type-130 customer's balance pays its fee less easily as its reserve on more
 /// funds rises. Unlike item 8's extra, the headroom isn't bounded by `requested_sats` plus the
-/// parts: that bound is item 8's search range (no more is ever needed for the parts to fit),
-/// while the headroom is the provider's own choice, bounded by its policy's rules.
+/// parts (item 8's `most`): that bound is item 8's search range (no more is ever needed for the
+/// parts to fit), while the headroom is the provider's own choice. Liquidity ads lets the seller
+/// contribute more than requested, and the headroom is bounded by the rate's maximum here and by
+/// the policy's own rules (bitcoin-wallet's rules 4-6: room per customer, channel size, on-chain
+/// floor), which compute `add_at_least_sats` (coordinator, 2026-12-10: the `most` cap stays off).
 pub(crate) fn with_headroom(
 	least: u64, add_at_least_sats: u64, max_funding_sat: u64, keeps: &dyn Fn(u64) -> bool,
 ) -> u64 {
