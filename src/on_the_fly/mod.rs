@@ -202,6 +202,9 @@ pub(crate) struct Context {
 	pub(crate) fee_estimator: Arc<crate::fee_estimator::OnchainFeeEstimator>,
 	/// bLIP-36 F8: the rates we advertise in `init` (none without a rate).
 	pub(crate) our_rates: Vec<lightning::ln::liquidity_ads::FundingRate>,
+	/// bLIP-36 1/2: `Config::claim_only`. A claim-only node has no chain source, so its funding
+	/// estimate comes from the application ([`OnTheFly::set_claim_only_feerate`]).
+	pub(crate) claim_only: bool,
 }
 
 /// bLIP-36 5/7 (F12, design §10 J): the dust limit a wallet's balance must keep after it pays its
@@ -314,6 +317,17 @@ pub(crate) struct OnTheFly {
 	/// bLIP-36 5/7: the application's yes or no before the wallet asks
 	/// (`Node::set_on_the_fly_funding_policy`). None: no.
 	policy: Mutex<Option<purchase::OnTheFlyFundingPolicy>>,
+	/// bLIP-36 1/2: on a claim-only node, the funding estimate the application gave
+	/// (`Node::set_channel_funding_fee_rate`). Unused on a node with a chain source.
+	claim_only_feerate: Mutex<crate::fee_estimator::ClaimOnlyFeerate>,
+	/// bLIP-36 1/2: a claim-only round is waiting for the application's estimate
+	/// (`Node::needs_channel_funding_fee_rate`). An atomic, as the application polls it often.
+	feerate_wanted: std::sync::atomic::AtomicBool,
+	/// Test only (`blip36-test-peer`): milliseconds added to (or, negative, taken from) the clock
+	/// the claim-only wait reads, so a test crosses [`purchase::CLAIM_ONLY_FEERATE_WAIT`] without
+	/// waiting it out, or keeps a round waiting past it.
+	#[cfg(feature = "blip36-test-peer")]
+	test_feerate_clock_ms: Mutex<i64>,
 	/// Test only (`blip36-test-peer`): every payment hash whose offers reached its total, in order.
 	#[cfg(feature = "blip36-test-peer")]
 	test_complete: Mutex<Vec<PaymentHash>>,
@@ -478,6 +492,10 @@ impl OnTheFly {
 			fee_provider: OnceLock::new(),
 			rounds: purchase::Rounds::new(),
 			policy: Mutex::new(None),
+			claim_only_feerate: Mutex::new(crate::fee_estimator::ClaimOnlyFeerate::Unset),
+			feerate_wanted: std::sync::atomic::AtomicBool::new(false),
+			#[cfg(feature = "blip36-test-peer")]
+			test_feerate_clock_ms: Mutex::new(0),
 			#[cfg(feature = "blip36-test-peer")]
 			test_complete: Mutex::new(Vec::new()),
 			seller_policy: RwLock::new(None),
@@ -1116,6 +1134,40 @@ impl OnTheFly {
 		*self.policy.lock().expect("lock") = policy;
 	}
 
+	/// bLIP-36 1/2: a claim-only node's funding estimate, from the application
+	/// (`Node::set_channel_funding_fee_rate`): a rate (already in the estimator's cache) or none.
+	/// The rounds waiting for it ask (or are refused) at once, not on the next tick.
+	pub(crate) fn set_claim_only_feerate(&self, state: crate::fee_estimator::ClaimOnlyFeerate) {
+		*self.claim_only_feerate.lock().expect("lock") = state;
+		self.feerate_wanted.store(false, std::sync::atomic::Ordering::Release);
+		log_info!(self.logger, "Claim-only funding estimate from the application: {:?}", state);
+		if self.ask_ready() {
+			self.process_events();
+		}
+	}
+
+	/// bLIP-36 1/2: whether a claim-only round waits for the application's funding estimate. One
+	/// atomic read: no lock, no records.
+	pub(crate) fn needs_claim_only_feerate(&self) -> bool {
+		self.feerate_wanted.load(std::sync::atomic::Ordering::Acquire)
+	}
+
+	/// The clock the claim-only wait reads: the real one, ahead by the test's offset in tests.
+	fn feerate_now(&self) -> Instant {
+		let now = Instant::now();
+		#[cfg(feature = "blip36-test-peer")]
+		let now = {
+			let ms = *self.test_feerate_clock_ms.lock().expect("lock");
+			let by = Duration::from_millis(ms.unsigned_abs());
+			if ms >= 0 {
+				now + by
+			} else {
+				now.checked_sub(by).unwrap_or(now)
+			}
+		};
+		now
+	}
+
 	/// bLIP-36 5/7 (F12): asks for every round that can ask now (one per provider at a time).
 	/// Runs on the tick and after the events that free a provider. Returns whether a message was
 	/// queued.
@@ -1178,6 +1230,44 @@ impl OnTheFly {
 		// none on a channel where it is zero today (`splice_reserve_sat`).
 		let their_reserve_ppm =
 			if channel.counterparty.unspendable_punishment_reserve == 0 { 0 } else { 10_000 };
+		// bLIP-36 1/2: a claim-only node has no chain source; its estimate is the application's,
+		// or the round waits for it (at most `CLAIM_ONLY_FEERATE_WAIT`), or is refused. Never
+		// LDK's fallback, which a seller bounding the feerate by its own estimate cancels.
+		if context.claim_only {
+			let now = self.feerate_now();
+			let since = self.rounds.feerate_wait_since(&payment_hash, now).unwrap_or(now);
+			let state = *self.claim_only_feerate.lock().expect("lock");
+			match purchase::claim_only_feerate_step(
+				state,
+				since,
+				now,
+				purchase::CLAIM_ONLY_FEERATE_WAIT,
+			) {
+				purchase::FeerateStep::Bid => {},
+				purchase::FeerateStep::Wait => {
+					if !self.feerate_wanted.swap(true, std::sync::atomic::Ordering::AcqRel) {
+						log_info!(
+							self.logger,
+							"Waiting for a funding estimate to ask for {}",
+							hash
+						);
+					}
+					return false;
+				},
+				purchase::FeerateStep::Refuse => {
+					// The application isn't asked again for an estimate this round can't use.
+					self.feerate_wanted.store(false, std::sync::atomic::Ordering::Release);
+					log_info!(
+						self.logger,
+						"Not asking our provider for room for {}: no funding estimate ({:?})",
+						hash,
+						state
+					);
+					// bLIP-36 lines 216-217, and design §10 N: `temporary_node_failure`.
+					return self.refuse_payment(&payment_hash, |o| o.busy_failure());
+				},
+			}
+		}
 		let estimate = context.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding);
 		let feerate = purchase::bid_feerate(estimate);
 		let feerate_per_kw = feerate.to_sat_per_kwu().min(u32::MAX as u64) as u32;
@@ -3186,6 +3276,12 @@ impl OnTheFly {
 	/// bLIP-36 4/7: shortens the wallet's deadline.
 	pub(crate) fn test_set_offer_deadline(&self, deadline: Duration) {
 		self.buyer.set_deadline(deadline);
+	}
+
+	/// bLIP-36 1/2: moves the clock the claim-only wait reads by `ms` milliseconds (back if
+	/// negative).
+	pub(crate) fn test_move_feerate_clock(&self, ms: i64) {
+		*self.test_feerate_clock_ms.lock().expect("lock") += ms;
 	}
 
 	/// ldk-node#147: the age a policy's yes holds for (review N1).

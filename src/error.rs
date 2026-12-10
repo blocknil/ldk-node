@@ -166,6 +166,9 @@ pub enum Error {
 	/// Blocknil patch (ldk3-quiescence-276): quiescence could not be proposed for another reason (the channel is unknown,
 	/// or one of our splices is waiting for quiescence).
 	QuiescenceFailed,
+	/// Blocknil patch (bLIP-36 1/2): only a claim-only node takes its funding estimate from the
+	/// application (`Node::set_channel_funding_fee_rate`).
+	NotClaimOnly,
 }
 
 impl fmt::Display for Error {
@@ -284,6 +287,9 @@ impl fmt::Display for Error {
 				)
 			},
 			Self::QuiescenceFailed => write!(f, "Failed to propose quiescence."),
+			Self::NotClaimOnly => {
+				write!(f, "Only a claim-only node takes its funding estimate from the application.")
+			},
 		}
 	}
 }

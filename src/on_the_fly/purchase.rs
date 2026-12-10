@@ -98,6 +98,46 @@ pub(crate) fn bid_feerate(estimate: FeeRate) -> FeeRate {
 	FeeRate::from_sat_per_kwu(kwu.saturating_add(kwu.div_ceil(4)))
 }
 
+/// Blocknil patch (bLIP-36 1/2): how long a claim-only node's round waits for the application's
+/// funding estimate ([`crate::Node::set_channel_funding_fee_rate`]), counted from when the round
+/// was first ready to ask. 5 s: the wallet's fetch is capped at 3 s, plus 2 s of margin. Past it
+/// the round is refused as with no estimate, never left to hang: the wallet sets a value (an
+/// estimate or none) within its cap in the usual case, so this is the backstop. It is checked on
+/// the asks (the 5 s tick and the events that ask), so a refusal comes at the first ask at or
+/// past it, inside the extension's 20 s run.
+pub(crate) const CLAIM_ONLY_FEERATE_WAIT: Duration = Duration::from_secs(5);
+
+/// What a claim-only node's ask does with its funding estimate ([`claim_only_feerate_step`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FeerateStep {
+	/// Bid from the estimate in the cache.
+	Bid,
+	/// Not yet: the round stays waiting, and the application is told it is needed.
+	Wait,
+	/// Refuse the payment (`temporary_node_failure`): no estimate, or none within the wait.
+	Refuse,
+}
+
+/// Blocknil patch (bLIP-36 1/2): on a claim-only node, whether a round that has waited since
+/// `waiting_since` bids, waits or is refused at `now`, the estimate being `state`. A claim-only
+/// node has no chain source, so without the application's estimate it would bid LDK's fallback
+/// (1000 sat/kw, ×1.25), which a seller bounding the feerate by its own estimate cancels: that
+/// bid is never sent.
+pub(crate) fn claim_only_feerate_step(
+	state: crate::fee_estimator::ClaimOnlyFeerate, waiting_since: Instant, now: Instant,
+	wait: Duration,
+) -> FeerateStep {
+	use crate::fee_estimator::ClaimOnlyFeerate;
+	match state {
+		ClaimOnlyFeerate::Rate(_) => FeerateStep::Bid,
+		ClaimOnlyFeerate::NoEstimate => FeerateStep::Refuse,
+		ClaimOnlyFeerate::Unset if now.saturating_duration_since(waiting_since) >= wait => {
+			FeerateStep::Refuse
+		},
+		ClaimOnlyFeerate::Unset => FeerateStep::Wait,
+	}
+}
+
 /// Whether an invoice whose payment expires at `expiry_secs` (from the payment secret; `None`
 /// for a spontaneous payment) still has [`MIN_INVOICE_TIME_LEFT_SECS`] from `now_secs`.
 pub(crate) fn invoice_lasts(expiry_secs: Option<u64>, now_secs: u64) -> bool {
@@ -301,6 +341,9 @@ struct Round {
 	asked_type: Option<PaymentType>,
 	/// The provider cancelled the ask in flight for our balance ([`Refusal::Cancelled`]).
 	cancelled_for_balance: bool,
+	/// bLIP-36 1/2: on a claim-only node, when the round was first ready to ask with no funding
+	/// estimate given ([`CLAIM_ONLY_FEERATE_WAIT`] counts from here).
+	feerate_wait_since: Option<Instant>,
 }
 
 /// The wallet's purchases, one per payment hash, in memory: what F12 was handed by the buyer
@@ -326,7 +369,20 @@ impl Rounds {
 			before: None,
 			asked_type: None,
 			cancelled_for_balance: false,
+			feerate_wait_since: None,
 		});
+	}
+
+	/// bLIP-36 1/2: when the round for `payment_hash` began waiting for a funding estimate; `now`
+	/// if this is its first wait. `None` if there is no such round.
+	pub(crate) fn feerate_wait_since(
+		&self, payment_hash: &PaymentHash, now: Instant,
+	) -> Option<Instant> {
+		self.rounds
+			.lock()
+			.expect("lock")
+			.get_mut(payment_hash)
+			.map(|r| *r.feerate_wait_since.get_or_insert(now))
 	}
 
 	/// The rounds to ask for now: those waiting whose provider has no other purchase asked or
@@ -612,6 +668,44 @@ mod tests {
 	}
 
 	const T128: &[PaymentType] = &[PaymentType::FromFutureHtlc];
+
+	#[test]
+	fn a_claim_only_round_bids_from_a_rate_refuses_without_one_and_waits_until_the_bound() {
+		use crate::fee_estimator::ClaimOnlyFeerate;
+		let since = Instant::now();
+		let wait = CLAIM_ONLY_FEERATE_WAIT;
+		assert_eq!(wait, Duration::from_secs(5), "the wallet's 3 s fetch cap plus 2 s");
+		let rate = ClaimOnlyFeerate::Rate(FeeRate::from_sat_per_kwu(253));
+		// A rate set before the bound is used, at any time.
+		assert_eq!(claim_only_feerate_step(rate, since, since, wait), FeerateStep::Bid);
+		assert_eq!(claim_only_feerate_step(rate, since, since + wait * 2, wait), FeerateStep::Bid);
+		// No estimate: refused at once.
+		let none = ClaimOnlyFeerate::NoEstimate;
+		assert_eq!(claim_only_feerate_step(none, since, since, wait), FeerateStep::Refuse);
+		// Nothing given: waits until the bound, not before; refused at it.
+		let unset = ClaimOnlyFeerate::Unset;
+		assert_eq!(claim_only_feerate_step(unset, since, since, wait), FeerateStep::Wait);
+		let just_before = since + wait - Duration::from_millis(1);
+		assert_eq!(claim_only_feerate_step(unset, since, just_before, wait), FeerateStep::Wait);
+		assert_eq!(claim_only_feerate_step(unset, since, since + wait, wait), FeerateStep::Refuse);
+	}
+
+	#[test]
+	fn an_estimate_of_253_bids_317_not_the_fallbacks_1250() {
+		assert_eq!(bid_feerate(FeeRate::from_sat_per_kwu(253)).to_sat_per_kwu(), 317);
+		assert_eq!(bid_feerate(FeeRate::from_sat_per_kwu(1000)).to_sat_per_kwu(), 1250);
+	}
+
+	#[test]
+	fn a_rounds_feerate_wait_counts_from_its_first_wait() {
+		let rounds = Rounds::new();
+		let hash = PaymentHash([1; 32]);
+		let t0 = Instant::now();
+		assert_eq!(rounds.feerate_wait_since(&hash, t0), None, "no round");
+		rounds.handed(hash, node(1));
+		assert_eq!(rounds.feerate_wait_since(&hash, t0), Some(t0));
+		assert_eq!(rounds.feerate_wait_since(&hash, t0 + Duration::from_secs(3)), Some(t0));
+	}
 
 	#[test]
 	fn no_rates_or_neither_type_128_nor_130_is_no_ask() {

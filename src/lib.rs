@@ -2737,6 +2737,44 @@ impl Node {
 		*self.external_funding.signer.write().expect("lock") = Some(signer);
 	}
 
+	/// Blocknil patch (bLIP-36 1/2): gives a claim-only node ([`Config::claim_only`]) its funding
+	/// estimate, which it has no chain source to read: `Some` is the channel-funding estimate the
+	/// wallet bids its bLIP-36 purchases from (×1.25; nothing else changes), `None` says there is
+	/// none, and such a purchase is refused (`temporary_node_failure`). Until either is given, a
+	/// purchase waits for it, at most 5 s from when it is ready to ask
+	/// ([`Node::needs_channel_funding_fee_rate`] says when), and is then refused as with `None`.
+	/// Without this, the bid would be LDK's fallback, which a seller bounding the feerate by its
+	/// own estimate cancels.
+	///
+	/// Errors with [`Error::NotClaimOnly`] on a node that isn't claim-only: its chain source
+	/// keeps its estimates, and one set here would be overwritten at its next update.
+	///
+	/// [`Config::claim_only`]: crate::config::Config::claim_only
+	pub fn set_channel_funding_fee_rate(
+		&self, rate: Option<bitcoin::FeeRate>,
+	) -> Result<(), Error> {
+		if !self.config.claim_only {
+			return Err(Error::NotClaimOnly);
+		}
+		let state = match rate {
+			Some(rate) => {
+				self.fee_estimator.set_channel_funding(rate);
+				crate::fee_estimator::ClaimOnlyFeerate::Rate(rate)
+			},
+			None => crate::fee_estimator::ClaimOnlyFeerate::NoEstimate,
+		};
+		self.on_the_fly.set_claim_only_feerate(state);
+		Ok(())
+	}
+
+	/// Blocknil patch (bLIP-36 1/2): whether a claim-only node has a bLIP-36 purchase waiting for
+	/// its funding estimate ([`Node::set_channel_funding_fee_rate`]): the moment to fetch one,
+	/// so the application fetches only when a purchase needs it. Cheap: an atomic read, for
+	/// polling. Always `false` on a node that isn't claim-only.
+	pub fn needs_channel_funding_fee_rate(&self) -> bool {
+		self.on_the_fly.needs_claim_only_feerate()
+	}
+
 	/// The fee rate ldk-node would pay for a channel funding transaction right now. A caller
 	/// choosing coins for [`Node::splice_in_with_inputs`] can use it, so that its coins cover what
 	/// the splice will cost.
@@ -4096,6 +4134,13 @@ impl Node {
 	/// Stage F 4/7: shortens the wallet's 60 s deadline for its offers.
 	pub fn blip36_test_set_offer_deadline(&self, deadline: Duration) {
 		self.on_the_fly.test_set_offer_deadline(deadline);
+	}
+
+	/// bLIP-36 1/2: moves the clock a claim-only purchase's wait for its funding estimate reads
+	/// by `ms` milliseconds (back if negative), so a test crosses the 5 s bound without waiting
+	/// it out, or keeps a purchase waiting past it.
+	pub fn blip36_test_move_feerate_clock(&self, ms: i64) {
+		self.on_the_fly.test_move_feerate_clock(ms);
 	}
 
 	/// ldk-node#147: how long the buyer policy's yes holds for the same ask (1 s outside tests).
