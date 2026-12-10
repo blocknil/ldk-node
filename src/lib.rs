@@ -187,7 +187,9 @@ pub use on_the_fly::purchase::{OnTheFlyFundingPolicy, OnTheFlyFundingRequest};
 pub use on_the_fly::purchases::{
 	OnTheFlyPartEnd, OnTheFlyPurchase, OnTheFlyPurchasePart, PurchaseState as OnTheFlyPurchaseState,
 };
-pub use on_the_fly::seller::{SellerPolicy, SellerPolicyRequest};
+pub use on_the_fly::seller::{
+	PurchaseCounts as OnTheFlyPurchaseCounts, SellerPolicy, SellerPolicyRequest,
+};
 /// Blocknil patch (bLIP-36 4/8): test only (`blip36-test-peer`).
 #[cfg(feature = "blip36-test-peer")]
 pub use on_the_fly::Blip36TestFault;
@@ -4725,6 +4727,13 @@ impl Node {
 	/// that sells none.
 	pub fn on_the_fly_purchases(&self, since: Option<u64>) -> Vec<OnTheFlyPurchase> {
 		self.on_the_fly.purchases_report(since, &self.channel_manager.list_channels())
+	}
+
+	/// Blocknil patch (bLIP-36 stage H, H2 and H9): `customer`'s purchases counted as this
+	/// provider's seller counts them before a sale, now: open, ended unpaid, and signed in the
+	/// last 24 hours. The same function the seller's checks and its policy's request read.
+	pub fn on_the_fly_purchase_counts(&self, customer: &PublicKey) -> OnTheFlyPurchaseCounts {
+		self.on_the_fly.purchase_counts(customer)
 	}
 
 	/// Blocknil patch (bLIP-36 stage H H5, bitcoin-wallet#401): the wallet's bLIP-36 purchases
