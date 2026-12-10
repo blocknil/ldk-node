@@ -1742,6 +1742,9 @@ where
 						&self.on_the_fly.owed().for_payment(&payment_hash),
 					)
 				};
+				// The note is this check's, whatever it says: a stale one from an earlier attempt of
+				// the hash would decide which record the claim marks paid (H5 review, finding 3).
+				self.on_the_fly.note_check(payment_hash, &on_the_fly_claim);
 				match &on_the_fly_claim {
 					claim::Verdict::Fail(refusal) => {
 						log_info!(
@@ -1762,7 +1765,6 @@ where
 							fee_msat,
 							paying,
 						);
-						self.on_the_fly.note_claim(payment_hash, *paying);
 					},
 					claim::Verdict::NotOnTheFly => {},
 				}
@@ -3573,7 +3575,9 @@ where
 									partially_signed_tx.compute_txid(),
 									channel_id,
 									counterparty_node_id,
+									lightning::ln::liquidity_ads::PaymentType::FromFutureHtlc,
 									fee_msat,
+									0,
 									max_cltv_expiry,
 									crate::held_payments::now_secs(),
 								)

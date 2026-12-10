@@ -45,9 +45,17 @@
 //! **The fee** is the wallet's own figure, from the rate, the feerate and what the seller added
 //! (F12), never a number the provider sent.
 //!
-//! **For stage G7 (type 130), not built:** the record carries the payment type (only 128 is
-//! written in stage F). G7 adds 130, whose fee is paid inside the splice: its record is written
-//! at the lock only, and its payment carries `funding_fee` 0.
+//! **The payment type** (bitcoin-wallet#401, stage H H5). The record carries the type the wallet
+//! signed for. With 128 the fee is owed from the payment ([`Owed::fee_msat`]); with 130 it is paid
+//! from our balance inside the splice ([`Owed::splice_fee_msat`]), nothing is owed, and the payment
+//! carries `funding_fee` 0 (line 221). F14 checks a payment against `fee_msat` alone, so a 130's
+//! record owes 0 and F14 fails any non-zero `funding_fee` for it.
+//!
+//! **Paid, payment not received** (stage H design §6, stage G §10 G7): a locked 130 whose payment
+//! has not been claimed by its deadline ([`Owed::receive_deadline`]), or whose channel is gone,
+//! paid its fee for nothing. Not a saved state: [`Owed::not_received`] computes it each time it is
+//! read, so it clears without a write when the payment is claimed later (F14 moves the record to
+//! [`OwedState::Paid`]).
 //!
 //! **Order.** Every change runs under one async lock, held across the store's write, so the store
 //! holds the changes in the order they were made. Memory takes a change only once it is written:
@@ -62,6 +70,7 @@ use bitcoin::hashes::{sha256, Hash, HashEngine};
 use bitcoin::secp256k1::PublicKey;
 use bitcoin::Txid;
 use lightning::ln::channel_state::{ChannelDetails, SpliceCandidateStatus};
+use lightning::ln::liquidity_ads::PaymentType;
 use lightning::ln::msgs::DecodeError;
 use lightning::ln::types::ChannelId;
 use lightning::types::payment::PaymentHash;
@@ -69,7 +78,7 @@ use lightning::util::persist::KVStore;
 use lightning::util::ser::{Readable, Writeable};
 use lightning::{impl_writeable_tlv_based, io};
 
-use super::store::NAMESPACE;
+use super::store::{EXPIRY_MARGIN_BLOCKS, NAMESPACE};
 use crate::hex_utils;
 use crate::logger::{log_error, log_info, LdkLogger, Logger};
 use crate::types::DynStore;
@@ -78,8 +87,12 @@ use crate::types::DynStore;
 pub(crate) const OWED_NAMESPACE: &str = "owed";
 
 /// bLIP-36's payment type 128, `from_future_htlc`: the fee is taken from the payment's HTLCs.
-#[cfg_attr(not(feature = "blip36-test-peer"), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const PAYMENT_TYPE_FROM_FUTURE_HTLC: u16 = 128;
+
+/// bLIP-36's payment type 130, `from_channel_balance_for_future_htlc`: the fee is paid from the
+/// buyer's balance inside the splice (bitcoin-wallet#401).
+pub(crate) const PAYMENT_TYPE_FROM_CHANNEL_BALANCE_FOR_FUTURE_HTLC: u16 = 130;
 
 /// A record's identity: the payment and the funding transaction it was bought with.
 pub(crate) type OwedKey = (PaymentHash, Txid);
@@ -132,6 +145,82 @@ impl OwedState {
 	}
 }
 
+/// Blocknil patch (bLIP-36 stage H H5, bitcoin-wallet#401): where the wallet's purchase stands,
+/// as [`crate::Node::on_the_fly_fee_records`] shows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnTheFlyFeeState {
+	/// Saved before the wallet signed; `commitment_signed` not yet seen exchanged. The fee is
+	/// provisional: the round may still be given up (and the record removed).
+	Provisional,
+	/// `commitment_signed` exchanged; the splice has not locked. Still provisional (F18).
+	Signed,
+	/// The splice locked: with type 130 the fee has left the balance; with 128 it is owed from the
+	/// payment, which hasn't been claimed.
+	Locked,
+	/// The payment was claimed against this purchase (F14).
+	Paid,
+}
+
+/// Blocknil patch (bLIP-36 stage H H5, bitcoin-wallet#401): one of the wallet's bLIP-36
+/// purchases, for its history: F13's record with its type, its fee and whether its payment came.
+/// A purchase whose round was given up before the lock has no record (nothing was paid).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OnTheFlyFeeRecord {
+	/// The payment the room was bought for.
+	pub payment_hash: PaymentHash,
+	/// The splice that added the room.
+	pub funding_txid: Txid,
+	/// The channel, with the provider.
+	pub channel_id: ChannelId,
+	/// The provider.
+	pub counterparty_node_id: PublicKey,
+	/// bLIP-36's payment type: 128 (`from_future_htlc`, the fee taken from the payment) or 130
+	/// (`from_channel_balance_for_future_htlc`, the fee paid from our balance inside the splice).
+	pub payment_type: u16,
+	/// The liquidity fee, as the wallet computed it, whichever way it is paid.
+	pub fee_msat: u64,
+	/// What the offers the purchase was for added up to: the payment the room is for. 0 for a
+	/// record saved before the field.
+	pub payment_msat: u64,
+	/// Where the purchase stands.
+	pub state: OnTheFlyFeeState,
+	/// "Paid, payment not received" (stage H §6): a 130 locked, its fee paid inside the splice,
+	/// whose payment wasn't claimed by its deadline (the offers' latest `cltv_expiry` less the
+	/// provider's 40-block margin) or whose channel is gone. Computed when read: it clears if the
+	/// payment is claimed later.
+	pub not_received: bool,
+	/// The height from which the payment can no longer come on this purchase: the offers' latest
+	/// `cltv_expiry` less the provider's 40-block margin. A locked 130 not claimed by then is
+	/// `not_received`.
+	pub receive_deadline: u32,
+	/// When the state last changed, in seconds since the epoch.
+	pub changed_at: u64,
+}
+
+impl Owed {
+	/// The record as the history reads it at `height`, its channel open or not.
+	pub(crate) fn to_fee_record(&self, height: u32, channel_open: bool) -> OnTheFlyFeeRecord {
+		OnTheFlyFeeRecord {
+			payment_hash: self.payment_hash,
+			funding_txid: self.funding_txid,
+			channel_id: self.channel_id,
+			counterparty_node_id: self.counterparty_node_id,
+			payment_type: self.payment_type,
+			fee_msat: self.liquidity_fee_msat(),
+			payment_msat: self.payment_msat,
+			state: match self.state {
+				OwedState::Provisional => OnTheFlyFeeState::Provisional,
+				OwedState::Signed => OnTheFlyFeeState::Signed,
+				OwedState::Locked => OnTheFlyFeeState::Locked,
+				OwedState::Paid => OnTheFlyFeeState::Paid,
+			},
+			not_received: self.not_received(height, channel_open),
+			receive_deadline: self.receive_deadline(),
+			changed_at: self.changed_at,
+		}
+	}
+}
+
 /// One fee owed, for one payment hash and one funding transaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Owed {
@@ -140,10 +229,21 @@ pub(crate) struct Owed {
 	pub(crate) channel_id: ChannelId,
 	/// The provider, the channel's counterparty.
 	pub(crate) counterparty_node_id: PublicKey,
-	/// The liquidity fee owed, as the wallet computed it.
+	/// The liquidity fee owed from the payment, as the wallet computed it: the fee with type 128,
+	/// 0 with 130 (F14 checks the payment against this alone).
 	pub(crate) fee_msat: u64,
-	/// bLIP-36's payment type: [`PAYMENT_TYPE_FROM_FUTURE_HTLC`] in stage F (G7 adds 130).
+	/// bLIP-36's payment type: [`PAYMENT_TYPE_FROM_FUTURE_HTLC`] or
+	/// [`PAYMENT_TYPE_FROM_CHANNEL_BALANCE_FOR_FUTURE_HTLC`] (bitcoin-wallet#401: a 130 was saved
+	/// as 128 before).
 	pub(crate) payment_type: u16,
+	/// The liquidity fee paid from our balance inside the splice, as the wallet computed it: the
+	/// fee with type 130, 0 with 128 (bitcoin-wallet#401). It is in no payment record, so this is
+	/// the history's only source for it (stage H §6).
+	pub(crate) splice_fee_msat: u64,
+	/// What the offers the purchase was for add up to (`will_add_htlc`'s `amount_msat`): the
+	/// payment the room is for, for the history's "paid, payment not received" row (stage H §6).
+	/// 0 in a record saved before the field.
+	pub(crate) payment_msat: u64,
 	/// The latest `cltv_expiry` of the offers the purchase was for. From this height on the
 	/// payment can no longer arrive, and §10 Y's refusal ends ([`OwedRecords::signed_unsettled`]).
 	pub(crate) max_cltv_expiry: u32,
@@ -155,6 +255,32 @@ pub(crate) struct Owed {
 impl Owed {
 	fn key(&self) -> OwedKey {
 		(self.payment_hash, self.funding_txid)
+	}
+
+	/// The liquidity fee, whichever way it is paid: from the payment (128) or inside the splice
+	/// (130).
+	pub(crate) fn liquidity_fee_msat(&self) -> u64 {
+		self.fee_msat.saturating_add(self.splice_fee_msat)
+	}
+
+	/// The height from which the payment can no longer come on this purchase (stage H §6, review
+	/// finding 9): the latest `cltv_expiry` of its offers less the provider's margin
+	/// ([`EXPIRY_MARGIN_BLOCKS`]). From there the provider has failed every part not delivered
+	/// (F9).
+	pub(crate) fn receive_deadline(&self) -> u32 {
+		self.max_cltv_expiry.saturating_sub(EXPIRY_MARGIN_BLOCKS)
+	}
+
+	/// "Paid, payment not received" (stage H §6, bitcoin-wallet#401): a 130 whose fee left our
+	/// balance at the lock and whose payment was not claimed by [`Self::receive_deadline`] at
+	/// `height`, or whose channel is gone (`channel_open` false). Computed when read, never saved:
+	/// once F14 marks the record paid it no longer holds. A 128 never is: its fee is owed from the
+	/// payment, so nothing was paid if the payment doesn't come; nor a record not locked, whose
+	/// fee has not left the balance.
+	pub(crate) fn not_received(&self, height: u32, channel_open: bool) -> bool {
+		self.payment_type == PAYMENT_TYPE_FROM_CHANNEL_BALANCE_FOR_FUTURE_HTLC
+			&& self.state == OwedState::Locked
+			&& (!channel_open || height >= self.receive_deadline())
 	}
 }
 
@@ -168,6 +294,8 @@ struct SavedOwed {
 	max_cltv_expiry: u32,
 	state: u8,
 	changed_at: u64,
+	splice_fee_msat: u64,
+	payment_msat: u64,
 }
 
 impl_writeable_tlv_based!(SavedOwed, {
@@ -180,6 +308,9 @@ impl_writeable_tlv_based!(SavedOwed, {
 	(12, max_cltv_expiry, required),
 	(14, state, required),
 	(16, changed_at, required),
+	// bitcoin-wallet#401, stage H H5: odd, so a record saved before them reads with 0.
+	(17, splice_fee_msat, (default_value, 0u64)),
+	(19, payment_msat, (default_value, 0u64)),
 });
 
 fn encode(owed: &Owed) -> Vec<u8> {
@@ -193,6 +324,8 @@ fn encode(owed: &Owed) -> Vec<u8> {
 		max_cltv_expiry: owed.max_cltv_expiry,
 		state: owed.state.to_byte(),
 		changed_at: owed.changed_at,
+		splice_fee_msat: owed.splice_fee_msat,
+		payment_msat: owed.payment_msat,
 	}
 	.encode()
 }
@@ -210,6 +343,8 @@ fn decode(mut bytes: &[u8]) -> Result<Owed, DecodeError> {
 		max_cltv_expiry: saved.max_cltv_expiry,
 		state: OwedState::from_byte(saved.state).ok_or(DecodeError::InvalidValue)?,
 		changed_at: saved.changed_at,
+		splice_fee_msat: saved.splice_fee_msat,
+		payment_msat: saved.payment_msat,
 	})
 }
 
@@ -446,14 +581,29 @@ impl OwedRecords {
 		Ok(())
 	}
 
-	/// F12 step 11: saves the fee owed for `payment_hash` in `funding_txid`, before the wallet
-	/// signs. An `Err` means it is not on disk, and the wallet must cancel the round. A record that
-	/// exists already is kept as it is, whatever its state: the signing step is raised again after
-	/// a restart, and a record is never moved back.
+	/// F12 step 11: saves the purchase for `payment_hash` in `funding_txid`, before the wallet
+	/// signs: its `payment_type`, its liquidity fee `fee_msat` (owed from the payment with 128,
+	/// paid inside the splice with 130: bitcoin-wallet#401), and `payment_msat`, what its offers
+	/// add up to. An `Err` means it is not on disk, and the wallet must cancel the round; so does
+	/// a type that isn't bLIP-36's (0 has no payment to tie it to). A record that exists already is
+	/// kept as it is, whatever its state: the signing step is raised again after a restart, and a
+	/// record is never moved back.
 	pub(crate) async fn save_provisional(
 		&self, payment_hash: PaymentHash, funding_txid: Txid, channel_id: ChannelId,
-		counterparty_node_id: PublicKey, fee_msat: u64, max_cltv_expiry: u32, now: u64,
+		counterparty_node_id: PublicKey, payment_type: PaymentType, fee_msat: u64,
+		payment_msat: u64, max_cltv_expiry: u32, now: u64,
 	) -> Result<(), io::Error> {
+		// What the payment owes, and what the splice pays: never both (bitcoin-wallet#401).
+		let (owed_msat, splice_fee_msat) = match payment_type {
+			PaymentType::FromFutureHtlc => (fee_msat, 0),
+			PaymentType::FromChannelBalanceForFutureHtlc => (0, fee_msat),
+			PaymentType::FromChannelBalance => {
+				return Err(io::Error::new(
+					io::ErrorKind::InvalidInput,
+					"payment type 0 is not a bLIP-36 purchase",
+				))
+			},
+		};
 		let _changing = self.changing.lock().await;
 		let key = (payment_hash, funding_txid);
 		if self.records.lock().expect("lock").contains_key(&key) {
@@ -494,8 +644,10 @@ impl OwedRecords {
 			funding_txid,
 			channel_id,
 			counterparty_node_id,
-			fee_msat,
-			payment_type: PAYMENT_TYPE_FROM_FUTURE_HTLC,
+			fee_msat: owed_msat,
+			payment_type: payment_type.number(),
+			splice_fee_msat,
+			payment_msat,
 			max_cltv_expiry,
 			state: OwedState::Provisional,
 			changed_at: now,
@@ -503,10 +655,13 @@ impl OwedRecords {
 		self.write(&owed).await?;
 		log_info!(
 			self.logger,
-			"bLIP-36 fee owed for payment {} in {}: {} msat, saved before signing",
+			"bLIP-36 fee for payment {} in {}: type {}, {} msat owed from the payment, {} msat in \
+			 the splice, saved before signing",
 			hex_utils::to_string(&payment_hash.0),
 			funding_txid,
-			fee_msat
+			payment_type.number(),
+			owed_msat,
+			splice_fee_msat
 		);
 		self.records.lock().expect("lock").insert(key, owed);
 		Ok(())
@@ -614,6 +769,11 @@ impl OwedRecords {
 		records.values().filter(|o| &o.funding_txid == funding_txid).cloned().collect()
 	}
 
+	/// Stage H H5: every record, for the history ([`crate::Node::on_the_fly_fee_records`]).
+	pub(crate) fn all(&self) -> Vec<Owed> {
+		self.records.lock().expect("lock").values().cloned().collect()
+	}
+
 	/// F14: the records of `payment_hash`.
 	pub(crate) fn for_payment(&self, payment_hash: &PaymentHash) -> Vec<Owed> {
 		let records = self.records.lock().expect("lock");
@@ -691,15 +851,27 @@ mod tests {
 	}
 
 	fn save(records: &OwedRecords, h: u8, t: u8) -> Result<(), io::Error> {
+		save_typed(records, h, t, PaymentType::FromFutureHtlc)
+	}
+
+	fn save_typed(
+		records: &OwedRecords, h: u8, t: u8, payment_type: PaymentType,
+	) -> Result<(), io::Error> {
 		runtime().block_on(records.save_provisional(
 			hash(h),
 			txid(t),
 			channel(1),
 			provider(),
+			payment_type,
 			5_000,
+			80_000_000,
 			HEIGHT + 100,
 			NOW,
 		))
+	}
+
+	fn record(records: &OwedRecords, h: u8, t: u8) -> Owed {
+		records.test_all().into_iter().find(|o| o.key() == (hash(h), txid(t))).expect("saved")
 	}
 
 	fn state(records: &OwedRecords, h: u8, t: u8) -> Option<OwedState> {
@@ -829,8 +1001,9 @@ mod tests {
 		let mut bad = records.test_all().remove(0);
 		bad.state = OwedState::Paid;
 		let mut bytes = encode(&bad);
-		// The state is TLV 14, one byte, just before `changed_at` (TLV 16, 8 bytes).
-		let at = bytes.len() - 8 - 2 - 1;
+		// The state is TLV 14, one byte, just before `changed_at` (TLV 16), `splice_fee_msat`
+		// (TLV 17) and `payment_msat` (TLV 19): 8 bytes each, after a type and a length.
+		let at = bytes.len() - 3 * (8 + 2) - 1;
 		assert_eq!(bytes[at], 3);
 		bytes[at] = 9;
 		runtime()
@@ -1076,5 +1249,109 @@ mod tests {
 		assert_eq!(records.for_txid(&txid(1)).len(), 1);
 		assert_eq!(records.for_payment(&hash(1)).len(), 2);
 		assert!(records.for_txid(&txid(3)).is_empty());
+	}
+
+	/// bitcoin-wallet#401: a 130 is saved as a 130, its fee paid inside the splice and nothing
+	/// owed from the payment (F14 still fails any non-zero `funding_fee` for it); a 128 owes its
+	/// fee. Both read back the same after a restart. Red before: every record was saved as a 128,
+	/// and a 130's fee was lost (saved as 0 owed).
+	#[test]
+	fn a_130_is_saved_as_130_with_its_fee_in_the_splice_and_a_128_owes_its_fee() {
+		let store = store();
+		let records = OwedRecords::new(Arc::clone(&store), logger());
+		save_typed(&records, 1, 1, PaymentType::FromChannelBalanceForFutureHtlc).unwrap();
+		save_typed(&records, 2, 2, PaymentType::FromFutureHtlc).unwrap();
+		let reopened = reopened(&store);
+		for records in [&records, &reopened] {
+			let t130 = record(records, 1, 1);
+			assert_eq!(t130.payment_type, 130);
+			assert_eq!((t130.fee_msat, t130.splice_fee_msat), (0, 5_000));
+			assert_eq!(t130.liquidity_fee_msat(), 5_000);
+			assert_eq!(t130.payment_msat, 80_000_000);
+			let t128 = record(records, 2, 2);
+			assert_eq!(t128.payment_type, 128);
+			assert_eq!((t128.fee_msat, t128.splice_fee_msat), (5_000, 0));
+			assert_eq!(t128.liquidity_fee_msat(), 5_000);
+		}
+	}
+
+	/// Type 0 has no payment to tie it to: refused, nothing saved, and the round is cancelled.
+	#[test]
+	fn type_0_is_not_saved() {
+		let records = OwedRecords::new(store(), logger());
+		assert!(save_typed(&records, 1, 1, PaymentType::FromChannelBalance).is_err());
+		assert!(records.test_all().is_empty());
+	}
+
+	/// A record saved before the two fields (F13 as merged) reads with 0 for both.
+	#[test]
+	fn a_record_saved_before_the_splice_fee_and_the_amount_reads_with_0() {
+		struct Before {
+			payment_hash: PaymentHash,
+			funding_txid: Txid,
+			channel_id: ChannelId,
+			counterparty_node_id: PublicKey,
+			fee_msat: u64,
+			payment_type: u16,
+			max_cltv_expiry: u32,
+			state: u8,
+			changed_at: u64,
+		}
+		impl_writeable_tlv_based!(Before, {
+			(0, payment_hash, required),
+			(2, funding_txid, required),
+			(4, channel_id, required),
+			(6, counterparty_node_id, required),
+			(8, fee_msat, required),
+			(10, payment_type, required),
+			(12, max_cltv_expiry, required),
+			(14, state, required),
+			(16, changed_at, required),
+		});
+		let bytes = Before {
+			payment_hash: hash(1),
+			funding_txid: txid(1),
+			channel_id: channel(1),
+			counterparty_node_id: provider(),
+			fee_msat: 5_000,
+			payment_type: 128,
+			max_cltv_expiry: HEIGHT,
+			state: 2,
+			changed_at: NOW,
+		}
+		.encode();
+		let owed = decode(&bytes).unwrap();
+		assert_eq!((owed.fee_msat, owed.splice_fee_msat, owed.payment_msat), (5_000, 0, 0));
+		assert_eq!(owed.state, OwedState::Locked);
+	}
+
+	/// Stage H §6: "paid, payment not received" is a locked 130 past its deadline (the offers'
+	/// latest expiry less the 40-block margin) or with its channel gone; never a 128, never before
+	/// the lock, and it clears once the payment is claimed (F14 marks it paid).
+	#[test]
+	fn not_received_is_a_locked_130_past_its_deadline_or_closed_and_clears_when_paid() {
+		let records = OwedRecords::new(store(), logger());
+		save_typed(&records, 1, 1, PaymentType::FromChannelBalanceForFutureHtlc).unwrap();
+		save_typed(&records, 2, 2, PaymentType::FromFutureHtlc).unwrap();
+		let deadline = HEIGHT + 100 - EXPIRY_MARGIN_BLOCKS;
+		assert_eq!(EXPIRY_MARGIN_BLOCKS, 40, "the provider's margin");
+		assert_eq!(record(&records, 1, 1).receive_deadline(), deadline);
+		// Not locked: the fee hasn't left the balance, whatever the height.
+		assert!(!record(&records, 1, 1).not_received(deadline + 10, false));
+		runtime().block_on(records.locked(channel(1), txid(1), NOW)).unwrap();
+		runtime().block_on(records.locked(channel(1), txid(2), NOW)).unwrap();
+		let t130 = record(&records, 1, 1);
+		assert!(!t130.not_received(deadline - 1, true), "still time");
+		assert!(t130.not_received(deadline, true), "at the deadline");
+		assert!(t130.not_received(deadline - 1, false), "its channel is gone");
+		// A 128 paid nothing if its payment doesn't come.
+		assert!(!record(&records, 2, 2).not_received(deadline + 10, false));
+		// Claimed later (the provider retries until its margin): it clears, with no other write.
+		assert_eq!(runtime().block_on(records.paid(hash(1), txid(1), NOW)).unwrap(), 1);
+		assert!(!record(&records, 1, 1).not_received(deadline + 10, false));
+		// What the node hands the history.
+		let shown = record(&records, 1, 1).to_fee_record(deadline + 10, false);
+		assert_eq!(shown.state, OnTheFlyFeeState::Paid);
+		assert_eq!((shown.payment_type, shown.fee_msat, shown.not_received), (130, 5_000, false));
 	}
 }
