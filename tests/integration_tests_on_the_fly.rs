@@ -4648,7 +4648,8 @@ async fn the_hold_claimable_switch_leaves_a_bought_part_unclaimed_until_let_go()
 	let (s, amount_msat) = poor_selling_setup(false, sale_rate()).await;
 	let payment_hash = s.pay(amount_msat);
 	until("the part offered", || s.parts(payment_hash).len() == 1).await;
-	let (txid, fee_msat) = buy(&s, payment_hash, amount_msat / 1000).await;
+	// 20,000 sats more room than the payment needs, so the small payment at the end fits.
+	let (txid, fee_msat) = buy(&s, payment_hash, amount_msat / 1000 + 20_000).await;
 	owe(&s, payment_hash, txid, fee_msat);
 	s.customer.blip36_test_hold_claimable(true);
 	generate_blocks_and_wait(&s._bitcoind.client, &s.electrsd.client, 6).await;
@@ -4674,6 +4675,20 @@ async fn the_hold_claimable_switch_leaves_a_bought_part_unclaimed_until_let_go()
 	until("received", || received(&s, payment_hash)).await;
 	until("the fee owed paid", || owed(&s, payment_hash) == vec![(txid, "Paid".into(), fee_msat)])
 		.await;
+
+	// The switch holds only a payment with a fee owed: with it on again, one that bought nothing
+	// is claimed as usual (F9's review). Here, once nothing is held: a held event stalls the
+	// node's whole queue, so nothing behind it would be claimed anyway.
+	s.customer.blip36_test_hold_claimable(true);
+	let small = s.pay(10_000_000);
+	wait_for(
+		&s.payer,
+		"the small payment's success",
+		|e| matches!(e, Event::PaymentSuccessful { payment_hash: h, .. } if *h == small),
+	)
+	.await;
+	until("the small payment received", || received(&s, small)).await;
+	s.customer.blip36_test_hold_claimable(false);
 	s.stop();
 }
 
@@ -4702,6 +4717,15 @@ async fn a_130_whose_customer_goes_offline_after_the_lock_ends_not_delivered_wit
 	let (channel_id, _) = customer_channel(&s);
 	until("the funding locked at the customer", || {
 		s.customer
+			.list_channels()
+			.iter()
+			.any(|c| c.channel_id == channel_id && c.funding_txo.map(|o| o.txid) == Some(txid))
+	})
+	.await;
+	// And at the provider: blocked with its `splice_locked` still in flight, the provider would
+	// never lock (F9's review of N2).
+	until("the funding locked at the provider", || {
+		s.provider
 			.list_channels()
 			.iter()
 			.any(|c| c.channel_id == channel_id && c.funding_txo.map(|o| o.txid) == Some(txid))

@@ -4442,6 +4442,11 @@ impl Node {
 	/// H7's N2: with `hold`, a payment that bought room is left unclaimed when it becomes
 	/// claimable, neither claimed nor failed: its `PaymentClaimable` is replayed, and kept for the
 	/// next start, until this is let go. As a wallet whose run ended before it could claim.
+	///
+	/// While a claim is held this node's whole event queue stalls behind it (rust-lightning hands
+	/// out events in order, so nothing after it is handled) and the `ChannelManager` is persisted
+	/// again on every retry: keep holds short, and wait for anything a test needs before setting
+	/// it (F9's review of N2).
 	pub fn blip36_test_hold_claimable(&self, hold: bool) {
 		self.on_the_fly.test_set_hold_claimable(hold)
 	}
