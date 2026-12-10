@@ -255,6 +255,7 @@ impl Purchase {
 			state: self.state,
 			created_at: self.created_at,
 			liquidity_fee_msat: self.liquidity_fee_msat,
+			funding_fee_base_sat: self.request.funding_rate.funding_fee_base_sat,
 			buyer_onchain_target_sat: self.buyer_onchain_target_sat,
 			buyer_onchain_paid_sat: self.buyer_onchain_paid_sat,
 			provider_covered_sat: self
@@ -386,6 +387,10 @@ pub struct OnTheFlyPurchase {
 	/// The liquidity fee: the rate's fee from the signing step, final at the lock (with 130 the
 	/// fee paid in the splice). 0 for a record written before the field.
 	pub liquidity_fee_msat: u64,
+	/// The rate's `funding_fee_base_sat` this purchase was sold at (bLIP-36's `funding_rate`, from
+	/// the customer's `request_funds`). Each purchase keeps its own: the provider's base can change
+	/// at a restart, so a sum over purchases is read here, not from today's settings.
+	pub funding_fee_base_sat: u32,
 	/// The customer's share of the splice's on-chain fee, as its initiator. From the signing
 	/// step.
 	pub buyer_onchain_target_sat: u64,
@@ -1253,8 +1258,8 @@ mod tests {
 		assert_eq!(their_messages(Void, promoted), (false, false, false));
 	}
 
-	/// Stage H (H2): the report's derived fields: the type, what we covered (never below 0),
-	/// `delivered`, `parts_held`, and the live parts while open.
+	/// Stage H (H2): the report's derived fields: the type, the rate's base, what we covered (never
+	/// below 0), `delivered`, `parts_held`, and the live parts while open.
 	#[test]
 	fn the_report_derives_type_cover_delivered_and_held_parts() {
 		let p = h2(purchase(1, 7));
@@ -1263,6 +1268,10 @@ mod tests {
 		assert_eq!(open.provider_covered_sat, 12);
 		assert_eq!(open.delivered, None);
 		assert!(open.parts_held, "saved parts, held");
+		assert_eq!(open.funding_fee_base_sat, 1_000, "the base of the rate it was sold at");
+		let mut rebased = p.clone();
+		rebased.request.funding_rate.funding_fee_base_sat = 2_500;
+		assert_eq!(rebased.report(None, FundingSeen::default()).funding_fee_base_sat, 2_500);
 
 		let handed = |end| OnTheFlyPurchasePart { end, ..part(1, 1_300_000) };
 		let live = vec![handed(OnTheFlyPartEnd::HandedOff)];
