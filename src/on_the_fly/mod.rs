@@ -362,6 +362,18 @@ pub(crate) struct OnTheFly {
 	/// one per part, as read from its `update_add_htlc`s.
 	#[cfg(feature = "blip36-test-peer")]
 	test_funding_fees: Mutex<HashMap<PaymentHash, Vec<Option<funding_fee::FundingFee>>>>,
+	/// Test only (`blip36-test-peer`, H7's N2): while set, a claimable payment that has a fee
+	/// owed is failed back instead of claimed, as a wallet that couldn't take it would.
+	#[cfg(feature = "blip36-test-peer")]
+	test_fail_claimable: std::sync::atomic::AtomicBool,
+	/// Test only (`blip36-test-peer`, H7's N2): while set, a claimable payment that has a fee
+	/// owed is neither claimed nor failed: its event is replayed, the part left unclaimed.
+	#[cfg(feature = "blip36-test-peer")]
+	test_hold_claimable: std::sync::atomic::AtomicBool,
+	/// Test only (`blip36-test-peer`, H7's N2): peers this node refuses, in both directions, as
+	/// a node offline to them would be.
+	#[cfg(feature = "blip36-test-peer")]
+	test_blocked: Mutex<std::collections::HashSet<PublicKey>>,
 	/// Test only (`blip36-test-peer`): holds a sale in phase C before our accept (F9's gate).
 	#[cfg(feature = "blip36-test-peer")]
 	pub(crate) test_hold_accept: TestGate,
@@ -516,6 +528,12 @@ impl OnTheFly {
 			test_fault: Mutex::new(None),
 			#[cfg(feature = "blip36-test-peer")]
 			test_funding_fees: Mutex::new(HashMap::new()),
+			#[cfg(feature = "blip36-test-peer")]
+			test_fail_claimable: std::sync::atomic::AtomicBool::new(false),
+			#[cfg(feature = "blip36-test-peer")]
+			test_hold_claimable: std::sync::atomic::AtomicBool::new(false),
+			#[cfg(feature = "blip36-test-peer")]
+			test_blocked: Mutex::new(std::collections::HashSet::new()),
 			#[cfg(feature = "blip36-test-peer")]
 			test_hold_accept: TestGate::default(),
 			#[cfg(feature = "blip36-test-peer")]
@@ -3403,6 +3421,51 @@ impl OnTheFly {
 			})
 			.collect();
 		self.test_funding_fees.lock().expect("lock").insert(payment_hash, fees);
+	}
+
+	/// H7's N2: with `fail`, a claimable payment with a fee owed is failed back, not claimed.
+	#[cfg(feature = "blip36-test-peer")]
+	pub(crate) fn test_set_fail_claimable(&self, fail: bool) {
+		self.test_fail_claimable.store(fail, std::sync::atomic::Ordering::Release);
+	}
+
+	/// H7's N2: with `blocked`, `peer` is refused at every connection, either way.
+	#[cfg(feature = "blip36-test-peer")]
+	pub(crate) fn test_set_blocked(&self, peer: PublicKey, blocked: bool) {
+		let mut set = self.test_blocked.lock().expect("lock");
+		if blocked {
+			set.insert(peer);
+		} else {
+			set.remove(&peer);
+		}
+	}
+
+	/// H7's N2: whether a connection with `peer` is to be refused.
+	#[cfg(feature = "blip36-test-peer")]
+	pub(crate) fn test_refuses(&self, peer: &PublicKey) -> bool {
+		self.test_blocked.lock().expect("lock").contains(peer)
+	}
+
+	/// H7's N2: with `hold`, a claimable payment with a fee owed is left unclaimed.
+	#[cfg(feature = "blip36-test-peer")]
+	pub(crate) fn test_set_hold_claimable(&self, hold: bool) {
+		self.test_hold_claimable.store(hold, std::sync::atomic::Ordering::Release);
+	}
+
+	/// H7's N2: whether `payment_hash` is to be left unclaimed: the switch is on and the payment
+	/// has a fee owed (a purchase of ours).
+	#[cfg(feature = "blip36-test-peer")]
+	pub(crate) fn test_holds_claimable(&self, payment_hash: &PaymentHash) -> bool {
+		self.test_hold_claimable.load(std::sync::atomic::Ordering::Acquire)
+			&& !self.owed().for_payment(payment_hash).is_empty()
+	}
+
+	/// H7's N2: whether `payment_hash` is to be failed back rather than claimed: the switch is on
+	/// and the payment has a fee owed (a purchase of ours).
+	#[cfg(feature = "blip36-test-peer")]
+	pub(crate) fn test_fails_claimable(&self, payment_hash: &PaymentHash) -> bool {
+		self.test_fail_claimable.load(std::sync::atomic::Ordering::Acquire)
+			&& !self.owed().for_payment(payment_hash).is_empty()
 	}
 
 	/// bLIP-36 F10: the `funding_fee` of each part of `payment_hash` when it was last claimable:

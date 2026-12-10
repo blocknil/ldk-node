@@ -2834,6 +2834,13 @@ async fn a_part_of_a_purchase_is_kept_across_a_restart_and_relayed_with_its_fee(
 		s.customer.blip36_test_funding_fees(&payment_hash),
 		Some(vec![Some((fee_msat, txid))])
 	);
+	// H7's scenario 10, which can't hold phase D against the release provider (both ends lock at
+	// 0 conf there), checked here to its end: the payer paid, the purchase paid with its fee, the
+	// wallet's fee owed paid (coordinator, 2026-12-10).
+	wait_for(&s.payer, "its success", |e| matches!(e, Event::PaymentSuccessful { .. })).await;
+	until("the purchase paid", || purchase_state(&provider, txid) == "Paid").await;
+	until("the fee owed paid", || owed(&s, payment_hash) == vec![(txid, "Paid".into(), fee_msat)])
+		.await;
 	let _ = provider.stop();
 	s.stop();
 }
@@ -4898,5 +4905,203 @@ async fn a_claim_only_wallet_refuses_after_a_second_feerate_cancel() {
 	assert!(logs.contains("again: our bid"), "{:#?}", logs.lines());
 	assert!(!logs.contains("no funding estimate"), "{:#?}", logs.lines());
 	assert_eq!(logs.count("Waiting for a funding estimate"), 1, "the one refetch only");
+	s.stop();
+}
+
+/// H7's N2 (test only): `blip36_test_fail_claimable` fails a bought payment back at
+/// `PaymentClaimable`, after its purchase locked, as a wallet that couldn't take it would. The
+/// payer's payment fails, nothing is received, and the fee owed stays locked, never paid. A
+/// payment with no fee owed is still claimed with the switch on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_fail_claimable_switch_fails_a_bought_payment_back_after_its_lock() {
+	let (s, amount_msat) = poor_selling_setup(false, sale_rate()).await;
+	let payment_hash = s.pay(amount_msat);
+	until("the part offered", || s.parts(payment_hash).len() == 1).await;
+	let (txid, fee_msat) = buy(&s, payment_hash, amount_msat / 1000).await;
+	owe(&s, payment_hash, txid, fee_msat);
+	s.customer.blip36_test_fail_claimable(true);
+	generate_blocks_and_wait(&s._bitcoind.client, &s.electrsd.client, 6).await;
+	s.provider.sync_wallets().unwrap();
+	s.customer.sync_wallets().unwrap();
+	wait_for(&s.payer, "its failure", is_failed(payment_hash)).await;
+	assert!(!received(&s, payment_hash), "a payment the switch failed was received");
+	assert_eq!(owed(&s, payment_hash), vec![(txid, "Locked".to_string(), fee_msat)]);
+
+	// A payment that bought nothing is claimed as usual: it fits in the room the purchase added.
+	let small = s.pay(10_000_000);
+	wait_for(
+		&s.payer,
+		"the small payment's success",
+		|e| matches!(e, Event::PaymentSuccessful { payment_hash: h, .. } if *h == small),
+	)
+	.await;
+	until("the small payment received", || received(&s, small)).await;
+	s.stop();
+}
+
+/// H7's N2 (test only): `blip36_test_block_peer` keeps the customer away from its provider, as a
+/// phone whose app went offline: disconnected when set, and every connection refused, the
+/// customer's dial and the provider's alike, until it is let go. Used with the provider's held relay save, as F9
+/// suggested: the purchase locks at both ends with the customer online, the customer goes away,
+/// and the relay, let go, finds it gone and keeps the part. Let go, it reconnects and the part
+/// is relayed and claimed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_blocked_provider_stays_away_and_its_part_waits_until_it_is_let_go() {
+	let (s, amount_msat) = poor_selling_setup(false, sale_rate()).await;
+	let payment_hash = s.pay(amount_msat);
+	until("the part offered", || s.parts(payment_hash).len() == 1).await;
+	let (txid, fee_msat) = buy(&s, payment_hash, amount_msat / 1000).await;
+	owe(&s, payment_hash, txid, fee_msat);
+	s.provider.blip36_test_hold_saves(true);
+	generate_blocks_and_wait(&s._bitcoind.client, &s.electrsd.client, 6).await;
+	s.provider.sync_wallets().unwrap();
+	s.customer.sync_wallets().unwrap();
+	until("the fee owed locked", || {
+		owed(&s, payment_hash) == vec![(txid, "Locked".into(), fee_msat)]
+	})
+	.await;
+	let provider = s.provider.node_id();
+	let connected =
+		|| s.customer.list_peers().iter().any(|p| p.node_id == provider && p.is_connected);
+	s.customer.blip36_test_block_peer(provider, true);
+	until("the provider disconnected", || !connected()).await;
+	s.provider.blip36_test_hold_saves(false);
+
+	// Both ways: the customer's dial, and the provider's (it dials its peers too).
+	let address = s.provider.listening_addresses().unwrap()[0].clone();
+	let _ = s.customer.connect(provider, address, true);
+	let customer_address = s.customer.listening_addresses().unwrap()[0].clone();
+	let _ = s.provider.connect(s.customer.node_id(), customer_address, false);
+	tokio::time::sleep(Duration::from_secs(15)).await;
+	assert!(!connected(), "reconnected while blocked");
+	assert!(!received(&s, payment_hash), "received while away");
+	assert!(!has_failed(&s.payer, payment_hash), "the part is kept for the customer's return");
+
+	s.customer.blip36_test_block_peer(provider, false);
+	reconnect(&s.provider, &[&s.customer]).await;
+	wait_for(&s.payer, "its success", |e| matches!(e, Event::PaymentSuccessful { .. })).await;
+	until("received", || received(&s, payment_hash)).await;
+	s.stop();
+}
+
+/// H7's N2 (test only): `blip36_test_hold_claimable` leaves a bought payment's relayed part
+/// unclaimed, neither claimed nor failed, as a wallet whose run ended before it claimed. The node
+/// stops so; started again with the hold let go, it claims the kept event and the fee owed is
+/// paid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_hold_claimable_switch_leaves_a_bought_part_unclaimed_until_let_go() {
+	let (s, amount_msat) = poor_selling_setup(false, sale_rate()).await;
+	let payment_hash = s.pay(amount_msat);
+	until("the part offered", || s.parts(payment_hash).len() == 1).await;
+	// 20,000 sats more room than the payment needs, so the small payment at the end fits.
+	let (txid, fee_msat) = buy(&s, payment_hash, amount_msat / 1000 + 20_000).await;
+	owe(&s, payment_hash, txid, fee_msat);
+	s.customer.blip36_test_hold_claimable(true);
+	generate_blocks_and_wait(&s._bitcoind.client, &s.electrsd.client, 6).await;
+	s.provider.sync_wallets().unwrap();
+	s.customer.sync_wallets().unwrap();
+	until("the part at the customer", || {
+		s.customer.blip36_test_funding_fees(&payment_hash).is_some()
+	})
+	.await;
+	tokio::time::sleep(Duration::from_secs(15)).await;
+	assert!(!received(&s, payment_hash), "claimed while held");
+	assert!(!has_failed(&s.payer, payment_hash), "failed while held");
+	assert_eq!(owed(&s, payment_hash), vec![(txid, "Locked".to_string(), fee_msat)]);
+
+	// The run ends with the part unclaimed: the held event is kept with the channel manager, and
+	// the next start, the hold let go, claims it through the F14 check with its fee owed (F9's
+	// review of the hook).
+	s.customer.stop().unwrap();
+	s.customer.blip36_test_hold_claimable(false);
+	s.customer.start().unwrap();
+	reconnect(&s.provider, &[&s.customer]).await;
+	wait_for(&s.payer, "its success", |e| matches!(e, Event::PaymentSuccessful { .. })).await;
+	until("received", || received(&s, payment_hash)).await;
+	until("the fee owed paid", || owed(&s, payment_hash) == vec![(txid, "Paid".into(), fee_msat)])
+		.await;
+
+	// The switch holds only a payment with a fee owed: with it on again, one that bought nothing
+	// is claimed as usual (F9's review). Here, once nothing is held: a held event stalls the
+	// node's whole queue, so nothing behind it would be claimed anyway.
+	s.customer.blip36_test_hold_claimable(true);
+	let small = s.pay(10_000_000);
+	wait_for(
+		&s.payer,
+		"the small payment's success",
+		|e| matches!(e, Event::PaymentSuccessful { payment_hash: h, .. } if *h == small),
+	)
+	.await;
+	until("the small payment received", || received(&s, small)).await;
+	s.customer.blip36_test_hold_claimable(false);
+	s.stop();
+}
+
+/// H7's scenario 6, the customer offline after the lock (moved in process: against the release
+/// provider both ends lock at 0 conf and the relay follows within milliseconds, so the joint suite
+/// can't reach it; coordinator, 2026-12-10). F9's sequence: the purchase locks at both ends with the
+/// customer online while the provider's relay save is held (F10 saves before the hand-off); the
+/// customer goes away (`blip36_test_block_peer`); the relay, let go, finds it gone and keeps the
+/// part. Blocks are mined to the part's 40-block margin and the provider fails it: the 130 ends
+/// not delivered, its fee (paid in the splice) kept; the payment fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_130_whose_customer_goes_offline_after_the_lock_ends_not_delivered_with_its_fee() {
+	// This customer can pay from its balance, so its 130 is sold (G7, item 8a).
+	let s = selling_setup(false, sale_rate()).await;
+	let payment_hash = s.pay(150_000_000);
+	until("the part offered", || s.parts(payment_hash).len() == 1).await;
+	let (txid, fee_owed_msat) = buy_with(&s, payment_hash, 150_000, true).await;
+	assert_eq!(fee_owed_msat, 0, "a 130 owes nothing");
+	owe(&s, payment_hash, txid, 0);
+	// Every save of the provider's is held, the purchase's move to locked (H2) as well, so the
+	// lock is read from the customer's channel, as in F9's sequence above.
+	s.provider.blip36_test_hold_saves(true);
+	generate_blocks_and_wait(&s._bitcoind.client, &s.electrsd.client, 6).await;
+	s.provider.sync_wallets().unwrap();
+	s.customer.sync_wallets().unwrap();
+	let (channel_id, _) = customer_channel(&s);
+	until("the funding locked at the customer", || {
+		s.customer
+			.list_channels()
+			.iter()
+			.any(|c| c.channel_id == channel_id && c.funding_txo.map(|o| o.txid) == Some(txid))
+	})
+	.await;
+	// And at the provider: blocked with its `splice_locked` still in flight, the provider would
+	// never lock (F9's review of N2).
+	until("the funding locked at the provider", || {
+		s.provider
+			.list_channels()
+			.iter()
+			.any(|c| c.channel_id == channel_id && c.funding_txo.map(|o| o.txid) == Some(txid))
+	})
+	.await;
+	let provider = s.provider.node_id();
+	let connected =
+		|| s.customer.list_peers().iter().any(|p| p.node_id == provider && p.is_connected);
+	s.customer.blip36_test_block_peer(provider, true);
+	until("the customer gone", || !connected()).await;
+	s.provider.blip36_test_hold_saves(false);
+	until("the purchase locked", || purchase_state(&s.provider, txid) == "Locked").await;
+	let collected = s.provider.blip36_test_purchase_fee_collected(txid);
+	assert!(collected.is_some_and(|fee| fee > 0), "the fee paid in the splice: {collected:?}");
+	tokio::time::sleep(Duration::from_secs(10)).await;
+	assert!(!received(&s, payment_hash), "relayed to a customer that was away");
+	assert_eq!(purchase_state(&s.provider, txid), "Locked", "open until the part ends");
+
+	// To the part's 40-block margin, where the provider fails it.
+	for _ in 0..40 {
+		if has_failed(&s.payer, payment_hash) {
+			break;
+		}
+		generate_blocks_and_wait(&s._bitcoind.client, &s.electrsd.client, 10).await;
+		s.provider.sync_wallets().unwrap();
+	}
+	wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
+	until("the purchase not delivered", || purchase_state(&s.provider, txid) == "NotDelivered")
+		.await;
+	assert_eq!(s.provider.blip36_test_purchase_fee_collected(txid), collected, "kept");
+	assert!(!received(&s, payment_hash));
+	s.customer.blip36_test_block_peer(provider, false);
 	s.stop();
 }

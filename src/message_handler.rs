@@ -423,6 +423,12 @@ where
 	fn peer_connected(
 		&self, their_node_id: PublicKey, msg: &Init, inbound: bool,
 	) -> Result<(), ()> {
+		// Blocknil patch (bLIP-36, tests only; H7's N2): a peer a test keeps away is refused here,
+		// in both directions, as a node offline to it would be (`Node::blip36_test_block_peer`).
+		#[cfg(feature = "blip36-test-peer")]
+		if self.on_the_fly.test_refuses(&their_node_id) {
+			return Err(());
+		}
 		// Blocknil patch: a client is back; what is held for it goes out once its channel is
 		// reestablished. Every node runs this handler, whatever its async payments role.
 		self.held_payments.peer_connected(their_node_id);
