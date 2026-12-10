@@ -2210,7 +2210,7 @@ impl OnTheFly {
 			channel_busy,
 			min_feerate_per_kw: min_feerate,
 			max_feerate_per_kw: max_feerate,
-			purchases: self.purchases.counts(&customer),
+			purchases: self.purchases.counts(&customer, now_secs()),
 			policy: policy.as_ref(),
 		});
 		#[cfg(feature = "blip36-test-peer")]
@@ -2669,6 +2669,7 @@ impl OnTheFly {
 			fee_owed_msat: fee_msat,
 			fee_collected_msat: None,
 			state: purchases::PurchaseState::Signed,
+			created_at: now_secs(),
 		};
 		// No check of the sales between the purchase's save and the record's (review of F9,
 		// finding 2): one seeing the round gone would void the purchase while the record moves
