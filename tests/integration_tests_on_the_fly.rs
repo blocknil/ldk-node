@@ -4047,14 +4047,15 @@ async fn the_margin_in_d_after_the_lock_ends_it_unpaid() {
 }
 
 /// Item 3, "a retry of a hash offered again": the first part is failed back unsold at the margin
-/// and stays in its record as a tombstone. The payer's retry of the hash is offered again beside
-/// it, sold, locked and relayed: the purchase is paid. (Item 2, a tombstone sold in an earlier
+/// and stays in its record as a tombstone. A retry of the hash is offered again beside it, sold,
+/// locked and relayed: the purchase is paid. The retry comes from a second payer: the first,
+/// having seen the hash fail, may find no route for a while (its scorer). (Item 2, a tombstone sold in an earlier
 /// funding left out of a later outcome, is the unit test
 /// `an_outcome_counts_only_the_parts_sold_in_its_funding`: this unsold tombstone carries no fee,
 /// so counted or not the outcome is the same for a 128.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_retry_after_an_unsold_part_ended_is_offered_again_and_its_sale_is_paid() {
-	let (s, amount_msat) = poor_selling_setup(false, sale_rate()).await;
+	let (s, amount_msat) = poor_selling_setup(true, sale_rate()).await;
 	let invoice = s.invoice(amount_msat);
 	let payment_hash = invoice.payment_hash();
 	s.payer.bolt11_payment().send(&invoice, None).unwrap();
@@ -4064,7 +4065,8 @@ async fn a_retry_after_an_unsold_part_ended_is_offered_again_and_its_sale_is_pai
 	mine_to(&s, cltv_expiry - 40).await;
 	wait_for(&s.payer, "the first payment to fail", is_failed(payment_hash)).await;
 
-	s.payer.bolt11_payment().send(&invoice, None).unwrap();
+	let second_payer = s.second_payer.as_ref().unwrap();
+	second_payer.bolt11_payment().send(&invoice, None).unwrap();
 	until("the retry offered", || s.parts(payment_hash).len() == 2).await;
 	let states: Vec<_> = s.parts(payment_hash).into_iter().map(|p| p.2).collect();
 	assert_eq!(states, vec!["Ended", "Offered"], "one record: the tombstone and the retry");
@@ -4072,19 +4074,19 @@ async fn a_retry_after_an_unsold_part_ended_is_offered_again_and_its_sale_is_pai
 	owe(&s, payment_hash, txid, fee_msat);
 	lock_purchase(&s, &s.provider, txid).await;
 	wait_for(&s.customer, "the relayed part", is_received_amount(amount_msat - fee_msat)).await;
-	wait_for(&s.payer, "the retry's success", |e| matches!(e, Event::PaymentSuccessful { .. }))
+	wait_for(second_payer, "the retry's success", |e| matches!(e, Event::PaymentSuccessful { .. }))
 		.await;
 	until("the purchase paid", || purchase_state(&s.provider, txid) == "Paid").await;
 	s.stop();
 }
 
 /// G7's re-check R1, the 130 counterpart of the test above: the first part is failed back
-/// unsold at the margin and stays as a tombstone; the payer's retry is offered beside it and
-/// sold with 130, its fee paid in the splice. The purchase ends delivered: only the parts sold
+/// unsold at the margin and stays as a tombstone; a retry (from a second payer, as above) is
+/// offered beside it and sold with 130, its fee paid in the splice. The purchase ends delivered: only the parts sold
 /// in its funding make its outcome.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_retry_after_an_unsold_part_ended_is_sold_with_130_and_delivered() {
-	let s = selling_setup(false, sale_rate()).await;
+	let s = selling_setup(true, sale_rate()).await;
 	let invoice = s.invoice(150_000_000);
 	let payment_hash = invoice.payment_hash();
 	s.payer.bolt11_payment().send(&invoice, None).unwrap();
@@ -4094,7 +4096,8 @@ async fn a_retry_after_an_unsold_part_ended_is_sold_with_130_and_delivered() {
 	mine_to(&s, cltv_expiry - 40).await;
 	wait_for(&s.payer, "the first payment to fail", is_failed(payment_hash)).await;
 
-	s.payer.bolt11_payment().send(&invoice, None).unwrap();
+	let second_payer = s.second_payer.as_ref().unwrap();
+	second_payer.bolt11_payment().send(&invoice, None).unwrap();
 	until("the retry offered", || s.parts(payment_hash).iter().any(|p| p.2 == "Offered")).await;
 	let states: Vec<_> = s.parts(payment_hash).into_iter().map(|p| p.2).collect();
 	assert_eq!(states, vec!["Ended", "Offered"], "one record: the tombstone and the retry");
@@ -4110,14 +4113,29 @@ async fn a_retry_after_an_unsold_part_ended_is_sold_with_130_and_delivered() {
 			floor,
 		)
 		.unwrap();
-	let txid = sold_and_paid(&s, payment_hash, Some(0), "Delivered").await;
+	until("the purchase signed", || {
+		s.provider.blip36_test_purchases().iter().any(|p| p.3 == "Signed")
+	})
+	.await;
+	let (_, txid, owed_msat, _) =
+		s.provider.blip36_test_purchases().into_iter().find(|p| p.3 == "Signed").unwrap();
+	assert_eq!(owed_msat, 0, "nothing owed from the parts");
+	owe(&s, payment_hash, txid, 0);
+	common::wait_for_tx(&s.electrsd.client, txid).await;
+	lock_purchase(&s, &s.provider, txid).await;
+	wait_for(second_payer, "the retry's success", |e| matches!(e, Event::PaymentSuccessful { .. }))
+		.await;
+	until("the purchase delivered", || purchase_state(&s.provider, txid) == "Delivered").await;
 	assert!(s.provider.blip36_test_purchase_fee_collected(txid).is_some_and(|fee| fee > 0));
 	s.stop();
 }
 
 /// Review of #399, B2b: the provider's record can't be saved at the signing step, after its
 /// purchase's save. Nothing is signed: the purchase is void, the part failed back, and the
-/// record is back in B at once (the void's outcome ended in the step), not at the next tick.
+/// record is back in B at once, not at the next tick. Two paths do it here: the step ends the
+/// void's outcome itself, and the round's abort raises `SpliceNegotiationFailed`, whose check
+/// of the sales does too; this test can't tell them apart (the first is for an abort that
+/// raises no event).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sale_whose_record_cant_be_saved_is_void_and_back_in_b_at_once() {
 	let (s, amount_msat) = poor_selling_setup(false, sale_rate()).await;

@@ -376,6 +376,13 @@ impl Record {
 	/// parts offered in this run), the timer stopped (the parts are kept until relayed, bLIP-36
 	/// lines 169 and 184-187). Whether it moved: only a record in C funding `funding`'s channel,
 	/// with one share per offered part.
+	///
+	/// **A divergence: the timer stops at our own signature,** for type 128 and type 130 (Esra,
+	/// 2026-12-08: stage F design §10 A; stage G design §13 item 2 and §14 item 8;
+	/// `bitcoin-wallet/docs/specs.md`, "What counts as 'signed'"). bLIP-36 stops it once the
+	/// signatures are exchanged; between our signature and the exchange we can neither cancel
+	/// safely nor fail the payment, so from here the parts are kept, and a wallet that does
+	/// nothing holds the payer's HTLC to the 40-block margin, not the timer.
 	pub(crate) fn sign(
 		&mut self, funding: Funding, shares: &[(InterceptId, u64)],
 	) -> Option<Vec<InterceptId>> {
