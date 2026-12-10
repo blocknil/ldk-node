@@ -3622,6 +3622,7 @@ where
 										lightning::ln::liquidity_ads::PaymentType::FromFutureHtlc,
 										fee_msat,
 										0,
+										0,
 										max_cltv_expiry,
 										crate::held_payments::now_secs(),
 									)

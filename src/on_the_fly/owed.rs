@@ -51,9 +51,17 @@
 //! carries `funding_fee` 0 (line 221). F14 checks a payment against `fee_msat` alone, so a 130's
 //! record owes 0 and F14 fails any non-zero `funding_fee` for it.
 //!
+//! **The on-chain share** (bitcoin-wallet N3). The record also keeps
+//! [`Owed::onchain_share_sat`], what our signed contribution took from our balance for the
+//! splice's on-chain fee (stage F design §10 J), so the wallet's history can reconcile with the
+//! balance. It is a mining fee, not the provider's: apart from the liquidity fee, whatever the
+//! type. `None` in a record saved before the field.
+//!
 //! **Paid, payment not received** (stage H design §6, stage G §10 G7): a locked 130 whose payment
 //! has not been claimed by its deadline ([`Owed::receive_deadline`]), or whose channel is gone,
-//! paid its fee for nothing. Not a saved state: [`Owed::not_received`] computes it each time it is
+//! paid its fee for nothing. A locked 128 in the same case owes no liquidity fee, but its
+//! on-chain share left the balance in the splice (bitcoin-wallet N3), so it is judged the same
+//! way, whatever the share. Not a saved state: [`Owed::not_received`] computes it each time it is
 //! read, so it clears without a write when the payment is claimed later (F14 moves the record to
 //! [`OwedState::Paid`]).
 //!
@@ -92,6 +100,7 @@ pub(crate) const PAYMENT_TYPE_FROM_FUTURE_HTLC: u16 = 128;
 
 /// bLIP-36's payment type 130, `from_channel_balance_for_future_htlc`: the fee is paid from the
 /// buyer's balance inside the splice (bitcoin-wallet#401).
+#[allow(dead_code)] // Named in the docs; `not_received` no longer tells the types apart (N3).
 pub(crate) const PAYMENT_TYPE_FROM_CHANNEL_BALANCE_FOR_FUTURE_HTLC: u16 = 130;
 
 /// A record's identity: the payment and the funding transaction it was bought with.
@@ -182,15 +191,22 @@ pub struct OnTheFlyFeeRecord {
 	/// What the offers the purchase was for added up to: the payment the room is for. 0 for a
 	/// record saved before the field.
 	pub payment_msat: u64,
+	/// Blocknil patch (bitcoin-wallet N3): our share of the splice's on-chain fee, paid from our
+	/// channel balance (stage F design §10 J): what our signed contribution took, apart from
+	/// `fee_msat`. `Some(0)` when we paid none; `None` for a record saved before the field, whose
+	/// share is unknown (never guess 0 for it).
+	pub onchain_share_sat: Option<u64>,
 	/// Where the purchase stands.
 	pub state: OnTheFlyFeeState,
-	/// "Paid, payment not received" (stage H §6): a 130 locked, its fee paid inside the splice,
-	/// whose payment wasn't claimed by its deadline (the offers' latest `cltv_expiry` less the
-	/// provider's 40-block margin) or whose channel is gone. Computed when read: it clears if the
-	/// payment is claimed later.
+	/// "Paid, payment not received" (stage H §6): a purchase locked, whose payment wasn't claimed
+	/// by its deadline (the offers' latest `cltv_expiry` less the provider's 40-block margin) or
+	/// whose channel is gone, either type. What it paid for nothing: with 130 the liquidity fee
+	/// (inside the splice) and `onchain_share_sat`; with 128 only `onchain_share_sat`, its fee
+	/// being owed from the payment that didn't come (bitcoin-wallet N3). Computed when read: it
+	/// clears if the payment is claimed later.
 	pub not_received: bool,
 	/// The height from which the payment can no longer come on this purchase: the offers' latest
-	/// `cltv_expiry` less the provider's 40-block margin. A locked 130 not claimed by then is
+	/// `cltv_expiry` less the provider's 40-block margin. A locked purchase not claimed by then is
 	/// `not_received`.
 	pub receive_deadline: u32,
 	/// When the state last changed, in seconds since the epoch.
@@ -208,6 +224,7 @@ impl Owed {
 			payment_type: self.payment_type,
 			fee_msat: self.liquidity_fee_msat(),
 			payment_msat: self.payment_msat,
+			onchain_share_sat: self.onchain_share_sat,
 			state: match self.state {
 				OwedState::Provisional => OnTheFlyFeeState::Provisional,
 				OwedState::Signed => OnTheFlyFeeState::Signed,
@@ -244,6 +261,10 @@ pub(crate) struct Owed {
 	/// payment the room is for, for the history's "paid, payment not received" row (stage H §6).
 	/// 0 in a record saved before the field.
 	pub(crate) payment_msat: u64,
+	/// Our share of the splice's on-chain fee, from our balance (bitcoin-wallet N3): minus our
+	/// signed contribution's net value, 0 if that isn't negative. Saved with the record at the
+	/// signing step; `None` only in a record saved before the field.
+	pub(crate) onchain_share_sat: Option<u64>,
 	/// The latest `cltv_expiry` of the offers the purchase was for. From this height on the
 	/// payment can no longer arrive, and §10 Y's refusal ends ([`OwedRecords::signed_unsettled`]).
 	pub(crate) max_cltv_expiry: u32,
@@ -271,16 +292,15 @@ impl Owed {
 		self.max_cltv_expiry.saturating_sub(EXPIRY_MARGIN_BLOCKS)
 	}
 
-	/// "Paid, payment not received" (stage H §6, bitcoin-wallet#401): a 130 whose fee left our
-	/// balance at the lock and whose payment was not claimed by [`Self::receive_deadline`] at
-	/// `height`, or whose channel is gone (`channel_open` false). Computed when read, never saved:
-	/// once F14 marks the record paid it no longer holds. A 128 never is: its fee is owed from the
-	/// payment, so nothing was paid if the payment doesn't come; nor a record not locked, whose
-	/// fee has not left the balance.
+	/// "Paid, payment not received" (stage H §6, bitcoin-wallet#401): a locked purchase whose
+	/// payment was not claimed by [`Self::receive_deadline`] at `height`, or whose channel is gone
+	/// (`channel_open` false). Computed when read, never saved: once F14 marks the record paid it
+	/// no longer holds. Either type (bitcoin-wallet N3): a 130's fee left our balance at the lock,
+	/// and a 128's on-chain share did (its liquidity fee, owed from the payment, did not); the
+	/// reader weighs what was paid ([`Self::liquidity_fee_msat`] for 130, `onchain_share_sat`). A
+	/// record not locked is never: nothing has left the balance.
 	pub(crate) fn not_received(&self, height: u32, channel_open: bool) -> bool {
-		self.payment_type == PAYMENT_TYPE_FROM_CHANNEL_BALANCE_FOR_FUTURE_HTLC
-			&& self.state == OwedState::Locked
-			&& (!channel_open || height >= self.receive_deadline())
+		self.state == OwedState::Locked && (!channel_open || height >= self.receive_deadline())
 	}
 }
 
@@ -296,6 +316,7 @@ struct SavedOwed {
 	changed_at: u64,
 	splice_fee_msat: u64,
 	payment_msat: u64,
+	onchain_share_sat: Option<u64>,
 }
 
 impl_writeable_tlv_based!(SavedOwed, {
@@ -311,6 +332,9 @@ impl_writeable_tlv_based!(SavedOwed, {
 	// bitcoin-wallet#401, stage H H5: odd, so a record saved before them reads with 0.
 	(17, splice_fee_msat, (default_value, 0u64)),
 	(19, payment_msat, (default_value, 0u64)),
+	// bitcoin-wallet N3: odd and optional, so a record saved before it reads `None` (unknown),
+	// not 0.
+	(21, onchain_share_sat, option),
 });
 
 fn encode(owed: &Owed) -> Vec<u8> {
@@ -326,6 +350,7 @@ fn encode(owed: &Owed) -> Vec<u8> {
 		changed_at: owed.changed_at,
 		splice_fee_msat: owed.splice_fee_msat,
 		payment_msat: owed.payment_msat,
+		onchain_share_sat: owed.onchain_share_sat,
 	}
 	.encode()
 }
@@ -345,6 +370,7 @@ fn decode(mut bytes: &[u8]) -> Result<Owed, DecodeError> {
 		changed_at: saved.changed_at,
 		splice_fee_msat: saved.splice_fee_msat,
 		payment_msat: saved.payment_msat,
+		onchain_share_sat: saved.onchain_share_sat,
 	})
 }
 
@@ -584,14 +610,15 @@ impl OwedRecords {
 	/// F12 step 11: saves the purchase for `payment_hash` in `funding_txid`, before the wallet
 	/// signs: its `payment_type`, its liquidity fee `fee_msat` (owed from the payment with 128,
 	/// paid inside the splice with 130: bitcoin-wallet#401), and `payment_msat`, what its offers
-	/// add up to. An `Err` means it is not on disk, and the wallet must cancel the round; so does
+	/// add up to, and `onchain_share_sat`, our share of the splice's on-chain fee as signed
+	/// (bitcoin-wallet N3; always saved, 0 included). An `Err` means it is not on disk, and the wallet must cancel the round; so does
 	/// a type that isn't bLIP-36's (0 has no payment to tie it to). A record that exists already is
 	/// kept as it is, whatever its state: the signing step is raised again after a restart, and a
 	/// record is never moved back.
 	pub(crate) async fn save_provisional(
 		&self, payment_hash: PaymentHash, funding_txid: Txid, channel_id: ChannelId,
 		counterparty_node_id: PublicKey, payment_type: PaymentType, fee_msat: u64,
-		payment_msat: u64, max_cltv_expiry: u32, now: u64,
+		payment_msat: u64, onchain_share_sat: u64, max_cltv_expiry: u32, now: u64,
 	) -> Result<(), io::Error> {
 		// What the payment owes, and what the splice pays: never both (bitcoin-wallet#401).
 		let (owed_msat, splice_fee_msat) = match payment_type {
@@ -648,6 +675,7 @@ impl OwedRecords {
 			payment_type: payment_type.number(),
 			splice_fee_msat,
 			payment_msat,
+			onchain_share_sat: Some(onchain_share_sat),
 			max_cltv_expiry,
 			state: OwedState::Provisional,
 			changed_at: now,
@@ -656,12 +684,13 @@ impl OwedRecords {
 		log_info!(
 			self.logger,
 			"bLIP-36 fee for payment {} in {}: type {}, {} msat owed from the payment, {} msat in \
-			 the splice, saved before signing",
+			 the splice, saved before signing; our on-chain share {} sat",
 			hex_utils::to_string(&payment_hash.0),
 			funding_txid,
 			payment_type.number(),
 			owed_msat,
-			splice_fee_msat
+			splice_fee_msat,
+			onchain_share_sat
 		);
 		self.records.lock().expect("lock").insert(key, owed);
 		Ok(())
@@ -857,6 +886,12 @@ mod tests {
 	fn save_typed(
 		records: &OwedRecords, h: u8, t: u8, payment_type: PaymentType,
 	) -> Result<(), io::Error> {
+		save_with_share(records, h, t, payment_type, 0)
+	}
+
+	fn save_with_share(
+		records: &OwedRecords, h: u8, t: u8, payment_type: PaymentType, onchain_share_sat: u64,
+	) -> Result<(), io::Error> {
 		runtime().block_on(records.save_provisional(
 			hash(h),
 			txid(t),
@@ -865,6 +900,7 @@ mod tests {
 			payment_type,
 			5_000,
 			80_000_000,
+			onchain_share_sat,
 			HEIGHT + 100,
 			NOW,
 		))
@@ -1002,8 +1038,9 @@ mod tests {
 		bad.state = OwedState::Paid;
 		let mut bytes = encode(&bad);
 		// The state is TLV 14, one byte, just before `changed_at` (TLV 16), `splice_fee_msat`
-		// (TLV 17) and `payment_msat` (TLV 19): 8 bytes each, after a type and a length.
-		let at = bytes.len() - 3 * (8 + 2) - 1;
+		// (TLV 17), `payment_msat` (TLV 19) and `onchain_share_sat` (TLV 21): 8 bytes each,
+		// after a type and a length.
+		let at = bytes.len() - 4 * (8 + 2) - 1;
 		assert_eq!(bytes[at], 3);
 		bytes[at] = 9;
 		runtime()
@@ -1323,13 +1360,117 @@ mod tests {
 		let owed = decode(&bytes).unwrap();
 		assert_eq!((owed.fee_msat, owed.splice_fee_msat, owed.payment_msat), (5_000, 0, 0));
 		assert_eq!(owed.state, OwedState::Locked);
+		assert_eq!(owed.onchain_share_sat, None, "N3's share unknown, not 0");
 	}
 
-	/// Stage H §6: "paid, payment not received" is a locked 130 past its deadline (the offers'
-	/// latest expiry less the 40-block margin) or with its channel gone; never a 128, never before
-	/// the lock, and it clears once the payment is claimed (F14 marks it paid).
+	/// bitcoin-wallet N3: the wallet's share of the splice's on-chain fee is saved with the
+	/// record at the signing step and kept, unchanged, through signed, locked and paid, for both
+	/// types and across a restart; the history reads it apart from the liquidity fee. A share of
+	/// 0 is saved as `Some(0)`, known. Red before: the record had no share.
 	#[test]
-	fn not_received_is_a_locked_130_past_its_deadline_or_closed_and_clears_when_paid() {
+	fn the_onchain_share_is_kept_from_provisional_to_paid_and_across_a_restart() {
+		let store = store();
+		let records = OwedRecords::new(Arc::clone(&store), logger());
+		save_with_share(&records, 1, 1, PaymentType::FromFutureHtlc, 190).unwrap();
+		save_with_share(&records, 2, 2, PaymentType::FromChannelBalanceForFutureHtlc, 190).unwrap();
+		save_with_share(&records, 3, 3, PaymentType::FromFutureHtlc, 0).unwrap();
+		let shares = |records: &OwedRecords| {
+			[(1, 1), (2, 2), (3, 3)].map(|(h, t)| {
+				let owed = record(records, h, t);
+				(owed.state, owed.onchain_share_sat, owed.to_fee_record(HEIGHT, true))
+			})
+		};
+		let check = |records: &OwedRecords, state: OwedState, shown: OnTheFlyFeeState| {
+			for (i, (at, share, fee_record)) in shares(records).into_iter().enumerate() {
+				let want = if i == 2 { Some(0) } else { Some(190) };
+				assert_eq!((at, share), (state, want), "record {}", i + 1);
+				assert_eq!((fee_record.state, fee_record.onchain_share_sat), (shown, want));
+				assert_eq!(fee_record.fee_msat, 5_000, "the liquidity fee, apart from the share");
+			}
+		};
+		check(&records, OwedState::Provisional, OnTheFlyFeeState::Provisional);
+		check(&reopened(&store), OwedState::Provisional, OnTheFlyFeeState::Provisional);
+		for t in 1..=3 {
+			runtime().block_on(records.signed(channel(1), txid(t), NOW)).unwrap();
+		}
+		check(&records, OwedState::Signed, OnTheFlyFeeState::Signed);
+		check(&reopened(&store), OwedState::Signed, OnTheFlyFeeState::Signed);
+		for t in 1..=3 {
+			runtime().block_on(records.locked(channel(1), txid(t), NOW)).unwrap();
+		}
+		check(&records, OwedState::Locked, OnTheFlyFeeState::Locked);
+		check(&reopened(&store), OwedState::Locked, OnTheFlyFeeState::Locked);
+		for (h, t) in [(1, 1), (2, 2), (3, 3)] {
+			assert_eq!(runtime().block_on(records.paid(hash(h), txid(t), NOW)).unwrap(), 1);
+		}
+		check(&records, OwedState::Paid, OnTheFlyFeeState::Paid);
+		check(&reopened(&store), OwedState::Paid, OnTheFlyFeeState::Paid);
+	}
+
+	/// bitcoin-wallet N3: a record saved before the share (the r13 layout, up to TLV 19) reads
+	/// `None`, unknown, not 0, so the history shows it as before; and keeps `None` when it moves
+	/// on and is written again.
+	#[test]
+	fn a_record_saved_before_the_onchain_share_reads_none_and_keeps_it() {
+		struct Before {
+			payment_hash: PaymentHash,
+			funding_txid: Txid,
+			channel_id: ChannelId,
+			counterparty_node_id: PublicKey,
+			fee_msat: u64,
+			payment_type: u16,
+			max_cltv_expiry: u32,
+			state: u8,
+			changed_at: u64,
+			splice_fee_msat: u64,
+			payment_msat: u64,
+		}
+		impl_writeable_tlv_based!(Before, {
+			(0, payment_hash, required),
+			(2, funding_txid, required),
+			(4, channel_id, required),
+			(6, counterparty_node_id, required),
+			(8, fee_msat, required),
+			(10, payment_type, required),
+			(12, max_cltv_expiry, required),
+			(14, state, required),
+			(16, changed_at, required),
+			(17, splice_fee_msat, required),
+			(19, payment_msat, required),
+		});
+		let owed = Before {
+			payment_hash: hash(1),
+			funding_txid: txid(1),
+			channel_id: channel(1),
+			counterparty_node_id: provider(),
+			fee_msat: 0,
+			payment_type: 130,
+			max_cltv_expiry: HEIGHT + 100,
+			state: 1,
+			changed_at: NOW,
+			splice_fee_msat: 5_000,
+			payment_msat: 80_000_000,
+		};
+		let key = owed_store_key(&(hash(1), txid(1)));
+		let store = store();
+		runtime()
+			.block_on(KVStore::write(&*store, NAMESPACE, OWED_NAMESPACE, &key, owed.encode()))
+			.unwrap();
+		let records = reopened(&store);
+		let read = record(&records, 1, 1);
+		assert_eq!((read.splice_fee_msat, read.payment_msat), (5_000, 80_000_000));
+		assert_eq!(read.onchain_share_sat, None);
+		assert_eq!(read.to_fee_record(HEIGHT, true).onchain_share_sat, None);
+		runtime().block_on(records.locked(channel(1), txid(1), NOW)).unwrap();
+		let read = record(&reopened(&store), 1, 1);
+		assert_eq!((read.state, read.onchain_share_sat), (OwedState::Locked, None));
+	}
+
+	/// Stage H §6: "paid, payment not received" is a locked purchase past its deadline (the
+	/// offers' latest expiry less the 40-block margin) or with its channel gone, a 130 or (N3) a
+	/// 128; never before the lock, and it clears once the payment is claimed (F14 marks it paid).
+	#[test]
+	fn not_received_is_a_locked_purchase_past_its_deadline_or_closed_and_clears_when_paid() {
 		let records = OwedRecords::new(store(), logger());
 		save_typed(&records, 1, 1, PaymentType::FromChannelBalanceForFutureHtlc).unwrap();
 		save_typed(&records, 2, 2, PaymentType::FromFutureHtlc).unwrap();
@@ -1338,14 +1479,20 @@ mod tests {
 		assert_eq!(record(&records, 1, 1).receive_deadline(), deadline);
 		// Not locked: the fee hasn't left the balance, whatever the height.
 		assert!(!record(&records, 1, 1).not_received(deadline + 10, false));
+		assert!(!record(&records, 2, 2).not_received(deadline + 10, false));
 		runtime().block_on(records.locked(channel(1), txid(1), NOW)).unwrap();
 		runtime().block_on(records.locked(channel(1), txid(2), NOW)).unwrap();
 		let t130 = record(&records, 1, 1);
 		assert!(!t130.not_received(deadline - 1, true), "still time");
 		assert!(t130.not_received(deadline, true), "at the deadline");
 		assert!(t130.not_received(deadline - 1, false), "its channel is gone");
-		// A 128 paid nothing if its payment doesn't come.
-		assert!(!record(&records, 2, 2).not_received(deadline + 10, false));
+		// A 128 the same way (bitcoin-wallet N3): its on-chain share left the balance at the lock.
+		// Red before: a 128 never was.
+		let t128 = record(&records, 2, 2);
+		assert!(!t128.not_received(deadline - 1, true), "a 128 still in time");
+		assert!(t128.not_received(deadline, true), "a 128 at its deadline");
+		assert!(t128.not_received(deadline - 1, false), "a 128 whose channel is gone");
+		assert!(t128.to_fee_record(deadline, true).not_received);
 		// Claimed later (the provider retries until its margin): it clears, with no other write.
 		assert_eq!(runtime().block_on(records.paid(hash(1), txid(1), NOW)).unwrap(), 1);
 		assert!(!record(&records, 1, 1).not_received(deadline + 10, false));
