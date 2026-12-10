@@ -1834,7 +1834,7 @@ async fn offered_for_sale(
 ) -> (Setup, PaymentHash, InterceptId, ldk_node::lightning::ln::types::ChannelId, u32) {
 	let s = setup_rate(true, true, false, None, None, Some(sale_rate())).await;
 	if let Some(sell) = policy {
-		s.provider.set_on_the_fly_funding_seller_policy(Arc::new(move |_| sell));
+		s.provider.set_on_the_fly_funding_seller_policy(Arc::new(move |_| sell.into()));
 	}
 	let payment_hash = s.pay(150_000_000);
 	until("the offer", || s.offers_received().len() == 1).await;
@@ -1891,7 +1891,7 @@ async fn a_request_not_funded_is_cancelled_and_its_hash_failed_or_kept_by_cause(
 	s.customer.blip36_test_end_request(&provider, &channel_id).unwrap();
 
 	// Too small a request: cancelled, the hash failed.
-	s.provider.set_on_the_fly_funding_seller_policy(Arc::new(|_| true));
+	s.provider.set_on_the_fly_funding_seller_policy(Arc::new(|_| true.into()));
 	until("the customer's round to end", || {
 		s.customer
 			.blip36_test_request_funding(&provider, &channel_id, payment_hash, 100_000, floor)
@@ -2192,7 +2192,7 @@ fn customer_channel(s: &Setup) -> (lightning::ln::types::ChannelId, ldk_node::Us
 /// A provider that sells at `rate` (its policy says yes), with a timer long enough for a test.
 async fn selling_setup(second_payer: bool, rate: ldk_node::config::LiquidityAdsRate) -> Setup {
 	let s = setup_rate(true, true, second_payer, None, Some(3600), Some(rate)).await;
-	s.provider.set_on_the_fly_funding_seller_policy(Arc::new(|_| true));
+	s.provider.set_on_the_fly_funding_seller_policy(Arc::new(|_| true.into()));
 	s
 }
 
@@ -3039,7 +3039,7 @@ async fn wallet_and_seller(
 	let seen = Arc::clone(&sold);
 	s.provider.set_on_the_fly_funding_seller_policy(Arc::new(move |request| {
 		seen.lock().unwrap().push(request.clone());
-		sell
+		sell.into()
 	}));
 	s.customer.set_fee_provider(Some(s.provider.node_id()));
 	let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -3530,7 +3530,7 @@ async fn offered_to_a_customer_that_cannot_pay(
 ) -> (Setup, PaymentHash, InterceptId, ldk_node::lightning::ln::types::ChannelId, u32, u64) {
 	let s = setup_rate(true, true, false, None, None, Some(sale_rate())).await;
 	if let Some(sell) = policy {
-		s.provider.set_on_the_fly_funding_seller_policy(Arc::new(move |_| sell));
+		s.provider.set_on_the_fly_funding_seller_policy(Arc::new(move |_| sell.into()));
 	}
 	let provider = s.provider.node_id();
 	let channel_with = |node: &TestNode, peer| {

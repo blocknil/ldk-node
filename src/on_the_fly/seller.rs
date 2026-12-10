@@ -37,7 +37,9 @@ pub struct SellerPolicyRequest {
 	/// The sum of the payment's parts we hold, in msat.
 	pub parts_msat: u64,
 	/// What we would add to the channel, in sats: at least `requested_sats`, more when the
-	/// parts need it to fit (liquidity ads lets a seller add more than asked).
+	/// parts need it to fit (liquidity ads lets a seller add more than asked). The least that
+	/// does: headroom the policy asks for in its answer ([`SellerPolicyAnswer::Sell`]) isn't in
+	/// it, so the policy checks its rules on this least sale and bounds the headroom itself.
 	pub added_sats: u64,
 	/// How the customer pays the fee: from the parts when they are relayed (type 128,
 	/// `from_future_htlc`), or from its channel balance inside the splice (type 130,
@@ -72,8 +74,39 @@ pub(crate) fn initiator_fee_share_sats(funding_feerate_per_kw: u32) -> u64 {
 	(INITIATOR_FEE_SHARE_WEIGHT * funding_feerate_per_kw as u64 + 999) / 1000
 }
 
-/// The provider's policy: `true` to sell. With none set, nothing is sold.
-pub type SellerPolicy = Arc<dyn Fn(&SellerPolicyRequest) -> bool + Send + Sync>;
+/// The provider's policy: [`SellerPolicyAnswer::Sell`] to sell. With none set, nothing is sold.
+pub type SellerPolicy = Arc<dyn Fn(&SellerPolicyRequest) -> SellerPolicyAnswer + Send + Sync>;
+
+/// The provider's policy's answer to a sale (stage F design §F8 item 11).
+///
+/// Headroom (Esra, 2026-12-10, option A): a purchase that adds only what the payment needs
+/// leaves the channel full again, so the next payment needs another purchase and fee. The
+/// policy may ask us to add more than that, which liquidity ads allows: the seller "MAY
+/// contribute more" than `requested_sats`, and the fee is on `min(added, requested)`, so the
+/// customer pays nothing for it (see [`fee_owed_msat`]). Not a divergence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SellerPolicyAnswer {
+	/// Don't sell ([`Reason::Policy`]).
+	Refuse,
+	/// Sell, adding at least `add_at_least_sats` in all when that is more than
+	/// [`SellerPolicyRequest::added_sats`]: never more than the rate's maximum, and, for type
+	/// 130, only as much as the customer can still pay its fee from its balance at (see
+	/// [`with_headroom`]). 0 sells exactly `added_sats`. The policy saw the sale at `added_sats`
+	/// and must bound this figure by its own rules: we don't ask it again.
+	Sell { add_at_least_sats: u64 },
+}
+
+/// `true` sells exactly [`SellerPolicyRequest::added_sats`] (no headroom), `false` refuses: a
+/// policy that only says yes or no.
+impl From<bool> for SellerPolicyAnswer {
+	fn from(sell: bool) -> Self {
+		if sell {
+			SellerPolicyAnswer::Sell { add_at_least_sats: 0 }
+		} else {
+			SellerPolicyAnswer::Refuse
+		}
+	}
+}
 
 /// A customer's purchases, counted from F9's purchase records (stage F design §F8 item 11).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -88,7 +121,8 @@ pub(crate) struct PurchaseCounts {
 
 /// The fee the customer owes for `request` at `funding_feerate_per_kw`, in msat (item 7): on
 /// `min(added, requested)`, which is `requested` (we never add less). `None` if it can't be
-/// computed.
+/// computed. It takes no added amount: what we add beyond the request (item 8's extra, the
+/// policy's headroom) can never raise it.
 pub(crate) fn fee_owed_msat(request: &RequestFunds, funding_feerate_per_kw: u32) -> Option<u64> {
 	fees(
 		&request.funding_rate,
@@ -520,9 +554,19 @@ pub(crate) fn decide(s: &Snapshot) -> Decision {
 		unpaid_purchases: s.purchases.unpaid,
 		purchases_last_day: s.purchases.last_day,
 	};
-	if !s.policy.map_or(false, |policy| policy(&policy_request)) {
-		return reject(Reason::Policy);
-	}
+	let add_at_least_sats = match s.policy.map(|policy| policy(&policy_request)) {
+		Some(SellerPolicyAnswer::Sell { add_at_least_sats }) => add_at_least_sats,
+		Some(SellerPolicyAnswer::Refuse) | None => return reject(Reason::Policy),
+	};
+	// The policy's headroom (option A, Esra 2026-12-10): items 8 and 8a were decided at the
+	// least that fits, and they stay decided there; the headroom only grows the sale where the
+	// parts still fit and, for 130, where the customer can still pay its fee from its balance
+	// (its own rust-lightning checks that at `splice_ack`). `fee_msat` is unchanged: it is on
+	// what was requested.
+	let keeps =
+		|added: u64| (s.fits_after)(added) && (from_parts || (s.can_buy)(added) == Some(true));
+	let added_sats =
+		with_headroom(added_sats, add_at_least_sats, rate.max_funding_amount_sat as u64, &keeps);
 	Decision::Accept {
 		payment_hash,
 		parts: parts.iter().map(|p| p.intercept_id).collect(),
@@ -573,6 +617,40 @@ pub(crate) fn added_for_room(
 		}
 	}
 	Some(hi)
+}
+
+/// The policy's headroom on item 8's `least`: the most up to `add_at_least_sats` (never more
+/// than the rate's maximum, `max_funding_sat`) that `keeps`, and never less than `least`. With
+/// `add_at_least_sats` at or below `least`, `least` exactly: a policy that asks for no headroom
+/// sells what it was shown.
+///
+/// `keeps` holds at `least` (items 8 and 8a passed there), and is assumed to hold up to some
+/// amount and not beyond: the parts fit better with more funds (as [`added_for_room`]
+/// assumes), and a type-130 customer's balance pays its fee less easily as its reserve on more
+/// funds rises. Unlike item 8's extra, the headroom isn't bounded by `requested_sats` plus the
+/// parts: that bound is item 8's search range (no more is ever needed for the parts to fit),
+/// while the headroom is the provider's own choice, bounded by its policy's rules.
+pub(crate) fn with_headroom(
+	least: u64, add_at_least_sats: u64, max_funding_sat: u64, keeps: &dyn Fn(u64) -> bool,
+) -> u64 {
+	let target = add_at_least_sats.min(max_funding_sat);
+	if target <= least {
+		return least;
+	}
+	if keeps(target) {
+		return target;
+	}
+	// `lo` keeps, `hi` doesn't.
+	let (mut lo, mut hi) = (least, target);
+	while hi - lo > 1 {
+		let mid = lo + (hi - lo) / 2;
+		if keeps(mid) {
+			lo = mid;
+		} else {
+			hi = mid;
+		}
+	}
+	lo
 }
 
 #[cfg(test)]
@@ -663,7 +741,7 @@ mod tests {
 	}
 
 	fn yes() -> SellerPolicy {
-		Arc::new(|_: &SellerPolicyRequest| true)
+		Arc::new(|_: &SellerPolicyRequest| true.into())
 	}
 
 	/// A snapshot that is accepted: two parts of 75,000 sats, 150,000 requested, height 900
@@ -1003,7 +1081,7 @@ mod tests {
 			Some(Reason::OpenPurchase)
 		);
 		assert_eq!(reason(decide_with(&r, two_parts(), |s| s.policy = None)), Some(Reason::Policy));
-		let no: SellerPolicy = Arc::new(|_: &SellerPolicyRequest| false);
+		let no: SellerPolicy = Arc::new(|_: &SellerPolicyRequest| false.into());
 		assert_eq!(
 			reason(decide_with(&r, two_parts(), |s| s.policy = Some(&no))),
 			Some(Reason::Policy)
@@ -1012,7 +1090,7 @@ mod tests {
 		let seen_by_policy = Arc::clone(&seen);
 		let record: SellerPolicy = Arc::new(move |req: &SellerPolicyRequest| {
 			*seen_by_policy.lock().unwrap() = Some(req.clone());
-			true
+			true.into()
 		});
 		let fits = |added: u64| added >= 150_010;
 		let unpaid = PurchaseCounts { open: 0, unpaid: 3, last_day: 5 };
@@ -1266,7 +1344,7 @@ mod tests {
 		let seen_by_policy = Arc::clone(&seen);
 		let record: SellerPolicy = Arc::new(move |req: &SellerPolicyRequest| {
 			*seen_by_policy.lock().unwrap() = Some((req.payment_type, req.fee_msat));
-			true
+			true.into()
 		});
 		let can = |_: u64| Some(true);
 		decide_with(&request_130(150_000), two_parts(), |s| {
@@ -1290,5 +1368,125 @@ mod tests {
 		assert_eq!(split_fee(&[1_000, 3_000], 1_000, 2_000), Some(vec![0, 2_000]));
 		assert_eq!(split_fee(&[500, 3_000], 1_000, 2_000), Some(vec![0, 2_000]));
 		assert_eq!(split_fee(&[5_000, 3_000], 1_000, 6_001), None);
+	}
+
+	/// A policy that sells with `add_at_least_sats` of headroom, recording the `added_sats` it
+	/// was shown.
+	fn headroom(add_at_least_sats: u64, shown: Arc<std::sync::Mutex<Vec<u64>>>) -> SellerPolicy {
+		Arc::new(move |req: &SellerPolicyRequest| {
+			shown.lock().unwrap().push(req.added_sats);
+			SellerPolicyAnswer::Sell { add_at_least_sats }
+		})
+	}
+
+	fn added(decision: &Decision) -> Option<u64> {
+		match decision {
+			Decision::Accept { added_sats, .. } => Some(*added_sats),
+			Decision::Reject { .. } => None,
+		}
+	}
+
+	/// Headroom (option A, Esra 2026-12-10): no headroom asked, or none above the least, sells
+	/// the least exactly; more is sold up to the figure, bounded by the rate's maximum and by
+	/// `keeps`, found at its edge.
+	#[test]
+	fn the_headroom_is_the_figure_bounded_by_the_rate_and_what_keeps() {
+		let always = |_: u64| true;
+		assert_eq!(with_headroom(150_500, 0, 1_000_000, &always), 150_500);
+		assert_eq!(with_headroom(150_500, 150_500, 1_000_000, &always), 150_500);
+		assert_eq!(with_headroom(150_500, 100_000, 1_000_000, &always), 150_500);
+		assert_eq!(with_headroom(150_500, 200_000, 1_000_000, &always), 200_000);
+		assert_eq!(with_headroom(150_500, 2_000_000, 1_000_000, &always), 1_000_000);
+		// A rate's maximum below the least never takes from it.
+		assert_eq!(with_headroom(150_500, 2_000_000, 100_000, &always), 150_500);
+		let calls = Cell::new(0);
+		for edge in [150_500, 150_501, 170_000, 199_999] {
+			let keeps = |added: u64| {
+				calls.set(calls.get() + 1);
+				added <= edge
+			};
+			assert_eq!(with_headroom(150_500, 200_000, 1_000_000, &keeps), edge);
+		}
+		assert!(calls.get() < 4 * 20, "a bisection, not a scan");
+	}
+
+	/// Headroom in `decide`: the policy is shown the least that fits and sells the figure it
+	/// answers; the fee stays on what was requested (liquidity ads: on `min(added, requested)`),
+	/// equal with and without headroom; 0 gives today's exact amount; the rate's maximum bounds
+	/// it, and so does the fit.
+	#[test]
+	fn the_policys_headroom_is_added_for_no_more_fee_and_the_policy_sees_the_least() {
+		let r = request_128(150_000);
+		let fits = |added: u64| added >= 150_500;
+		let shown = Arc::new(std::sync::Mutex::new(Vec::new()));
+		let sell = |add: u64| {
+			let policy: &'static SellerPolicy =
+				Box::leak(Box::new(headroom(add, Arc::clone(&shown))));
+			decide_with(&r, two_parts(), |s| {
+				s.fits_after = &fits;
+				s.policy = Some(policy);
+			})
+		};
+		let exact = sell(0);
+		assert_eq!(added(&exact), Some(150_500), "no headroom: today's least that fits");
+		let more = sell(200_000);
+		assert_eq!(
+			more,
+			Decision::Accept {
+				payment_hash: HASH,
+				parts: vec![InterceptId([1; 32]), InterceptId([2; 32])],
+				added_sats: 200_000,
+				payment_type: PaymentType::FromFutureHtlc,
+				fee_msat: FEE_MSAT,
+			}
+		);
+		// The fee is liquidity ads' on `min(added, requested)`, which headroom doesn't change.
+		let spec_fee = fees(&rate(), FEERATE, 150_000, 200_000, false).unwrap().total_sat() * 1000;
+		assert_eq!(spec_fee, FEE_MSAT);
+		assert_eq!(added(&sell(5_000_000)), Some(1_000_000), "the rate's maximum");
+		assert_eq!(*shown.lock().unwrap(), vec![150_500; 3], "the policy saw the least");
+		// The fit is checked at the headroom too: where more stops fitting, no more is added.
+		let band = |added: u64| (150_500..=180_000).contains(&added);
+		let policy = headroom(200_000, Arc::clone(&shown));
+		let decision = decide_with(&r, two_parts(), |s| {
+			s.fits_after = &band;
+			s.policy = Some(&policy);
+		});
+		assert_eq!(added(&decision), Some(180_000));
+	}
+
+	/// Headroom on 130: only while the customer can still pay its fee from its balance at it
+	/// (its rust-lightning checks at `splice_ack`); with no figure, none. On 128 the balance
+	/// doesn't bound it. Item 8a stays decided at the least: a 128 refused there is refused
+	/// whatever headroom the policy would give.
+	#[test]
+	fn on_130_the_headroom_stops_where_the_customer_can_no_longer_pay() {
+		let shown = Arc::new(std::sync::Mutex::new(Vec::new()));
+		let policy = headroom(200_000, Arc::clone(&shown));
+		let can = can_buy_up_to(170_000);
+		let decision = decide_with(&request_130(150_000), two_parts(), |s| {
+			s.can_buy = &can;
+			s.policy = Some(&policy);
+		});
+		assert!(
+			matches!(decision, Decision::Accept { added_sats: 170_000, fee_msat: FEE_MSAT, .. }),
+			"{:?}",
+			decision
+		);
+		let decision =
+			decide_with(&request_130(150_000), two_parts(), |s| s.policy = Some(&policy));
+		assert_eq!(added(&decision), Some(150_000), "no figure: no headroom");
+		let cannot = |_: u64| Some(false);
+		let decision = decide_with(&request_128(150_000), two_parts(), |s| {
+			s.can_buy = &cannot;
+			s.policy = Some(&policy);
+		});
+		assert_eq!(added(&decision), Some(200_000));
+		let only_more = can_buy_up_to(150_000);
+		let decision = decide_with(&request_128(150_000), two_parts(), |s| {
+			s.can_buy = &only_more;
+			s.policy = Some(&policy);
+		});
+		assert_eq!(reason(decision), Some(Reason::CanPayFromBalance));
 	}
 }
