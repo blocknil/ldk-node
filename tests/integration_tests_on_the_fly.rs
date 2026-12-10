@@ -3170,15 +3170,15 @@ async fn a_130_sale_is_signed_owing_nothing_from_the_parts_and_delivered() {
 	let t130 = ldk_node::lightning::ln::liquidity_ads::PaymentType::FromChannelBalanceForFutureHtlc;
 	assert_eq!(sold[0].payment_type, t130);
 	assert!(sold[0].fee_msat > 0);
-	// The wallet's own record owes nothing from the parts either (`logs` are the customer's).
-	assert!(
+	// The wallet's own record owes nothing from the parts either (`logs` are the customer's). The
+	// provider may sign first, so the wallet's line is waited for.
+	let owed_line = format!("fee owed for payment {} in {}", payment_hash, txid);
+	until("the wallet's record, owing 0", || {
 		logs.lines()
 			.iter()
-			.any(|l| l.contains(&format!("fee owed for payment {} in {}", payment_hash, txid))
-				&& l.contains(": 0 msat, saved before signing")),
-		"{:#?}",
-		logs.lines()
-	);
+			.any(|l| l.contains(&owed_line) && l.contains(": 0 msat, saved before signing"))
+	})
+	.await;
 	common::wait_for_tx(&s.electrsd.client, txid).await;
 	lock_purchase(&s, &s.provider, txid).await;
 	assert_eq!(
