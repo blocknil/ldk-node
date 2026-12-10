@@ -3989,6 +3989,10 @@ async fn margin_before_the_lock_then_the_splice_resumes(from_balance: bool, end:
 	})
 	.await;
 	assert_eq!(purchase_state(&s.provider, txid), "Signed", "its funding decides");
+	// Stage H (review of H2, B1): signed, its part ended at the margin: not reported held.
+	let open = reported(&s.provider, txid);
+	assert!(!open.parts_held, "every part ended at the margin");
+	assert_eq!(open.parts[0].end, ldk_node::OnTheFlyPartEnd::Failed { by_backstop: false });
 
 	s.customer.start().unwrap();
 	reconnect(&s.provider, &[&s.customer]).await;
@@ -4293,6 +4297,8 @@ async fn the_purchases_api_follows_a_128_sale_to_paid_and_reads_the_same_after_a
 	let payment_hash = invoice.payment_hash();
 	s.payer.bolt11_payment().send(&invoice, None).unwrap();
 	until("the part offered", || s.parts(payment_hash).len() == 1).await;
+	let (channel_id, _) = customer_channel(&s);
+	let value_before = channel_value(&s.provider, &channel_id);
 	let (txid, fee_msat) = buy(&s, payment_hash, amount_msat / 1000).await;
 
 	let signed = reported(&s.provider, txid);
@@ -4321,6 +4327,13 @@ async fn the_purchases_api_follows_a_128_sale_to_paid_and_reads_the_same_after_a
 	lock_purchase(&s, &s.provider, txid).await;
 	let locked = reported(&s.provider, txid);
 	assert!(locked.locked_at.is_some_and(|at| at >= signed.created_at));
+	// What the customer paid of its on-chain share, read at the signing step, is what the
+	// channel lost besides what we added (review of H2, N1).
+	assert!(signed.buyer_onchain_paid_sat > 0, "the customer paid its share");
+	assert_eq!(
+		channel_value(&s.provider, &channel_id),
+		value_before + signed.sold_sats - signed.buyer_onchain_paid_sat
+	);
 	assert_eq!(messages(&locked), (true, true, true), "locked: the channel runs on it");
 	wait_for(
 		&s.payer,
@@ -4353,13 +4366,12 @@ async fn the_purchases_api_follows_a_128_sale_to_paid_and_reads_the_same_after_a
 	s.stop();
 }
 
-/// H2 and H6: a 130 sale, and the customer's two messages as the call derives them (the
-/// coordinator's option A). Signed with the customer gone before the signatures are exchanged:
-/// none in. Back, the splice resumes: its `tx_signatures` in; its `splice_locked` reads `false`
-/// although this customer (trusting us at 0 conf) has sent it already, the one case that isn't
-/// exact, while we wait for our own confirmations. Locked with the customer away again: all
-/// in, its part held. Back: delivered, the part settled with no skim, the fee paid in the
-/// splice the final liquidity fee.
+/// H2 and H6: a 130 sale, and the customer's two messages as the call reads them. Signed with
+/// the customer gone before the signatures are exchanged: none in. Back, the splice resumes:
+/// its `tx_signatures` in, and its `splice_locked` too (it trusts us at 0 conf), ours not yet
+/// (our confirmations). The customer leaves and the provider restarts between the messages:
+/// read the same. Locked with the customer away: all in, its part held. Back: delivered, the
+/// part settled with no skim, the fee paid in the splice the final liquidity fee.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_purchases_api_follows_a_130_sale_and_the_customers_messages() {
 	use ldk_node::{OnTheFlyPartEnd, OnTheFlyPurchaseState};
@@ -4386,22 +4398,31 @@ async fn the_purchases_api_follows_a_130_sale_and_the_customers_messages() {
 	s.customer.start().unwrap();
 	owe(&s, payment_hash, txid, 0);
 	reconnect(&s.provider, &[&s.customer]).await;
-	until("the customer's tx_signatures", || reported(&s.provider, txid).their_tx_signatures).await;
+	until("the customer's two messages", || {
+		let p = reported(&s.provider, txid);
+		p.their_tx_signatures && p.their_splice_locked
+	})
+	.await;
 	let negotiated = reported(&s.provider, txid);
 	assert_eq!(negotiated.state, OnTheFlyPurchaseState::Signed);
-	assert_eq!(
-		messages(&negotiated),
-		(true, false, false),
-		"before our confirmations its splice_locked reads false"
-	);
+	assert_eq!(messages(&negotiated), (true, true, false), "ours waits for our confirmations");
 
 	s.customer.stop().unwrap();
 	until("the customer gone", || !connected()).await;
+	s.provider.stop().unwrap();
+	let chain_source = TestChainSource::Esplora(&s.electrsd);
+	let provider = setup_node(&chain_source, s.provider_config.clone());
+	reconnect(&provider, &[&s.payer]).await;
+	assert_eq!(
+		messages(&reported(&provider, txid)),
+		(true, true, false),
+		"the same after a restart"
+	);
 	common::wait_for_tx(&s.electrsd.client, txid).await;
 	generate_blocks_and_wait(&s._bitcoind.client, &s.electrsd.client, 6).await;
-	s.provider.sync_wallets().unwrap();
-	until("the purchase locked", || purchase_state(&s.provider, txid) == "Locked").await;
-	let locked = reported(&s.provider, txid);
+	provider.sync_wallets().unwrap();
+	until("the purchase locked", || purchase_state(&provider, txid) == "Locked").await;
+	let locked = reported(&provider, txid);
 	assert_eq!(messages(&locked), (true, true, true), "its splice_locked came before ours");
 	assert!(locked.locked_at.is_some());
 	assert!(locked.parts_held, "the customer away: its part held");
@@ -4410,11 +4431,11 @@ async fn the_purchases_api_follows_a_130_sale_and_the_customers_messages() {
 	assert_eq!(locked.liquidity_fee_msat, fee_at_lock, "final at the lock");
 
 	s.customer.start().unwrap();
-	reconnect(&s.provider, &[&s.customer]).await;
+	reconnect(&provider, &[&s.customer]).await;
 	s.customer.sync_wallets().unwrap();
 	wait_for(&s.customer, "the relayed part, whole", is_received_amount(150_000_000)).await;
-	until("the purchase delivered", || purchase_state(&s.provider, txid) == "Delivered").await;
-	let delivered = reported(&s.provider, txid);
+	until("the purchase delivered", || purchase_state(&provider, txid) == "Delivered").await;
+	let delivered = reported(&provider, txid);
 	assert_eq!(delivered.delivered, Some(true));
 	assert_eq!(delivered.fee_collected_msat, Some(fee_at_lock));
 	assert_eq!(
@@ -4422,6 +4443,7 @@ async fn the_purchases_api_follows_a_130_sale_and_the_customers_messages() {
 		OnTheFlyPartEnd::Settled { skimmed_fee_msat: 0, onchain: false }
 	);
 	assert!(!delivered.parts_held && delivered.final_at.is_some());
+	provider.stop().unwrap();
 	s.stop();
 }
 

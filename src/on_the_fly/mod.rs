@@ -2813,7 +2813,12 @@ impl OnTheFly {
 						.unwrap_or_default()
 				});
 				let channel = channels.iter().find(|c| c.channel_id == p.channel_id);
-				p.report(live, funding_seen(channel, &p.funding_txid))
+				let seen = purchases::funding_seen(
+					channel.and_then(|c| c.funding_txo.map(|o| o.txid)),
+					channel.and_then(|c| c.splice_details.as_ref()),
+					&p.funding_txid,
+				);
+				p.report(live, seen)
 			})
 			.collect()
 	}
@@ -2857,7 +2862,20 @@ impl OnTheFly {
 			},
 			None => false,
 		};
-		ended || self.purchases.state(&purchase) != Some(purchases::PurchaseState::Locked)
+		if ended {
+			return true;
+		}
+		match self.purchases.state(&purchase) {
+			Some(purchases::PurchaseState::Locked) => false,
+			// Every part ended before the lock (the margin): their ends are saved on the purchase
+			// before the record lets go of them, so it isn't reported as holding them (stage H,
+			// H2 and H6; review of H2, B1). Its funding's fate ends it later.
+			Some(purchases::PurchaseState::Signed) => {
+				let part_ends = self.part_ends(key, &outcome.funding.funding_txid);
+				self.purchases.save_part_ends(&purchase, &part_ends).await
+			},
+			_ => true,
+		}
 	}
 
 	/// The purchase of the record of `key` has an outcome (F10's relay, the margin, or its funding
@@ -3323,34 +3341,6 @@ impl OnTheFly {
 	pub(crate) fn test_saves_waiting(&self) -> usize {
 		self.records.test_saves_waiting()
 	}
-}
-
-/// Stage H (H6): where `funding_txid` is in `channel`, from its public details.
-fn funding_seen(
-	channel: Option<&lightning::ln::channel_state::ChannelDetails>, funding_txid: &bitcoin::Txid,
-) -> purchases::FundingSeen {
-	let Some(channel) = channel else { return purchases::FundingSeen::Absent };
-	if channel.funding_txo.is_some_and(|o| &o.txid == funding_txid) {
-		return purchases::FundingSeen::Promoted;
-	}
-	let ours_sent = channel
-		.splice_details
-		.as_ref()
-		.and_then(|d| d.confirmed_candidate.as_ref())
-		.is_some_and(|c| &c.txid == funding_txid && c.splice_locked_sent);
-	let candidates = channel.splice_details.iter().flat_map(|d| d.candidates.iter());
-	for candidate in candidates {
-		match candidate.status {
-			SpliceCandidateStatus::Negotiated { txid, .. } if &txid == funding_txid => {
-				return purchases::FundingSeen::Negotiated { ours_sent };
-			},
-			SpliceCandidateStatus::AwaitingSignatures { txid, .. } if &txid == funding_txid => {
-				return purchases::FundingSeen::AwaitingSignatures;
-			},
-			_ => {},
-		}
-	}
-	purchases::FundingSeen::Absent
 }
 
 #[cfg(test)]

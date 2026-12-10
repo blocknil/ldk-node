@@ -3604,4 +3604,15 @@ pub(crate) mod tests {
 			]
 		);
 	}
+
+	/// Stage H (H2): a settled part's `onchain` reads back.
+	#[test]
+	fn a_settled_parts_onchain_claim_reads_back() {
+		use lightning::util::ser::{MaybeReadable, Writeable};
+		for onchain in [true, false] {
+			let settled = Relay::Settled { skimmed_msat: 7, onchain };
+			let read = Relay::read(&mut &settled.encode()[..]).unwrap();
+			assert_eq!(read, Some(settled));
+		}
+	}
 }

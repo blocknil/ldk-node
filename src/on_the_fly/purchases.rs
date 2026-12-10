@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex};
 use bitcoin::hashes::{sha256, Hash, HashEngine};
 use bitcoin::secp256k1::PublicKey;
 use bitcoin::Txid;
+use lightning::ln::channel_state::{SpliceCandidateStatus, SpliceDetails};
 use lightning::ln::channelmanager::InterceptId;
 use lightning::ln::liquidity_ads::{PaymentType, RequestFunds};
 use lightning::ln::msgs::DecodeError;
@@ -288,44 +289,66 @@ pub(crate) fn newest_first(all: Vec<Purchase>, since: Option<u64>) -> Vec<Purcha
 	kept
 }
 
-/// Stage H (H6): where a signed purchase's funding is in its customer's channel, as
-/// rust-lightning's public channel details show it (`splice_details`, the funding outpoint).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FundingSeen {
-	/// The channel runs on it: both `splice_locked` are in (the splice was promoted).
-	Promoted,
-	/// A candidate fully signed (`SpliceCandidateStatus::Negotiated`): both `tx_signatures` are
-	/// in; it waits for its confirmations and the two `splice_locked`. `ours_sent`: we sent our
-	/// `splice_locked` for it (`ConfirmedSpliceCandidate::splice_locked_sent`).
-	Negotiated { ours_sent: bool },
-	/// A candidate whose signatures are being exchanged (`AwaitingSignatures`).
-	AwaitingSignatures,
-	/// Not in the channel (no such channel, or no such candidate).
-	Absent,
+/// Stage H (H6): what rust-lightning's public channel details show of a signed purchase's
+/// funding (`ChannelDetails::funding_txo` and `splice_details`). All `false` when the channel or
+/// the candidate isn't there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FundingSeen {
+	/// The channel runs on it: the splice was promoted, both `splice_locked` are in.
+	pub(crate) promoted: bool,
+	/// A candidate fully signed (`SpliceCandidateStatus::Negotiated`): rust-lightning moves a
+	/// candidate there only once both sides' `tx_signatures` are in.
+	pub(crate) signed: bool,
+	/// We sent our `splice_locked` for it (`ConfirmedSpliceCandidate::splice_locked_sent`).
+	pub(crate) ours_locked: bool,
+	/// The customer's `splice_locked` names it (`SpliceDetails::received_splice_locked_txid`,
+	/// compared by txid: in a reorg it may name another candidate).
+	pub(crate) theirs_locked: bool,
 }
 
-/// Stage H (H6, the coordinator's option A): whether the customer's `tx_signatures` and its
-/// `splice_locked` for the purchase's funding are in, derived from rust-lightning's public
-/// splice details with no fork change. `tx_signatures`: the candidate is `Negotiated` (both
-/// sides' are in) or promoted. `splice_locked`: promoted (both sides' are in).
+/// Stage H (H6): reads [`FundingSeen`] for `funding_txid` from a channel's current funding
+/// txid and its splice details.
+pub(crate) fn funding_seen(
+	channel_funding_txid: Option<Txid>, details: Option<&SpliceDetails>, funding_txid: &Txid,
+) -> FundingSeen {
+	let mut seen = FundingSeen {
+		promoted: channel_funding_txid.as_ref() == Some(funding_txid),
+		..FundingSeen::default()
+	};
+	if let Some(details) = details {
+		seen.signed = details.candidates.iter().any(
+			|c| matches!(c.status, SpliceCandidateStatus::Negotiated { txid, .. } if &txid == funding_txid),
+		);
+		seen.ours_locked = details
+			.confirmed_candidate
+			.as_ref()
+			.is_some_and(|c| &c.txid == funding_txid && c.splice_locked_sent);
+		seen.theirs_locked = details.received_splice_locked_txid.as_ref() == Some(funding_txid);
+	}
+	seen
+}
+
+/// Stage H (H6, the coordinator's option A): the customer's `tx_signatures`, its
+/// `splice_locked`, and our own `splice_locked` for the purchase's funding, read from
+/// rust-lightning's public channel details with no fork change.
 ///
-/// **One case isn't exact:** a customer's `splice_locked` that arrives before ours (before our
-/// own confirmations) is not shown: `false` until ours is sent and the splice is promoted.
-/// Nothing waits on the customer then, as we wait for our own confirmations, so H6, which wakes
-/// a customer we wait on, never reads that case. Once both are in it reads `true`.
+/// - `tx_signatures`: the candidate is fully signed, or the customer's `splice_locked` names it,
+///   or it was promoted. **One short window isn't exact:** a customer's `tx_signatures` that is
+///   in while ours is still held (our signer or a monitor update pending) reads `false` until
+///   ours goes too, as rust-lightning keeps the candidate in `AwaitingSignatures` until both are.
+/// - `splice_locked`: the customer's names the funding, or the funding was promoted.
+/// - ours: sent, or promoted.
 ///
-/// A locked purchase, and one final after its lock, has both (the funding locked). A void one
-/// has neither: its funding never happened.
-///
-/// Returns the customer's `tx_signatures`, its `splice_locked`, and our own `splice_locked`.
-pub(crate) fn their_messages(state: PurchaseState, funding: FundingSeen) -> (bool, bool, bool) {
+/// A locked purchase, and one final after its lock, has all three (the funding locked). A void
+/// one has none: its funding never happened.
+pub(crate) fn their_messages(state: PurchaseState, seen: FundingSeen) -> (bool, bool, bool) {
 	match state {
 		PurchaseState::Void => (false, false, false),
-		PurchaseState::Signed => match funding {
-			FundingSeen::Promoted => (true, true, true),
-			FundingSeen::Negotiated { ours_sent } => (true, false, ours_sent),
-			FundingSeen::AwaitingSignatures | FundingSeen::Absent => (false, false, false),
-		},
+		PurchaseState::Signed => (
+			seen.promoted || seen.signed || seen.theirs_locked,
+			seen.promoted || seen.theirs_locked,
+			seen.promoted || seen.ours_locked,
+		),
 		_ => (true, true, true),
 	}
 }
@@ -382,19 +405,17 @@ pub struct OnTheFlyPurchase {
 	/// Whether a part is still held here, not yet handed to the customer's channel.
 	pub parts_held: bool,
 	/// Whether the customer's `tx_signatures` for its splice is in: the splice is fully signed
-	/// (`SpliceCandidateStatus::Negotiated`) or already the channel's funding. Derived from
-	/// rust-lightning's public channel details.
+	/// (`SpliceCandidateStatus::Negotiated`), the customer's `splice_locked` names it, or it is
+	/// the channel's funding. Read from rust-lightning's public channel details. One short window
+	/// reads `false`: the customer's is in while ours is still held (our signer or a monitor
+	/// update pending), as the candidate stays `AwaitingSignatures` until both are.
 	pub their_tx_signatures: bool,
-	/// Whether the customer's `splice_locked` for its funding is in: the channel runs on the
-	/// funding (both sides' are in). **One case isn't exact:** a customer's `splice_locked` that
-	/// arrives before ours (before our own confirmations) reads `false` until ours is sent and the
-	/// splice is promoted. Nothing waits on the customer then (we wait for our own
-	/// confirmations), so "waiting on the customer's `splice_locked`", read as
-	/// `our_splice_locked && !their_splice_locked`, is exact.
+	/// Whether the customer's `splice_locked` for its funding is in
+	/// (`SpliceDetails::received_splice_locked_txid` names it, or the channel runs on it).
 	pub their_splice_locked: bool,
-	/// Whether we sent our own `splice_locked` for its funding (our confirmations reached), from
-	/// rust-lightning's public channel details. Beside [`Self::their_splice_locked`], it tells
-	/// waiting on the customer from waiting on our own confirmations.
+	/// Whether we sent our own `splice_locked` for its funding (our confirmations reached).
+	/// Beside [`Self::their_splice_locked`], it tells waiting on the customer from waiting on
+	/// our own confirmations.
 	pub our_splice_locked: bool,
 }
 
@@ -634,6 +655,37 @@ impl Purchases {
 			);
 		}
 		ended
+	}
+
+	/// Stage H (H2, H6): saves on the open purchase `key` the ends in `part_ends` that are final
+	/// (`Settled`, `Failed`), before its relay's record lets go of its parts (back in phase B).
+	/// A signed purchase whose parts all ended at the margin keeps them so, not as held, until
+	/// its funding's fate ends it. Whether they are on disk (`true` with nothing to save).
+	pub(crate) async fn save_part_ends(
+		&self, key: &PurchaseKey, part_ends: &[(InterceptId, OnTheFlyPartEnd)],
+	) -> bool {
+		let finals: Vec<(InterceptId, OnTheFlyPartEnd)> = part_ends
+			.iter()
+			.copied()
+			.filter(|(_, end)| !matches!(end, OnTheFlyPartEnd::Held | OnTheFlyPartEnd::HandedOff))
+			.collect();
+		let changes = |p: &Purchase| {
+			p.parts.iter().any(|part| {
+				finals.iter().any(|(id, end)| *id == part.intercept_id && *end != part.end)
+			})
+		};
+		if !self.records.lock().expect("lock").get(key).is_some_and(changes) {
+			return true;
+		}
+		self.change(key, |p| {
+			for part in &mut p.parts {
+				if let Some((_, end)) = finals.iter().find(|(id, _)| *id == part.intercept_id) {
+					part.end = *end;
+				}
+			}
+			true
+		})
+		.await
 	}
 
 	/// The state of the purchase `key`, if there is one.
@@ -1132,29 +1184,66 @@ mod tests {
 		assert_eq!(txids(newest_first(all, Some(NOW))), vec![1, 4]);
 	}
 
-	/// Stage H (H6, option A): the customer's two messages and our `splice_locked`, from where
-	/// the funding is in its channel, including the one case that isn't exact: its
-	/// `splice_locked` before ours, which reads `false` (nothing waits on it then).
+	/// Stage H (H6, option A): each state the channel's public details can show of a signed
+	/// purchase's funding, read by [`funding_seen`] and turned into the customer's two messages
+	/// and our `splice_locked` by [`their_messages`]: nothing yet; the signatures being exchanged
+	/// (including the short window with the customer's in and ours held); fully signed; the
+	/// customer's `splice_locked` in before ours (it reads `true`); ours sent, waiting on the
+	/// customer's; a `splice_locked` naming another candidate (a reorg); promoted.
 	#[test]
-	fn the_customers_messages_follow_the_funding_in_its_channel() {
-		use FundingSeen::*;
+	fn the_customers_messages_follow_the_channels_splice_details() {
+		use lightning::ln::channel_state::{ConfirmedSpliceCandidate, SpliceCandidateDetails};
 		use PurchaseState::*;
-		let cases = [
-			(Signed, Absent, (false, false, false)),
-			(Signed, AwaitingSignatures, (false, false, false)),
-			// Fully signed, our confirmations not reached: theirs may be in already, unseen.
-			(Signed, Negotiated { ours_sent: false }, (true, false, false)),
-			// Ours sent, not promoted: waiting on the customer's `splice_locked`.
-			(Signed, Negotiated { ours_sent: true }, (true, false, true)),
-			(Signed, Promoted, (true, true, true)),
-			(Locked, Absent, (true, true, true)),
-			(Paid, Absent, (true, true, true)),
-			(NotDelivered, Absent, (true, true, true)),
-			(Void, Promoted, (false, false, false)),
-		];
-		for (state, seen, expected) in cases {
-			assert_eq!(their_messages(state, seen), expected, "{:?} {:?}", state, seen);
+		let ours = Txid::from_byte_array([7; 32]);
+		let other = Txid::from_byte_array([8; 32]);
+		let candidate = |status| SpliceCandidateDetails { contribution: None, status };
+		let awaiting = candidate(SpliceCandidateStatus::AwaitingSignatures {
+			is_initiator: false,
+			funding_feerate_sat_per_1000_weight: 253,
+			new_channel_value_satoshis: 450_000,
+			txid: ours,
+		});
+		let negotiated = |txid| {
+			candidate(SpliceCandidateStatus::Negotiated {
+				txid,
+				new_channel_value_satoshis: 450_000,
+			})
+		};
+		let confirmed = |sent| ConfirmedSpliceCandidate {
+			txid: ours,
+			confirmations: 6,
+			confirmations_required: 6,
+			splice_locked_sent: sent,
+		};
+		let details = |candidates, confirmed_candidate, received_splice_locked_txid| {
+			SpliceDetails { candidates, confirmed_candidate, received_splice_locked_txid }
+		};
+		let old_funding = Some(Txid::from_byte_array([1; 32]));
+		let read = |funding, details: Option<SpliceDetails>| {
+			their_messages(Signed, funding_seen(funding, details.as_ref(), &ours))
+		};
+		assert_eq!(read(None, None), (false, false, false), "no channel");
+		assert_eq!(read(old_funding, None), (false, false, false), "no splice");
+		let signing = details(vec![awaiting.clone()], None, None);
+		assert_eq!(read(old_funding, Some(signing)), (false, false, false), "being signed");
+		let signed = details(vec![negotiated(ours)], None, None);
+		assert_eq!(read(old_funding, Some(signed)), (true, false, false), "fully signed");
+		let theirs_first = details(vec![negotiated(ours)], Some(confirmed(false)), Some(ours));
+		assert_eq!(read(old_funding, Some(theirs_first)), (true, true, false), "theirs first");
+		let ours_first = details(vec![negotiated(ours)], Some(confirmed(true)), None);
+		assert_eq!(read(old_funding, Some(ours_first)), (true, false, true), "waiting on theirs");
+		let reorg = details(vec![negotiated(ours), negotiated(other)], None, Some(other));
+		assert_eq!(read(old_funding, Some(reorg)), (true, false, false), "theirs names another");
+		let another_signed = details(vec![negotiated(other)], None, None);
+		assert_eq!(read(old_funding, Some(another_signed)), (false, false, false), "not ours");
+		assert_eq!(read(Some(ours), None), (true, true, true), "promoted");
+
+		// Locked, or final after the lock: all in, whatever the channel shows now; void: none.
+		let promoted = funding_seen(Some(ours), None, &ours);
+		for state in [Locked, Paid, Unpaid, Delivered, NotDelivered] {
+			assert_eq!(their_messages(state, FundingSeen::default()), (true, true, true));
 		}
+		assert_eq!(their_messages(Void, promoted), (false, false, false));
 	}
 
 	/// Stage H (H2): the report's derived fields: the type, what we covered (never below 0),
@@ -1162,7 +1251,7 @@ mod tests {
 	#[test]
 	fn the_report_derives_type_cover_delivered_and_held_parts() {
 		let p = h2(purchase(1, 7));
-		let open = p.report(None, FundingSeen::Absent);
+		let open = p.report(None, FundingSeen::default());
 		assert_eq!(open.payment_type, PaymentType::FromFutureHtlc);
 		assert_eq!(open.provider_covered_sat, 12);
 		assert_eq!(open.delivered, None);
@@ -1170,12 +1259,12 @@ mod tests {
 
 		let handed = |end| OnTheFlyPurchasePart { end, ..part(1, 1_300_000) };
 		let live = vec![handed(OnTheFlyPartEnd::HandedOff)];
-		let open = p.report(Some(live.clone()), FundingSeen::Absent);
+		let open = p.report(Some(live.clone()), FundingSeen::default());
 		assert_eq!(open.parts, live, "live parts while open");
 		assert!(!open.parts_held);
 
 		let overpaid = Purchase { buyer_onchain_paid_sat: 200, ..p.clone() };
-		assert_eq!(overpaid.report(None, FundingSeen::Absent).provider_covered_sat, 0);
+		assert_eq!(overpaid.report(None, FundingSeen::default()).provider_covered_sat, 0);
 
 		let settled = OnTheFlyPartEnd::Settled { skimmed_fee_msat: 1, onchain: false };
 		let ended = |state, ends: &[OnTheFlyPartEnd]| Purchase {
@@ -1184,7 +1273,7 @@ mod tests {
 			..p.clone()
 		};
 		let failed = OnTheFlyPartEnd::Failed { by_backstop: true };
-		let report = |p: Purchase| p.report(Some(live.clone()), FundingSeen::Absent);
+		let report = |p: Purchase| p.report(Some(live.clone()), FundingSeen::default());
 		assert_eq!(report(ended(PurchaseState::Unpaid, &[settled, failed])).delivered, Some(true));
 		assert_eq!(report(ended(PurchaseState::NotDelivered, &[failed])).delivered, Some(false));
 		assert_eq!(report(ended(PurchaseState::Void, &[failed])).delivered, None);
@@ -1203,8 +1292,48 @@ mod tests {
 			..p
 		};
 		assert_eq!(
-			p130.report(None, FundingSeen::Absent).payment_type,
+			p130.report(None, FundingSeen::default()).payment_type,
 			PaymentType::FromChannelBalanceForFutureHtlc
 		);
+	}
+
+	/// Stage H (H2, H6; review of H2, B1): a signed purchase's parts that ended at the margin
+	/// are saved so, and reported not held; a final end replaces nothing held or handed off; at
+	/// the end, an end that isn't final is saved `Failed`.
+	#[test]
+	fn the_final_ends_of_an_open_purchases_parts_are_saved_and_not_reported_held() {
+		within(|| {
+			let rt = runtime();
+			let store = store();
+			let ps = purchases(&store);
+			let p = h2(purchase(1, 7));
+			rt.block_on(ps.save_signed(p.clone())).unwrap();
+			let failed = OnTheFlyPartEnd::Failed { by_backstop: false };
+			let ends = [
+				(InterceptId([1; 32]), failed),
+				(InterceptId([2; 32]), OnTheFlyPartEnd::HandedOff),
+			];
+			assert!(rt.block_on(ps.save_part_ends(&p.key(), &ends)));
+			let read = ps.get(&p.key()).unwrap();
+			assert_eq!(read.parts[0].end, failed);
+			assert_eq!(read.parts[1].end, OnTheFlyPartEnd::Held, "not final: not saved");
+			assert!(read.report(None, FundingSeen::default()).parts_held);
+			let both = [(InterceptId([1; 32]), failed), (InterceptId([2; 32]), failed)];
+			assert!(rt.block_on(ps.save_part_ends(&p.key(), &both)));
+			let reopened = purchases(&store);
+			rt.block_on(reopened.load()).unwrap();
+			let read = reopened.get(&p.key()).unwrap();
+			// The relay's record no longer sells the funding: the saved parts are reported.
+			let report = read.report(Some(Vec::new()), FundingSeen::default());
+			assert!(!report.parts_held, "every part ended at the margin");
+			assert_eq!(report.state, PurchaseState::Signed);
+
+			let q = h2(purchase(1, 8));
+			rt.block_on(ps.save_signed(q.clone())).unwrap();
+			assert!(rt.block_on(ps.lock(&q.key(), None)));
+			let held = [(InterceptId([1; 32]), OnTheFlyPartEnd::HandedOff)];
+			assert!(rt.block_on(ps.end(&q.key(), PurchaseEnd::Unpaid, Some(0), &held)));
+			assert!(ps.get(&q.key()).unwrap().parts.iter().all(|part| part.end == failed));
+		});
 	}
 }
