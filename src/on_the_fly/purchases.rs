@@ -39,6 +39,9 @@ use crate::hex_utils;
 use crate::logger::{log_error, log_info, LdkLogger, Logger};
 use crate::types::DynStore;
 
+/// A day, in seconds: the window of [`PurchaseCounts::last_day`].
+const SECS_PER_DAY: u64 = 24 * 60 * 60;
+
 /// The store's secondary namespace for the purchases.
 pub(crate) const PURCHASES_NAMESPACE: &str = "purchases";
 
@@ -130,6 +133,10 @@ pub(crate) struct Purchase {
 	/// the lock; for type 130 (G7) the fee paid in the splice, set at the lock.
 	pub(crate) fee_collected_msat: Option<u64>,
 	pub(crate) state: PurchaseState,
+	/// When it was saved at the signing step, in seconds since the Unix epoch, for the seller
+	/// policy's count of a customer's purchases in the last 24 hours (stage H, H9a rule 3).
+	/// 0 for a record written before the field.
+	pub(crate) created_at: u64,
 }
 
 impl Purchase {
@@ -149,6 +156,8 @@ impl_writeable_tlv_based!(Purchase, {
 	(12, sold_sats, required),
 	(14, fee_owed_msat, required),
 	(16, state, required),
+	// Stage H (H9a rule 3): odd, so an older reader skips it.
+	(17, created_at, (default_value, 0u64)),
 });
 
 fn decode(bytes: &[u8]) -> Result<Purchase, DecodeError> {
@@ -359,11 +368,19 @@ impl Purchases {
 		records.values().filter(|p| !p.state.is_final()).cloned().collect()
 	}
 
-	/// `customer`'s purchases, counted for the seller's limits (F8 item 11).
-	pub(crate) fn counts(&self, customer: &PublicKey) -> PurchaseCounts {
+	/// `customer`'s purchases, counted for the seller's limits (F8 item 11) at `now`, in seconds
+	/// since the Unix epoch.
+	pub(crate) fn counts(&self, customer: &PublicKey, now: u64) -> PurchaseCounts {
 		let records = self.records.lock().expect("lock");
 		let mut counts = PurchaseCounts::default();
 		for purchase in records.values().filter(|p| &p.customer == customer) {
+			// Stage H, H9a rule 3: saved in the last 24 hours, and not void (a void one was
+			// never funded).
+			if purchase.state != PurchaseState::Void
+				&& purchase.created_at.saturating_add(SECS_PER_DAY) > now
+			{
+				counts.last_day += 1;
+			}
 			match purchase.state {
 				PurchaseState::Signed | PurchaseState::Locked => counts.open += 1,
 				PurchaseState::Unpaid => counts.unpaid += 1,
@@ -463,8 +480,11 @@ mod tests {
 			fee_owed_msat: 2_600_000,
 			fee_collected_msat: None,
 			state: PurchaseState::Signed,
+			created_at: NOW,
 		}
 	}
+
+	const NOW: u64 = 1_800_000_000;
 
 	/// Every field reads back, from a store reopened as after a restart.
 	#[test]
@@ -507,18 +527,60 @@ mod tests {
 				assert_eq!(ps.get(&p.key()).unwrap().fee_collected_msat, Some(5), "at the lock");
 			}
 			let customer = d.customer;
-			assert_eq!(ps.counts(&customer), PurchaseCounts { open: 2, unpaid: 0 });
+			assert_eq!(
+				ps.counts(&customer, NOW),
+				PurchaseCounts { open: 2, unpaid: 0, last_day: 2 }
+			);
 			assert!(rt.block_on(ps.end(&d.key(), PurchaseEnd::Delivered, Some(5))));
 			assert!(rt.block_on(ps.end(&n.key(), PurchaseEnd::NotDelivered, Some(5))));
 			assert!(!rt.block_on(ps.end(&d.key(), PurchaseEnd::NotDelivered, Some(5))), "final");
 			assert_eq!(ps.get(&d.key()).unwrap().state, PurchaseState::Delivered);
 			assert_eq!(ps.get(&n.key()).unwrap().state, PurchaseState::NotDelivered);
-			assert_eq!(ps.counts(&customer), PurchaseCounts { open: 0, unpaid: 0 });
+			assert_eq!(
+				ps.counts(&customer, NOW),
+				PurchaseCounts { open: 0, unpaid: 0, last_day: 2 },
+				"delivered or not, both count in the last day (H9a rule 3)"
+			);
 			assert!(ps.open().is_empty());
 			let read = purchases(&store);
 			rt.block_on(read.load()).unwrap();
 			assert_eq!(read.test_all(), ps.test_all());
 		});
+	}
+
+	/// Stage H, H9a rule 3: `created_at` is an odd TLV. A record without it (an older build's)
+	/// reads with 0, and a record with it reads in an older build, which skips it.
+	#[test]
+	fn created_at_is_skipped_by_an_older_reader_and_read_as_0_without_it() {
+		struct OldPurchase {
+			customer: PublicKey,
+			fee_collected_msat: Option<u64>,
+			funding_txid: Txid,
+			channel_id: ChannelId,
+			payment_hash: PaymentHash,
+			request: RequestFunds,
+			funding_feerate_per_kw: u32,
+			sold_sats: u64,
+			fee_owed_msat: u64,
+			state: PurchaseState,
+		}
+		impl_writeable_tlv_based!(OldPurchase, {
+			(0, customer, required),
+			(1, fee_collected_msat, option),
+			(2, funding_txid, required),
+			(4, channel_id, required),
+			(6, payment_hash, required),
+			(8, request, required),
+			(10, funding_feerate_per_kw, required),
+			(12, sold_sats, required),
+			(14, fee_owed_msat, required),
+			(16, state, required),
+		});
+		let new = purchase(1, 7);
+		let old: OldPurchase = Readable::read(&mut &new.encode()[..]).expect("an older reader");
+		assert_eq!((old.funding_txid, old.fee_owed_msat), (new.funding_txid, new.fee_owed_msat));
+		let read = decode(&old.encode()).expect("a record without the field");
+		assert_eq!(read, Purchase { created_at: 0, ..new });
 	}
 
 	/// The moves: `Signed` to `Locked` to `Paid` or `Unpaid`; `Void` only from `Signed`; a final
@@ -616,9 +678,47 @@ mod tests {
 				}
 			}
 			rt.block_on(ps.save_signed(purchase(2, 9))).unwrap();
-			assert_eq!(ps.counts(&customer(1)), PurchaseCounts { open: 2, unpaid: 1 });
-			assert_eq!(ps.counts(&customer(2)), PurchaseCounts { open: 1, unpaid: 0 });
-			assert_eq!(ps.counts(&customer(3)), PurchaseCounts::default());
+			assert_eq!(
+				ps.counts(&customer(1), NOW),
+				PurchaseCounts { open: 2, unpaid: 1, last_day: 4 },
+				"the void one isn't counted in the last day"
+			);
+			assert_eq!(
+				ps.counts(&customer(2), NOW),
+				PurchaseCounts { open: 1, unpaid: 0, last_day: 1 }
+			);
+			assert_eq!(ps.counts(&customer(3), NOW), PurchaseCounts::default());
+		});
+	}
+
+	/// Stage H, H9a rule 3: a customer's purchases in the last 24 hours, not void, whatever
+	/// their other state; one saved exactly 24 hours ago is out, one a second later in.
+	#[test]
+	fn the_last_day_counts_purchases_not_void_saved_in_the_last_24_hours() {
+		within(|| {
+			let rt = runtime();
+			let store = store();
+			let ps = purchases(&store);
+			let at = |txid, created_at| Purchase { created_at, ..purchase(1, txid) };
+			for (txid, created_at) in
+				[(1, NOW - SECS_PER_DAY), (2, NOW - SECS_PER_DAY + 1), (3, NOW)]
+			{
+				rt.block_on(ps.save_signed(at(txid, created_at))).unwrap();
+			}
+			let paid = at(4, NOW - 60);
+			rt.block_on(ps.save_signed(paid.clone())).unwrap();
+			assert!(rt.block_on(ps.lock(&paid.key(), None)));
+			assert!(rt.block_on(ps.end(&paid.key(), PurchaseEnd::Paid, Some(1))));
+			let void = at(5, NOW - 60);
+			rt.block_on(ps.save_signed(void.clone())).unwrap();
+			assert!(rt.block_on(ps.end(&void.key(), PurchaseEnd::Void, None)));
+			assert_eq!(ps.counts(&customer(1), NOW).last_day, 3, "24 h ago out, void out");
+			assert_eq!(ps.counts(&customer(1), NOW + SECS_PER_DAY).last_day, 0);
+			// Read back after a restart, with the time it was saved.
+			let read = purchases(&store);
+			rt.block_on(read.load()).unwrap();
+			assert_eq!(read.counts(&customer(1), NOW), ps.counts(&customer(1), NOW));
+			assert_eq!(read.get(&paid.key()).unwrap().created_at, NOW - 60);
 		});
 	}
 }
