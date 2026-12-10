@@ -551,9 +551,13 @@ impl OnTheFly {
 	/// a failed save or a refused send before its `will_add_htlc` goes out, or rust-lightning's
 	/// own expiry backstop), or from stage F a funding settles it. bLIP-36 is silent on it
 	/// (design §6, §11 item 5).
+	///
+	/// `phase_a` and `held_since` (stage H, H8): whether `held_payments` held it while the
+	/// customer was offline and woke them, and since when it held it: the round's start, for its
+	/// outcome line.
 	pub(crate) fn offer(
 		self: &Arc<Self>, intercept_id: InterceptId, payment_hash: PaymentHash,
-		customer: PublicKey, amount_msat: u64,
+		customer: PublicKey, amount_msat: u64, phase_a: bool, held_since: Instant,
 	) {
 		let context = match self.context.get() {
 			Some(context) => context,
@@ -647,7 +651,8 @@ impl OnTheFly {
 		let added = if refuse {
 			Err(NotAdded::Full)
 		} else {
-			self.records.add_offered(key, now_secs(), part)
+			let round = store::RoundStart { phase_a, held_since };
+			self.records.add_offered_round(key, now_secs(), part, Some(round))
 		};
 		if let Err(NotAdded::AlreadyThere { live: true }) = added {
 			// The same HTLC is already offered, or being ended, in this run: whatever acts on that
@@ -846,7 +851,9 @@ impl OnTheFly {
 	/// Ends an offered part of this run: marks it ended (a tombstone), fails it upstream, and
 	/// saves the record. Nothing if the part isn't offered any more (another path ended it).
 	async fn end_part(&self, key: &Key, intercept_id: InterceptId) {
-		let ended = self.records.modify(key, now_secs(), |r| r.end_offered(&intercept_id));
+		let ended = self.records.modify_ending(key, now_secs(), store::RoundEnd::Failed, |r| {
+			r.end_offered(&intercept_id)
+		});
 		if ended != Some(true) {
 			return;
 		}
@@ -1134,8 +1141,8 @@ impl OnTheFly {
 	/// bLIP-36 5/7 (F12; design §7 F12 steps 1-8): asks `provider` for room for `payment_hash`,
 	/// or refuses its offers. Returns whether a message was queued.
 	fn ask(&self, payment_hash: PaymentHash, provider: PublicKey) -> bool {
-		use crate::fee_estimator::{ConfirmationTarget, FeeEstimator as _};
 		use lightning::ln::liquidity_ads::{PaymentDetails, PaymentType, RequestFunds};
+		use crate::fee_estimator::{ConfirmationTarget, FeeEstimator as _};
 		let context = match self.context.get() {
 			Some(context) => context,
 			None => return false,
@@ -2171,8 +2178,8 @@ impl OnTheFly {
 	/// our funding estimate times the min percent, never below 253 (the relay minimum); the
 	/// ceiling is the estimate times the max percent.
 	pub(crate) fn feerate_bounds(&self) -> Option<(u32, u32)> {
-		use crate::fee_estimator::FeeEstimator as _;
 		use lightning::chain::chaininterface::FEERATE_FLOOR_SATS_PER_KW;
+		use crate::fee_estimator::FeeEstimator as _;
 		let context = self.context.get()?;
 		let estimate = crate::fee_estimator::ConfirmationTarget::ChannelFunding;
 		let estimate = context.fee_estimator.estimate_fee_rate(estimate).to_sat_per_kwu();
@@ -2486,7 +2493,8 @@ impl OnTheFly {
 		}
 		for payment_hash in payment_hashes {
 			let key = (customer, payment_hash);
-			let ended = self.records.modify(&key, now_secs(), |record| {
+			let refused = store::RoundEnd::RefusedProvider;
+			let ended = self.records.modify_ending(&key, now_secs(), refused, |record| {
 				if record.phase != Phase::Offered {
 					return Vec::new();
 				}
@@ -2768,13 +2776,24 @@ impl OnTheFly {
 		// finding 2): one seeing the round gone would void the purchase while the record moves
 		// to D, a sale signed with no open purchase.
 		let _check = self.sales_check.lock().await;
+		// Stage H (H8): the round's start goes with the sale, for its line when it ends. Copied,
+		// not taken: if the record doesn't move to D the round goes on in B, and ends with its
+		// own line.
+		self.purchases.note_round((customer, txid), self.records.round(&key));
 		if self.purchases.save_signed(purchase).await.is_err() {
 			return self.refuse_to_sign(&channel_id, "its purchase couldn't be saved");
 		}
 		#[cfg(feature = "blip36-test-peer")]
 		self.test_hold_after_purchase_save.pass().await;
 		let funding = Funding { channel_id, funding_txid: txid, exchanged: false, locked: false };
-		let stale = match self.records.modify(&key, now_secs(), |r| r.sign(funding, &shares)) {
+		let stale = match self.records.modify(&key, now_secs(), |r| {
+			let signed = r.sign(funding, &shares);
+			// Stage H (H8): signed, the round is the purchase's now; the record logs no line.
+			if signed.is_some() {
+				r.round = None;
+			}
+			signed
+		}) {
 			Some(Some(stale)) => stale,
 			_ => {
 				self.purchases
