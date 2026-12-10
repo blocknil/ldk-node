@@ -327,13 +327,14 @@ pub(crate) enum RoundEnd {
 	Expired,
 	/// A part came within the expiry margin.
 	NearExpiry,
-	/// The customer disconnected.
+	/// The customer disconnected, or a part's send was refused because the customer's connection
+	/// changed during its save.
 	Disconnect,
 	/// Our start ended parts offered after the stop's disconnects (`begin_ending_all`). A stop
 	/// disconnects every customer first, which logs `disconnect_*`; a process restart logs no
 	/// line for a round before a sale (its start was in memory).
 	Restart,
-	/// Our own failure: a save or a send failed, or the round couldn't go on (F8: the channel
+	/// Our own failure: an offer's save failed, or the round couldn't go on (F8: the channel
 	/// closed, or a sale we never sign).
 	Failed,
 }
