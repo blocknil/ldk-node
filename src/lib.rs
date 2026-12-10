@@ -4096,6 +4096,11 @@ impl Node {
 		self.on_the_fly.test_set_offer_deadline(deadline);
 	}
 
+	/// ldk-node#147: how long the buyer policy's yes holds for the same ask (1 s outside tests).
+	pub fn blip36_test_set_approval_age(&self, age: Duration) {
+		self.on_the_fly.test_set_approval_age(age);
+	}
+
 	/// bLIP-36 F8: as a customer, asks `provider` to fund `payment_hash` in a splice of
 	/// `channel_id`: starts the splice with a contribution of nothing and a type-128 request for
 	/// `requested_sats` at the provider's first advertised rate, at `feerate_per_kw`. Stands in
