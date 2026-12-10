@@ -1233,7 +1233,7 @@ impl OnTheFly {
 		// from our balance (`can_buy`, the provider's own rule, at the amount we request), else
 		// 128; after a counted ask, what its end calls for (`retry_type`). The share in
 		// `can_buy` is the provider's (`initiator_fee_share_sats`), not our estimate, so the two
-		// sides compute the same (review of the G7 wiring, N1); both count 599 weight units.
+		// sides compute the same (review of the G7 wiring, N1); both count 597 weight units.
 		let payment_type = match self.payment_type(
 			&payment_hash,
 			cm,

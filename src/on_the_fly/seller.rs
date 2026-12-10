@@ -61,23 +61,37 @@ pub struct SellerPolicyRequest {
 /// The weight a splice's initiator pays for when it adds no inputs or outputs of its own: the
 /// transaction's common fields, the new funding output (P2WSH) and the input spending the old
 /// funding output, with the 2-of-2 witness. As rust-lightning counts it for an initiator's
-/// contribution (`funding.rs`, `estimate_transaction_fee`, at rust-lightning `89dcda3`): 42 +
-/// 172 + 160 + 4 + 222, less the 1 weight unit it takes off for a low-R signature under its
-/// `grind_signatures` feature (a default feature, on in our build). It rounds the fee up, as
-/// [`initiator_fee_share_sats`] does, so the share is exactly what the buyer's fee-only
-/// contribution pays; with 600 it was a sat over at some feerates (188 against 187 at 312
-/// sat/kw), which H2's report showed as covered by us. The regtest
-/// `the_sellers_fee_share_is_what_rust_lightning_charges_the_customer` pins it to
-/// rust-lightning's own estimate. No spec gives the figure: BOLT 2 says only who pays ("Fee
+/// contribution (`funding.rs`, `estimate_transaction_fee`, at rust-lightning `89dcda3`): 42 (the
+/// common fields) + 172 (the P2WSH output) + 160 + 4 (the input and its empty script_sig) + 220
+/// (the witness, `chan_utils::FUNDING_TRANSACTION_WITNESS_WEIGHT`: rust-lightning counts 72-byte
+/// signatures, where BOLT 3's expected weight counts 73 and gives 222), less the 1 weight unit it
+/// takes off for a low-R signature under its `grind_signatures` feature (a default feature, on
+/// in our build). It rounds the fee up, as [`initiator_fee_share_sats`] does, so the share is
+/// exactly what the buyer's fee-only contribution pays; with 600 it was over at most feerates
+/// (600 against 597 at 1,000 sat/kw, 300 against 299 at 500), which H2's report showed as
+/// covered by us. The regtest `the_sellers_fee_share_is_what_rust_lightning_charges_the_customer`
+/// pins it to rust-lightning's own estimate, at 1,000 sat/kw, where 596 to 600 weight units each
+/// give a different fee. No spec gives the figure: BOLT 2 says only who pays ("Fee
 /// Responsibility"; the splice initiator pays for the shared input and the new funding output),
 /// and bLIP-36 says nothing of it. A buyer whose estimate runs higher is refused.
-pub(crate) const INITIATOR_FEE_SHARE_WEIGHT: u64 = 599;
+pub(crate) const INITIATOR_FEE_SHARE_WEIGHT: u64 = 597;
 
 /// The most a customer that initiates the splice and adds nothing of its own pays toward its fee
 /// at `funding_feerate_per_kw`: [`INITIATOR_FEE_SHARE_WEIGHT`] at that feerate, rounded up (152
 /// sats at 253 sat/kw).
 pub(crate) fn initiator_fee_share_sats(funding_feerate_per_kw: u32) -> u64 {
 	(INITIATOR_FEE_SHARE_WEIGHT * funding_feerate_per_kw as u64 + 999) / 1000
+}
+
+/// The least a customer that initiates the splice and adds nothing of its own may pay toward its
+/// fee at `funding_feerate_per_kw`, as rust-lightning checks it at `tx_complete`
+/// (`interactivetxs.rs`, `REMOTE_FEE_TOLERANCE_PERCENT`, at `89dcda3`): the weight at 95% of the
+/// feerate (rounded down), the fee rounded up. 95% of the share, rounded down, falls a sat below
+/// that at some feerates (145 against 146 at 256 sat/kw), and a sale paying it would pass here and
+/// fail at `tx_complete`, after our coins are in the round.
+pub(crate) fn initiator_fee_share_least_sats(funding_feerate_per_kw: u32) -> u64 {
+	let feerate = funding_feerate_per_kw as u64 * 95 / 100;
+	(INITIATOR_FEE_SHARE_WEIGHT * feerate + 999) / 1000
 }
 
 /// The provider's policy: `true` to sell. With none set, nothing is sold.
@@ -422,7 +436,7 @@ pub(crate) fn decide(s: &Snapshot) -> Decision {
 	// check of the initiator's side (BOLT 2's tolerance as rust-lightning applies it), after our
 	// coins are in it: refused here instead (review of the F8 fix, finding 1).
 	let share_sats = initiator_fee_share_sats(s.funding_feerate_per_kw) as i64;
-	let least_sats = share_sats * 95 / 100;
+	let least_sats = initiator_fee_share_least_sats(s.funding_feerate_per_kw) as i64;
 	let pays = s.their_contribution_sats;
 	if pays != 0 && !(-share_sats..=-least_sats).contains(&pays) {
 		return reject(Reason::TheirContribution);
@@ -744,7 +758,7 @@ mod tests {
 		// round's feerate up to the share, is not refused for it; one sat past either end, or
 		// any funds added, are.
 		let r = request_128(150_000);
-		for feerate in [253, 1_000, 2_501] {
+		for feerate in [253, 256, 1_000, 2_501] {
 			let share = initiator_fee_share_sats(feerate) as i64;
 			let with = |contribution| {
 				reason(decide_with(&r, two_parts(), |s| {
@@ -752,7 +766,7 @@ mod tests {
 					s.their_contribution_sats = contribution;
 				}))
 			};
-			let least = share * 95 / 100;
+			let least = initiator_fee_share_least_sats(feerate) as i64;
 			for contribution in [0, -least, -share] {
 				assert_ne!(with(contribution), Some(Reason::TheirContribution), "{}", contribution);
 			}
@@ -761,10 +775,17 @@ mod tests {
 			}
 		}
 		assert_eq!(initiator_fee_share_sats(253), 152, "§10 J's figure");
-		assert_eq!(initiator_fee_share_sats(1_000), 599);
-		// Where 599 and 600 weight units round apart: rust-lightning's figures.
+		// rust-lightning's own estimate at `89dcda3` (`estimate_transaction_fee` for a fee-only
+		// contribution, with `grind_signatures`) at each feerate; 600 weight units gave 600 and
+		// 300.
+		assert_eq!(initiator_fee_share_sats(1_000), 597);
+		assert_eq!(initiator_fee_share_sats(500), 299);
 		assert_eq!(initiator_fee_share_sats(312), 187);
-		assert_eq!(initiator_fee_share_sats(317), 190);
+		// The least, as rust-lightning's 95% check counts it: at 256 sat/kw, 95% of the share
+		// rounded down (145) would pass here and fail at `tx_complete`.
+		assert_eq!(initiator_fee_share_sats(256), 153);
+		assert_eq!(initiator_fee_share_least_sats(256), 146);
+		assert_eq!(initiator_fee_share_least_sats(253), 144);
 		assert_eq!(initiator_fee_share_sats(0), 0);
 		assert!(!Reason::Rate.fails_the_hash() && !Reason::TheirContribution.fails_the_hash());
 	}
