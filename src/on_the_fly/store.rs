@@ -297,8 +297,9 @@ pub(crate) struct Record {
 /// only (stage H design §9: "Nothing new is stored").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RoundStart {
-	/// A part was held while the customer was offline and woken (`held_payments` announced it)
-	/// before it was offered: a closed-app receive, the kind H8 counts.
+	/// A part was held while the customer was offline and woken (`held_payments` announced it:
+	/// no usable channel when it was held, and a wake handler set, as the provider sets) before
+	/// it was offered: a closed-app receive, the kind H8 counts.
 	pub(crate) phase_a: bool,
 	/// When its first part was held by `held_payments`.
 	pub(crate) held_since: Instant,
@@ -328,7 +329,9 @@ pub(crate) enum RoundEnd {
 	NearExpiry,
 	/// The customer disconnected.
 	Disconnect,
-	/// Our start failed the parts of the run before.
+	/// Our start ended parts offered after the stop's disconnects (`begin_ending_all`). A stop
+	/// disconnects every customer first, which logs `disconnect_*`; a process restart logs no
+	/// line for a round before a sale (its start was in memory).
 	Restart,
 	/// Our own failure: a save or a send failed, or the round couldn't go on (F8: the channel
 	/// closed, or a sale we never sign).
@@ -1296,15 +1299,19 @@ impl Records {
 		Some(result)
 	}
 
-	/// bLIP-36 stage H (H8): the round start of `key`'s record, taken from it: its sale was
-	/// signed, and the purchase logs its line when it ends ([`super::purchases::Purchases::end`]).
-	pub(crate) fn take_round(&self, key: &Key) -> Option<RoundStart> {
-		self.state.lock().expect("lock").records.get_mut(key)?.round.take()
-	}
-
-	/// The round start of `key`'s record, left in place.
-	pub(crate) fn round(&self, key: &Key) -> Option<RoundStart> {
-		self.state.lock().expect("lock").records.get(key)?.round
+	/// bLIP-36 F9: [`Record::sign`] on `key`'s record, setting its `changed_at` to `now`: the
+	/// stale parts to fail, or `None` if there is no record or it didn't move. Stage H (H8): a
+	/// record that moved to D gives up its round's start, returned with them: the round is the
+	/// purchase's now ([`super::purchases::Purchases::note_round`]), and logs its line when the
+	/// purchase ends, never here.
+	pub(crate) fn sign(
+		&self, key: &Key, now: u64, funding: Funding, shares: &[(InterceptId, u64)],
+	) -> Option<(Vec<InterceptId>, Option<RoundStart>)> {
+		let mut state = self.state.lock().expect("lock");
+		let record = state.records.get_mut(key)?;
+		record.changed_at = now;
+		let stale = record.sign(funding, shares)?;
+		Some((stale, record.round.take()))
 	}
 
 	/// bLIP-36 5/8: runs `send` under the records' lock if `intercept_id`'s part of `key` is
@@ -3888,15 +3895,26 @@ pub(crate) mod tests {
 		let records = Records::new(store(), logger);
 		let round = Some(RoundStart { phase_a: true, held_since: Instant::now() });
 		let key = |n: u8| (customer(n), PaymentHash([n; 32]));
-		for n in 1..=6 {
+		for n in 1..=9 {
 			records.add_offered_round(key(n), NOW, offered(n), round).unwrap();
 		}
+		// 7: the timer in B.
+		records.update(key(7), NOW, |r| r.deadline = Some(Instant::now() - Duration::from_secs(1)));
+		// 8: a part arriving within the expiry margin ends the hash's others.
+		let ended = records.arriving_near_expiry(&key(8), 800_000, 800_000, NOW).unwrap();
+		assert_eq!(ended, vec![InterceptId([8; 32])]);
+		// 9: its round in C can't go on (F8: the channel closed).
+		records.update(key(9), NOW, |r| {
+			r.phase = Phase::Negotiating;
+			r.negotiation = Some(negotiation(9));
+		});
+		assert!(records.fail_negotiation(&negotiation(9).channel_id, NOW).is_some());
 		// 1: the timer in C.
 		records.update(key(1), NOW, |r| {
 			r.phase = Phase::Negotiating;
 			r.deadline = Some(Instant::now() - Duration::from_secs(1));
 		});
-		assert_eq!(records.expire(Instant::now(), NOW).len(), 1);
+		assert_eq!(records.expire(Instant::now(), NOW).len(), 2);
 		// 2: a disconnect in C.
 		records.update(key(2), NOW, |r| r.phase = Phase::Negotiating);
 		records.begin_ending(&customer(2), NOW, || ());
@@ -3920,7 +3938,10 @@ pub(crate) mod tests {
 			got,
 			[
 				"blip36 outcome=disconnect_c",
+				"blip36 outcome=expired_b",
 				"blip36 outcome=expired_c",
+				"blip36 outcome=failed",
+				"blip36 outcome=near_expiry",
 				"blip36 outcome=near_expiry",
 				"blip36 outcome=refused_provider",
 				"blip36 outcome=restart",
@@ -3928,20 +3949,38 @@ pub(crate) mod tests {
 		);
 	}
 
-	/// Stage H (H8): a round whose sale is signed logs no line of its own: its start is taken for
-	/// the purchase, which logs when it ends.
+	/// Stage H (H8): a round whose sale is signed logs no line of its own: signing takes its
+	/// start for the purchase, so the payer's retry after the sale went back to B is a new round,
+	/// with its own start (review of H8, finding 2).
 	#[cfg(not(feature = "uniffi"))]
 	#[test]
-	fn a_signed_round_logs_nothing_and_its_start_is_taken_once() {
+	fn signing_takes_the_rounds_start_and_a_retry_after_it_starts_afresh() {
 		let (logger, lines) = outcome_logger();
 		let records = Records::new(store(), logger);
 		let key = (customer(1), PaymentHash([1; 32]));
-		let round = RoundStart { phase_a: true, held_since: Instant::now() };
-		records.add_offered_round(key, NOW, offered(1), Some(round)).unwrap();
-		assert_eq!(records.round(&key), Some(round));
-		assert_eq!(records.take_round(&key), Some(round));
-		assert_eq!(records.take_round(&key), None);
-		records.begin_ending(&customer(1), NOW, || ());
+		let old = RoundStart { phase_a: true, held_since: Instant::now() - Duration::from_secs(60) };
+		records.add_offered_round(key, NOW, offered(1), Some(old)).unwrap();
+		records.update(key, NOW, |r| {
+			r.phase = Phase::Negotiating;
+			r.negotiation = Some(negotiation(5));
+		});
+		let shares = [(InterceptId([1; 32]), 700)];
+		assert_eq!(records.sign(&key, NOW, funding_on(6), &shares), None, "another channel");
+		let (stale, round) = records.sign(&key, NOW, funding_on(5), &shares).unwrap();
+		assert_eq!((stale, round), (Vec::new(), Some(old)));
+		assert_eq!(records.get(&key).unwrap().round, None, "taken from the record");
+		// The sale ends and the record goes back to B: nothing logged by the record.
+		records.update(key, NOW, |r| {
+			r.parts[0].relay = Some(Relay::Settled { skimmed_msat: 700, onchain: false });
+		});
+		assert!(records.back_to_b(&key, &funding_on(5).funding_txid, NOW));
 		assert!(lines.lock().unwrap().is_empty());
+		// The payer's retry: its own start, not merged with the sold round's.
+		let retry = RoundStart { phase_a: false, held_since: Instant::now() };
+		records.add_offered_round(key, NOW, offered(2), Some(retry)).unwrap();
+		records.begin_ending(&customer(1), NOW, || ());
+		let got = lines.lock().unwrap().clone();
+		assert_eq!(got.len(), 1, "{got:?}");
+		assert!(got[0].starts_with("blip36 outcome=disconnect_b type=- phase_a=0 secs=0 "), "{}", got[0]);
 	}
 }

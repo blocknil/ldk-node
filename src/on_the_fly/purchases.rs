@@ -634,6 +634,20 @@ impl Purchases {
 		&self, key: &PurchaseKey, end: PurchaseEnd, fee_collected_msat: Option<u64>,
 		part_ends: &[(InterceptId, OnTheFlyPartEnd)],
 	) -> bool {
+		self.end_logged(key, end, fee_collected_msat, part_ends, true).await
+	}
+
+	/// Stage H (H8): voids the purchase at `key`, saved before its record moved to D, which then
+	/// didn't: as [`Self::end`] with `Void`, but with no outcome line, as the round never left B
+	/// or C and logs its own (review of H8, finding 1).
+	pub(crate) async fn void_unsigned(&self, key: &PurchaseKey) -> bool {
+		self.end_logged(key, PurchaseEnd::Void, None, &[], false).await
+	}
+
+	async fn end_logged(
+		&self, key: &PurchaseKey, end: PurchaseEnd, fee_collected_msat: Option<u64>,
+		part_ends: &[(InterceptId, OnTheFlyPartEnd)], outcome_line_too: bool,
+	) -> bool {
 		let now = now_secs();
 		let ended = self
 			.change(key, |p| {
@@ -673,7 +687,7 @@ impl Purchases {
 			);
 			// Stage H (H8): the round's outcome line, once: only the call that ended it logs.
 			let round = self.rounds.lock().expect("lock").remove(key);
-			let sold = self.records.lock().expect("lock").get(key).map(|p| {
+			let sold = self.records.lock().expect("lock").get(key).filter(|_| outcome_line_too).map(|p| {
 				(p.payment_hash, if super::seller::paid_in_splice(&p.request) { 130 } else { 128 })
 			});
 			if let Some((payment_hash, payment_type)) = sold {
@@ -1019,6 +1033,45 @@ mod tests {
 			assert_eq!(
 				got[1],
 				"blip36 outcome=void type=128 phase_a=0 secs=- hash=0404040404040404"
+			);
+		});
+	}
+
+	/// Stage H (H8): a 130 says `type=130`; a void before its record moved to D logs no outcome
+	/// line (its round logs its own).
+	#[cfg(not(feature = "uniffi"))]
+	#[test]
+	fn a_130_says_its_type_and_a_void_before_the_record_moved_logs_no_outcome_line() {
+		use crate::logger::{LogRecord, LogWriter};
+		struct Keep(Arc<Mutex<Vec<String>>>);
+		impl LogWriter for Keep {
+			fn log<'a>(&self, record: LogRecord<'a>) {
+				let line = format!("{}", record.args);
+				if line.starts_with("blip36 outcome=") {
+					self.0.lock().unwrap().push(line);
+				}
+			}
+		}
+		within(|| {
+			let rt = runtime();
+			let lines = Arc::new(Mutex::new(Vec::new()));
+			let logger = Arc::new(Logger::new_custom_writer(Arc::new(Keep(Arc::clone(&lines)))));
+			let ps = Purchases::new(store(), logger);
+			let mut p130 = purchase(1, 7);
+			p130.request.payment_details = PaymentDetails::FromChannelBalanceForFutureHtlc {
+				payment_hashes: vec![PaymentHash([4; 32])],
+			};
+			assert!(super::super::seller::paid_in_splice(&p130.request));
+			let unsigned = purchase(2, 8);
+			rt.block_on(ps.save_signed(p130.clone())).unwrap();
+			rt.block_on(ps.save_signed(unsigned.clone())).unwrap();
+			assert!(rt.block_on(ps.lock(&p130.key(), Some(5))));
+			assert!(rt.block_on(ps.end(&p130.key(), PurchaseEnd::Delivered, Some(5), &[])));
+			assert!(rt.block_on(ps.void_unsigned(&unsigned.key())));
+			assert_eq!(ps.get(&unsigned.key()).unwrap().state, PurchaseState::Void);
+			assert_eq!(
+				lines.lock().unwrap().clone(),
+				vec!["blip36 outcome=delivered type=130 phase_a=0 secs=- hash=0404040404040404"]
 			);
 		});
 	}

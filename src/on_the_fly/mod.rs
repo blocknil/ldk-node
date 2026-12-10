@@ -698,7 +698,7 @@ impl OnTheFly {
 					"Couldn't save the offer of a payment for customer {}; failing it back",
 					customer
 				);
-				this.end_part(&key, intercept_id).await;
+				this.end_part(&key, intercept_id, store::RoundEnd::Failed).await;
 				return;
 			}
 			// Sent only while the part is still offered, checked and queued under the records'
@@ -726,7 +726,10 @@ impl OnTheFly {
 				},
 				// The customer left (and maybe came back) during the save: the part was never
 				// sent. Failed back now, unless the disconnect's own failing got to it first.
-				Some(Err(_)) => this.end_part(&key, intercept_id).await,
+				// Stage H (H8): a disconnect's, as its line says (review of H8, finding 5).
+				Some(Err(_)) => {
+					this.end_part(&key, intercept_id, store::RoundEnd::Disconnect).await
+				},
 			}
 		});
 	}
@@ -850,8 +853,9 @@ impl OnTheFly {
 
 	/// Ends an offered part of this run: marks it ended (a tombstone), fails it upstream, and
 	/// saves the record. Nothing if the part isn't offered any more (another path ended it).
-	async fn end_part(&self, key: &Key, intercept_id: InterceptId) {
-		let ended = self.records.modify_ending(key, now_secs(), store::RoundEnd::Failed, |r| {
+	/// `why`: the outcome its round's line names if this ends the round (stage H, H8).
+	async fn end_part(&self, key: &Key, intercept_id: InterceptId, why: store::RoundEnd) {
+		let ended = self.records.modify_ending(key, now_secs(), why, |r| {
 			r.end_offered(&intercept_id)
 		});
 		if ended != Some(true) {
@@ -1141,8 +1145,8 @@ impl OnTheFly {
 	/// bLIP-36 5/7 (F12; design §7 F12 steps 1-8): asks `provider` for room for `payment_hash`,
 	/// or refuses its offers. Returns whether a message was queued.
 	fn ask(&self, payment_hash: PaymentHash, provider: PublicKey) -> bool {
-		use lightning::ln::liquidity_ads::{PaymentDetails, PaymentType, RequestFunds};
 		use crate::fee_estimator::{ConfirmationTarget, FeeEstimator as _};
+		use lightning::ln::liquidity_ads::{PaymentDetails, PaymentType, RequestFunds};
 		let context = match self.context.get() {
 			Some(context) => context,
 			None => return false,
@@ -2178,8 +2182,8 @@ impl OnTheFly {
 	/// our funding estimate times the min percent, never below 253 (the relay minimum); the
 	/// ceiling is the estimate times the max percent.
 	pub(crate) fn feerate_bounds(&self) -> Option<(u32, u32)> {
-		use lightning::chain::chaininterface::FEERATE_FLOOR_SATS_PER_KW;
 		use crate::fee_estimator::FeeEstimator as _;
+		use lightning::chain::chaininterface::FEERATE_FLOOR_SATS_PER_KW;
 		let context = self.context.get()?;
 		let estimate = crate::fee_estimator::ConfirmationTarget::ChannelFunding;
 		let estimate = context.fee_estimator.estimate_fee_rate(estimate).to_sat_per_kwu();
@@ -2776,29 +2780,25 @@ impl OnTheFly {
 		// finding 2): one seeing the round gone would void the purchase while the record moves
 		// to D, a sale signed with no open purchase.
 		let _check = self.sales_check.lock().await;
-		// Stage H (H8): the round's start goes with the sale, for its line when it ends. Copied,
-		// not taken: if the record doesn't move to D the round goes on in B, and ends with its
-		// own line.
-		self.purchases.note_round((customer, txid), self.records.round(&key));
 		if self.purchases.save_signed(purchase).await.is_err() {
 			return self.refuse_to_sign(&channel_id, "its purchase couldn't be saved");
 		}
 		#[cfg(feature = "blip36-test-peer")]
 		self.test_hold_after_purchase_save.pass().await;
 		let funding = Funding { channel_id, funding_txid: txid, exchanged: false, locked: false };
-		let stale = match self.records.modify(&key, now_secs(), |r| {
-			let signed = r.sign(funding, &shares);
-			// Stage H (H8): signed, the round is the purchase's now; the record logs no line.
-			if signed.is_some() {
-				r.round = None;
-			}
-			signed
-		}) {
-			Some(Some(stale)) => stale,
-			_ => {
-				self.purchases
-					.end(&(customer, txid), purchases::PurchaseEnd::Void, None, &[])
-					.await;
+		let stale = match self.records.sign(&key, now_secs(), funding, &shares) {
+			Some((stale, round)) => {
+				// Stage H (H8): the round is the sale's now, for its line when it ends. Noted only
+				// here, once the record is in D, under `sales_check`, so nothing ends the purchase
+				// in between (review of H8, findings 1 and 6).
+				self.purchases.note_round((customer, txid), round);
+				stale
+			},
+			None => {
+				// Stage H (H8): no outcome line for this void. The round never left B or C: it
+				// either ended meanwhile and logged its own line, or goes on and logs it later
+				// (review of H8, finding 1).
+				self.purchases.void_unsigned(&(customer, txid)).await;
 				return self.refuse_to_sign(&channel_id, "its parts changed");
 			},
 		};
