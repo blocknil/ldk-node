@@ -4360,8 +4360,9 @@ async fn the_purchases_api_follows_a_128_sale_to_paid_and_reads_the_same_after_a
 	let locked = reported(&s.provider, txid);
 	assert!(locked.locked_at.is_some_and(|at| at >= signed.created_at));
 	// What the customer paid of its on-chain share, read at the signing step, is what the
-	// channel lost besides what we added (review of H2, N1).
-	assert!(signed.buyer_onchain_paid_sat > 0, "the customer paid its share");
+	// channel lost besides what we added (review of H2, N1). A 128 customer may pay none of it
+	// (we cover it), so the figure is checked against the channel, not against 0.
+	assert!(signed.buyer_onchain_paid_sat <= signed.buyer_onchain_target_sat);
 	assert_eq!(
 		channel_value(&s.provider, &channel_id),
 		value_before + signed.sold_sats - signed.buyer_onchain_paid_sat
@@ -4410,6 +4411,8 @@ async fn the_purchases_api_follows_a_130_sale_and_the_customers_messages() {
 	let s = selling_setup(false, sale_rate()).await;
 	let payment_hash = s.pay(150_000_000);
 	until("the part offered", || s.parts(payment_hash).len() == 1).await;
+	let (channel_id, _) = customer_channel(&s);
+	let value_before = channel_value(&s.provider, &channel_id);
 	let (txid, fee_owed_msat) =
 		signed_with_the_customer_away(&s, payment_hash, 150_000, true).await;
 	assert_eq!(fee_owed_msat, 0);
@@ -4455,6 +4458,11 @@ async fn the_purchases_api_follows_a_130_sale_and_the_customers_messages() {
 	provider.sync_wallets().unwrap();
 	until("the purchase locked", || purchase_state(&provider, txid) == "Locked").await;
 	let locked = reported(&provider, txid);
+	// What the customer paid of its on-chain share, from its balance (review of H2, N1).
+	assert_eq!(
+		channel_value(&provider, &channel_id),
+		value_before + signed.sold_sats - signed.buyer_onchain_paid_sat
+	);
 	assert_eq!(messages(&locked), (true, true, true), "its splice_locked came before ours");
 	assert!(locked.locked_at.is_some());
 	assert!(locked.parts_held, "the customer away: its part held");
