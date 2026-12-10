@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use bitcoin::secp256k1::PublicKey;
 use bitcoin::{FeeRate, Txid};
@@ -202,14 +203,31 @@ pub(crate) fn can_buy_share_sat(our_estimate_sat: u64, feerate_per_kw: u32) -> u
 	super::seller::initiator_fee_share_sats(feerate_per_kw)
 }
 
-/// Whether the policy is shown an ask costing `cost_msat` with `payment_type`, given what it said
-/// yes to (`approved`): if it said nothing yet, or the ask costs more, or is of another type
-/// (review of the G7 wiring, B2: with 130 the fee is spent even if the payment never comes). A
-/// busy channel retries on every tick, so the same ask isn't shown again (review of F12, M3).
+/// How long the policy's yes holds for the same ask (ldk-node#147): past it, a retry is shown to
+/// the policy again. The application's policy reads what may change between attempts (the
+/// wallet's signed config, which can lower its cap or block buying, and the time left in a
+/// background run), and a yes it gave earlier must not outlast that by more than this. One
+/// second: a busy channel retries on events and on a 5 s tick, so the policy is asked at most
+/// about once a second for an offer (review of F12, M3, kept: not on every attempt).
+pub(crate) const APPROVAL_MAX_AGE: Duration = Duration::from_secs(1);
+
+/// What the policy said yes to: the cost (fee and on-chain share, msat), the type, and when.
+pub(crate) type Approval = (u64, PaymentType, Instant);
+
+/// Whether the policy is shown an ask costing `cost_msat` with `payment_type` at `now`, given what
+/// it said yes to (`approved`): if it said nothing yet, or the ask costs more, or is of another
+/// type (review of the G7 wiring, B2: with 130 the fee is spent even if the payment never comes),
+/// or the yes is `max_age` old ([`APPROVAL_MAX_AGE`] but in tests; ldk-node#147). A busy channel
+/// retries on every tick, so the same ask within that age isn't shown again (review of F12, M3).
 pub(crate) fn policy_to_be_asked(
-	approved: Option<(u64, PaymentType)>, cost_msat: u64, payment_type: PaymentType,
+	approved: Option<Approval>, cost_msat: u64, payment_type: PaymentType, now: Instant,
+	max_age: Duration,
 ) -> bool {
-	approved.map_or(true, |(yes, approved_type)| cost_msat > yes || approved_type != payment_type)
+	approved.map_or(true, |(yes, approved_type, at)| {
+		cost_msat > yes
+			|| approved_type != payment_type
+			|| now.saturating_duration_since(at) >= max_age
+	})
 }
 
 /// Whether `ask`'s fee, paid with `payment_type`, fits: with type 128 it is taken from the offers
@@ -268,10 +286,10 @@ struct Round {
 	provider: PublicKey,
 	phase: Phase,
 	asks: u8,
-	/// What the policy said yes to (fee and on-chain share, msat) and for which type: an ask
-	/// that costs no more, of the same type, isn't shown to it again (review of F12, M3; of the
-	/// G7 wiring, B2).
-	approved: Option<(u64, PaymentType)>,
+	/// What the policy said yes to (fee and on-chain share, msat), for which type, and when: an
+	/// ask that costs no more, of the same type, isn't shown to it again until the yes is
+	/// [`APPROVAL_MAX_AGE`] old (review of F12, M3; of the G7 wiring, B2; ldk-node#147).
+	approved: Option<Approval>,
 	/// The disagreement on `can_buy` was logged for this offer.
 	disagreement_logged: bool,
 	/// The type of the counted ask before this one, and how its round ended (bLIP-36 stage G,
@@ -430,17 +448,17 @@ impl Rounds {
 		gone
 	}
 
-	/// What the policy said yes to for `payment_hash`, and for which type, if anything.
-	pub(crate) fn approved(&self, payment_hash: &PaymentHash) -> Option<(u64, PaymentType)> {
+	/// What the policy said yes to for `payment_hash`, for which type and when, if anything.
+	pub(crate) fn approved(&self, payment_hash: &PaymentHash) -> Option<Approval> {
 		self.rounds.lock().expect("lock").get(payment_hash).and_then(|r| r.approved)
 	}
 
-	/// The policy said yes to `cost_msat` with `payment_type` for `payment_hash`.
+	/// The policy said yes to `cost_msat` with `payment_type` for `payment_hash`, at `at`.
 	pub(crate) fn approve(
-		&self, payment_hash: &PaymentHash, cost_msat: u64, payment_type: PaymentType,
+		&self, payment_hash: &PaymentHash, cost_msat: u64, payment_type: PaymentType, at: Instant,
 	) {
 		if let Some(r) = self.rounds.lock().expect("lock").get_mut(payment_hash) {
-			r.approved = Some((cost_msat, payment_type));
+			r.approved = Some((cost_msat, payment_type, at));
 		}
 	}
 
@@ -857,14 +875,17 @@ mod tests {
 		let rounds = Rounds::new();
 		let (t128, t130) =
 			(PaymentType::FromFutureHtlc, PaymentType::FromChannelBalanceForFutureHtlc);
-		rounds.approve(&h(1), 5, t128);
+		let at = Instant::now();
+		rounds.approve(&h(1), 5, t128, at);
 		assert_eq!(rounds.approved(&h(1)), None, "no round");
 		rounds.handed(h(1), node(1));
-		rounds.approve(&h(1), 5, t128);
-		assert_eq!(rounds.approved(&h(1)), Some((5, t128)));
-		// G7 (review B2): the type is kept with the cost, so a 130 is shown again.
-		rounds.approve(&h(1), 5, t130);
-		assert_eq!(rounds.approved(&h(1)), Some((5, t130)));
+		rounds.approve(&h(1), 5, t128, at);
+		assert_eq!(rounds.approved(&h(1)), Some((5, t128, at)));
+		// G7 (review B2): the type is kept with the cost, so a 130 is shown again; and when it
+		// was said (ldk-node#147).
+		let later = at + Duration::from_secs(1);
+		rounds.approve(&h(1), 5, t130, later);
+		assert_eq!(rounds.approved(&h(1)), Some((5, t130, later)));
 	}
 
 	/// G7 (review of the wiring, N2): the disagreement is logged once per offer.
@@ -980,12 +1001,53 @@ mod tests {
 	fn the_policy_is_asked_again_for_another_type_or_a_higher_cost() {
 		let (t128, t130) =
 			(PaymentType::FromFutureHtlc, PaymentType::FromChannelBalanceForFutureHtlc);
-		assert!(policy_to_be_asked(None, 5, t130), "nothing said yet");
-		assert!(!policy_to_be_asked(Some((5, t130)), 5, t130), "the same ask");
-		assert!(!policy_to_be_asked(Some((5, t130)), 4, t130), "a cheaper one");
-		assert!(policy_to_be_asked(Some((5, t130)), 6, t130), "a dearer one");
-		assert!(policy_to_be_asked(Some((5, t128)), 5, t130), "128 approved, 130 asked");
-		assert!(policy_to_be_asked(Some((5, t130)), 5, t128), "130 approved, 128 asked");
+		let at = Instant::now();
+		assert!(policy_to_be_asked(None, 5, t130, at, APPROVAL_MAX_AGE), "nothing said yet");
+		assert!(
+			!policy_to_be_asked(Some((5, t130, at)), 5, t130, at, APPROVAL_MAX_AGE),
+			"the same ask"
+		);
+		assert!(
+			!policy_to_be_asked(Some((5, t130, at)), 4, t130, at, APPROVAL_MAX_AGE),
+			"a cheaper one"
+		);
+		assert!(
+			policy_to_be_asked(Some((5, t130, at)), 6, t130, at, APPROVAL_MAX_AGE),
+			"a dearer one"
+		);
+		assert!(
+			policy_to_be_asked(Some((5, t128, at)), 5, t130, at, APPROVAL_MAX_AGE),
+			"128 approved, 130 asked"
+		);
+		assert!(
+			policy_to_be_asked(Some((5, t130, at)), 5, t128, at, APPROVAL_MAX_AGE),
+			"130 approved, 128 asked"
+		);
+	}
+
+	/// ldk-node#147: a yes holds for the same ask until it is `APPROVAL_MAX_AGE` old, then the
+	/// policy is asked again, which reads what may have changed (a lowered cap, a block, the time
+	/// left). A clock that went back reads as no time passed.
+	#[test]
+	fn a_yes_holds_for_the_same_ask_only_until_it_is_too_old() {
+		let t130 = PaymentType::FromChannelBalanceForFutureHtlc;
+		let at = Instant::now();
+		let yes = Some((5, t130, at));
+		let just_under = at + APPROVAL_MAX_AGE - Duration::from_millis(1);
+		assert!(!policy_to_be_asked(yes, 5, t130, just_under, APPROVAL_MAX_AGE), "still fresh");
+		assert!(
+			policy_to_be_asked(yes, 5, t130, at + APPROVAL_MAX_AGE, APPROVAL_MAX_AGE),
+			"too old: asked again"
+		);
+		assert!(
+			policy_to_be_asked(yes, 4, t130, at + APPROVAL_MAX_AGE, APPROVAL_MAX_AGE),
+			"a cheaper one too"
+		);
+		let earlier = Some((5, t130, at + Duration::from_secs(10)));
+		assert!(
+			!policy_to_be_asked(earlier, 5, t130, at, APPROVAL_MAX_AGE),
+			"a yes from the future is fresh"
+		);
 	}
 
 	/// Review of the G7 wiring, N1: `can_buy` counts the provider's share, not our own estimate,

@@ -323,6 +323,11 @@ pub(crate) struct OnTheFly {
 	/// as gathered, and the wallet's deadline alone ends them.
 	#[cfg(feature = "blip36-test-peer")]
 	test_hold_asks: std::sync::atomic::AtomicBool,
+	/// Test only (`blip36-test-peer`): the age a policy's yes holds for, in place of
+	/// [`purchase::APPROVAL_MAX_AGE`], so a test of F12's M3 guard isn't crossed by it (review
+	/// of ldk-node#147, N1).
+	#[cfg(feature = "blip36-test-peer")]
+	test_approval_age: Mutex<Duration>,
 	/// Test only (`blip36-test-peer`): the hashes a test asked for room for with
 	/// `blip36_test_request_funding`, not the wallet (F12). The wallet signs their rounds as it
 	/// did before F12, so the seller's tests (F9, F10) can steer the request themselves.
@@ -478,6 +483,8 @@ impl OnTheFly {
 			seller_policy: RwLock::new(None),
 			#[cfg(feature = "blip36-test-peer")]
 			test_hold_asks: std::sync::atomic::AtomicBool::new(false),
+			#[cfg(feature = "blip36-test-peer")]
+			test_approval_age: Mutex::new(purchase::APPROVAL_MAX_AGE),
 			#[cfg(feature = "blip36-test-peer")]
 			test_hook_requests: Mutex::new(std::collections::HashSet::new()),
 			#[cfg(feature = "blip36-test-peer")]
@@ -1280,20 +1287,28 @@ impl OnTheFly {
 		};
 		// The policy is shown an ask once, and again only if it costs more than what it said
 		// yes to, or is of another type (review of the G7 wiring, B2: with 130 the fee is spent
-		// even if the payment never comes): a busy channel retries on every tick (review of
-		// F12, M3).
+		// even if the payment never comes), or its yes is `APPROVAL_MAX_AGE` old (ldk-node#147:
+		// the policy's inputs, a signed config or the time left, may have changed): a busy
+		// channel retries on every tick (review of F12, M3).
 		let cost_msat = ask.fee_msat.saturating_add(request.onchain_share_sat.saturating_mul(1000));
+		let now = std::time::Instant::now();
+		#[cfg(not(feature = "blip36-test-peer"))]
+		let max_age = purchase::APPROVAL_MAX_AGE;
+		#[cfg(feature = "blip36-test-peer")]
+		let max_age = *self.test_approval_age.lock().expect("lock");
 		if purchase::policy_to_be_asked(
 			self.rounds.approved(&payment_hash),
 			cost_msat,
 			payment_type,
+			now,
+			max_age,
 		) {
 			let policy = self.policy.lock().expect("lock").clone();
 			if !policy.map_or(false, |policy| policy(&request)) {
 				log_info!(self.logger, "The policy said no to asking for room for {}", hash);
 				return self.refuse_payment(&payment_hash, |o| o.busy_failure());
 			}
-			self.rounds.approve(&payment_hash, cost_msat, payment_type);
+			self.rounds.approve(&payment_hash, cost_msat, payment_type, now);
 		}
 		let funds = RequestFunds {
 			requested_sats: ask.requested_sats,
@@ -3077,6 +3092,11 @@ impl OnTheFly {
 	/// bLIP-36 4/7: shortens the wallet's deadline.
 	pub(crate) fn test_set_offer_deadline(&self, deadline: Duration) {
 		self.buyer.set_deadline(deadline);
+	}
+
+	/// ldk-node#147: the age a policy's yes holds for (review N1).
+	pub(crate) fn test_set_approval_age(&self, age: Duration) {
+		*self.test_approval_age.lock().expect("lock") = age;
 	}
 
 	/// bLIP-36 5/7: holds F12's asks (`true`) or lets them go.
