@@ -4432,6 +4432,29 @@ impl Node {
 		self.on_the_fly.owed().test_fail_saves(fail)
 	}
 
+	/// H7's N2: with `fail`, a payment that bought room is failed back when it becomes claimable,
+	/// not claimed: the purchase locks, and its payment is never received (`unpaid` for a 128,
+	/// `not_delivered` for a 130). Any other payment is claimed as usual.
+	pub fn blip36_test_fail_claimable(&self, fail: bool) {
+		self.on_the_fly.test_set_fail_claimable(fail)
+	}
+
+	/// H7's N2: with `hold`, a payment that bought room is left unclaimed when it becomes
+	/// claimable, neither claimed nor failed: its `PaymentClaimable` is replayed, and kept for the
+	/// next start, until this is let go. As a wallet whose run ended before it could claim.
+	pub fn blip36_test_hold_claimable(&self, hold: bool) {
+		self.on_the_fly.test_set_hold_claimable(hold)
+	}
+
+	/// H7's N2: with `blocked`, `peer` is disconnected and every connection with it, ours or
+	/// theirs, is refused at its `init` until it is let go, as if this node were offline to it.
+	pub fn blip36_test_block_peer(&self, peer: PublicKey, blocked: bool) {
+		self.on_the_fly.test_set_blocked(peer, blocked);
+		if blocked {
+			self.connection_manager.disconnect_peer(peer);
+		}
+	}
+
 	/// F13: with `paused`, the check of the fees owed against the channels (at start, every 5 s,
 	/// at `SpliceNegotiationFailed`) does nothing, so only the events move a record.
 	pub fn blip36_test_pause_owed_check(&self, paused: bool) {
