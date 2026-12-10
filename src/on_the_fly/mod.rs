@@ -909,6 +909,21 @@ impl OnTheFly {
 		checked
 	}
 
+	/// F14 at `PaymentClaimable`: notes what the check of `payment_hash` found. A claim notes the
+	/// record it pays ([`Self::note_claim`]); any other verdict drops an earlier note of the hash.
+	/// Kept, an attempt checked `Claim { paying: None }` (its record not yet locked) and failed
+	/// before its claim would leave `Some(None)`: a later claim with no `funding_fee` (not
+	/// bLIP-36's to check) would then mark nothing at `PaymentClaimed`, and a 130 received would
+	/// stay locked and read "paid, payment not received" at its deadline (H5 review, finding 3).
+	pub(crate) fn note_check(&self, payment_hash: PaymentHash, verdict: &claim::Verdict) {
+		match verdict {
+			claim::Verdict::Claim { paying, .. } => self.note_claim(payment_hash, *paying),
+			claim::Verdict::NotOnTheFly | claim::Verdict::Fail(_) => {
+				self.forget_claim(&payment_hash)
+			},
+		}
+	}
+
 	/// F14: a claim of `payment_hash` checked at `PaymentClaimable` pays the record of `paying`
 	/// (`None`: no record). See [`Self::claims`].
 	pub(crate) fn note_claim(&self, payment_hash: PaymentHash, paying: Option<bitcoin::Txid>) {
@@ -1527,8 +1542,15 @@ impl OnTheFly {
 				return Signing::Cancel;
 			},
 		};
-		// What the payment owes: the fee with 128; nothing with 130, whose fee the splice pays.
-		let owed_msat = if from_balance { 0 } else { fee_msat };
+		// The record carries the type signed for and the fee: owed from the payment with 128,
+		// nothing owed with 130, whose fee the splice pays (bitcoin-wallet#401: a 130 was saved as
+		// a 128 owing 0, its fee and type lost). The type is the request's, as signed.
+		let payment_type = if from_balance {
+			lightning::ln::liquidity_ads::PaymentType::FromChannelBalanceForFutureHtlc
+		} else {
+			lightning::ln::liquidity_ads::PaymentType::FromFutureHtlc
+		};
+		let payment_msat = amounts.iter().fold(0u64, |sum, a| sum.saturating_add(*a));
 		if let Err(e) = self
 			.owed
 			.save_provisional(
@@ -1536,7 +1558,9 @@ impl OnTheFly {
 				*funding_txid,
 				*channel_id,
 				*provider,
-				owed_msat,
+				payment_type,
+				fee_msat,
+				payment_msat,
 				max_cltv_expiry,
 				now_secs(),
 			)
@@ -3846,8 +3870,11 @@ mod tests {
 		let (first, later) = (Txid::from_byte_array([1; 32]), Txid::from_byte_array([2; 32]));
 		for txid in [first, later] {
 			let owed = on_the_fly.owed();
-			rt.block_on(owed.save_provisional(hash, txid, channel, provider, 5_000, 900, 1))
-				.unwrap();
+			let t128 = lightning::ln::liquidity_ads::PaymentType::FromFutureHtlc;
+			rt.block_on(
+				owed.save_provisional(hash, txid, channel, provider, t128, 5_000, 0, 900, 1),
+			)
+			.unwrap();
 			assert_eq!(rt.block_on(owed.locked(channel, txid, 2)).unwrap(), 1);
 		}
 		let state = |txid: Txid| {
@@ -3862,6 +3889,43 @@ mod tests {
 		assert_eq!(rt.block_on(on_the_fly.paid(hash)).unwrap(), 0);
 		assert_eq!(state(first), Some(owed::OwedState::Locked), "N2: the replay marks no other");
 		on_the_fly.forget_claim(&hash);
+		assert!(on_the_fly.claims.lock().unwrap().is_empty());
+	}
+
+	/// H5 review, finding 3: an attempt checked `Claim { paying: None }` (its 130's record not yet
+	/// locked) that failed before its claim leaves no note behind once the next attempt is
+	/// checked. The retry, with no `funding_fee` (`NotOnTheFly`), is claimed and marks the locked
+	/// 130 paid, so it never reads "paid, payment not received". Red without `note_check`'s drop:
+	/// the stale `Some(None)` marks nothing.
+	#[test]
+	fn a_claim_checked_after_a_stale_note_marks_its_locked_record_paid() {
+		use bitcoin::hashes::Hash;
+		use bitcoin::Txid;
+		let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+		let on_the_fly = OnTheFly::new(true, test_store(), logger());
+		let hash = PaymentHash([7; 32]);
+		let channel = ChannelId([1; 32]);
+		let provider = PublicKey::from_secret_key(
+			&bitcoin::secp256k1::Secp256k1::new(),
+			&bitcoin::secp256k1::SecretKey::from_slice(&[3; 32]).unwrap(),
+		);
+		let txid = Txid::from_byte_array([1; 32]);
+		let t130 = lightning::ln::liquidity_ads::PaymentType::FromChannelBalanceForFutureHtlc;
+		let owed = on_the_fly.owed();
+		rt.block_on(owed.save_provisional(hash, txid, channel, provider, t130, 5_000, 0, 900, 1))
+			.unwrap();
+		// The first attempt, checked before the lock, then failed back: never claimed.
+		on_the_fly.note_check(hash, &claim::Verdict::Claim { fee_msat: 0, paying: None });
+		assert_eq!(rt.block_on(owed.locked(channel, txid, 2)).unwrap(), 1);
+		// The retry carries no `funding_fee`: not bLIP-36's to check; claimed.
+		on_the_fly.note_check(hash, &claim::Verdict::NotOnTheFly);
+		assert_eq!(rt.block_on(on_the_fly.paid(hash)).unwrap(), 1, "the locked 130 is paid");
+		let record = owed.test_all().remove(0);
+		assert_eq!(record.state, owed::OwedState::Paid);
+		assert!(!record.not_received(10_000, false));
+		// A failed check drops a note too.
+		on_the_fly.note_check(hash, &claim::Verdict::Claim { fee_msat: 0, paying: Some(txid) });
+		on_the_fly.note_check(hash, &claim::Verdict::Fail(claim::Refusal::Overflow));
 		assert!(on_the_fly.claims.lock().unwrap().is_empty());
 	}
 }

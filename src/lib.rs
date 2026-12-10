@@ -182,6 +182,7 @@ pub use lsps_extension::{LspsExtensionHandler, LspsExtensionMessageKind};
 pub use message_handler::{
 	AppMessageHandler, APP_MESSAGES_FEATURE_BIT, APP_MESSAGE_TYPE, MAX_APP_MESSAGE_LEN,
 };
+pub use on_the_fly::owed::{OnTheFlyFeeRecord, OnTheFlyFeeState};
 pub use on_the_fly::purchase::{OnTheFlyFundingPolicy, OnTheFlyFundingRequest};
 pub use on_the_fly::seller::{SellerPolicy, SellerPolicyRequest};
 /// Blocknil patch (bLIP-36 4/8): test only (`blip36-test-peer`).
@@ -4439,7 +4440,9 @@ impl Node {
 				funding_txid,
 				channel_id,
 				counterparty_node_id,
+				lightning::ln::liquidity_ads::PaymentType::FromFutureHtlc,
 				fee_msat,
+				0,
 				max_cltv_expiry,
 				crate::held_payments::now_secs(),
 			))
@@ -4705,6 +4708,23 @@ impl Node {
 	/// The fee allowances given with [`Node::allow_provider_fee`] and not yet spent or lapsed.
 	pub fn provider_fee_allowances(&self) -> Vec<ProviderFeeAllowance> {
 		self.provider_fees.allowances()
+	}
+
+	/// Blocknil patch (bLIP-36 stage H H5, bitcoin-wallet#401): the wallet's bLIP-36 purchases
+	/// (F13's records), for its history: each with its payment type, its fee (taken from the
+	/// payment with 128, paid inside the splice with 130), the payment it was for, its state, and
+	/// whether it is "paid, payment not received", judged now against the best block and the
+	/// channels. A locked or paid record is kept for good (stage H decision 6); one whose round was
+	/// given up before the lock is gone, as nothing was paid.
+	pub fn on_the_fly_fee_records(&self) -> Vec<OnTheFlyFeeRecord> {
+		let records = self.on_the_fly.owed().all();
+		if records.is_empty() {
+			return Vec::new();
+		}
+		let height = self.channel_manager.current_best_block().height;
+		let open: std::collections::HashSet<lightning::ln::types::ChannelId> =
+			self.channel_manager.list_channels().iter().map(|c| c.channel_id).collect();
+		records.iter().map(|o| o.to_fee_record(height, open.contains(&o.channel_id))).collect()
 	}
 }
 
