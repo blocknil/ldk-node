@@ -25,7 +25,8 @@ use std::sync::{Arc, Mutex};
 use bitcoin::hashes::{sha256, Hash, HashEngine};
 use bitcoin::secp256k1::PublicKey;
 use bitcoin::Txid;
-use lightning::ln::liquidity_ads::RequestFunds;
+use lightning::ln::channelmanager::InterceptId;
+use lightning::ln::liquidity_ads::{PaymentType, RequestFunds};
 use lightning::ln::msgs::DecodeError;
 use lightning::ln::types::ChannelId;
 use lightning::types::payment::PaymentHash;
@@ -35,6 +36,7 @@ use lightning::{impl_writeable_tlv_based, impl_writeable_tlv_based_enum, io};
 
 use super::seller::PurchaseCounts;
 use super::store::NAMESPACE;
+use crate::held_payments::now_secs;
 use crate::hex_utils;
 use crate::logger::{log_error, log_info, LdkLogger, Logger};
 use crate::types::DynStore;
@@ -57,9 +59,10 @@ pub(crate) fn purchase_store_key(key: &PurchaseKey) -> String {
 	hex_utils::to_string(sha256::Hash::from_engine(engine).as_byte_array())
 }
 
-/// Where a purchase is. Moves forward only: `Signed`, `Locked`, then one final state.
+/// Blocknil patch (bLIP-36): where a purchase this provider sold is (exported as
+/// `OnTheFlyPurchaseState`). Moves forward only: `Signed`, `Locked`, then one final state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PurchaseState {
+pub enum PurchaseState {
 	/// Saved at the signing step: our signature may have left the node.
 	Signed,
 	/// The channel runs on the funding: the parts are to be relayed.
@@ -80,7 +83,8 @@ pub(crate) enum PurchaseState {
 }
 
 impl PurchaseState {
-	fn is_final(self) -> bool {
+	/// Whether it is final: it never changes again.
+	pub fn is_final(self) -> bool {
 		matches!(
 			self,
 			Self::Paid | Self::Unpaid | Self::Void | Self::Delivered | Self::NotDelivered
@@ -115,6 +119,56 @@ pub(crate) enum PurchaseEnd {
 	NotDelivered,
 }
 
+/// Blocknil patch (bLIP-36 stage H, H2 and H6): how a part of a purchase's payment ended, or
+/// where it is while the purchase is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnTheFlyPartEnd {
+	/// Kept here, not yet handed to the customer's channel (waiting for the lock).
+	Held,
+	/// Handed to the customer's channel; no outcome seen yet.
+	HandedOff,
+	/// The customer claimed it.
+	Settled {
+		/// What rust-lightning reported we kept of it: its share of the fee.
+		skimmed_fee_msat: u64,
+		/// Claimed from an on-chain transaction (`PaymentForwarded`'s `claim_from_onchain_tx`).
+		onchain: bool,
+	},
+	/// Failed back to the payer: before the hand-off (at the margin, or its round given up), or
+	/// after it.
+	Failed {
+		/// Ended at its expiry with no event seen (stage H decision 3).
+		by_backstop: bool,
+	},
+}
+
+impl_writeable_tlv_based_enum!(OnTheFlyPartEnd,
+	(0, Held) => {},
+	(2, HandedOff) => {},
+	(4, Settled) => { (0, skimmed_fee_msat, required), (2, onchain, required) },
+	(6, Failed) => { (0, by_backstop, required) },
+);
+
+/// Blocknil patch (bLIP-36 stage H, H2): one part of a purchase's payment, sold in its funding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OnTheFlyPurchasePart {
+	/// The payer's HTLC, as rust-lightning intercepted it.
+	pub intercept_id: InterceptId,
+	/// What the payer's HTLC carries to us.
+	pub amount_msat: u64,
+	/// Its share of the fee owed from the parts (F9's split): 0 with type 130.
+	pub fee_msat: u64,
+	/// Where it is, or how it ended.
+	pub end: OnTheFlyPartEnd,
+}
+
+impl_writeable_tlv_based!(OnTheFlyPurchasePart, {
+	(0, intercept_id, required),
+	(2, amount_msat, required),
+	(4, fee_msat, required),
+	(6, end, required),
+});
+
 /// One funding sold to a customer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Purchase {
@@ -138,12 +192,210 @@ pub(crate) struct Purchase {
 	/// policy's count of a customer's purchases in the last 24 hours (stage H, H9a rule 3).
 	/// 0 for a record written before the field.
 	pub(crate) created_at: u64,
+	/// Stage H (H2): the liquidity fee, in msat: the rate's fee at the signing step, then at the
+	/// lock the fee paid in the splice (type 130). 0 for a record written before the field.
+	pub(crate) liquidity_fee_msat: u64,
+	/// Stage H (H2): the customer's share of the splice's on-chain fee as its initiator
+	/// ([`super::seller::initiator_fee_share_sats`]), and what it paid of it (how much less
+	/// than its old balance plus what we added the new channel holds), both at the signing step.
+	pub(crate) buyer_onchain_target_sat: u64,
+	pub(crate) buyer_onchain_paid_sat: u64,
+	/// Stage H (H6): when it became `Locked`, and when it became final, in seconds since the
+	/// Unix epoch. Set once.
+	pub(crate) locked_at: Option<u64>,
+	pub(crate) final_at: Option<u64>,
+	/// Stage H (H2): the parts sold in its funding, from the signing step; their ends are saved
+	/// with its final state (while it is open, the relay's records hold them).
+	pub(crate) parts: Vec<OnTheFlyPurchasePart>,
 }
 
 impl Purchase {
 	pub(crate) fn key(&self) -> PurchaseKey {
 		(self.customer, self.funding_txid)
 	}
+
+	/// Stage H (H2, H6): as [`crate::Node::on_the_fly_purchases`] reports it. `live_parts`: its
+	/// parts as the relay's record holds them now (open purchases; `None` once that record no
+	/// longer sells this funding, or for a final one: then the saved parts); `funding`: where its
+	/// funding is in the customer's channel, for the customer's two messages.
+	pub(crate) fn report(
+		&self, live_parts: Option<Vec<OnTheFlyPurchasePart>>, funding: FundingSeen,
+	) -> OnTheFlyPurchase {
+		let parts = match live_parts {
+			Some(parts) if !self.state.is_final() && !parts.is_empty() => parts,
+			_ => self.parts.clone(),
+		};
+		let settled = parts.iter().any(|p| matches!(p.end, OnTheFlyPartEnd::Settled { .. }));
+		let delivered = match self.state {
+			PurchaseState::Signed | PurchaseState::Locked | PurchaseState::Void => None,
+			// A record written before the parts were: its state says it.
+			_ if self.parts.is_empty() => {
+				Some(matches!(self.state, PurchaseState::Paid | PurchaseState::Delivered))
+			},
+			_ => Some(settled),
+		};
+		let (their_tx_signatures, their_splice_locked, our_splice_locked) =
+			their_messages(self.state, funding);
+		OnTheFlyPurchase {
+			customer: self.customer,
+			funding_txid: self.funding_txid,
+			channel_id: self.channel_id,
+			payment_hash: self.payment_hash,
+			payment_type: if super::seller::paid_in_splice(&self.request) {
+				PaymentType::FromChannelBalanceForFutureHtlc
+			} else {
+				PaymentType::FromFutureHtlc
+			},
+			requested_sats: self.request.requested_sats,
+			sold_sats: self.sold_sats,
+			funding_feerate_per_kw: self.funding_feerate_per_kw,
+			fee_owed_msat: self.fee_owed_msat,
+			fee_collected_msat: self.fee_collected_msat,
+			state: self.state,
+			created_at: self.created_at,
+			liquidity_fee_msat: self.liquidity_fee_msat,
+			buyer_onchain_target_sat: self.buyer_onchain_target_sat,
+			buyer_onchain_paid_sat: self.buyer_onchain_paid_sat,
+			provider_covered_sat: self
+				.buyer_onchain_target_sat
+				.saturating_sub(self.buyer_onchain_paid_sat),
+			delivered,
+			locked_at: self.locked_at,
+			final_at: self.final_at,
+			parts_held: parts.iter().any(|p| p.end == OnTheFlyPartEnd::Held),
+			parts,
+			their_tx_signatures,
+			their_splice_locked,
+			our_splice_locked,
+		}
+	}
+}
+
+/// Stage H (H2, H6): of `all`, every purchase not yet final, and the final ones that ended at or
+/// after `since` (all of them with `None`; a final one written before `final_at` only then),
+/// newest first by `created_at`.
+pub(crate) fn newest_first(all: Vec<Purchase>, since: Option<u64>) -> Vec<Purchase> {
+	let mut kept: Vec<Purchase> = all
+		.into_iter()
+		.filter(|p| {
+			!p.state.is_final()
+				|| since.map_or(true, |since| p.final_at.is_some_and(|at| at >= since))
+		})
+		.collect();
+	kept.sort_by(|a, b| {
+		b.created_at.cmp(&a.created_at).then_with(|| b.funding_txid.cmp(&a.funding_txid))
+	});
+	kept
+}
+
+/// Stage H (H6): where a signed purchase's funding is in its customer's channel, as
+/// rust-lightning's public channel details show it (`splice_details`, the funding outpoint).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FundingSeen {
+	/// The channel runs on it: both `splice_locked` are in (the splice was promoted).
+	Promoted,
+	/// A candidate fully signed (`SpliceCandidateStatus::Negotiated`): both `tx_signatures` are
+	/// in; it waits for its confirmations and the two `splice_locked`. `ours_sent`: we sent our
+	/// `splice_locked` for it (`ConfirmedSpliceCandidate::splice_locked_sent`).
+	Negotiated { ours_sent: bool },
+	/// A candidate whose signatures are being exchanged (`AwaitingSignatures`).
+	AwaitingSignatures,
+	/// Not in the channel (no such channel, or no such candidate).
+	Absent,
+}
+
+/// Stage H (H6, the coordinator's option A): whether the customer's `tx_signatures` and its
+/// `splice_locked` for the purchase's funding are in, derived from rust-lightning's public
+/// splice details with no fork change. `tx_signatures`: the candidate is `Negotiated` (both
+/// sides' are in) or promoted. `splice_locked`: promoted (both sides' are in).
+///
+/// **One case isn't exact:** a customer's `splice_locked` that arrives before ours (before our
+/// own confirmations) is not shown: `false` until ours is sent and the splice is promoted.
+/// Nothing waits on the customer then, as we wait for our own confirmations, so H6, which wakes
+/// a customer we wait on, never reads that case. Once both are in it reads `true`.
+///
+/// A locked purchase, and one final after its lock, has both (the funding locked). A void one
+/// has neither: its funding never happened.
+///
+/// Returns the customer's `tx_signatures`, its `splice_locked`, and our own `splice_locked`.
+pub(crate) fn their_messages(state: PurchaseState, funding: FundingSeen) -> (bool, bool, bool) {
+	match state {
+		PurchaseState::Void => (false, false, false),
+		PurchaseState::Signed => match funding {
+			FundingSeen::Promoted => (true, true, true),
+			FundingSeen::Negotiated { ours_sent } => (true, false, ours_sent),
+			FundingSeen::AwaitingSignatures | FundingSeen::Absent => (false, false, false),
+		},
+		_ => (true, true, true),
+	}
+}
+
+/// Blocknil patch (bLIP-36 stage H, H2 and H6): one funding this provider sold, as
+/// [`crate::Node::on_the_fly_purchases`] reports it. Read-only: the provider's books.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OnTheFlyPurchase {
+	/// The customer it was sold to.
+	pub customer: PublicKey,
+	/// The splice that added the funds: the purchase's key, with `customer`.
+	pub funding_txid: Txid,
+	/// The customer's channel it was spliced into.
+	pub channel_id: ChannelId,
+	/// The payment the funds were bought for.
+	pub payment_hash: PaymentHash,
+	/// 128 (`FromFutureHtlc`: the fee is taken from the payment) or 130
+	/// (`FromChannelBalanceForFutureHtlc`: paid in the splice from the customer's balance).
+	pub payment_type: PaymentType,
+	/// What the customer asked for.
+	pub requested_sats: u64,
+	/// What we added to the channel (at least what was asked for).
+	pub sold_sats: u64,
+	/// The splice's feerate.
+	pub funding_feerate_per_kw: u32,
+	/// The fee owed from the payment's parts: 0 with type 130.
+	pub fee_owed_msat: u64,
+	/// The fee collected: with 128 what the relay collected, set when it ends; with 130 the fee
+	/// paid in the splice, set at the lock.
+	pub fee_collected_msat: Option<u64>,
+	/// Where it is.
+	pub state: PurchaseState,
+	/// When it was signed, in seconds since the Unix epoch (0 for a record written before).
+	pub created_at: u64,
+	/// The liquidity fee: the rate's fee from the signing step, final at the lock (with 130 the
+	/// fee paid in the splice). 0 for a record written before the field.
+	pub liquidity_fee_msat: u64,
+	/// The customer's share of the splice's on-chain fee, as its initiator. From the signing
+	/// step.
+	pub buyer_onchain_target_sat: u64,
+	/// What the customer paid of that share. From the signing step.
+	pub buyer_onchain_paid_sat: u64,
+	/// What we covered of that share: `target - paid`, never below 0.
+	pub provider_covered_sat: u64,
+	/// Once it ended after the lock: whether a part settled (claimed). `None` while open, and
+	/// for a void purchase.
+	pub delivered: Option<bool>,
+	/// When it locked, in seconds since the Unix epoch.
+	pub locked_at: Option<u64>,
+	/// When it ended (became final), in seconds since the Unix epoch.
+	pub final_at: Option<u64>,
+	/// The parts sold in its funding: live while it is open, as saved once it ended.
+	pub parts: Vec<OnTheFlyPurchasePart>,
+	/// Whether a part is still held here, not yet handed to the customer's channel.
+	pub parts_held: bool,
+	/// Whether the customer's `tx_signatures` for its splice is in: the splice is fully signed
+	/// (`SpliceCandidateStatus::Negotiated`) or already the channel's funding. Derived from
+	/// rust-lightning's public channel details.
+	pub their_tx_signatures: bool,
+	/// Whether the customer's `splice_locked` for its funding is in: the channel runs on the
+	/// funding (both sides' are in). **One case isn't exact:** a customer's `splice_locked` that
+	/// arrives before ours (before our own confirmations) reads `false` until ours is sent and the
+	/// splice is promoted. Nothing waits on the customer then (we wait for our own
+	/// confirmations), so "waiting on the customer's `splice_locked`", read as
+	/// `our_splice_locked && !their_splice_locked`, is exact.
+	pub their_splice_locked: bool,
+	/// Whether we sent our own `splice_locked` for its funding (our confirmations reached), from
+	/// rust-lightning's public channel details. Beside [`Self::their_splice_locked`], it tells
+	/// waiting on the customer from waiting on our own confirmations.
+	pub our_splice_locked: bool,
 }
 
 impl_writeable_tlv_based!(Purchase, {
@@ -159,6 +411,13 @@ impl_writeable_tlv_based!(Purchase, {
 	(16, state, required),
 	// Stage H (H9a rule 3): odd, so an older reader skips it.
 	(17, created_at, (default_value, 0u64)),
+	// Stage H (H2, H6): odd, so F9's and G7's records read unchanged.
+	(19, liquidity_fee_msat, (default_value, 0u64)),
+	(21, buyer_onchain_target_sat, (default_value, 0u64)),
+	(23, buyer_onchain_paid_sat, (default_value, 0u64)),
+	(25, locked_at, option),
+	(27, final_at, option),
+	(29, parts, optional_vec),
 });
 
 fn decode(bytes: &[u8]) -> Result<Purchase, DecodeError> {
@@ -308,15 +567,19 @@ impl Purchases {
 	}
 
 	/// The channel runs on the purchase's funding: `Signed` becomes `Locked`, with
-	/// `fee_collected_msat` if given (type 130, G7: the fee paid in the splice). Whether it moved.
+	/// `fee_collected_msat` if given (type 130, G7: the fee paid in the splice, which is then its
+	/// final liquidity fee), at `locked_at` (H6). Whether it moved.
 	pub(crate) async fn lock(&self, key: &PurchaseKey, fee_collected_msat: Option<u64>) -> bool {
+		let now = now_secs();
 		self.change(key, |p| {
 			let moves = p.state == PurchaseState::Signed;
 			if moves {
 				p.state = PurchaseState::Locked;
-				if fee_collected_msat.is_some() {
-					p.fee_collected_msat = fee_collected_msat;
+				if let Some(fee_msat) = fee_collected_msat {
+					p.fee_collected_msat = Some(fee_msat);
+					p.liquidity_fee_msat = fee_msat;
 				}
+				p.locked_at.get_or_insert(now);
 			}
 			moves
 		})
@@ -325,10 +588,14 @@ impl Purchases {
 
 	/// Ends the purchase at `key`, once: `Paid` or `Unpaid` (128), `Delivered` or `NotDelivered`
 	/// (130, G7) from `Locked`, `Void` from `Signed`.
-	/// Any other move is refused (a final state is never changed). Whether it ended here.
+	/// Any other move is refused (a final state is never changed). Whether it ended here. Saved
+	/// with it (H2, H6): `final_at`, and each part's end from `part_ends` (a part it doesn't name
+	/// was failed back with the round: `Failed`).
 	pub(crate) async fn end(
 		&self, key: &PurchaseKey, end: PurchaseEnd, fee_collected_msat: Option<u64>,
+		part_ends: &[(InterceptId, OnTheFlyPartEnd)],
 	) -> bool {
+		let now = now_secs();
 		let ended = self
 			.change(key, |p| {
 				let state = match (p.state, end) {
@@ -343,6 +610,17 @@ impl Purchases {
 				};
 				p.state = state;
 				p.fee_collected_msat = fee_collected_msat;
+				p.final_at = Some(now);
+				for part in &mut p.parts {
+					part.end = part_ends
+						.iter()
+						.find(|(id, _)| *id == part.intercept_id)
+						.map(|(_, end)| *end)
+						.filter(|end| {
+							!matches!(end, OnTheFlyPartEnd::Held | OnTheFlyPartEnd::HandedOff)
+						})
+						.unwrap_or(OnTheFlyPartEnd::Failed { by_backstop: false });
+				}
 				true
 			})
 			.await;
@@ -397,6 +675,11 @@ impl Purchases {
 	#[cfg(test)]
 	pub(crate) fn get(&self, key: &PurchaseKey) -> Option<Purchase> {
 		self.records.lock().expect("lock").get(key).cloned()
+	}
+
+	/// Every purchase (stage H, H2: [`crate::Node::on_the_fly_purchases`]), from memory.
+	pub(crate) fn all(&self) -> Vec<Purchase> {
+		self.records.lock().expect("lock").values().cloned().collect()
 	}
 
 	/// Test only: every purchase, by funding txid.
@@ -482,6 +765,12 @@ mod tests {
 			fee_collected_msat: None,
 			state: PurchaseState::Signed,
 			created_at: NOW,
+			liquidity_fee_msat: 0,
+			buyer_onchain_target_sat: 0,
+			buyer_onchain_paid_sat: 0,
+			locked_at: None,
+			final_at: None,
+			parts: Vec::new(),
 		}
 	}
 
@@ -497,13 +786,20 @@ mod tests {
 			let p = purchase(1, 7);
 			rt.block_on(first.save_signed(p.clone())).unwrap();
 			assert!(rt.block_on(first.lock(&p.key(), None)));
-			assert!(rt.block_on(first.end(&p.key(), PurchaseEnd::Paid, Some(2_600_000))));
+			assert!(rt.block_on(first.end(&p.key(), PurchaseEnd::Paid, Some(2_600_000), &[])));
 			let second = purchases(&store);
 			rt.block_on(second.load()).unwrap();
 			let read = second.get(&p.key()).unwrap();
 			assert_eq!(
 				read,
-				Purchase { state: PurchaseState::Paid, fee_collected_msat: Some(2_600_000), ..p }
+				Purchase {
+					state: PurchaseState::Paid,
+					fee_collected_msat: Some(2_600_000),
+					// Stage H (H6): set at the lock and at the end, checked on their own below.
+					locked_at: read.locked_at,
+					final_at: read.final_at,
+					..p
+				}
 			);
 		});
 	}
@@ -521,7 +817,7 @@ mod tests {
 			for p in [&d, &n] {
 				rt.block_on(ps.save_signed(p.clone())).unwrap();
 				assert!(
-					!rt.block_on(ps.end(&p.key(), PurchaseEnd::Delivered, Some(5))),
+					!rt.block_on(ps.end(&p.key(), PurchaseEnd::Delivered, Some(5), &[])),
 					"locked first"
 				);
 				assert!(rt.block_on(ps.lock(&p.key(), Some(5))));
@@ -532,9 +828,12 @@ mod tests {
 				ps.counts(&customer, NOW),
 				PurchaseCounts { open: 2, unpaid: 0, last_day: 2 }
 			);
-			assert!(rt.block_on(ps.end(&d.key(), PurchaseEnd::Delivered, Some(5))));
-			assert!(rt.block_on(ps.end(&n.key(), PurchaseEnd::NotDelivered, Some(5))));
-			assert!(!rt.block_on(ps.end(&d.key(), PurchaseEnd::NotDelivered, Some(5))), "final");
+			assert!(rt.block_on(ps.end(&d.key(), PurchaseEnd::Delivered, Some(5), &[])));
+			assert!(rt.block_on(ps.end(&n.key(), PurchaseEnd::NotDelivered, Some(5), &[])));
+			assert!(
+				!rt.block_on(ps.end(&d.key(), PurchaseEnd::NotDelivered, Some(5), &[])),
+				"final"
+			);
 			assert_eq!(ps.get(&d.key()).unwrap().state, PurchaseState::Delivered);
 			assert_eq!(ps.get(&n.key()).unwrap().state, PurchaseState::NotDelivered);
 			assert_eq!(
@@ -595,18 +894,27 @@ mod tests {
 			let p = purchase(1, 7);
 			let key = p.key();
 			rt.block_on(ps.save_signed(p.clone())).unwrap();
-			assert!(!rt.block_on(ps.end(&key, PurchaseEnd::Paid, None)), "not before the lock");
-			assert!(!rt.block_on(ps.end(&key, PurchaseEnd::Unpaid, None)), "not before the lock");
+			assert!(
+				!rt.block_on(ps.end(&key, PurchaseEnd::Paid, None, &[])),
+				"not before the lock"
+			);
+			assert!(
+				!rt.block_on(ps.end(&key, PurchaseEnd::Unpaid, None, &[])),
+				"not before the lock"
+			);
 			assert!(rt.block_on(ps.lock(&key, None)));
 			assert!(!rt.block_on(ps.lock(&key, None)), "once");
-			assert!(!rt.block_on(ps.end(&key, PurchaseEnd::Void, None)), "never after the lock");
-			assert!(rt.block_on(ps.end(&key, PurchaseEnd::Unpaid, Some(0))));
-			assert!(!rt.block_on(ps.end(&key, PurchaseEnd::Paid, Some(1))), "final once");
+			assert!(
+				!rt.block_on(ps.end(&key, PurchaseEnd::Void, None, &[])),
+				"never after the lock"
+			);
+			assert!(rt.block_on(ps.end(&key, PurchaseEnd::Unpaid, Some(0), &[])));
+			assert!(!rt.block_on(ps.end(&key, PurchaseEnd::Paid, Some(1), &[])), "final once");
 			assert_eq!(ps.get(&key).unwrap().state, PurchaseState::Unpaid);
 
 			let v = purchase(1, 8);
 			rt.block_on(ps.save_signed(v.clone())).unwrap();
-			assert!(rt.block_on(ps.end(&v.key(), PurchaseEnd::Void, None)));
+			assert!(rt.block_on(ps.end(&v.key(), PurchaseEnd::Void, None, &[])));
 			assert!(!rt.block_on(ps.lock(&v.key(), None)), "a void one never locks");
 
 			let mut again = purchase(1, 8);
@@ -676,13 +984,13 @@ mod tests {
 					1 => assert!(rt.block_on(ps.lock(&p.key(), None))),
 					2 => {
 						assert!(rt.block_on(ps.lock(&p.key(), None)));
-						assert!(rt.block_on(ps.end(&p.key(), PurchaseEnd::Unpaid, None)));
+						assert!(rt.block_on(ps.end(&p.key(), PurchaseEnd::Unpaid, None, &[])));
 					},
 					3 => {
 						assert!(rt.block_on(ps.lock(&p.key(), None)));
-						assert!(rt.block_on(ps.end(&p.key(), PurchaseEnd::Paid, Some(1))));
+						assert!(rt.block_on(ps.end(&p.key(), PurchaseEnd::Paid, Some(1), &[])));
 					},
-					4 => assert!(rt.block_on(ps.end(&p.key(), PurchaseEnd::Void, None))),
+					4 => assert!(rt.block_on(ps.end(&p.key(), PurchaseEnd::Void, None, &[]))),
 					_ => {},
 				}
 			}
@@ -717,10 +1025,10 @@ mod tests {
 			let paid = at(4, NOW - 60);
 			rt.block_on(ps.save_signed(paid.clone())).unwrap();
 			assert!(rt.block_on(ps.lock(&paid.key(), None)));
-			assert!(rt.block_on(ps.end(&paid.key(), PurchaseEnd::Paid, Some(1))));
+			assert!(rt.block_on(ps.end(&paid.key(), PurchaseEnd::Paid, Some(1), &[])));
 			let void = at(5, NOW - 60);
 			rt.block_on(ps.save_signed(void.clone())).unwrap();
-			assert!(rt.block_on(ps.end(&void.key(), PurchaseEnd::Void, None)));
+			assert!(rt.block_on(ps.end(&void.key(), PurchaseEnd::Void, None, &[])));
 			assert_eq!(ps.counts(&customer(1), NOW).last_day, 3, "24 h ago out, void out");
 			assert_eq!(ps.counts(&customer(1), NOW + SECS_PER_DAY).last_day, 0);
 			// Read back after a restart, with the time it was saved.
@@ -729,5 +1037,174 @@ mod tests {
 			assert_eq!(read.counts(&customer(1), NOW), ps.counts(&customer(1), NOW));
 			assert_eq!(read.get(&paid.key()).unwrap().created_at, NOW - 60);
 		});
+	}
+
+	fn part(byte: u8, fee_msat: u64) -> OnTheFlyPurchasePart {
+		OnTheFlyPurchasePart {
+			intercept_id: InterceptId([byte; 32]),
+			amount_msat: 100_000_000,
+			fee_msat,
+			end: OnTheFlyPartEnd::Held,
+		}
+	}
+
+	fn h2(p: Purchase) -> Purchase {
+		Purchase {
+			liquidity_fee_msat: 2_600_000,
+			buyer_onchain_target_sat: 152,
+			buyer_onchain_paid_sat: 140,
+			parts: vec![part(1, 1_300_000), part(2, 1_300_000)],
+			..p
+		}
+	}
+
+	/// Stage H (H2, H6): the new fields read back after a restart, the times set once each, and
+	/// each part's end saved with the final state; a part not named ends `Failed`.
+	#[test]
+	fn the_stage_h_fields_read_back_after_a_restart_and_the_times_are_set_once() {
+		within(|| {
+			let rt = runtime();
+			let store = store();
+			let first = purchases(&store);
+			let p = h2(purchase(1, 7));
+			rt.block_on(first.save_signed(p.clone())).unwrap();
+			let before = now_secs();
+			assert!(rt.block_on(first.lock(&p.key(), None)));
+			let locked_at = first.get(&p.key()).unwrap().locked_at.unwrap();
+			assert!(locked_at >= before);
+			assert!(!rt.block_on(first.lock(&p.key(), None)), "locked once");
+			let settled = OnTheFlyPartEnd::Settled { skimmed_fee_msat: 1_300_000, onchain: true };
+			let ends = [(InterceptId([1; 32]), settled), (InterceptId([9; 32]), settled)];
+			assert!(rt.block_on(first.end(&p.key(), PurchaseEnd::Unpaid, Some(1_300_000), &ends)));
+			let final_at = first.get(&p.key()).unwrap().final_at.unwrap();
+			assert!(!rt.block_on(first.end(&p.key(), PurchaseEnd::Paid, Some(1), &[])), "final");
+
+			let second = purchases(&store);
+			rt.block_on(second.load()).unwrap();
+			let read = second.get(&p.key()).unwrap();
+			assert_eq!(read.locked_at, Some(locked_at));
+			assert_eq!(read.final_at, Some(final_at));
+			assert_eq!(read.liquidity_fee_msat, 2_600_000);
+			assert_eq!((read.buyer_onchain_target_sat, read.buyer_onchain_paid_sat), (152, 140));
+			assert_eq!(read.parts[0].end, settled);
+			assert_eq!(read.parts[1].end, OnTheFlyPartEnd::Failed { by_backstop: false });
+			assert_eq!(read.parts[1].fee_msat, 1_300_000);
+		});
+	}
+
+	/// Stage H (H2): with 130 the fee paid in the splice, given at the lock, is the final
+	/// liquidity fee.
+	#[test]
+	fn a_130s_fee_at_the_lock_is_its_final_liquidity_fee() {
+		within(|| {
+			let rt = runtime();
+			let ps = purchases(&store());
+			let p = h2(purchase(1, 7));
+			rt.block_on(ps.save_signed(p.clone())).unwrap();
+			assert!(rt.block_on(ps.lock(&p.key(), Some(2_700_000))));
+			assert_eq!(ps.get(&p.key()).unwrap().liquidity_fee_msat, 2_700_000);
+		});
+	}
+
+	/// Stage H (H2, H6): open purchases whatever `since`; final ones only from `since` (all with
+	/// `None`; one with no `final_at`, written before it, only then); newest first.
+	#[test]
+	fn open_purchases_come_back_whatever_since_and_final_ones_only_from_since_newest_first() {
+		let at = |txid: u8, created_at, state, final_at| Purchase {
+			created_at,
+			state,
+			final_at,
+			..purchase(1, txid)
+		};
+		let all = vec![
+			at(1, NOW - 50, PurchaseState::Signed, None),
+			at(2, NOW - 40, PurchaseState::Paid, Some(NOW - 30)),
+			at(3, NOW - 20, PurchaseState::Void, Some(NOW - 10)),
+			at(4, NOW - 60, PurchaseState::Locked, None),
+			at(5, NOW - 70, PurchaseState::Unpaid, None),
+		];
+		let txids = |kept: Vec<Purchase>| -> Vec<u8> {
+			kept.iter().map(|p| p.funding_txid.to_byte_array()[0]).collect()
+		};
+		assert_eq!(txids(newest_first(all.clone(), None)), vec![3, 2, 1, 4, 5]);
+		assert_eq!(txids(newest_first(all.clone(), Some(NOW - 30))), vec![3, 2, 1, 4]);
+		assert_eq!(txids(newest_first(all.clone(), Some(NOW - 29))), vec![3, 1, 4]);
+		assert_eq!(txids(newest_first(all, Some(NOW))), vec![1, 4]);
+	}
+
+	/// Stage H (H6, option A): the customer's two messages and our `splice_locked`, from where
+	/// the funding is in its channel, including the one case that isn't exact: its
+	/// `splice_locked` before ours, which reads `false` (nothing waits on it then).
+	#[test]
+	fn the_customers_messages_follow_the_funding_in_its_channel() {
+		use FundingSeen::*;
+		use PurchaseState::*;
+		let cases = [
+			(Signed, Absent, (false, false, false)),
+			(Signed, AwaitingSignatures, (false, false, false)),
+			// Fully signed, our confirmations not reached: theirs may be in already, unseen.
+			(Signed, Negotiated { ours_sent: false }, (true, false, false)),
+			// Ours sent, not promoted: waiting on the customer's `splice_locked`.
+			(Signed, Negotiated { ours_sent: true }, (true, false, true)),
+			(Signed, Promoted, (true, true, true)),
+			(Locked, Absent, (true, true, true)),
+			(Paid, Absent, (true, true, true)),
+			(NotDelivered, Absent, (true, true, true)),
+			(Void, Promoted, (false, false, false)),
+		];
+		for (state, seen, expected) in cases {
+			assert_eq!(their_messages(state, seen), expected, "{:?} {:?}", state, seen);
+		}
+	}
+
+	/// Stage H (H2): the report's derived fields: the type, what we covered (never below 0),
+	/// `delivered`, `parts_held`, and the live parts while open.
+	#[test]
+	fn the_report_derives_type_cover_delivered_and_held_parts() {
+		let p = h2(purchase(1, 7));
+		let open = p.report(None, FundingSeen::Absent);
+		assert_eq!(open.payment_type, PaymentType::FromFutureHtlc);
+		assert_eq!(open.provider_covered_sat, 12);
+		assert_eq!(open.delivered, None);
+		assert!(open.parts_held, "saved parts, held");
+
+		let handed = |end| OnTheFlyPurchasePart { end, ..part(1, 1_300_000) };
+		let live = vec![handed(OnTheFlyPartEnd::HandedOff)];
+		let open = p.report(Some(live.clone()), FundingSeen::Absent);
+		assert_eq!(open.parts, live, "live parts while open");
+		assert!(!open.parts_held);
+
+		let overpaid = Purchase { buyer_onchain_paid_sat: 200, ..p.clone() };
+		assert_eq!(overpaid.report(None, FundingSeen::Absent).provider_covered_sat, 0);
+
+		let settled = OnTheFlyPartEnd::Settled { skimmed_fee_msat: 1, onchain: false };
+		let ended = |state, ends: &[OnTheFlyPartEnd]| Purchase {
+			state,
+			parts: ends.iter().map(|end| handed(*end)).collect(),
+			..p.clone()
+		};
+		let failed = OnTheFlyPartEnd::Failed { by_backstop: true };
+		let report = |p: Purchase| p.report(Some(live.clone()), FundingSeen::Absent);
+		assert_eq!(report(ended(PurchaseState::Unpaid, &[settled, failed])).delivered, Some(true));
+		assert_eq!(report(ended(PurchaseState::NotDelivered, &[failed])).delivered, Some(false));
+		assert_eq!(report(ended(PurchaseState::Void, &[failed])).delivered, None);
+		let saved = report(ended(PurchaseState::Unpaid, &[failed]));
+		assert_eq!(saved.parts[0].end, failed, "a final purchase reports its saved parts");
+		// A record written before the parts: its state says it.
+		assert_eq!(report(ended(PurchaseState::Delivered, &[])).delivered, Some(true));
+
+		let p130 = Purchase {
+			request: RequestFunds {
+				payment_details: PaymentDetails::FromChannelBalanceForFutureHtlc {
+					payment_hashes: vec![PaymentHash([4; 32])],
+				},
+				..p.request.clone()
+			},
+			..p
+		};
+		assert_eq!(
+			p130.report(None, FundingSeen::Absent).payment_type,
+			PaymentType::FromChannelBalanceForFutureHtlc
+		);
 	}
 }

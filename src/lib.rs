@@ -184,6 +184,9 @@ pub use message_handler::{
 };
 pub use on_the_fly::owed::{OnTheFlyFeeRecord, OnTheFlyFeeState};
 pub use on_the_fly::purchase::{OnTheFlyFundingPolicy, OnTheFlyFundingRequest};
+pub use on_the_fly::purchases::{
+	OnTheFlyPartEnd, OnTheFlyPurchase, OnTheFlyPurchasePart, PurchaseState as OnTheFlyPurchaseState,
+};
 pub use on_the_fly::seller::{SellerPolicy, SellerPolicyRequest};
 /// Blocknil patch (bLIP-36 4/8): test only (`blip36-test-peer`).
 #[cfg(feature = "blip36-test-peer")]
@@ -4708,6 +4711,15 @@ impl Node {
 	/// The fee allowances given with [`Node::allow_provider_fee`] and not yet spent or lapsed.
 	pub fn provider_fee_allowances(&self) -> Vec<ProviderFeeAllowance> {
 		self.provider_fees.allowances()
+	}
+
+	/// Blocknil patch (bLIP-36 stage H, H2 and H6): this provider's bLIP-36 purchases, newest
+	/// first: every purchase not yet final, and the final ones whose `final_at` is at or after
+	/// `since` (all of them with `None`). Times are seconds since the Unix epoch. A read of
+	/// memory and of rust-lightning's channel details: no store read, no network. Empty on a node
+	/// that sells none.
+	pub fn on_the_fly_purchases(&self, since: Option<u64>) -> Vec<OnTheFlyPurchase> {
+		self.on_the_fly.purchases_report(since, &self.channel_manager.list_channels())
 	}
 
 	/// Blocknil patch (bLIP-36 stage H H5, bitcoin-wallet#401): the wallet's bLIP-36 purchases

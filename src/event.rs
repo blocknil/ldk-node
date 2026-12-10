@@ -2797,8 +2797,9 @@ where
 				// Blocknil patch (bLIP-36 F10): a relayed part of a purchase is credited by identity
 				// (the payer's HTLC named in `prev_htlcs`, stage H decision 3), once. Its record is
 				// saved before the event is done; replayed if it can't be (F9 checkpoint item 1).
+				// Whether it was claimed on chain goes with it (stage H, H2).
 				self.on_the_fly
-					.forwarded(&prev_htlcs, skimmed_fee_msat)
+					.forwarded(&prev_htlcs, skimmed_fee_msat, claim_from_onchain_tx)
 					.await
 					.map_err(|_| ReplayEvent())?;
 
