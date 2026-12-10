@@ -1271,6 +1271,30 @@ impl OnTheFly {
 		let estimate = context.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding);
 		let feerate = purchase::bid_feerate(estimate);
 		let feerate_per_kw = feerate.to_sat_per_kwu().min(u32::MAX as u64) as u32;
+		// bLIP-36 2/2: after a cancel for our feerate, never the same bid again (the seller's
+		// estimate moves only at its next fee update), and on a claim-only node one new
+		// estimate only (`may_ask_after_feerate_cancel`).
+		if let Some((cancelled_bid, cancels, asks)) = self.rounds.feerate_cancelled(&payment_hash) {
+			if !purchase::may_ask_after_feerate_cancel(
+				cancelled_bid,
+				cancels,
+				asks,
+				feerate_per_kw,
+				context.claim_only,
+			) {
+				log_info!(
+					self.logger,
+					"Not asking our provider for room for {} again: our bid {} was cancelled for its feerate ({} time(s), {} ask(s)), now {}",
+					hash,
+					cancelled_bid,
+					cancels,
+					asks,
+					feerate_per_kw
+				);
+				// bLIP-36 lines 216-217, and design §10 N: `temporary_node_failure`.
+				return self.refuse_payment(&payment_hash, |o| o.busy_failure());
+			}
+		}
 		let rates = cm.peer_will_fund_rates(&provider);
 		let ask = match purchase::plan(
 			rates.as_ref(),
@@ -1420,6 +1444,7 @@ impl OnTheFly {
 				return false;
 			},
 		};
+		self.rounds.bidding(&payment_hash, feerate_per_kw);
 		// Locktime 0 (design §7 F12 step 7).
 		match cm.funding_contributed(&channel.channel_id, &provider, contribution, Some(0)) {
 			Ok(()) => {
@@ -1796,9 +1821,28 @@ impl OnTheFly {
 		}
 		// G7: whether the provider refused us for our balance (its item 8a's reason).
 		let for_balance = msg.reason == seller::Reason::CantPayFromBalance.text().as_bytes();
+		// bLIP-36 2/2: or for our feerate (its item 10).
+		let for_feerate = msg.reason == seller::Reason::Feerate.text().as_bytes();
 		if let Some(payment_hash) =
 			self.rounds.cancelled(&msg.channel_id, &msg.payment_hashes, for_balance)
 		{
+			if for_feerate {
+				let before = self.rounds.cancelled_for_feerate(&payment_hash);
+				// A claim-only node asks the application for a new estimate once per round:
+				// back to `Unset`, so `needs_channel_funding_fee_rate` says so and the wait
+				// counts again.
+				let claim_only = self.context.get().map_or(false, |c| c.claim_only);
+				if claim_only && before == 0 {
+					*self.claim_only_feerate.lock().expect("lock") =
+						crate::fee_estimator::ClaimOnlyFeerate::Unset;
+					self.rounds.restart_feerate_wait(&payment_hash);
+				}
+				log_info!(
+					self.logger,
+					"Our provider cancelled the funding for {} for its feerate",
+					crate::hex_utils::to_string(&payment_hash.0)
+				);
+			}
 			log_info!(
 				self.logger,
 				"Our provider cancelled the funding for {}; taking our request back",
@@ -1882,6 +1926,8 @@ impl OnTheFly {
 				);
 			}
 		}
+		// bLIP-36 2/2: the tick lets rounds paced after a cancel ask again.
+		self.rounds.tick();
 		sent |= self.ask_ready();
 		if sent {
 			self.process_events();
