@@ -3199,13 +3199,15 @@ fn will_fund_rates(config: &Config) -> Option<lightning::ln::liquidity_ads::Will
 			funding_fee_base_sat: rate.funding_fee_base_sat,
 			channel_creation_fee_sat: rate.channel_creation_fee_sat,
 		}],
-		// bLIP-36 F8: the fee from the payment (128) only, the one type stage F sells (stage F
-		// design §F8 item 1, §10 K). rust-lightning (G4b) sells every type it is shown here, and
-		// a type we list and then reject is not "supported". G7 adds 130 (the fee from the
-		// channel's balance) with its own checks. Not 0 (a purchase paid with no payment, which
-		// bLIP-36 doesn't need), and not 129, which needs the preimage before the money is
-		// there.
-		payment_types: PaymentTypes::new(&[PaymentType::FromFutureHtlc]),
+		// bLIP-36: the fee from the payment (128, stage F) and from the channel's balance (130,
+		// stage G's G7, with its own checks in `on_the_fly::seller::decide`). rust-lightning
+		// (G4b) sells every type it is shown here, and a type we list and then reject is not
+		// "supported". Not 0 (a purchase paid with no payment, which bLIP-36 doesn't need), and
+		// not 129, which needs the preimage before the money is there.
+		payment_types: PaymentTypes::new(&[
+			PaymentType::FromFutureHtlc,
+			PaymentType::FromChannelBalanceForFutureHtlc,
+		]),
 	})
 }
 
@@ -3547,9 +3549,16 @@ mod tests {
 				channel_creation_fee_sat: 9,
 			}]
 		);
-		// Type 128 only until G7 (stage F design §F8 item 1).
-		assert_eq!(rates.payment_types, PaymentTypes::new(&[PaymentType::FromFutureHtlc]));
-		assert!(!rates.payment_types.supports(PaymentType::FromChannelBalanceForFutureHtlc));
+		// Types 128 and 130 (stage G design G7), not 0.
+		assert_eq!(
+			rates.payment_types,
+			PaymentTypes::new(&[
+				PaymentType::FromFutureHtlc,
+				PaymentType::FromChannelBalanceForFutureHtlc
+			])
+		);
+		assert!(rates.payment_types.supports(PaymentType::FromFutureHtlc));
+		assert!(rates.payment_types.supports(PaymentType::FromChannelBalanceForFutureHtlc));
 		assert!(!rates.payment_types.supports(PaymentType::FromChannelBalance));
 	}
 }

@@ -33,6 +33,7 @@ pub(crate) mod funding_fee;
 pub(crate) mod manager_writes;
 pub(crate) mod msgs;
 pub(crate) mod owed;
+pub(crate) mod payment_type;
 pub mod purchase;
 pub(crate) mod purchases;
 pub(crate) mod relay;
@@ -47,7 +48,7 @@ use std::time::{Duration, Instant};
 use bitcoin::constants::ChainHash;
 use bitcoin::secp256k1::PublicKey;
 use buyer::Offered as _;
-use lightning::ln::channel_state::SpliceCandidateStatus;
+use lightning::ln::channel_state::{ChannelDetails, SpliceCandidateStatus};
 use lightning::ln::channelmanager::{InterceptId, OfferedHtlc};
 use lightning::ln::liquidity_ads::RequestFunds;
 use lightning::ln::msgs::{DecodeError, ErrorAction, MessageSendEvent, WarningMessage};
@@ -228,6 +229,24 @@ fn answer_hash(answer: &OnTheFlyMessage) -> Option<PaymentHash> {
 	}
 }
 
+/// bLIP-36 stage G, G7 (design G7, "What counts as a rejected 130"): how our round's end counts
+/// for the next ask's type. A cancel by the provider is [`payment_type::Refusal::Cancelled`]
+/// whatever the reason (`Rounds::negotiation_failed`). Our own rust-lightning's abort at
+/// `splice_ack` on a bad answer has a reason of its own (`FundingRequestNotMet`, fork patch
+/// bLIP-36 6/6): [`payment_type::Refusal::BadWillFund`]. Its abort because we can't pay at the
+/// amount the seller added comes as `NegotiationError`, told by its text, and text that isn't
+/// recognised ends the asks ([`payment_type::refusal_of_negotiation_error`]; Esra, 2026-12-09,
+/// option (a)). Anything else, a disconnect or the provider's own splice first, isn't a
+/// refusal.
+fn reason_refusal(reason: &lightning::events::NegotiationFailureReason) -> payment_type::Refusal {
+	use lightning::events::NegotiationFailureReason as R;
+	match reason {
+		R::FundingRequestNotMet { .. } => payment_type::Refusal::BadWillFund,
+		R::NegotiationError { msg } => payment_type::refusal_of_negotiation_error(msg),
+		_ => payment_type::Refusal::Interrupted,
+	}
+}
+
 /// How a failed negotiation ends our round (design §7 F12 step 9).
 fn reason_ended(reason: &lightning::events::NegotiationFailureReason) -> purchase::Ended {
 	use lightning::events::NegotiationFailureReason as R;
@@ -389,6 +408,20 @@ pub enum Blip36TestFault {
 	/// Queued messages stay queued: the `PeerManager` drains nothing (7/8), so a disconnect
 	/// comes between the queueing and the drain.
 	KeepQueued,
+	/// G7, as a provider: item 8a takes every customer as unable to pay, so a 130 is refused
+	/// for the balance ("channel balance cannot pay the liquidity fees").
+	SellBalanceRefused,
+	/// G7, as a provider: item 8a can't compute any customer's figure (`None`), as when the
+	/// channel's funder can't pay one more HTLC's fee, so a 128 is never refused for the balance
+	/// (stage H §5, decision 1 (b)). Regtest can't reach it otherwise (G7's zero-share test).
+	SellBalanceAbsent,
+	/// G7, as a provider: a sale adds this many sats less than it would (never under the
+	/// rate's minimum), so the customer's rust-lightning aborts it at `splice_ack` for adding
+	/// less than it needs (its reason `FundingRequestNotMet`): a bad answer.
+	SellerAddsLess(u64),
+	/// G7, as a wallet: our `can_buy` figure says we can pay on a first ask and can't on the
+	/// one after, so the switch from a refused 130 to a 128 is tested.
+	WalletFigureFlips,
 }
 
 /// Test only (`blip36-test-peer`): a bLIP-36 message a node received, as on the wire after its
@@ -1059,7 +1092,7 @@ impl OnTheFly {
 	/// or refuses its offers. Returns whether a message was queued.
 	fn ask(&self, payment_hash: PaymentHash, provider: PublicKey) -> bool {
 		use crate::fee_estimator::{ConfirmationTarget, FeeEstimator as _};
-		use lightning::ln::liquidity_ads::{PaymentDetails, RequestFunds};
+		use lightning::ln::liquidity_ads::{PaymentDetails, PaymentType, RequestFunds};
 		let context = match self.context.get() {
 			Some(context) => context,
 			None => return false,
@@ -1111,7 +1144,6 @@ impl OnTheFly {
 			offers_msat,
 			channel.inbound_capacity_msat,
 			their_reserve_ppm,
-			fee_limit_msat,
 			feerate_per_kw,
 		) {
 			Ok(ask) => ask,
@@ -1139,12 +1171,12 @@ impl OnTheFly {
 		// Design §10 J: a fee-only contribution when the balance pays our share of the splice's
 		// fee and leaves at least the dust limit; otherwise nothing.
 		let balance_sat = channel.outbound_capacity_msat / 1000;
-		let contribution = template
-			.clone()
-			.fee_only(feerate, feerate)
-			.ok()
-			.filter(|c| c.estimated_fee().to_sat().saturating_add(DUST_LIMIT_SATS) <= balance_sat)
-			.map_or_else(|| template.nothing(feerate), Ok);
+		let fee_only =
+			template.clone().fee_only(feerate, feerate).ok().filter(|c| {
+				c.estimated_fee().to_sat().saturating_add(DUST_LIMIT_SATS) <= balance_sat
+			});
+		let adds_nothing = fee_only.is_none();
+		let contribution = fee_only.map_or_else(|| template.nothing(feerate), Ok);
 		let contribution = match contribution {
 			Ok(contribution) => contribution,
 			Err(e) => {
@@ -1153,29 +1185,91 @@ impl OnTheFly {
 				return false;
 			},
 		};
+		let onchain_share_sat = contribution.estimated_fee().to_sat();
+		// bLIP-36 stage G, G7 (design G7, "The wallet"): the type. 130 when we can pay the fee
+		// from our balance (`can_buy`, the provider's own rule, at the amount we request), else
+		// 128; after a counted ask, what its end calls for (`retry_type`). The share in
+		// `can_buy` is the provider's (`initiator_fee_share_sats`), not our estimate, which can be
+		// a sat under it (review of the G7 wiring, N1): the two sides then compute the same.
+		let payment_type = match self.payment_type(
+			&payment_hash,
+			cm,
+			&channel,
+			&provider,
+			rates.as_ref(),
+			&ask,
+			feerate_per_kw,
+			purchase::can_buy_share_sat(onchain_share_sat, feerate_per_kw),
+			adds_nothing,
+		) {
+			// A contribution that adds nothing can't carry a 130 (`with_funding_request`). It
+			// is built when our fee-only one, with the dust margin kept above it, doesn't fit
+			// our balance; with the figure absent we then take it we can't pay (no 130). Left:
+			// a narrow band where the figure says we can pay (its margin is our dust limit, not
+			// `DUST_LIMIT_SATS`): no 128 then either (line 219), so the payment is refused, and
+			// no money moves (review of the G7 wiring, re-check R3b; *Accepted:* Esra, 2026-12-09;
+			// stage G design, G7).
+			Ok(PaymentType::FromChannelBalanceForFutureHtlc) if adds_nothing => {
+				log_warn!(
+					self.logger,
+					"Not asking for room for {}: 130 called for, but our balance can't pay our share",
+					hash
+				);
+				return self.refuse_payment(&payment_hash, |o| o.busy_failure());
+			},
+			Ok(payment_type) => payment_type,
+			Err(no) => {
+				log_info!(self.logger, "Not asking our provider for room for {}: {:?}", hash, no);
+				if no == purchase::NoAsk::Stop {
+					// The offers wait for the deadline; nothing more is asked.
+					self.rounds.done(&payment_hash);
+					return false;
+				}
+				return self.refuse_payment(&payment_hash, |o| o.busy_failure());
+			},
+		};
+		if let Err(no) = purchase::fee_fits(&ask, payment_type, fee_limit_msat) {
+			// bLIP-36 lines 216-217, and design §10 N: `temporary_node_failure`.
+			log_info!(self.logger, "Not asking our provider for room for {}: {:?}", hash, no);
+			return self.refuse_payment(&payment_hash, |o| o.busy_failure());
+		}
 		let request = purchase::OnTheFlyFundingRequest {
 			payment_hash,
 			amount_msat: offers_msat,
 			requested_sats: ask.requested_sats,
 			fee_msat: ask.fee_msat,
-			onchain_share_sat: contribution.estimated_fee().to_sat(),
+			onchain_share_sat,
 			feerate_per_kw,
+			payment_type,
 		};
 		// The policy is shown an ask once, and again only if it costs more than what it said
-		// yes to: a busy channel retries on every tick (review of F12, M3).
+		// yes to, or is of another type (review of the G7 wiring, B2: with 130 the fee is spent
+		// even if the payment never comes): a busy channel retries on every tick (review of
+		// F12, M3).
 		let cost_msat = ask.fee_msat.saturating_add(request.onchain_share_sat.saturating_mul(1000));
-		if self.rounds.approved(&payment_hash).map_or(true, |yes| cost_msat > yes) {
+		if purchase::policy_to_be_asked(
+			self.rounds.approved(&payment_hash),
+			cost_msat,
+			payment_type,
+		) {
 			let policy = self.policy.lock().expect("lock").clone();
 			if !policy.map_or(false, |policy| policy(&request)) {
 				log_info!(self.logger, "The policy said no to asking for room for {}", hash);
 				return self.refuse_payment(&payment_hash, |o| o.busy_failure());
 			}
-			self.rounds.approve(&payment_hash, cost_msat);
+			self.rounds.approve(&payment_hash, cost_msat, payment_type);
 		}
 		let funds = RequestFunds {
 			requested_sats: ask.requested_sats,
 			funding_rate: ask.rate,
-			payment_details: PaymentDetails::FromFutureHtlc { payment_hashes: vec![payment_hash] },
+			payment_details: match payment_type {
+				PaymentType::FromChannelBalanceForFutureHtlc => {
+					PaymentDetails::FromChannelBalanceForFutureHtlc {
+						payment_hashes: vec![payment_hash],
+					}
+				},
+				_ => PaymentDetails::FromFutureHtlc { payment_hashes: vec![payment_hash] },
+			},
 		};
 		let contribution = match contribution.with_funding_request(funds, ask.min_funding_sats) {
 			Ok(contribution) => contribution,
@@ -1190,12 +1284,13 @@ impl OnTheFly {
 			Ok(()) => {
 				log_info!(
 					self.logger,
-					"Asked our provider for {} sats of room for {} (fee up to {} msat)",
+					"Asked our provider for {} sats of room for {} with type {} (fee up to {} msat)",
 					ask.requested_sats,
 					hash,
+					payment_type.number(),
 					ask.fee_msat
 				);
-				self.rounds.asked(&payment_hash, channel.channel_id);
+				self.rounds.asked(&payment_hash, channel.channel_id, payment_type);
 			},
 			Err(e) => {
 				log_info!(self.logger, "Asking for room for {} was refused: {:?}", hash, e);
@@ -1203,6 +1298,67 @@ impl OnTheFly {
 			},
 		}
 		false
+	}
+
+	/// bLIP-36 stage G, G7: the type of the ask for `payment_hash` on `channel` with `provider`.
+	/// `can_buy` is read now (fresh, for a second ask too): our side of the channel, at the ask's
+	/// rate and feerate, the amount we request added, and the provider's share `share_sat`. When
+	/// the figure is absent and our contribution adds nothing (`adds_nothing`: our balance can't
+	/// pay even our share), we can't pay: no 130 is called for (review of the G7 wiring, re-check
+	/// R3). A first ask takes
+	/// [`payment_type::first_type`]; one after a counted ask that ended takes what
+	/// [`payment_type::retry_type`] says, and where that calls for no change of type, picks as a
+	/// first ask does: F12's one more ask (design §7 F12 step 9).
+	fn payment_type(
+		&self, payment_hash: &PaymentHash, cm: &ChannelManager, channel: &ChannelDetails,
+		provider: &PublicKey, rates: Option<&lightning::ln::liquidity_ads::WillFundRates>,
+		ask: &purchase::Ask, feerate_per_kw: u32, share_sat: u64, adds_nothing: bool,
+	) -> Result<lightning::ln::liquidity_ads::PaymentType, purchase::NoAsk> {
+		let listed = match rates {
+			Some(rates) => &rates.payment_types,
+			None => return Err(purchase::NoAsk::NoRates),
+		};
+		let (requested_sats, added_sats) = purchase::can_buy_amounts(ask);
+		let can_buy = match cm.can_buy_from_balance(
+			&channel.channel_id,
+			provider,
+			true,
+			&ask.rate,
+			feerate_per_kw,
+			requested_sats,
+			added_sats,
+			share_sat,
+		) {
+			Ok(can_buy) => can_buy,
+			Err(e) => {
+				log_info!(self.logger, "No balance figure for our channel: {:?}", e);
+				None
+			},
+		};
+		#[cfg(feature = "blip36-test-peer")]
+		let can_buy = if self.test_fault_is(Blip36TestFault::WalletFigureFlips) {
+			Some(self.rounds.before(payment_hash).is_none())
+		} else {
+			can_buy
+		};
+		let before = self.rounds.before(payment_hash);
+		match payment_type::choose(listed, before, can_buy, adds_nothing, channel.is_outbound) {
+			payment_type::Choice::Ask(payment_type) => Ok(payment_type),
+			payment_type::Choice::Disagree(payment_type) => {
+				// Once per offer, not on every busy tick (review of the G7 wiring, N2).
+				if self.rounds.note_disagreement(payment_hash) {
+					log_warn!(
+						self.logger,
+						"{} ({})",
+						payment_type::DISAGREE_ON_CAN_BUY,
+						crate::hex_utils::to_string(&payment_hash.0)
+					);
+				}
+				Ok(payment_type)
+			},
+			payment_type::Choice::NoType => Err(purchase::NoAsk::NoType),
+			payment_type::Choice::Stop => Err(purchase::NoAsk::Stop),
+		}
 	}
 
 	/// bLIP-36 5/7 (F12, design §7 F12 step 11): at `FundingTransactionReadyForSigning` for
@@ -1266,11 +1422,16 @@ impl OnTheFly {
 			Some(request) => request.clone(),
 			None => return Signing::NotAPurchase,
 		};
-		let payment_hash = match &request.payment_details {
+		// One hash, type 128 or (G7) 130: what the wallet asks for (§10 K, S).
+		let (payment_hash, from_balance) = match &request.payment_details {
 			PaymentDetails::FromFutureHtlc { payment_hashes } if payment_hashes.len() == 1 => {
-				payment_hashes[0]
+				(payment_hashes[0], false)
 			},
-			// Only type 128, one hash, is asked for in stage F (§10 K, S); G7 adds 130 here.
+			PaymentDetails::FromChannelBalanceForFutureHtlc { payment_hashes }
+				if payment_hashes.len() == 1 =>
+			{
+				(payment_hashes[0], true)
+			},
 			_ => return Signing::NotAPurchase,
 		};
 		let hash = crate::hex_utils::to_string(&payment_hash.0);
@@ -1321,7 +1482,14 @@ impl OnTheFly {
 			},
 		};
 		let htlc_minimum_msat = channel.inbound_htlc_minimum_msat.unwrap_or(0);
-		let limit_msat: u64 = amounts.iter().map(|a| a.saturating_sub(htlc_minimum_msat)).sum();
+		// G7: with 130 the fee is paid from our balance inside the splice (LDK checked we can at
+		// `splice_ack`), so the offers don't bound it, and nothing is owed from the payment: every
+		// part's `funding_fee` must be 0 (line 221).
+		let limit_msat: u64 = if from_balance {
+			u64::MAX
+		} else {
+			amounts.iter().map(|a| a.saturating_sub(htlc_minimum_msat)).sum()
+		};
 		let (seller_sat, fee_msat) = match purchase::purchase_fee(
 			&request.funding_rate,
 			contribution.feerate().to_sat_per_kwu().min(u32::MAX as u64) as u32,
@@ -1338,6 +1506,8 @@ impl OnTheFly {
 				return Signing::Cancel;
 			},
 		};
+		// What the payment owes: the fee with 128; nothing with 130, whose fee the splice pays.
+		let owed_msat = if from_balance { 0 } else { fee_msat };
 		if let Err(e) = self
 			.owed
 			.save_provisional(
@@ -1345,7 +1515,7 @@ impl OnTheFly {
 				*funding_txid,
 				*channel_id,
 				*provider,
-				fee_msat,
+				owed_msat,
 				max_cltv_expiry,
 				now_secs(),
 			)
@@ -1370,11 +1540,12 @@ impl OnTheFly {
 		self.buyer.close(&payment_hash);
 		log_info!(
 			self.logger,
-			"Signing the purchase for {} in {}: {} sats added, fee {} msat",
+			"Signing the purchase for {} in {}: {} sats added, fee {} msat{}",
 			hash,
 			funding_txid,
 			seller_sat,
-			fee_msat
+			fee_msat,
+			if from_balance { ", paid from our balance" } else { "" }
 		);
 		Signing::Sign
 	}
@@ -1438,9 +1609,12 @@ impl OnTheFly {
 				funding.into_iter().chain(candidates).collect()
 			})
 			.unwrap_or_default();
-		if let Some(payment_hash) =
-			self.rounds.negotiation_failed(channel_id, reason_ended(reason), &live_txids)
-		{
+		if let Some(payment_hash) = self.rounds.negotiation_failed(
+			channel_id,
+			reason_ended(reason),
+			reason_refusal(reason),
+			&live_txids,
+		) {
 			log_info!(
 				self.logger,
 				"Our request for room for {} ended: {:?}",
@@ -1470,7 +1644,11 @@ impl OnTheFly {
 			log_debug!(self.logger, "Dropped cancel_on_the_fly_funding from {}", peer);
 			return;
 		}
-		if let Some(payment_hash) = self.rounds.cancelled(&msg.channel_id, &msg.payment_hashes) {
+		// G7: whether the provider refused us for our balance (its item 8a's reason).
+		let for_balance = msg.reason == seller::Reason::CantPayFromBalance.text().as_bytes();
+		if let Some(payment_hash) =
+			self.rounds.cancelled(&msg.channel_id, &msg.payment_hashes, for_balance)
+		{
 			log_info!(
 				self.logger,
 				"Our provider cancelled the funding for {}; taking our request back",
@@ -1954,12 +2132,7 @@ impl OnTheFly {
 		funding_feerate_per_kw: u32, their_contribution_sats: i64,
 	) -> Decision {
 		let reject_all = |reason| Decision::Reject {
-			payment_hashes: match &request.payment_details {
-				lightning::ln::liquidity_ads::PaymentDetails::FromFutureHtlc { payment_hashes } => {
-					payment_hashes.clone()
-				},
-				_ => Vec::new(),
-			},
+			payment_hashes: seller::payment_hashes(&request.payment_details),
 			reason,
 		};
 		let (context, (min_feerate, max_feerate)) =
@@ -1976,12 +2149,8 @@ impl OnTheFly {
 			Some(channel) => channel,
 			None => return reject_all(Reason::Busy),
 		};
-		let hash = match &request.payment_details {
-			lightning::ln::liquidity_ads::PaymentDetails::FromFutureHtlc { payment_hashes }
-				if payment_hashes.len() == 1 =>
-			{
-				self.hash_state(&(customer, payment_hashes[0]))
-			},
+		let hash = match seller::payment_hashes(&request.payment_details).as_slice() {
+			[payment_hash] => self.hash_state(&(customer, *payment_hash)),
 			_ => HashState::NotOffered,
 		};
 		let amounts: Vec<u64> = match &hash {
@@ -1991,10 +2160,39 @@ impl OnTheFly {
 		let fits_after = |added_sats: u64| {
 			self.fits_after_splice_in(&channel_id, &customer, added_sats, &amounts)
 		};
+		// G7: the customer as the buyer, at the request's figures, with the share of an
+		// initiator that adds nothing (the wallet computes the same).
+		let can_buy = |added_sats: u64| match manager.can_buy_from_balance(
+			&channel_id,
+			&customer,
+			false,
+			&request.funding_rate,
+			funding_feerate_per_kw,
+			request.requested_sats,
+			added_sats,
+			seller::initiator_fee_share_sats(funding_feerate_per_kw),
+		) {
+			Ok(answer) => answer,
+			Err(e) => {
+				log_error!(self.logger, "Couldn't check the customer's balance: {:?}", e);
+				None
+			},
+		};
 		let policy = self.seller_policy.read().expect("lock").clone();
 		let channel_busy = self.records.negotiating_on(&channel_id)
 			|| channel.splice_details.as_ref().is_some_and(|d| !d.candidates.is_empty());
-		seller::decide(&Snapshot {
+		#[cfg(feature = "blip36-test-peer")]
+		let forced = if self.test_fault_is(Blip36TestFault::SellBalanceRefused) {
+			Some(Some(false))
+		} else if self.test_fault_is(Blip36TestFault::SellBalanceAbsent) {
+			Some(None)
+		} else {
+			None
+		};
+		#[cfg(not(feature = "blip36-test-peer"))]
+		let forced: Option<Option<bool>> = None;
+		let can_buy = |added_sats: u64| forced.unwrap_or_else(|| can_buy(added_sats));
+		let decision = seller::decide(&Snapshot {
 			customer,
 			channel_id,
 			request,
@@ -2008,12 +2206,30 @@ impl OnTheFly {
 				.outbound_htlc_minimum_msat
 				.unwrap_or(channel.next_outbound_htlc_minimum_msat),
 			fits_after: &fits_after,
+			can_buy: &can_buy,
 			channel_busy,
 			min_feerate_per_kw: min_feerate,
 			max_feerate_per_kw: max_feerate,
 			purchases: self.purchases.counts(&customer),
 			policy: policy.as_ref(),
-		})
+		});
+		#[cfg(feature = "blip36-test-peer")]
+		let decision = match (decision, *self.test_fault.lock().expect("lock")) {
+			(
+				Decision::Accept { payment_hash, parts, added_sats, payment_type, fee_msat },
+				Some(Blip36TestFault::SellerAddsLess(less)),
+			) => Decision::Accept {
+				payment_hash,
+				parts,
+				added_sats: added_sats
+					.saturating_sub(less)
+					.max(request.funding_rate.min_funding_amount_sat as u64),
+				payment_type,
+				fee_msat,
+			},
+			(decision, _) => decision,
+		};
+		decision
 	}
 
 	/// Item 3: the hash's parts offered in this run on the customer's current connection, each
@@ -2379,21 +2595,23 @@ impl OnTheFly {
 			None => return self.refuse_to_sign(&channel_id, "no payment is negotiated there"),
 		};
 		let (request, sold_sats) = sold;
-		let names_the_hash = matches!(
-			&request.payment_details,
-			lightning::ln::liquidity_ads::PaymentDetails::FromFutureHtlc { payment_hashes }
-				if payment_hashes == &vec![key.1]
-		);
-		if key.0 != customer || !names_the_hash || sold_sats < request.requested_sats {
-			log_error!(
-				self.logger,
-				"The sale being signed on channel {} doesn't match customer {}'s payment {}",
-				channel_id,
-				key.0,
-				key.1
-			);
-			return self.refuse_to_sign(&channel_id, "the sale doesn't match the payment");
-		}
+		// 128, or (G7) 130, naming the hash alone.
+		let sale_type = seller::sale_type(&request, &key.1);
+		let sale_type = match sale_type {
+			Some(sale_type) if key.0 == customer && sold_sats >= request.requested_sats => {
+				sale_type
+			},
+			_ => {
+				log_error!(
+					self.logger,
+					"The sale being signed on channel {} doesn't match customer {}'s payment {}",
+					channel_id,
+					key.0,
+					key.1
+				);
+				return self.refuse_to_sign(&channel_id, "the sale doesn't match the payment");
+			},
+		};
 		// Items 3-5 again: the parts still offered on this connection, held, not near their
 		// expiry, the timer not run out; and they still fit once `sold_sats` is added.
 		let parts =
@@ -2426,7 +2644,10 @@ impl OnTheFly {
 			.counterparty
 			.outbound_htlc_minimum_msat
 			.unwrap_or(channel.next_outbound_htlc_minimum_msat);
+		// G7: with 130 the fee is paid in the splice, so the parts owe nothing and every share is
+		// 0 (stage G design §10 G7); with 128 they owe it all.
 		let shares = seller::fee_owed_msat(&request, feerate).and_then(|fee_msat| {
+			let fee_msat = seller::owed_from_parts_msat(sale_type, fee_msat);
 			Some((fee_msat, seller::split_fee(&amounts, htlc_minimum_msat, fee_msat)?))
 		});
 		let (fee_msat, shares) = match shares {
@@ -2477,12 +2698,13 @@ impl OnTheFly {
 		}
 		log_info!(
 			self.logger,
-			"Signing the sale of {} sats to customer {} for payment {} on channel {} ({}): a fee of {} msat over {} part(s)",
+			"Signing the sale of {} sats to customer {} for payment {} on channel {} ({}), type {}: a fee of {} msat from {} part(s)",
 			sold_sats,
 			customer,
 			key.1,
 			channel_id,
 			txid,
+			sale_type.number(),
 			fee_msat,
 			shares.len()
 		);
@@ -2495,14 +2717,23 @@ impl OnTheFly {
 	/// Whether nothing is left to do for `outcome`: its purchase ended now, or isn't locked (a
 	/// purchase still signed is ended by its funding's fate; a final one stays as it is).
 	async fn end_purchase(&self, key: &Key, outcome: &store::Outcome) -> bool {
-		let end = if outcome.paid() {
-			purchases::PurchaseEnd::Paid
-		} else {
-			purchases::PurchaseEnd::Unpaid
-		};
 		let purchase = (key.0, outcome.funding.funding_txid);
-		self.purchases.end(&purchase, end, Some(outcome.fee_collected_msat)).await
-			|| self.purchases.state(&purchase) != Some(purchases::PurchaseState::Locked)
+		// Only an open purchase is ended; a final one stays as it is.
+		let open = self.purchases.open().into_iter().find(|p| p.key() == purchase);
+		let ended = match open {
+			Some(p) => {
+				let (end, fee_collected_msat) = seller::purchase_end(
+					&p.request,
+					p.funding_feerate_per_kw,
+					outcome.paid(),
+					outcome.fee_collected_msat,
+					outcome.claimed(),
+				);
+				self.purchases.end(&purchase, end, fee_collected_msat).await
+			},
+			None => false,
+		};
+		ended || self.purchases.state(&purchase) != Some(purchases::PurchaseState::Locked)
 	}
 
 	/// A record left D or E with `outcome` (F10's relay, or the margin): its purchase is ended,
@@ -2618,7 +2849,13 @@ impl OnTheFly {
 					// The purchase first: the record's `locked` lets the relay go, and its
 					// outcome ends only a locked purchase. Not saved: tried again on the tick.
 					if purchase.state == purchases::PurchaseState::Signed {
-						if !self.purchases.lock(&purchase.key()).await {
+						// G7: a 130's fee was paid in its splice, so it is collected now; the
+						// purchase stays open until its parts end (stage H §2).
+						let fee_collected_msat = seller::fee_collected_at_lock(
+							&purchase.request,
+							purchase.funding_feerate_per_kw,
+						);
+						if !self.purchases.lock(&purchase.key(), fee_collected_msat).await {
 							continue;
 						}
 						log_info!(
@@ -2647,9 +2884,11 @@ impl OnTheFly {
 							.get(&key)
 							.is_some_and(|r| r.funding.is_some_and(|f| f.funding_txid == txid));
 					if ended_before {
-						self.purchases
-							.end(&purchase.key(), purchases::PurchaseEnd::Unpaid, Some(0))
-							.await;
+						let (end, fee_collected_msat) = seller::purchase_end_unrelayed(
+							&purchase.request,
+							purchase.funding_feerate_per_kw,
+						);
+						self.purchases.end(&purchase.key(), end, fee_collected_msat).await;
 					}
 				},
 				Some(FundingPlace::Negotiated) => {

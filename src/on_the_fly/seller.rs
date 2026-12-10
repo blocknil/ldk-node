@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use bitcoin::secp256k1::PublicKey;
 use lightning::ln::channelmanager::InterceptId;
-use lightning::ln::liquidity_ads::{fees, FundingRate, PaymentDetails, RequestFunds};
+use lightning::ln::liquidity_ads::{fees, FundingRate, PaymentDetails, PaymentType, RequestFunds};
 use lightning::ln::types::ChannelId;
 use lightning::types::payment::PaymentHash;
 
@@ -39,7 +39,11 @@ pub struct SellerPolicyRequest {
 	/// What we would add to the channel, in sats: at least `requested_sats`, more when the
 	/// parts need it to fit (liquidity ads lets a seller add more than asked).
 	pub added_sats: u64,
-	/// The fee the customer would pay, in msat, taken from the parts when they are relayed.
+	/// How the customer pays the fee: from the parts when they are relayed (type 128,
+	/// `from_future_htlc`), or from its channel balance inside the splice (type 130,
+	/// `from_channel_balance_for_future_htlc`; stage G's G7), the parts then relayed whole.
+	pub payment_type: PaymentType,
+	/// The fee the customer would pay, in msat, as `payment_type` says.
 	pub fee_msat: u64,
 	/// The splice's feerate, set by the customer, per 1000 weight units.
 	pub funding_feerate_per_kw: u32,
@@ -86,6 +90,81 @@ pub(crate) fn fee_owed_msat(request: &RequestFunds, funding_feerate_per_kw: u32)
 	)
 	.ok()
 	.map(|fees| fees.total_sat().saturating_mul(1000))
+}
+
+/// bLIP-36 G7 (stage G design §10 G7), at the signing step: the type of the sale `request`
+/// buys for `payment_hash`, 128 or 130 naming that hash alone; `None` for anything else.
+pub(crate) fn sale_type(request: &RequestFunds, payment_hash: &PaymentHash) -> Option<PaymentType> {
+	match &request.payment_details {
+		PaymentDetails::FromFutureHtlc { payment_hashes } if payment_hashes == &[*payment_hash] => {
+			Some(PaymentType::FromFutureHtlc)
+		},
+		PaymentDetails::FromChannelBalanceForFutureHtlc { payment_hashes }
+			if payment_hashes == &[*payment_hash] =>
+		{
+			Some(PaymentType::FromChannelBalanceForFutureHtlc)
+		},
+		_ => None,
+	}
+}
+
+/// bLIP-36 G7 (stage G design §10 G7): what the parts owe of a sale's `fee_msat`: all of it with
+/// 128; nothing with 130, whose fee the customer pays in the splice, so every part's share is 0
+/// and the relay sends `funding_fee { 0, txid }` (bLIP-36 lines 191, 219-221 and 251-253).
+pub(crate) fn owed_from_parts_msat(payment_type: PaymentType, fee_msat: u64) -> u64 {
+	if payment_type == PaymentType::FromChannelBalanceForFutureHtlc {
+		0
+	} else {
+		fee_msat
+	}
+}
+
+/// bLIP-36 G7 (stage G design §10 G7): whether a sale's fee is paid in its splice (130).
+pub(crate) fn paid_in_splice(request: &RequestFunds) -> bool {
+	matches!(request.payment_details, PaymentDetails::FromChannelBalanceForFutureHtlc { .. })
+}
+
+/// bLIP-36 G7 (infra `blip36-stage-h-design.md` §2: "for type 130 it is collected at the lock"):
+/// the fee a purchase of `request` has collected once its splice locks: with 130 the fee paid in
+/// the splice; with 128 none yet (the relay collects it).
+pub(crate) fn fee_collected_at_lock(
+	request: &RequestFunds, funding_feerate_per_kw: u32,
+) -> Option<u64> {
+	if paid_in_splice(request) {
+		fee_owed_msat(request, funding_feerate_per_kw)
+	} else {
+		None
+	}
+}
+
+/// How a locked purchase of `request` ends once its parts ended, and the fee collected it
+/// records. With 128, as its relay did: paid if what it collected covers the fee owed
+/// (`relay_paid`), else unpaid. With 130 (G7; stage H §2, stage F §F8 item 11): delivered if the
+/// customer claimed the payment (`claimed`: a part settled; a duplicate payer's failed part is no
+/// non-delivery), else not delivered (#371), with the fee paid in the splice either way, whatever
+/// the relay collected (0 by design).
+pub(crate) fn purchase_end(
+	request: &RequestFunds, funding_feerate_per_kw: u32, relay_paid: bool,
+	relay_collected_msat: u64, claimed: bool,
+) -> (super::purchases::PurchaseEnd, Option<u64>) {
+	use super::purchases::PurchaseEnd;
+	if paid_in_splice(request) {
+		let end = if claimed { PurchaseEnd::Delivered } else { PurchaseEnd::NotDelivered };
+		(end, fee_collected_at_lock(request, funding_feerate_per_kw))
+	} else if relay_paid {
+		(PurchaseEnd::Paid, Some(relay_collected_msat))
+	} else {
+		(PurchaseEnd::Unpaid, Some(relay_collected_msat))
+	}
+}
+
+/// How a locked purchase of `request` ends when every part ended before the lock, so nothing was
+/// relayed: with 128 unpaid, nothing collected; with 130 (G7) not delivered, with the fee paid in
+/// the splice ([`purchase_end`] with nothing claimed or collected).
+pub(crate) fn purchase_end_unrelayed(
+	request: &RequestFunds, funding_feerate_per_kw: u32,
+) -> (super::purchases::PurchaseEnd, Option<u64>) {
+	purchase_end(request, funding_feerate_per_kw, false, 0, false)
 }
 
 /// bLIP-36 F9, stage F design §10 J: whether `tx`, a splice we sign as the seller, holds nothing
@@ -172,6 +251,11 @@ pub(crate) struct Snapshot<'a> {
 	/// Whether the parts all fit the channel once we add this many sats (item 8). Asked only
 	/// with amounts in the rate's range.
 	pub(crate) fits_after: &'a dyn Fn(u64) -> bool,
+	/// Whether the customer can pay the fee from its channel balance if we add this many sats
+	/// (G7; rust-lightning's `can_buy_from_balance`, the customer the buyer, at the request's
+	/// rate, feerate and amount, with [`initiator_fee_share_sats`] as its on-chain share).
+	/// `None` while its balance can't be computed (G3's figure is absent).
+	pub(crate) can_buy: &'a dyn Fn(u64) -> Option<bool>,
 	/// A purchase of ours is in C on this channel, or a splice is pending on it (item 9).
 	pub(crate) channel_busy: bool,
 	/// Our feerate bounds, per 1000 weight units (item 10).
@@ -184,7 +268,7 @@ pub(crate) struct Snapshot<'a> {
 /// Why a request was rejected: the item of stage F design §F8 that said no.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Reason {
-	/// 1: not type 128 (the only type we advertise until G7).
+	/// 1: not type 128 or 130, the types we advertise.
 	PaymentType,
 	/// 1a: the rate isn't one we advertise, or `requested_sats` is outside its range.
 	Rate,
@@ -202,6 +286,13 @@ pub(crate) enum Reason {
 	RequestTooSmall,
 	/// 7: the parts can't pay the fee (line 154).
 	CantPayFee,
+	/// 8a (G7): type 128 from a customer that can pay the fee from its channel balance at what
+	/// we would add (bLIP-36 line 184: "SHOULD reject `from_future_htlc` if the remote node
+	/// has enough channel balance"). The hash is kept: the customer asks again with 130.
+	CanPayFromBalance,
+	/// 8a (G7): type 130 from a customer that can't pay the fee from its channel balance at
+	/// what we would add. The hash is kept: the customer asks again with 128.
+	CantPayFromBalance,
 	/// 8: adding funds doesn't let the parts fit (the HTLC count, dust), or would need more
 	/// than the rate sells.
 	NotCured,
@@ -245,6 +336,8 @@ impl Reason {
 			Reason::Expiring => "matching htlc too close to expiry",
 			Reason::RequestTooSmall => "requested amount smaller than the htlcs",
 			Reason::CantPayFee => "htlcs cannot pay the liquidity fees",
+			Reason::CanPayFromBalance => "channel balance can pay the liquidity fees",
+			Reason::CantPayFromBalance => "channel balance cannot pay the liquidity fees",
 			Reason::NotCured => "funding would not let the htlcs be relayed",
 			Reason::Busy => "another funding attempt is in progress",
 			Reason::Feerate => "feerate out of bounds",
@@ -258,26 +351,37 @@ impl Reason {
 /// The answer: sell `added_sats` against `parts`, for `fee_msat`; or reject.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Decision {
-	Accept { payment_hash: PaymentHash, parts: Vec<InterceptId>, added_sats: u64, fee_msat: u64 },
-	Reject { payment_hashes: Vec<PaymentHash>, reason: Reason },
+	Accept {
+		payment_hash: PaymentHash,
+		parts: Vec<InterceptId>,
+		added_sats: u64,
+		/// 128, the fee taken from the parts; or 130, paid inside the splice, the parts relayed
+		/// whole.
+		payment_type: PaymentType,
+		fee_msat: u64,
+	},
+	Reject {
+		payment_hashes: Vec<PaymentHash>,
+		reason: Reason,
+	},
 }
 
 /// The checks of stage F design §F8, in its order. The policy is asked last, and only if every
 /// other check passed.
 pub(crate) fn decide(s: &Snapshot) -> Decision {
 	let request = s.request;
-	let (hashes, is_128) = match &request.payment_details {
-		PaymentDetails::FromFutureHtlc { payment_hashes } => (payment_hashes.clone(), true),
-		PaymentDetails::FromChannelBalanceForFutureHtlc { payment_hashes } => {
-			(payment_hashes.clone(), false)
-		},
-		_ => (Vec::new(), false),
-	};
+	let hashes = payment_hashes(&request.payment_details);
 	let reject = |reason| Decision::Reject { payment_hashes: hashes.clone(), reason };
-	// 1. Type 128 only (stage F design §F8 item 1; §10 K and Q). G7 adds 130.
-	if !is_128 {
-		return reject(Reason::PaymentType);
-	}
+	// 1. Type 128 or 130 (stage F design §F8 item 1, §10 K and Q; stage G design G7). Not 0,
+	// which pays for no payment, nor 129.
+	let payment_type = match &request.payment_details {
+		PaymentDetails::FromFutureHtlc { .. } => PaymentType::FromFutureHtlc,
+		PaymentDetails::FromChannelBalanceForFutureHtlc { .. } => {
+			PaymentType::FromChannelBalanceForFutureHtlc
+		},
+		_ => return reject(Reason::PaymentType),
+	};
+	let from_parts = payment_type == PaymentType::FromFutureHtlc;
 	// 1a. One of our rates, field for field, and `requested_sats` within its range (liquidity
 	// ads: the seller funds at a rate it advertised). rust-lightning checks the rate only at the
 	// accept; every figure below, and the policy's, comes from it (review of F8, finding 1).
@@ -324,21 +428,29 @@ pub(crate) fn decide(s: &Snapshot) -> Decision {
 		return reject(Reason::Expiring);
 	}
 	let parts_msat: u64 = parts.iter().map(|p| p.amount_msat).sum();
-	// 6. `request_funding` no smaller than the parts' total (lines 154-155).
-	if request.requested_sats.saturating_mul(1000) < parts_msat {
-		return reject(Reason::RequestTooSmall);
-	}
-	// 7. The parts can pay the fee (line 154): what each can carry above the customer's
-	// minimum, as eclair's `maxFees`. The fee is on `min(added, requested)`, which is
-	// `requested` (we never add less), so it doesn't depend on item 8's extra.
+	// The fee is on `min(added, requested)`, which is `requested` (we never add less), so it
+	// doesn't depend on item 8's extra.
 	let fee_msat = match fee_owed_msat(request, s.funding_feerate_per_kw) {
 		Some(fee_msat) => fee_msat,
 		None => return reject(Reason::CantPayFee),
 	};
-	let payable_msat: u64 =
-		parts.iter().map(|p| p.amount_msat.saturating_sub(s.customer_htlc_minimum_msat)).sum();
-	if fee_msat > payable_msat {
-		return reject(Reason::CantPayFee);
+	// 6. `request_funding` no smaller than the parts' total (lines 154-155). Kept for 130 too
+	// (review of G7, B3): it also bounds what item 8 adds (up to the request plus the parts),
+	// and the fee is charged on the amount requested only, so a 130 asking for little would get
+	// room the size of the parts for a fee on little. Our wallet always asks for at least the
+	// parts (F12). A seller may refuse a request (liquidity ads); not a divergence.
+	if request.requested_sats.saturating_mul(1000) < parts_msat {
+		return reject(Reason::RequestTooSmall);
+	}
+	// 7. The parts can pay the fee (line 154): what each can carry above the customer's
+	// minimum, as eclair's `maxFees`. Type 128 only: with 130 the fee is paid in the splice
+	// (stage G design G7).
+	if from_parts {
+		let payable_msat: u64 =
+			parts.iter().map(|p| p.amount_msat.saturating_sub(s.customer_htlc_minimum_msat)).sum();
+		if fee_msat > payable_msat {
+			return reject(Reason::CantPayFee);
+		}
 	}
 	// 8. Adding funds lets the parts fit (stage D §11 item 12): `requested`, or more.
 	let added_sats = match added_for_room(
@@ -350,6 +462,25 @@ pub(crate) fn decide(s: &Snapshot) -> Decision {
 		Some(added_sats) => added_sats,
 		None => return reject(Reason::NotCured),
 	};
+	// 8a (G7). The customer's balance, at what we would add: more funds raise its reserve, so a
+	// customer that can pay for the amount requested may not for more. Both types are decided
+	// at that same amount, so a customer refused one type for its balance is never refused the
+	// other for it too (review of G7, B2). The hash is kept either way, for the other type.
+	let can_buy = (s.can_buy)(added_sats);
+	if from_parts {
+		// Line 184: 128 from a customer that has the balance to pay is rejected. While its
+		// figure is absent, never: we can't know it has the balance, and a customer whose 130
+		// was refused asks with 128 (Esra, 2026-12-08, stage H decision 1 (b)).
+		if can_buy == Some(true) {
+			return reject(Reason::CanPayFromBalance);
+		}
+	} else if can_buy == Some(false) || (can_buy.is_none() && added_sats > request.requested_sats) {
+		// 130 from a customer that can't pay: a clean rejection before rust-lightning's own
+		// check at the accept (G4), which would refuse it too, or its own rust-lightning at
+		// `splice_ack` once we add more than requested. While its figure is absent, that check
+		// decides for the amount requested; we add no more than that.
+		return reject(Reason::CantPayFromBalance);
+	}
 	// 9. Nothing else under way on the channel.
 	if s.channel_busy {
 		return reject(Reason::Busy);
@@ -371,6 +502,7 @@ pub(crate) fn decide(s: &Snapshot) -> Decision {
 		requested_sats: request.requested_sats,
 		parts_msat,
 		added_sats,
+		payment_type,
 		fee_msat,
 		funding_feerate_per_kw: s.funding_feerate_per_kw,
 		unpaid_purchases: s.purchases.unpaid,
@@ -382,7 +514,17 @@ pub(crate) fn decide(s: &Snapshot) -> Decision {
 		payment_hash,
 		parts: parts.iter().map(|p| p.intercept_id).collect(),
 		added_sats,
+		payment_type,
 		fee_msat,
+	}
+}
+
+/// The payment hashes of a request of type 128 or 130; none for any other type.
+pub(crate) fn payment_hashes(details: &PaymentDetails) -> Vec<PaymentHash> {
+	match details {
+		PaymentDetails::FromFutureHtlc { payment_hashes }
+		| PaymentDetails::FromChannelBalanceForFutureHtlc { payment_hashes } => payment_hashes.clone(),
+		_ => Vec::new(),
 	}
 }
 
@@ -517,12 +659,18 @@ mod tests {
 		true
 	}
 
+	/// G3's figure absent: neither type is rejected for the balance.
+	fn no_figure(_: u64) -> Option<bool> {
+		None
+	}
+
 	fn decide_with<'a>(
 		request: &'a RequestFunds, hash: HashState, change: impl FnOnce(&mut Snapshot<'a>),
 	) -> Decision {
 		// Leaked so that a test's own closures, which live for the call, can replace them.
 		let policy: &'static SellerPolicy = Box::leak(Box::new(yes()));
 		let fits = &always_fits;
+		let can_buy = &no_figure;
 		let mut s = Snapshot {
 			customer: customer(),
 			channel_id: ChannelId([2; 32]),
@@ -534,6 +682,7 @@ mod tests {
 			height: 900,
 			customer_htlc_minimum_msat: 1_000,
 			fits_after: fits,
+			can_buy,
 			channel_busy: false,
 			min_feerate_per_kw: 500,
 			max_feerate_per_kw: 1_500,
@@ -616,25 +765,93 @@ mod tests {
 				payment_hash: HASH,
 				parts: vec![InterceptId([1; 32]), InterceptId([2; 32])],
 				added_sats: 150_000,
+				payment_type: PaymentType::FromFutureHtlc,
 				fee_msat: FEE_MSAT,
 			}
 		);
 	}
 
-	#[test]
-	fn only_type_128_and_one_hash_are_sold_and_the_hash_is_kept() {
-		let t130 = request(
-			150_000,
+	fn request_130(requested_sats: u64) -> RequestFunds {
+		request(
+			requested_sats,
 			PaymentDetails::FromChannelBalanceForFutureHtlc { payment_hashes: vec![HASH] },
-		);
-		assert_eq!(reason(decide_with(&t130, two_parts(), |_| {})), Some(Reason::PaymentType));
+		)
+	}
+
+	/// G7 at the signing step (stage G design §10 G7): a sale of 128 or 130 naming the hash alone
+	/// is signed with its type; any other hash, two hashes, or another type is not.
+	#[test]
+	fn a_sale_is_signed_as_128_or_130_naming_its_hash_alone() {
+		use PaymentType::{FromChannelBalanceForFutureHtlc as T130, FromFutureHtlc as T128};
+		let other = PaymentHash([2; 32]);
+		assert_eq!(sale_type(&request_128(150_000), &HASH), Some(T128));
+		assert_eq!(sale_type(&request_130(150_000), &HASH), Some(T130));
+		assert_eq!(sale_type(&request_128(150_000), &other), None);
+		assert_eq!(sale_type(&request_130(150_000), &other), None);
+		let two = vec![HASH, other];
+		let t128_two = PaymentDetails::FromFutureHtlc { payment_hashes: two.clone() };
+		let t130_two = PaymentDetails::FromChannelBalanceForFutureHtlc { payment_hashes: two };
+		assert_eq!(sale_type(&request(150_000, t128_two), &HASH), None);
+		assert_eq!(sale_type(&request(150_000, t130_two), &HASH), None);
+		assert_eq!(sale_type(&request(150_000, PaymentDetails::FromChannelBalance), &HASH), None);
+	}
+
+	/// G7 (stage G design §10 G7): with 130 the parts owe nothing, so every share is 0, and the
+	/// purchase is paid in the splice; with 128 the parts owe the whole fee.
+	#[test]
+	fn a_130_owes_nothing_from_the_parts_and_is_paid_in_the_splice() {
+		use PaymentType::{FromChannelBalanceForFutureHtlc as T130, FromFutureHtlc as T128};
+		assert_eq!(owed_from_parts_msat(T128, FEE_MSAT), FEE_MSAT);
+		assert_eq!(owed_from_parts_msat(T130, FEE_MSAT), 0);
+		assert_eq!(split_fee(&[5_000, 3_000], 1_000, owed_from_parts_msat(T130, FEE_MSAT)), {
+			Some(vec![0, 0])
+		});
+		assert!(paid_in_splice(&request_130(150_000)));
+		assert!(!paid_in_splice(&request_128(150_000)));
+	}
+
+	/// G7 (stage H §2): a 130 has its fee at the lock and ends delivered when every part settled,
+	/// else not delivered, with the fee paid in the splice whatever the relay collected; a 128 has
+	/// none at the lock and ends as its relay did, with what it collected.
+	#[test]
+	fn a_130_has_its_fee_at_the_lock_and_ends_delivered_or_not() {
+		use super::super::purchases::PurchaseEnd::{Delivered, NotDelivered, Paid, Unpaid};
+		let (t128, t130) = (request_128(150_000), request_130(150_000));
+		assert_eq!(fee_collected_at_lock(&t130, FEERATE), Some(FEE_MSAT));
+		assert_eq!(fee_collected_at_lock(&t128, FEERATE), None);
+		assert_eq!(purchase_end(&t130, FEERATE, true, 0, true), (Delivered, Some(FEE_MSAT)));
+		assert_eq!(purchase_end(&t130, FEERATE, true, 0, false), (NotDelivered, Some(FEE_MSAT)));
+		assert_eq!(purchase_end(&t130, FEERATE, false, 0, false), (NotDelivered, Some(FEE_MSAT)));
+		assert_eq!(purchase_end(&t128, FEERATE, true, FEE_MSAT, true), (Paid, Some(FEE_MSAT)));
+		assert_eq!(purchase_end(&t128, FEERATE, true, FEE_MSAT, false), (Paid, Some(FEE_MSAT)));
+		assert_eq!(purchase_end(&t128, FEERATE, false, 1_000, true), (Unpaid, Some(1_000)));
+		// Every part ended before the lock: nothing relayed.
+		assert_eq!(purchase_end_unrelayed(&t130, FEERATE), (NotDelivered, Some(FEE_MSAT)));
+		assert_eq!(purchase_end_unrelayed(&t128, FEERATE), (Unpaid, Some(0)));
+	}
+
+	#[test]
+	fn only_types_128_and_130_and_one_hash_are_sold_and_the_hash_is_kept() {
 		let t0 = request(150_000, PaymentDetails::FromChannelBalance);
 		assert_eq!(reason(decide_with(&t0, two_parts(), |_| {})), Some(Reason::PaymentType));
-		let two = request(
-			150_000,
+		let t129 = request(150_000, PaymentDetails::Unknown { payment_type: 129, data: vec![] });
+		assert_eq!(reason(decide_with(&t129, two_parts(), |_| {})), Some(Reason::PaymentType));
+		for details in [
 			PaymentDetails::FromFutureHtlc { payment_hashes: vec![HASH, PaymentHash([3; 32])] },
-		);
-		assert_eq!(reason(decide_with(&two, two_parts(), |_| {})), Some(Reason::NotOneHash));
+			PaymentDetails::FromChannelBalanceForFutureHtlc {
+				payment_hashes: vec![HASH, PaymentHash([3; 32])],
+			},
+		] {
+			let two = request(150_000, details);
+			let decision = decide_with(&two, two_parts(), |_| {});
+			assert_eq!(
+				decision,
+				Decision::Reject {
+					payment_hashes: vec![HASH, PaymentHash([3; 32])],
+					reason: Reason::NotOneHash
+				}
+			);
+		}
 		assert!(!Reason::PaymentType.fails_the_hash());
 		assert!(!Reason::NotOneHash.fails_the_hash());
 	}
@@ -707,6 +924,7 @@ mod tests {
 				payment_hash: HASH,
 				parts: vec![InterceptId([1; 32]), InterceptId([2; 32])],
 				added_sats: 150_500,
+				payment_type: PaymentType::FromFutureHtlc,
 				fee_msat: FEE_MSAT,
 			}
 		);
@@ -799,6 +1017,7 @@ mod tests {
 				requested_sats: 150_000,
 				parts_msat: 150_000_000,
 				added_sats: 150_010,
+				payment_type: PaymentType::FromFutureHtlc,
 				fee_msat: FEE_MSAT,
 				funding_feerate_per_kw: FEERATE,
 				unpaid_purchases: 3,
@@ -806,6 +1025,244 @@ mod tests {
 		);
 		assert!(!Reason::OpenPurchase.fails_the_hash());
 		assert!(!Reason::Policy.fails_the_hash());
+	}
+
+	/// G7, the customer's balance at `can_buy`'s edge: it can pay while we add at most `most`.
+	fn can_buy_up_to(most: u64) -> impl Fn(u64) -> Option<bool> {
+		move |added| Some(added <= most)
+	}
+
+	#[test]
+	fn a_128_is_rejected_when_the_customer_can_pay_from_its_balance_and_never_with_no_figure() {
+		// bLIP-36 line 184, at the edge: can pay at what was requested (+0) is rejected, one
+		// sat short (−1) is sold. The hash is kept for the 130 that follows.
+		let r = request_128(150_000);
+		let yes_at_requested = can_buy_up_to(150_000);
+		assert_eq!(
+			reason(decide_with(&r, two_parts(), |s| s.can_buy = &yes_at_requested)),
+			Some(Reason::CanPayFromBalance)
+		);
+		let no_at_requested = can_buy_up_to(149_999);
+		assert_eq!(reason(decide_with(&r, two_parts(), |s| s.can_buy = &no_at_requested)), None);
+		// No figure (stage H decision 1 (b)): never rejected for the balance.
+		assert_eq!(reason(decide_with(&r, two_parts(), |_| {})), None);
+		// Asked at what we would add for the parts to fit, not at the amount requested.
+		let asked = std::cell::RefCell::new(Vec::new());
+		let record = |added: u64| {
+			asked.borrow_mut().push(added);
+			Some(false)
+		};
+		let fits = |added: u64| added >= 150_500;
+		decide_with(&r, two_parts(), |s| {
+			s.can_buy = &record;
+			s.fits_after = &fits;
+		});
+		assert_eq!(*asked.borrow(), vec![150_500]);
+		assert!(!Reason::CanPayFromBalance.fails_the_hash());
+	}
+
+	#[test]
+	fn a_130_is_sold_when_the_customer_can_pay_and_its_fee_is_not_taken_from_the_parts() {
+		let r = request_130(150_000);
+		let can = can_buy_up_to(150_000);
+		let decision = decide_with(&r, two_parts(), |s| s.can_buy = &can);
+		assert_eq!(
+			decision,
+			Decision::Accept {
+				payment_hash: HASH,
+				parts: vec![InterceptId([1; 32]), InterceptId([2; 32])],
+				added_sats: 150_000,
+				payment_type: PaymentType::FromChannelBalanceForFutureHtlc,
+				fee_msat: FEE_MSAT,
+			}
+		);
+		// One sat short: rejected, the hash kept for the 128 that follows.
+		let short = can_buy_up_to(149_999);
+		assert_eq!(
+			reason(decide_with(&r, two_parts(), |s| s.can_buy = &short)),
+			Some(Reason::CantPayFromBalance)
+		);
+		assert!(!Reason::CantPayFromBalance.fails_the_hash());
+		// No figure: sold, rust-lightning's own check at the accept decides (G4).
+		assert_eq!(reason(decide_with(&r, two_parts(), |_| {})), None);
+	}
+
+	#[test]
+	fn a_130_skips_the_checks_on_the_parts_paying_the_fee() {
+		// Item 7 is for 128 only: parts that can't carry the fee above the customer's minimum
+		// are sold on 130. Item 6 holds for both (review of G7, B3): a request smaller than
+		// the parts is refused, and the hash failed, whatever the type.
+		let can = |_: u64| Some(true);
+		let parts = offered(vec![part(1, 75_000_000), part(2, 75_000_001)]);
+		let r = request_130(150_000);
+		for small in [request_130(150_000), request_128(150_000)] {
+			assert_eq!(
+				reason(decide_with(&small, parts.clone(), |s| s.can_buy = &can)),
+				Some(Reason::RequestTooSmall)
+			);
+		}
+		// A 130 asking for the rate's minimum against 150,000 sats of parts would otherwise
+		// get room the size of the parts for the fee on 1 sat.
+		let fits = |added: u64| added >= 150_000;
+		assert_eq!(
+			reason(decide_with(&request_130(1), two_parts(), |s| {
+				s.can_buy = &can;
+				s.fits_after = &fits;
+			})),
+			Some(Reason::RequestTooSmall)
+		);
+		assert_eq!(
+			reason(decide_with(&r, two_parts(), |s| {
+				s.can_buy = &can;
+				s.customer_htlc_minimum_msat = 74_000_001;
+			})),
+			None
+		);
+		// Every other check still applies to 130: the rate, the customer's contribution, the
+		// hash, the room, a busy channel, the feerate, an open purchase, the policy.
+		assert_eq!(
+			reason(decide_with(&r, two_parts(), |s| {
+				s.can_buy = &can;
+				s.their_contribution_sats = 1;
+			})),
+			Some(Reason::TheirContribution)
+		);
+		assert_eq!(
+			reason(decide_with(&r, HashState::NotOffered, |s| s.can_buy = &can)),
+			Some(Reason::NotOffered)
+		);
+		let never = |_: u64| false;
+		assert_eq!(
+			reason(decide_with(&r, two_parts(), |s| {
+				s.can_buy = &can;
+				s.fits_after = &never;
+			})),
+			Some(Reason::NotCured)
+		);
+		assert_eq!(
+			reason(decide_with(&r, two_parts(), |s| {
+				s.can_buy = &can;
+				s.channel_busy = true;
+			})),
+			Some(Reason::Busy)
+		);
+		assert_eq!(
+			reason(decide_with(&r, two_parts(), |s| {
+				s.can_buy = &can;
+				s.funding_feerate_per_kw = 1_501;
+			})),
+			Some(Reason::Feerate)
+		);
+		assert_eq!(
+			reason(decide_with(&r, two_parts(), |s| {
+				s.can_buy = &can;
+				s.policy = None;
+			})),
+			Some(Reason::Policy)
+		);
+	}
+
+	#[test]
+	fn on_130_more_than_requested_is_added_only_while_the_customer_can_still_pay() {
+		let r = request_130(150_000);
+		let fits = |added: u64| added >= 150_500;
+		// It can pay at 150,500: that is added.
+		let can = can_buy_up_to(150_500);
+		let decision = decide_with(&r, two_parts(), |s| {
+			s.can_buy = &can;
+			s.fits_after = &fits;
+		});
+		assert!(matches!(decision, Decision::Accept { added_sats: 150_500, .. }), "{:?}", decision);
+		// One sat short of it: rejected, the hash kept (with 128 the parts pay).
+		let short = can_buy_up_to(150_499);
+		assert_eq!(
+			reason(decide_with(&r, two_parts(), |s| {
+				s.can_buy = &short;
+				s.fits_after = &fits;
+			})),
+			Some(Reason::CantPayFromBalance)
+		);
+		// With no figure, nothing more than requested.
+		assert_eq!(
+			reason(decide_with(&r, two_parts(), |s| s.fits_after = &fits)),
+			Some(Reason::CantPayFromBalance)
+		);
+		// On 128 (from a customer that can't pay from its balance, or 7a refuses it) the balance
+		// doesn't bound the extra.
+		let cannot = |_: u64| Some(false);
+		let decision = decide_with(&request_128(150_000), two_parts(), |s| {
+			s.can_buy = &cannot;
+			s.fits_after = &fits;
+		});
+		assert!(matches!(decision, Decision::Accept { added_sats: 150_500, .. }));
+	}
+
+	#[test]
+	fn a_customer_refused_one_type_for_its_balance_is_never_refused_the_other_for_it() {
+		// Review of G7, B2. The parts fit from 150,500 sats on; the customer can pay for
+		// 150,000 but not for 150,500 (its reserve rises with the funds). Both types are decided
+		// at 150,500: its 130 is refused, and the 128 that follows is sold.
+		let fits = |added: u64| added >= 150_500;
+		let band = can_buy_up_to(150_499);
+		let t130 = decide_with(&request_130(150_000), two_parts(), |s| {
+			s.can_buy = &band;
+			s.fits_after = &fits;
+		});
+		assert_eq!(reason(t130), Some(Reason::CantPayFromBalance));
+		let t128 = decide_with(&request_128(150_000), two_parts(), |s| {
+			s.can_buy = &band;
+			s.fits_after = &fits;
+		});
+		assert!(matches!(t128, Decision::Accept { added_sats: 150_500, .. }), "{:?}", t128);
+		// And the other way: one that can pay at what we add is refused 128, and sold 130.
+		let can = can_buy_up_to(150_500);
+		let t128 = decide_with(&request_128(150_000), two_parts(), |s| {
+			s.can_buy = &can;
+			s.fits_after = &fits;
+		});
+		assert_eq!(reason(t128), Some(Reason::CanPayFromBalance));
+		let t130 = decide_with(&request_130(150_000), two_parts(), |s| {
+			s.can_buy = &can;
+			s.fits_after = &fits;
+		});
+		assert!(matches!(t130, Decision::Accept { added_sats: 150_500, .. }), "{:?}", t130);
+		// Every answer, for every edge: never both refused for the balance.
+		for most in [149_999, 150_000, 150_499, 150_500, 150_501] {
+			let at = can_buy_up_to(most);
+			let refused = |r: &RequestFunds| {
+				matches!(
+					reason(decide_with(r, two_parts(), |s| {
+						s.can_buy = &at;
+						s.fits_after = &fits;
+					})),
+					Some(Reason::CanPayFromBalance | Reason::CantPayFromBalance)
+				)
+			};
+			assert!(
+				!(refused(&request_128(150_000)) && refused(&request_130(150_000))),
+				"{}",
+				most
+			);
+		}
+	}
+
+	#[test]
+	fn the_policy_sees_the_payment_type() {
+		let seen = Arc::new(std::sync::Mutex::new(None));
+		let seen_by_policy = Arc::clone(&seen);
+		let record: SellerPolicy = Arc::new(move |req: &SellerPolicyRequest| {
+			*seen_by_policy.lock().unwrap() = Some((req.payment_type, req.fee_msat));
+			true
+		});
+		let can = |_: u64| Some(true);
+		decide_with(&request_130(150_000), two_parts(), |s| {
+			s.policy = Some(&record);
+			s.can_buy = &can;
+		});
+		assert_eq!(
+			*seen.lock().unwrap(),
+			Some((PaymentType::FromChannelBalanceForFutureHtlc, FEE_MSAT))
+		);
 	}
 
 	/// F9 design §6: in order, each part up to its amount above the minimum; the fee 0 gives

@@ -466,11 +466,10 @@ pub struct Config {
 	pub will_add_htlc_timeout_secs: u64,
 	/// Blocknil patch (liquidity ads, for bLIP-36): the rate we sell inbound liquidity at in a
 	/// splice. With [`Config::on_the_fly_funding`] on, it goes to every peer in our `init`
-	/// (liquidity ads' `option_will_fund`, at TLVs 5 and 1339), with the payment type bLIP-36's
-	/// stage F sells: `from_future_htlc` (128) only. Stage G's G7 adds
-	/// `from_channel_balance_for_future_htlc` (130) with its own checks; a type we list and then
-	/// reject is not supported (stage F design §F8 item 1). With the setting off, or no rate, no
-	/// rates are sent.
+	/// (liquidity ads' `option_will_fund`, at TLVs 5 and 1339), with the payment types bLIP-36
+	/// sells: `from_future_htlc` (128, stage F) and `from_channel_balance_for_future_htlc` (130,
+	/// stage G's G7), each with its own checks; a type we list and then reject is not supported
+	/// (stage F design §F8 item 1). With the setting off, or no rate, no rates are sent.
 	///
 	/// Read once, when the node is built: a change takes effect at the next start, so a peer is
 	/// never left holding rates we no longer offer.
