@@ -36,6 +36,7 @@ use lightning::util::ser::{Readable, Writeable};
 use lightning::{impl_writeable_tlv_based, impl_writeable_tlv_based_enum_upgradable, io};
 
 use super::manager_writes::ManagerWrites;
+use super::purchases::{OnTheFlyPartEnd, OnTheFlyPurchasePart};
 use super::Connection;
 use crate::hex_utils;
 use crate::logger::{log_error, log_info, LdkLogger, Logger};
@@ -189,6 +190,24 @@ pub(crate) struct Part {
 	pub(crate) sold_in: Option<Txid>,
 }
 
+impl Part {
+	/// Stage H (H2, H6): where it is: held until handed off (or failed back before that, at the
+	/// margin or with its round), then its relay's outcome.
+	pub(crate) fn end(&self) -> OnTheFlyPartEnd {
+		match self.relay {
+			Some(Relay::Settled { skimmed_msat, onchain }) => {
+				OnTheFlyPartEnd::Settled { skimmed_fee_msat: skimmed_msat, onchain }
+			},
+			Some(Relay::Failed { seen }) => OnTheFlyPartEnd::Failed { by_backstop: !seen },
+			Some(Relay::HandedOff { .. }) => OnTheFlyPartEnd::HandedOff,
+			None if self.state == PartState::Ended => {
+				OnTheFlyPartEnd::Failed { by_backstop: false }
+			},
+			None => OnTheFlyPartEnd::Held,
+		}
+	}
+}
+
 /// bLIP-36 F10: a part handed to rust-lightning's forwarding after the lock, and its outcome
 /// (stage F design §F10). Matched by identity only: the intercept id recomputed from the
 /// forward's previous HTLC (N1), never by amounts.
@@ -201,8 +220,9 @@ pub(crate) enum Relay {
 	/// finding 1); `None` if it wasn't found, or for a record written before it.
 	HandedOff { incoming_cltv_expiry: Option<u32>, payer: Option<PublicKey> },
 	/// `PaymentForwarded` named it: the customer claimed it. `skimmed_msat` is what rust-lightning
-	/// reports it kept (65537), credited once.
-	Settled { skimmed_msat: u64 },
+	/// reports it kept (65537), credited once. `onchain`: `PaymentForwarded`'s
+	/// `claim_from_onchain_tx` (stage H, H2); `false` for a record written before it.
+	Settled { skimmed_msat: u64, onchain: bool },
 	/// It failed after the hand-off and nothing is left to retry (§10 B). `seen`: by an event;
 	/// `false` when the expiry backstop ended it with no event seen (stage H decision 3).
 	Failed { seen: bool },
@@ -219,7 +239,7 @@ impl Relay {
 // noted) instead of refusing the store (review F10, finding 10).
 impl_writeable_tlv_based_enum_upgradable!(Relay,
 	(0, HandedOff) => { (1, incoming_cltv_expiry, option), (3, payer, option) },
-	(2, Settled) => { (0, skimmed_msat, required) },
+	(2, Settled) => { (0, skimmed_msat, required), (1, onchain, (default_value, false)) },
 	(4, Failed) => { (0, seen, required) },
 );
 
@@ -706,7 +726,7 @@ impl Record {
 		for part in self.parts.iter().filter(|p| p.sold_in == Some(funding.funding_txid)) {
 			outcome.fee_owed_msat += part.fee_msat.unwrap_or(0);
 			match part.relay {
-				Some(Relay::Settled { skimmed_msat }) => {
+				Some(Relay::Settled { skimmed_msat, .. }) => {
 					outcome.settled += 1;
 					outcome.fee_collected_msat += skimmed_msat;
 				},
@@ -715,6 +735,21 @@ impl Record {
 			}
 		}
 		Some(outcome)
+	}
+
+	/// Stage H (H2, H6): the parts sold in `funding_txid`, each with its share of the fee and
+	/// where it is ([`Part::end`]).
+	pub(crate) fn parts_sold_in(&self, funding_txid: &Txid) -> Vec<OnTheFlyPurchasePart> {
+		self.parts
+			.iter()
+			.filter(|p| p.sold_in.as_ref() == Some(funding_txid))
+			.map(|p| OnTheFlyPurchasePart {
+				intercept_id: p.intercept_id,
+				amount_msat: p.amount_msat,
+				fee_msat: p.fee_msat.unwrap_or(0),
+				end: p.end(),
+			})
+			.collect()
 	}
 
 	/// bLIP-36 F9: back to phase B, empty of live parts, once the purchase of `funding_txid` has
@@ -2199,7 +2234,7 @@ pub(crate) mod tests {
 		assert!(!records.past_backstop(own + 144, 144).iter().any(|(_, id, _)| id == &second));
 		assert!(records.past_backstop(own + 145, 144).contains(&(key, second, own + 144)));
 		// Resolved by an event first: the backstop never takes it.
-		records.resolve(&first, Relay::Settled { skimmed_msat: 0 }, NOW);
+		records.resolve(&first, Relay::Settled { skimmed_msat: 0, onchain: false }, NOW);
 		assert!(!records.past_backstop(own + 145, 144).iter().any(|(_, id, _)| id == &first));
 	}
 
@@ -2247,13 +2282,13 @@ pub(crate) mod tests {
 			p.relay = Some(Relay::HandedOff { incoming_cltv_expiry: Some(900), payer: None });
 		}
 		let records = records_with(key, record);
-		let settled = Relay::Settled { skimmed_msat: 100 };
+		let settled = Relay::Settled { skimmed_msat: 100, onchain: false };
 		assert_eq!(records.resolve(&InterceptId([9; 32]), settled, NOW), None, "not a part");
 		assert_eq!(
 			records.resolve(&InterceptId([1; 32]), settled, NOW),
 			Some(Resolved::Taken(key, None))
 		);
-		let again = Relay::Settled { skimmed_msat: 999 };
+		let again = Relay::Settled { skimmed_msat: 999, onchain: false };
 		assert_eq!(
 			records.resolve(&InterceptId([1; 32]), again, NOW),
 			Some(Resolved::Again(key)),
@@ -2297,10 +2332,18 @@ pub(crate) mod tests {
 		let mut record = purchase(true);
 		record.phase = Phase::Relayed;
 		let records = records_with(key, record);
-		records.resolve(&InterceptId([1; 32]), Relay::Settled { skimmed_msat: 100 }, NOW).unwrap();
-		let Some(Resolved::Taken(_, Some(outcome))) =
-			records.resolve(&InterceptId([2; 32]), Relay::Settled { skimmed_msat: 200 }, NOW)
-		else {
+		records
+			.resolve(
+				&InterceptId([1; 32]),
+				Relay::Settled { skimmed_msat: 100, onchain: false },
+				NOW,
+			)
+			.unwrap();
+		let Some(Resolved::Taken(_, Some(outcome))) = records.resolve(
+			&InterceptId([2; 32]),
+			Relay::Settled { skimmed_msat: 200, onchain: false },
+			NOW,
+		) else {
 			panic!("done")
 		};
 		assert!(outcome.paid());
@@ -2338,9 +2381,11 @@ pub(crate) mod tests {
 		let mut record = purchase(true);
 		record.parts[0].relay = Some(Relay::HandedOff { incoming_cltv_expiry: None, payer: None });
 		records.state.lock().unwrap().records.insert(key, record);
-		let Some(Resolved::Taken(_, None)) =
-			records.resolve(&InterceptId([1; 32]), Relay::Settled { skimmed_msat: 100 }, NOW)
-		else {
+		let Some(Resolved::Taken(_, None)) = records.resolve(
+			&InterceptId([1; 32]),
+			Relay::Settled { skimmed_msat: 100, onchain: false },
+			NOW,
+		) else {
 			panic!("taken")
 		};
 		assert!(records.outcomes().is_empty(), "a part still out");
@@ -2378,7 +2423,7 @@ pub(crate) mod tests {
 	#[test]
 	fn an_outcome_counts_only_the_parts_sold_in_its_funding() {
 		let mut record = purchase(true);
-		record.parts[0].relay = Some(Relay::Settled { skimmed_msat: 100 });
+		record.parts[0].relay = Some(Relay::Settled { skimmed_msat: 100, onchain: false });
 		record.parts[1].relay = Some(Relay::Failed { seen: true });
 		assert!(record.finish_if_done().is_some());
 		assert!(record.back_to_b(&funding(true).funding_txid));
@@ -2418,7 +2463,7 @@ pub(crate) mod tests {
 			record.parts[1].fee_msat = Some(0);
 			record.parts[0].relay =
 				Some(Relay::HandedOff { incoming_cltv_expiry: Some(900), payer: None });
-			record.parts[1].relay = Some(Relay::Settled { skimmed_msat: 0 });
+			record.parts[1].relay = Some(Relay::Settled { skimmed_msat: 0, onchain: false });
 			let (read_key, read) = decode(&encode(&key, &record)).unwrap();
 			assert_eq!(read_key, key);
 			assert_eq!(read, as_read_back(&record));
@@ -3527,5 +3572,47 @@ pub(crate) mod tests {
 		r.parts[0].relay = None;
 		assert_eq!(r.near_expiry(height_near_1 - 1), vec![], "not yet near");
 		assert_eq!(r.near_expiry(height_near_1), vec![InterceptId([1; 32]), InterceptId([2; 32])]);
+	}
+
+	/// Stage H (H2, H6): each part's end, and only the parts sold in the funding are reported.
+	#[test]
+	fn a_parts_end_follows_its_relay_and_only_parts_sold_in_the_funding_are_reported() {
+		let funding = Txid::from_byte_array([7; 32]);
+		let with = |id, state, relay| Part { relay, sold_in: Some(funding), ..part(id, state) };
+		let settled = Relay::Settled { skimmed_msat: 5, onchain: true };
+		let handed = Relay::HandedOff { incoming_cltv_expiry: None, payer: None };
+		let mut parts = vec![
+			with(1, PartState::Offered, None),
+			with(2, PartState::Offered, Some(handed)),
+			with(3, PartState::Offered, Some(settled)),
+			with(4, PartState::Ended, Some(Relay::Failed { seen: false })),
+			with(5, PartState::Ended, Some(Relay::Failed { seen: true })),
+			with(6, PartState::Ended, None),
+		];
+		parts.push(Part { sold_in: None, ..part(7, PartState::Ended) });
+		let r = record(Phase::Offered, parts, 0);
+		let ends: Vec<_> = r.parts_sold_in(&funding).into_iter().map(|p| p.end).collect();
+		assert_eq!(
+			ends,
+			vec![
+				OnTheFlyPartEnd::Held,
+				OnTheFlyPartEnd::HandedOff,
+				OnTheFlyPartEnd::Settled { skimmed_fee_msat: 5, onchain: true },
+				OnTheFlyPartEnd::Failed { by_backstop: true },
+				OnTheFlyPartEnd::Failed { by_backstop: false },
+				OnTheFlyPartEnd::Failed { by_backstop: false },
+			]
+		);
+	}
+
+	/// Stage H (H2): a settled part's `onchain` reads back.
+	#[test]
+	fn a_settled_parts_onchain_claim_reads_back() {
+		use lightning::util::ser::{MaybeReadable, Writeable};
+		for onchain in [true, false] {
+			let settled = Relay::Settled { skimmed_msat: 7, onchain };
+			let read = Relay::read(&mut &settled.encode()[..]).unwrap();
+			assert_eq!(read, Some(settled));
+		}
 	}
 }

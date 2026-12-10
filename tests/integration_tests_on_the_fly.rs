@@ -2342,7 +2342,8 @@ async fn a_locked_purchase_is_relayed_with_funding_fee_and_credited_by_identity(
 	// F14: claimed against the fee owed, which is now paid, and kept.
 	until("the fee owed paid", || owed(&s, payment_hash) == vec![(txid, "Paid".into(), fee_msat)])
 		.await;
-	let settled = format!("Some(Settled {{ skimmed_msat: {fee_msat} }})");
+	// Claimed off chain (H2's `onchain`).
+	let settled = format!("Some(Settled {{ skimmed_msat: {fee_msat}, onchain: false }})");
 	until("credited, back in B", || {
 		let (phase, funded, parts) = relay_state(&s, payment_hash);
 		phase == "Offered"
@@ -2413,6 +2414,15 @@ async fn a_fee_owed_whose_lock_cant_be_written_holds_the_claim_until_it_can() {
 			.list_channels()
 			.iter()
 			.any(|c| c.channel_id == channel_id && c.funding_txo.map(|o| o.txid) == Some(txid))
+	})
+	.await;
+	// And its `ChannelReady` handled (the event is given only once its handler is done): a fee
+	// owed saved while the handler still runs would be its lock to write, which fails below, and
+	// its replays would hold the claim behind it. The channel lists the funding before that, so
+	// the listing alone left a race, lost when the save landed within milliseconds of the
+	// promotion (H2's regtest runs).
+	wait_for(&s.customer, "its ChannelReady for the splice", |e| {
+		matches!(e, Event::ChannelReady { funding_txo: Some(o), .. } if o.txid == txid)
 	})
 	.await;
 	// Saved provisional; the 5 s check would lock it before the relay, so it is paused first.
@@ -4021,6 +4031,10 @@ async fn margin_before_the_lock_then_the_splice_resumes(from_balance: bool, end:
 	})
 	.await;
 	assert_eq!(purchase_state(&s.provider, txid), "Signed", "its funding decides");
+	// Stage H (review of H2, B1): signed, its part ended at the margin: not reported held.
+	let open = reported(&s.provider, txid);
+	assert!(!open.parts_held, "every part ended at the margin");
+	assert_eq!(open.parts[0].end, ldk_node::OnTheFlyPartEnd::Failed { by_backstop: false });
 
 	s.customer.start().unwrap();
 	reconnect(&s.provider, &[&s.customer]).await;
@@ -4299,5 +4313,228 @@ async fn a_stale_part_is_failed_back_at_the_signing_step() {
 	assert!(s.provider.blip36_test_next_hop(stale).is_none(), "failed back upstream");
 	assert!(!has_failed(&s.payer, payment_hash), "the sold part is kept");
 	assert_eq!(purchase_state(&s.provider, txid), "Signed");
+	s.stop();
+}
+
+// bLIP-36 stage H, H2's ldk-node half: `Node::on_the_fly_purchases` (H2 and H6).
+
+/// The purchase of `txid`, as `Node::on_the_fly_purchases` reports it.
+fn reported(provider: &TestNode, txid: bitcoin::Txid) -> ldk_node::OnTheFlyPurchase {
+	provider.on_the_fly_purchases(None).into_iter().find(|p| p.funding_txid == txid).unwrap()
+}
+
+/// The customer's two messages and our `splice_locked`, as reported.
+fn messages(p: &ldk_node::OnTheFlyPurchase) -> (bool, bool, bool) {
+	(p.their_tx_signatures, p.their_splice_locked, p.our_splice_locked)
+}
+
+/// H2: a 128 sale through its life, read through the call at each step: signed with its part
+/// held, locked, paid with its part settled and its skim; the `since` filter; and the same
+/// record after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_purchases_api_follows_a_128_sale_to_paid_and_reads_the_same_after_a_restart() {
+	use ldk_node::{OnTheFlyPartEnd, OnTheFlyPurchaseCounts, OnTheFlyPurchaseState};
+	let (s, amount_msat) = poor_selling_setup(false, sale_rate()).await;
+	let invoice = s.invoice(amount_msat);
+	let payment_hash = invoice.payment_hash();
+	s.payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("the part offered", || s.parts(payment_hash).len() == 1).await;
+	let (channel_id, _) = customer_channel(&s);
+	let value_before = channel_value(&s.provider, &channel_id);
+	let (txid, fee_msat) = buy(&s, payment_hash, amount_msat / 1000).await;
+
+	let signed = reported(&s.provider, txid);
+	assert_eq!(signed.state, OnTheFlyPurchaseState::Signed);
+	// The seller's counts (H9's rule), as the node reports them: open, and signed today.
+	let counts = |open, unpaid, last_day| OnTheFlyPurchaseCounts { open, unpaid, last_day };
+	assert_eq!(s.provider.on_the_fly_purchase_counts(&signed.customer), counts(1, 0, 1));
+	assert_eq!(
+		signed.payment_type,
+		ldk_node::lightning::ln::liquidity_ads::PaymentType::FromFutureHtlc
+	);
+	assert_eq!((signed.payment_hash, signed.requested_sats), (payment_hash, amount_msat / 1000));
+	assert_eq!((signed.fee_owed_msat, signed.liquidity_fee_msat), (fee_msat, fee_msat));
+	assert_eq!(signed.fee_collected_msat, None);
+	assert!(signed.created_at > 0 && signed.locked_at.is_none() && signed.final_at.is_none());
+	assert!(signed.buyer_onchain_target_sat > 0, "the customer's share as initiator");
+	assert_eq!(
+		signed.provider_covered_sat,
+		signed.buyer_onchain_target_sat.saturating_sub(signed.buyer_onchain_paid_sat)
+	);
+	assert_eq!(signed.parts.len(), 1);
+	assert_eq!((signed.parts[0].amount_msat, signed.parts[0].fee_msat), (amount_msat, fee_msat));
+	assert_eq!(signed.parts[0].end, OnTheFlyPartEnd::Held);
+	assert!(signed.parts_held);
+	assert_eq!(signed.delivered, None);
+
+	owe(&s, payment_hash, txid, fee_msat);
+	common::wait_for_tx(&s.electrsd.client, txid).await;
+	lock_purchase(&s, &s.provider, txid).await;
+	let locked = reported(&s.provider, txid);
+	assert!(locked.locked_at.is_some_and(|at| at >= signed.created_at));
+	// What the customer paid of its on-chain share, read at the signing step, is what the
+	// channel lost besides what we added (review of H2, N1). A 128 customer may pay none of it
+	// (we cover it), so the figure is checked against the channel, not against 0.
+	assert!(signed.buyer_onchain_paid_sat <= signed.buyer_onchain_target_sat);
+	assert_eq!(
+		channel_value(&s.provider, &channel_id),
+		value_before + signed.sold_sats - signed.buyer_onchain_paid_sat
+	);
+	assert_eq!(messages(&locked), (true, true, true), "locked: the channel runs on it");
+	wait_for(
+		&s.payer,
+		"the payment to succeed",
+		|e| matches!(e, Event::PaymentSuccessful { payment_hash: h, .. } if *h == payment_hash),
+	)
+	.await;
+	until("the purchase paid", || purchase_state(&s.provider, txid) == "Paid").await;
+
+	let paid = reported(&s.provider, txid);
+	assert_eq!(paid.state, OnTheFlyPurchaseState::Paid);
+	assert_eq!(s.provider.on_the_fly_purchase_counts(&paid.customer), counts(0, 0, 1), "paid");
+	assert_eq!((paid.fee_collected_msat, paid.delivered), (Some(fee_msat), Some(true)));
+	assert_eq!(paid.locked_at, locked.locked_at, "set once");
+	let final_at = paid.final_at.unwrap();
+	assert!(final_at >= locked.locked_at.unwrap());
+	assert_eq!(
+		paid.parts[0].end,
+		OnTheFlyPartEnd::Settled { skimmed_fee_msat: fee_msat, onchain: false }
+	);
+	assert!(!paid.parts_held);
+	assert_eq!(messages(&paid), (true, true, true));
+	// `since` keeps a final purchase that ended at or after it.
+	assert_eq!(s.provider.on_the_fly_purchases(Some(final_at)), vec![paid.clone()]);
+	assert!(s.provider.on_the_fly_purchases(Some(final_at + 1)).is_empty());
+
+	s.provider.stop().unwrap();
+	let provider = rebuild_provider(&s).await;
+	assert_eq!(provider.on_the_fly_purchases(None), vec![paid], "the same after a restart");
+	provider.stop().unwrap();
+	s.stop();
+}
+
+/// H2 and H6: a 130 sale, and the customer's two messages as the call reads them. Signed with
+/// the customer gone before the signatures are exchanged: none in. Back, the splice resumes:
+/// its `tx_signatures` in, and its `splice_locked` too (it trusts us at 0 conf), ours not yet
+/// (our confirmations). The customer leaves and the provider restarts between the messages:
+/// read the same. Locked with the customer away: all in, its part held. Back: delivered, the
+/// part settled with no skim, the fee paid in the splice the final liquidity fee.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_purchases_api_follows_a_130_sale_and_the_customers_messages() {
+	use ldk_node::{OnTheFlyPartEnd, OnTheFlyPurchaseState};
+	let s = selling_setup(false, sale_rate()).await;
+	let payment_hash = s.pay(150_000_000);
+	until("the part offered", || s.parts(payment_hash).len() == 1).await;
+	let (channel_id, _) = customer_channel(&s);
+	let value_before = channel_value(&s.provider, &channel_id);
+	let (txid, fee_owed_msat) =
+		signed_with_the_customer_away(&s, payment_hash, 150_000, true).await;
+	assert_eq!(fee_owed_msat, 0);
+
+	let signed = reported(&s.provider, txid);
+	assert_eq!(
+		signed.payment_type,
+		ldk_node::lightning::ln::liquidity_ads::PaymentType::FromChannelBalanceForFutureHtlc
+	);
+	assert_eq!((signed.state, signed.fee_owed_msat), (OnTheFlyPurchaseState::Signed, 0));
+	assert!(signed.liquidity_fee_msat > 0, "the rate's fee, provisional");
+	assert_eq!(messages(&signed), (false, false, false), "nothing exchanged");
+	assert!(signed.parts_held);
+
+	let customer = s.customer.node_id();
+	let connected =
+		|| s.provider.list_peers().iter().any(|p| p.node_id == customer && p.is_connected);
+	s.customer.start().unwrap();
+	owe(&s, payment_hash, txid, 0);
+	reconnect(&s.provider, &[&s.customer]).await;
+	until("the customer's two messages", || {
+		let p = reported(&s.provider, txid);
+		p.their_tx_signatures && p.their_splice_locked
+	})
+	.await;
+	let negotiated = reported(&s.provider, txid);
+	assert_eq!(negotiated.state, OnTheFlyPurchaseState::Signed);
+	assert_eq!(messages(&negotiated), (true, true, false), "ours waits for our confirmations");
+
+	s.customer.stop().unwrap();
+	until("the customer gone", || !connected()).await;
+	s.provider.stop().unwrap();
+	let chain_source = TestChainSource::Esplora(&s.electrsd);
+	let provider = setup_node(&chain_source, s.provider_config.clone());
+	reconnect(&provider, &[&s.payer]).await;
+	assert_eq!(
+		messages(&reported(&provider, txid)),
+		(true, true, false),
+		"the same after a restart"
+	);
+	common::wait_for_tx(&s.electrsd.client, txid).await;
+	generate_blocks_and_wait(&s._bitcoind.client, &s.electrsd.client, 6).await;
+	provider.sync_wallets().unwrap();
+	until("the purchase locked", || purchase_state(&provider, txid) == "Locked").await;
+	let locked = reported(&provider, txid);
+	// What the customer paid of its on-chain share, from its balance (review of H2, N1).
+	assert_eq!(
+		channel_value(&provider, &channel_id),
+		value_before + signed.sold_sats - signed.buyer_onchain_paid_sat
+	);
+	assert_eq!(messages(&locked), (true, true, true), "its splice_locked came before ours");
+	assert!(locked.locked_at.is_some());
+	assert!(locked.parts_held, "the customer away: its part held");
+	let fee_at_lock = locked.fee_collected_msat.unwrap();
+	assert!(fee_at_lock > 0);
+	assert_eq!(locked.liquidity_fee_msat, fee_at_lock, "final at the lock");
+
+	s.customer.start().unwrap();
+	reconnect(&provider, &[&s.customer]).await;
+	s.customer.sync_wallets().unwrap();
+	wait_for(&s.customer, "the relayed part, whole", is_received_amount(150_000_000)).await;
+	until("the purchase delivered", || purchase_state(&provider, txid) == "Delivered").await;
+	let delivered = reported(&provider, txid);
+	assert_eq!(delivered.delivered, Some(true));
+	assert_eq!(delivered.fee_collected_msat, Some(fee_at_lock));
+	assert_eq!(
+		delivered.parts[0].end,
+		OnTheFlyPartEnd::Settled { skimmed_fee_msat: 0, onchain: false }
+	);
+	assert!(!delivered.parts_held && delivered.final_at.is_some());
+	provider.stop().unwrap();
+	s.stop();
+}
+
+/// H6: a part held while its purchase is locked with the customer away (`parts_held`), then
+/// failed at the margin: no longer held, `Failed`; the purchase unpaid, not delivered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_purchases_api_shows_a_held_part_until_the_margin_fails_it() {
+	use ldk_node::{OnTheFlyPartEnd, OnTheFlyPurchaseState};
+	let (s, amount_msat) = poor_selling_setup(false, sale_rate()).await;
+	let invoice = s.invoice(amount_msat);
+	let payment_hash = invoice.payment_hash();
+	s.payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("the part offered", || s.parts(payment_hash).len() == 1).await;
+	let (txid, fee_msat) = buy(&s, payment_hash, amount_msat / 1000).await;
+	owe(&s, payment_hash, txid, fee_msat);
+	let customer = s.customer.node_id();
+	s.customer.stop().unwrap();
+	until("the customer gone", || {
+		!s.provider.list_peers().iter().any(|p| p.node_id == customer && p.is_connected)
+	})
+	.await;
+	generate_blocks_and_wait(&s._bitcoind.client, &s.electrsd.client, 6).await;
+	s.provider.sync_wallets().unwrap();
+	until("the purchase locked", || purchase_state(&s.provider, txid) == "Locked").await;
+	let locked = reported(&s.provider, txid);
+	assert!(locked.parts_held, "locked, its part held while the customer is away");
+	assert_eq!(locked.parts[0].end, OnTheFlyPartEnd::Held);
+
+	let part = s.parts(payment_hash)[0].0;
+	let cltv_expiry = s.provider.blip36_test_next_hop(part).unwrap().cltv_expiry;
+	mine_to(&s, cltv_expiry - 40).await;
+	wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
+	until("the purchase unpaid", || purchase_state(&s.provider, txid) == "Unpaid").await;
+	let unpaid = reported(&s.provider, txid);
+	assert_eq!(unpaid.state, OnTheFlyPurchaseState::Unpaid);
+	assert!(!unpaid.parts_held);
+	assert_eq!(unpaid.parts[0].end, OnTheFlyPartEnd::Failed { by_backstop: false });
+	assert_eq!((unpaid.delivered, unpaid.fee_collected_msat), (Some(false), Some(0)));
 	s.stop();
 }

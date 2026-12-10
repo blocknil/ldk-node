@@ -2270,7 +2270,7 @@ impl OnTheFly {
 			channel_busy,
 			min_feerate_per_kw: min_feerate,
 			max_feerate_per_kw: max_feerate,
-			purchases: self.purchases.counts(&customer, now_secs()),
+			purchases: self.purchase_counts(&customer),
 			policy: policy.as_ref(),
 		});
 		#[cfg(feature = "blip36-test-peer")]
@@ -2616,21 +2616,27 @@ impl OnTheFly {
 					SpliceCandidateStatus::AwaitingSignatures {
 						txid,
 						funding_feerate_sat_per_1000_weight,
+						new_channel_value_satoshis,
 						..
 					} => Some((
 						sold.clone(),
 						txid,
 						funding_feerate_sat_per_1000_weight,
 						candidate.contribution.clone(),
+						new_channel_value_satoshis,
 					)),
 					_ => None,
 				}
 			})
 		});
-		let (channel, (sold, txid, feerate, ours)) = match (channel, being_signed) {
-			(Some(channel), Some(signing)) => (channel, signing),
-			_ => return self.refuse_to_sign(&channel_id, "no round selling funds is being signed"),
-		};
+		let (channel, (sold, txid, feerate, ours, new_channel_value_sats)) =
+			match (channel, being_signed) {
+				(Some(channel), Some(signing)) => (channel, signing),
+				_ => {
+					return self
+						.refuse_to_sign(&channel_id, "no round selling funds is being signed")
+				},
+			};
 		// F8 item 1b, checked again before our signature: funds of the customer's own (an input,
 		// even netted by its own change, or an output) are refused, a divergence from liquidity
 		// ads approved by Esra on 2026-12-09 (bitcoin-wallet `docs/specs.md`, "Stage F in
@@ -2718,6 +2724,23 @@ impl OnTheFly {
 		};
 		let shares: Vec<(InterceptId, u64)> =
 			parts.iter().map(|p| p.intercept_id).zip(shares).collect();
+		// Stage H (H2): the customer's share of the on-chain fee as the splice's initiator, and
+		// what it paid of it: the channel's value goes down by what the customer pays and up by
+		// what we add (F8 item 1b: it adds nothing of its own).
+		let liquidity_fee_msat = seller::fee_owed_msat(&request, feerate).unwrap_or(0);
+		let buyer_onchain_target_sat = seller::initiator_fee_share_sats(feerate);
+		let buyer_onchain_paid_sat =
+			(channel.channel_value_satoshis + sold_sats).saturating_sub(new_channel_value_sats);
+		let purchase_parts = parts
+			.iter()
+			.zip(&shares)
+			.map(|(p, (_, fee_msat))| purchases::OnTheFlyPurchasePart {
+				intercept_id: p.intercept_id,
+				amount_msat: p.amount_msat,
+				fee_msat: *fee_msat,
+				end: purchases::OnTheFlyPartEnd::Held,
+			})
+			.collect();
 		// The purchase first: a purchase whose record is lost is still found and checked
 		// (`check_sales`), a record without its purchase would not count for the limits.
 		let purchase = purchases::Purchase {
@@ -2732,6 +2755,14 @@ impl OnTheFly {
 			fee_collected_msat: None,
 			state: purchases::PurchaseState::Signed,
 			created_at: now_secs(),
+			// Provisional until the lock: the rate's fee, owed from the parts (128) or paid in
+			// the splice (130).
+			liquidity_fee_msat,
+			buyer_onchain_target_sat,
+			buyer_onchain_paid_sat,
+			locked_at: None,
+			final_at: None,
+			parts: purchase_parts,
 		};
 		// No check of the sales between the purchase's save and the record's (review of F9,
 		// finding 2): one seeing the round gone would void the purchase while the record moves
@@ -2746,7 +2777,9 @@ impl OnTheFly {
 		let stale = match self.records.modify(&key, now_secs(), |r| r.sign(funding, &shares)) {
 			Some(Some(stale)) => stale,
 			_ => {
-				self.purchases.end(&(customer, txid), purchases::PurchaseEnd::Void, None).await;
+				self.purchases
+					.end(&(customer, txid), purchases::PurchaseEnd::Void, None, &[])
+					.await;
 				return self.refuse_to_sign(&channel_id, "its parts changed");
 			},
 		};
@@ -2758,7 +2791,7 @@ impl OnTheFly {
 			let (ended, _) = self.records.end_unrelayed(&key, now_secs());
 			self.fail_all(context, &ended);
 			let _ = self.records.save(&key).await;
-			self.purchases.end(&(customer, txid), purchases::PurchaseEnd::Void, None).await;
+			self.purchases.end(&(customer, txid), purchases::PurchaseEnd::Void, None, &[]).await;
 			self.finish_ends_checked().await;
 			self.cancel_round(context, &channel_id, &customer);
 			return false;
@@ -2776,6 +2809,52 @@ impl OnTheFly {
 			shares.len()
 		);
 		true
+	}
+
+	/// The customer's purchases as the seller counts them for a sale ([`Self::decide`]), now
+	/// (stage H, H2: [`crate::Node::on_the_fly_purchase_counts`]).
+	pub(crate) fn purchase_counts(&self, customer: &PublicKey) -> seller::PurchaseCounts {
+		self.purchases.counts(customer, now_secs())
+	}
+
+	/// Stage H (H2, H6): every purchase not yet final, and the final ones that ended at or
+	/// after `since` (all with `None`), newest first ([`crate::Node::on_the_fly_purchases`]).
+	/// From memory: the purchases, the relay's records for an open one's parts, and `channels`
+	/// (rust-lightning's channel details) for the customer's two messages.
+	pub(crate) fn purchases_report(
+		&self, since: Option<u64>, channels: &[lightning::ln::channel_state::ChannelDetails],
+	) -> Vec<purchases::OnTheFlyPurchase> {
+		purchases::newest_first(self.purchases.all(), since)
+			.into_iter()
+			.map(|p| {
+				let live = (!p.state.is_final()).then(|| {
+					self.records
+						.get(&(p.customer, p.payment_hash))
+						.map(|r| r.parts_sold_in(&p.funding_txid))
+						.unwrap_or_default()
+				});
+				let channel = channels.iter().find(|c| c.channel_id == p.channel_id);
+				let seen = purchases::funding_seen(
+					channel.and_then(|c| c.funding_txo.map(|o| o.txid)),
+					channel.and_then(|c| c.splice_details.as_ref()),
+					&p.funding_txid,
+				);
+				p.report(live, seen)
+			})
+			.collect()
+	}
+
+	/// Stage H (H2, H6): where each part sold in `funding_txid` is, from the record of `key`.
+	fn part_ends(
+		&self, key: &Key, funding_txid: &bitcoin::Txid,
+	) -> Vec<(InterceptId, purchases::OnTheFlyPartEnd)> {
+		self.records
+			.get(key)
+			.map(|r| r.parts_sold_in(funding_txid))
+			.unwrap_or_default()
+			.into_iter()
+			.map(|p| (p.intercept_id, p.end))
+			.collect()
 	}
 
 	/// Ends the purchase a record's `outcome` is for, as [`seller::purchase_end`] says (128: paid
@@ -2799,11 +2878,25 @@ impl OnTheFly {
 					outcome.fee_collected_msat,
 					outcome.claimed(),
 				);
-				self.purchases.end(&purchase, end, fee_collected_msat).await
+				let part_ends = self.part_ends(key, &outcome.funding.funding_txid);
+				self.purchases.end(&purchase, end, fee_collected_msat, &part_ends).await
 			},
 			None => false,
 		};
-		ended || self.purchases.state(&purchase) != Some(purchases::PurchaseState::Locked)
+		if ended {
+			return true;
+		}
+		match self.purchases.state(&purchase) {
+			Some(purchases::PurchaseState::Locked) => false,
+			// Every part ended before the lock (the margin): their ends are saved on the purchase
+			// before the record lets go of them, so it isn't reported as holding them (stage H,
+			// H2 and H6; review of H2, B1). Its funding's fate ends it later.
+			Some(purchases::PurchaseState::Signed) => {
+				let part_ends = self.part_ends(key, &outcome.funding.funding_txid);
+				self.purchases.save_part_ends(&purchase, &part_ends).await
+			},
+			_ => true,
+		}
 	}
 
 	/// The purchase of the record of `key` has an outcome (F10's relay, the margin, or its funding
@@ -2970,7 +3063,8 @@ impl OnTheFly {
 							&purchase.request,
 							purchase.funding_feerate_per_kw,
 						);
-						self.purchases.end(&purchase.key(), end, fee_collected_msat).await;
+						// Every part ended before the lock: none named, each saved `Failed`.
+						self.purchases.end(&purchase.key(), end, fee_collected_msat, &[]).await;
 					}
 				},
 				Some(FundingPlace::Negotiated) => {
@@ -3046,7 +3140,7 @@ impl OnTheFly {
 					}
 					if purchase.state == purchases::PurchaseState::Signed {
 						self.purchases
-							.end(&purchase.key(), purchases::PurchaseEnd::Void, None)
+							.end(&purchase.key(), purchases::PurchaseEnd::Void, None, &[])
 							.await;
 					}
 				},
@@ -3330,7 +3424,7 @@ mod tests {
 		let on_the_fly = OnTheFly::new(true, test_store(), logger());
 		assert!(!on_the_fly.has_open_purchases());
 		let mut record = tests::purchase(true);
-		record.parts[0].relay = Some(Relay::Settled { skimmed_msat: 300 });
+		record.parts[0].relay = Some(Relay::Settled { skimmed_msat: 300, onchain: false });
 		record.parts[1].relay = Some(Relay::Failed { seen: true });
 		assert!(record.finish_if_done().is_some());
 		on_the_fly.records.test_insert((tests::customer(1), PaymentHash([1; 32])), record);

@@ -75,15 +75,18 @@ pub(crate) fn initiator_fee_share_sats(funding_feerate_per_kw: u32) -> u64 {
 /// The provider's policy: `true` to sell. With none set, nothing is sold.
 pub type SellerPolicy = Arc<dyn Fn(&SellerPolicyRequest) -> bool + Send + Sync>;
 
-/// A customer's purchases, counted from F9's purchase records (stage F design §F8 item 11).
+/// A customer's purchases, counted from F9's purchase records (stage F design §F8 item 11): what
+/// the seller's checks and its policy count (`unpaid_purchases`, `purchases_last_day`). Public
+/// (stage H, H2) as [`crate::Node::on_the_fly_purchase_counts`], so a page reads the same rule.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct PurchaseCounts {
+pub struct PurchaseCounts {
 	/// Not final: `signed` or `locked`.
-	pub(crate) open: u64,
+	pub open: u64,
 	/// Ended `unpaid`.
-	pub(crate) unpaid: u64,
-	/// Saved in the last 24 hours and not `void` (stage H, H9a rule 3).
-	pub(crate) last_day: u64,
+	pub unpaid: u64,
+	/// Signed in the last 24 hours and not `void` (stage H, H9a rule 3). A purchase saved by a
+	/// build without its signing time isn't counted.
+	pub last_day: u64,
 }
 
 /// The fee the customer owes for `request` at `funding_feerate_per_kw`, in msat (item 7): on
