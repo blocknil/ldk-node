@@ -2280,7 +2280,7 @@ impl OnTheFly {
 			channel_busy,
 			min_feerate_per_kw: min_feerate,
 			max_feerate_per_kw: max_feerate,
-			purchases: self.purchases.counts(&customer, now_secs()),
+			purchases: self.purchase_counts(&customer),
 			policy: policy.as_ref(),
 		});
 		#[cfg(feature = "blip36-test-peer")]
@@ -2817,6 +2817,12 @@ impl OnTheFly {
 			shares.len()
 		);
 		true
+	}
+
+	/// The customer's purchases as the seller counts them for a sale ([`Self::decide`]), now
+	/// (stage H, H2: [`crate::Node::on_the_fly_purchase_counts`]).
+	pub(crate) fn purchase_counts(&self, customer: &PublicKey) -> seller::PurchaseCounts {
+		self.purchases.counts(customer, now_secs())
 	}
 
 	/// Stage H (H2, H6): every purchase not yet final, and the final ones that ended at or
