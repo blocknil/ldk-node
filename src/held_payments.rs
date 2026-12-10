@@ -1095,7 +1095,16 @@ impl HeldPayments {
 								c.outbound_capacity_msat
 							);
 						}
-						offers.push((h.intercept_id, h.payment_hash, h.customer, h.amount_msat));
+						// Stage H (H8): whether it was held while the customer was offline (phase
+						// A, the closed app) and since when, for its round's outcome line.
+						offers.push((
+							h.intercept_id,
+							h.payment_hash,
+							h.customer,
+							h.amount_msat,
+							h.announced,
+							h.since,
+						));
 						continue;
 					},
 					Some(OnTheFlyPath::KeepHeld) => {
@@ -1148,8 +1157,15 @@ impl HeldPayments {
 			*held = keep;
 		}
 		// Blocknil patch (bLIP-36 4/8): outside the lock (the next hop is read and the record saved).
-		for (intercept_id, payment_hash, customer, amount_msat) in offers {
-			self.on_the_fly.offer(intercept_id, payment_hash, customer, amount_msat);
+		for (intercept_id, payment_hash, customer, amount_msat, phase_a, held_since) in offers {
+			self.on_the_fly.offer(
+				intercept_id,
+				payment_hash,
+				customer,
+				amount_msat,
+				phase_a,
+				held_since,
+			);
 		}
 		// Outside the lock: the LSP's answer comes back through `set_fee` or `refuse`.
 		if !short_of_room.is_empty() {

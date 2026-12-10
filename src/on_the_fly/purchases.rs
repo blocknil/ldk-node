@@ -36,7 +36,7 @@ use lightning::util::ser::{Readable, Writeable};
 use lightning::{impl_writeable_tlv_based, impl_writeable_tlv_based_enum, io};
 
 use super::seller::PurchaseCounts;
-use super::store::NAMESPACE;
+use super::store::{outcome_line, RoundStart, NAMESPACE};
 use crate::held_payments::now_secs;
 use crate::hex_utils;
 use crate::logger::{log_error, log_info, LdkLogger, Logger};
@@ -118,6 +118,19 @@ pub(crate) enum PurchaseEnd {
 	Delivered,
 	/// After the lock, type 130 (G7): not claimed, no part settled.
 	NotDelivered,
+}
+
+impl PurchaseEnd {
+	/// Stage H (H8): the outcome its line names (infra `release/h8_counts.py`).
+	pub(crate) fn outcome(self) -> &'static str {
+		match self {
+			Self::Paid => "paid",
+			Self::Unpaid => "unpaid",
+			Self::Void => "void",
+			Self::Delivered => "delivered",
+			Self::NotDelivered => "not_delivered",
+		}
+	}
 }
 
 /// Blocknil patch (bLIP-36 stage H, H2 and H6): how a part of a purchase's payment ended, or
@@ -463,6 +476,14 @@ pub(crate) enum PurchasesLoadError {
 pub(crate) struct Purchases {
 	store: Arc<DynStore>,
 	records: Mutex<HashMap<PurchaseKey, Purchase>>,
+	/// Stage H (H8): each signed sale's round start, from its record at the signing, for its
+	/// outcome line at [`Self::end`]. In memory only: after a restart the line says
+	/// `phase_a=0 secs=-`.
+	rounds: Mutex<HashMap<PurchaseKey, RoundStart>>,
+	/// Stage H (H8): purchases whose record never moved to D and whose silent void
+	/// ([`Self::void_unsigned`]) failed to save: still Signed, voided silently when their funding
+	/// is gone ([`Self::void_gone`]). In memory only (re-checks of H8, finding C).
+	unsigned: Mutex<std::collections::HashSet<PurchaseKey>>,
 	/// One change at a time, written before it is taken in memory.
 	write_lock: tokio::sync::Mutex<()>,
 	#[cfg(any(test, feature = "blip36-test-peer"))]
@@ -475,6 +496,8 @@ impl Purchases {
 		Self {
 			store,
 			records: Mutex::new(HashMap::new()),
+			rounds: Mutex::new(HashMap::new()),
+			unsigned: Mutex::new(std::collections::HashSet::new()),
 			write_lock: tokio::sync::Mutex::new(()),
 			#[cfg(any(test, feature = "blip36-test-peer"))]
 			test_fail_saves: std::sync::atomic::AtomicBool::new(false),
@@ -621,6 +644,61 @@ impl Purchases {
 		&self, key: &PurchaseKey, end: PurchaseEnd, fee_collected_msat: Option<u64>,
 		part_ends: &[(InterceptId, OnTheFlyPartEnd)],
 	) -> bool {
+		self.end_logged(key, end, fee_collected_msat, part_ends, true).await
+	}
+
+	/// Stage H (H8): after [`super::store::Records::sign`] on the record of the purchase at
+	/// `key`: if the record moved to D (`signed` is `Some`), its round's start becomes the
+	/// purchase's, for the line it logs when it ends, and the stale parts are returned; if it
+	/// didn't, the purchase is voided with no outcome line ([`Self::void_unsigned`]) and `None`
+	/// returned. Called under `sales_check`, so nothing ends the purchase in between (review of
+	/// H8, findings 1 and 6).
+	pub(crate) async fn signed_or_void(
+		&self, key: &PurchaseKey, signed: Option<(Vec<InterceptId>, Option<RoundStart>)>,
+	) -> Option<Vec<InterceptId>> {
+		match signed {
+			Some((stale, round)) => {
+				self.note_round(*key, round);
+				Some(stale)
+			},
+			None => {
+				self.void_unsigned(key).await;
+				None
+			},
+		}
+	}
+
+	/// Stage H (H8): voids the purchase at `key`, saved before its record moved to D, which then
+	/// didn't: as [`Self::end`] with `Void`, but with no outcome line, as the round never left B
+	/// or C and logs its own (review of H8, finding 1).
+	pub(crate) async fn void_unsigned(&self, key: &PurchaseKey) -> bool {
+		let ended = self.end_logged(key, PurchaseEnd::Void, None, &[], false).await;
+		let mut unsigned = self.unsigned.lock().expect("lock");
+		if ended {
+			unsigned.remove(key);
+		} else {
+			unsigned.insert(*key);
+		}
+		ended
+	}
+
+	/// Stage H (H8): voids the Signed purchase at `key` whose funding is gone. With its line, as
+	/// [`Self::end`], unless its record never moved to D (its silent void failed to save,
+	/// [`Self::void_unsigned`]). A purchase still Signed with its record back in B was sold (its
+	/// parts ended before the lock), so "not funded" alone doesn't mean unsigned (second re-check
+	/// of H8, finding C).
+	pub(crate) async fn void_gone(&self, key: &PurchaseKey) -> bool {
+		if self.unsigned.lock().expect("lock").contains(key) {
+			self.void_unsigned(key).await
+		} else {
+			self.end(key, PurchaseEnd::Void, None, &[]).await
+		}
+	}
+
+	async fn end_logged(
+		&self, key: &PurchaseKey, end: PurchaseEnd, fee_collected_msat: Option<u64>,
+		part_ends: &[(InterceptId, OnTheFlyPartEnd)], outcome_line_too: bool,
+	) -> bool {
 		let now = now_secs();
 		let ended = self
 			.change(key, |p| {
@@ -658,8 +736,35 @@ impl Purchases {
 				key.1,
 				end
 			);
+			// Stage H (H8): the round's outcome line, once: only the call that ended it logs.
+			let round = self.rounds.lock().expect("lock").remove(key);
+			let sold =
+				self.records.lock().expect("lock").get(key).filter(|_| outcome_line_too).map(|p| {
+					(
+						p.payment_hash,
+						if super::seller::paid_in_splice(&p.request) { 130 } else { 128 },
+					)
+				});
+			if let Some((payment_hash, payment_type)) = sold {
+				let line = outcome_line(
+					end.outcome(),
+					Some(payment_type),
+					round,
+					&payment_hash,
+					std::time::Instant::now(),
+				);
+				log_info!(self.logger, "{}", line);
+			}
 		}
 		ended
+	}
+
+	/// Stage H (H8): notes the round start of the sale `key` being signed, for its line at
+	/// [`Self::end`]. `None` (a record read after a restart) notes nothing.
+	pub(crate) fn note_round(&self, key: PurchaseKey, round: Option<RoundStart>) {
+		if let Some(round) = round {
+			self.rounds.lock().expect("lock").insert(key, round);
+		}
 	}
 
 	/// Stage H (H2, H6): saves on the open purchase `key` the ends in `part_ends` that are final
@@ -938,6 +1043,193 @@ mod tests {
 		assert_eq!((old.funding_txid, old.fee_owed_msat), (new.funding_txid, new.fee_owed_msat));
 		let read = decode(&old.encode()).expect("a record without the field");
 		assert_eq!(read, Purchase { created_at: 0, ..new });
+	}
+
+	/// Stage H (H8): a signed sale logs its outcome line once, when it ends, with its type and its
+	/// round's start; one ended after a restart (no start noted) says `phase_a=0 secs=-`.
+	#[cfg(not(feature = "uniffi"))]
+	#[test]
+	fn a_sale_logs_its_outcome_line_once_when_it_ends() {
+		use crate::logger::{LogRecord, LogWriter};
+		struct Keep(Arc<Mutex<Vec<String>>>);
+		impl LogWriter for Keep {
+			fn log<'a>(&self, record: LogRecord<'a>) {
+				let line = format!("{}", record.args);
+				if line.starts_with("blip36 outcome=") {
+					self.0.lock().unwrap().push(line);
+				}
+			}
+		}
+		within(|| {
+			let rt = runtime();
+			let lines = Arc::new(Mutex::new(Vec::new()));
+			let logger = Arc::new(Logger::new_custom_writer(Arc::new(Keep(Arc::clone(&lines)))));
+			let ps = Purchases::new(store(), logger);
+			let paid = purchase(1, 7);
+			let void = purchase(2, 8);
+			let held_since = std::time::Instant::now() - std::time::Duration::from_secs(40);
+			ps.note_round(paid.key(), Some(RoundStart { phase_a: true, held_since }));
+			ps.note_round(void.key(), None);
+			rt.block_on(ps.save_signed(paid.clone())).unwrap();
+			rt.block_on(ps.save_signed(void.clone())).unwrap();
+			assert!(rt.block_on(ps.lock(&paid.key(), None)));
+			assert!(rt.block_on(ps.end(&paid.key(), PurchaseEnd::Paid, Some(2_600_000), &[])));
+			// Refused (already final): no second line.
+			assert!(!rt.block_on(ps.end(&paid.key(), PurchaseEnd::Unpaid, None, &[])));
+			assert!(rt.block_on(ps.end(&void.key(), PurchaseEnd::Void, None, &[])));
+			let got = lines.lock().unwrap().clone();
+			assert_eq!(got.len(), 2, "{got:?}");
+			assert!(
+				got[0].starts_with("blip36 outcome=paid type=128 phase_a=1 secs=4"),
+				"{}",
+				got[0]
+			);
+			assert!(got[0].ends_with(" hash=0404040404040404"), "{}", got[0]);
+			assert_eq!(
+				got[1],
+				"blip36 outcome=void type=128 phase_a=0 secs=- hash=0404040404040404"
+			);
+		});
+	}
+
+	/// Stage H (H8): the sign's result decides the purchase's line: a record that moved to D
+	/// hands its round's start to the purchase, which logs it when it ends; one that didn't
+	/// (its round ended or changed while the purchase was saved) voids the purchase with no
+	/// line, so the round's own line is its only one (re-check of H8, finding B).
+	#[cfg(not(feature = "uniffi"))]
+	#[test]
+	fn the_signs_result_decides_whether_the_purchase_carries_the_round() {
+		use crate::logger::{LogRecord, LogWriter};
+		struct Keep(Arc<Mutex<Vec<String>>>);
+		impl LogWriter for Keep {
+			fn log<'a>(&self, record: LogRecord<'a>) {
+				let line = format!("{}", record.args);
+				if line.starts_with("blip36 outcome=") {
+					self.0.lock().unwrap().push(line);
+				}
+			}
+		}
+		within(|| {
+			let rt = runtime();
+			let lines = Arc::new(Mutex::new(Vec::new()));
+			let logger = Arc::new(Logger::new_custom_writer(Arc::new(Keep(Arc::clone(&lines)))));
+			let ps = Purchases::new(store(), logger);
+			let (lost, won) = (purchase(1, 7), purchase(2, 8));
+			rt.block_on(ps.save_signed(lost.clone())).unwrap();
+			rt.block_on(ps.save_signed(won.clone())).unwrap();
+			let round = RoundStart {
+				phase_a: true,
+				held_since: std::time::Instant::now() - std::time::Duration::from_secs(20),
+			};
+			assert_eq!(rt.block_on(ps.signed_or_void(&lost.key(), None)), None);
+			assert_eq!(ps.get(&lost.key()).unwrap().state, PurchaseState::Void);
+			let stale = vec![InterceptId([9; 32])];
+			let got =
+				rt.block_on(ps.signed_or_void(&won.key(), Some((stale.clone(), Some(round)))));
+			assert_eq!(got, Some(stale));
+			assert!(rt.block_on(ps.end(&won.key(), PurchaseEnd::Void, None, &[])));
+			let got = lines.lock().unwrap().clone();
+			assert_eq!(got.len(), 1, "{got:?}");
+			assert!(
+				got[0].starts_with("blip36 outcome=void type=128 phase_a=1 secs=2"),
+				"{}",
+				got[0]
+			);
+		});
+	}
+
+	/// Stage H (H8): a purchase whose silent void failed to save is voided silently when its
+	/// funding is gone; any other Signed purchase (one sold, its record back in B) logs its
+	/// `void` (second re-check of H8, finding C).
+	#[cfg(not(feature = "uniffi"))]
+	#[test]
+	fn a_gone_funding_voids_silently_only_a_purchase_never_signed() {
+		use crate::logger::{LogRecord, LogWriter};
+		struct Keep(Arc<Mutex<Vec<String>>>);
+		impl LogWriter for Keep {
+			fn log<'a>(&self, record: LogRecord<'a>) {
+				let line = format!("{}", record.args);
+				if line.starts_with("blip36 outcome=") {
+					self.0.lock().unwrap().push(line);
+				}
+			}
+		}
+		within(|| {
+			let rt = runtime();
+			let lines = Arc::new(Mutex::new(Vec::new()));
+			let logger = Arc::new(Logger::new_custom_writer(Arc::new(Keep(Arc::clone(&lines)))));
+			let ps = Purchases::new(store(), logger);
+			let (unsigned, sold) = (purchase(1, 7), purchase(2, 8));
+			rt.block_on(ps.save_signed(unsigned.clone())).unwrap();
+			rt.block_on(ps.save_signed(sold.clone())).unwrap();
+			let round = RoundStart {
+				phase_a: true,
+				held_since: std::time::Instant::now() - std::time::Duration::from_secs(20),
+			};
+			ps.note_round(sold.key(), Some(round));
+			ps.test_fail_saves(true);
+			assert!(!rt.block_on(ps.void_unsigned(&unsigned.key())), "its save failed");
+			ps.test_fail_saves(false);
+			assert_eq!(ps.get(&unsigned.key()).unwrap().state, PurchaseState::Signed);
+			assert!(rt.block_on(ps.void_gone(&unsigned.key())));
+			assert!(rt.block_on(ps.void_gone(&sold.key())));
+			assert_eq!(ps.get(&unsigned.key()).unwrap().state, PurchaseState::Void);
+			let got = lines.lock().unwrap().clone();
+			assert_eq!(got.len(), 1, "{got:?}");
+			assert!(
+				got[0].starts_with("blip36 outcome=void type=128 phase_a=1 secs=2"),
+				"{}",
+				got[0]
+			);
+		});
+	}
+
+	/// Stage H (H8): a 130 says `type=130`; a void before its record moved to D logs no outcome
+	/// line (its round logs its own).
+	#[cfg(not(feature = "uniffi"))]
+	#[test]
+	fn a_130_says_its_type_and_a_void_before_the_record_moved_logs_no_outcome_line() {
+		use crate::logger::{LogRecord, LogWriter};
+		struct Keep(Arc<Mutex<Vec<String>>>);
+		impl LogWriter for Keep {
+			fn log<'a>(&self, record: LogRecord<'a>) {
+				let line = format!("{}", record.args);
+				if line.starts_with("blip36 outcome=") {
+					self.0.lock().unwrap().push(line);
+				}
+			}
+		}
+		within(|| {
+			let rt = runtime();
+			let lines = Arc::new(Mutex::new(Vec::new()));
+			let logger = Arc::new(Logger::new_custom_writer(Arc::new(Keep(Arc::clone(&lines)))));
+			let ps = Purchases::new(store(), logger);
+			let mut p130 = purchase(1, 7);
+			p130.request.payment_details = PaymentDetails::FromChannelBalanceForFutureHtlc {
+				payment_hashes: vec![PaymentHash([4; 32])],
+			};
+			assert!(super::super::seller::paid_in_splice(&p130.request));
+			let unsigned = purchase(2, 8);
+			rt.block_on(ps.save_signed(p130.clone())).unwrap();
+			rt.block_on(ps.save_signed(unsigned.clone())).unwrap();
+			assert!(rt.block_on(ps.lock(&p130.key(), Some(5))));
+			assert!(rt.block_on(ps.end(&p130.key(), PurchaseEnd::Delivered, Some(5), &[])));
+			assert!(rt.block_on(ps.void_unsigned(&unsigned.key())));
+			assert_eq!(ps.get(&unsigned.key()).unwrap().state, PurchaseState::Void);
+			assert_eq!(
+				lines.lock().unwrap().clone(),
+				vec!["blip36 outcome=delivered type=130 phase_a=0 secs=- hash=0404040404040404"]
+			);
+		});
+	}
+
+	#[test]
+	fn each_end_names_its_outcome() {
+		assert_eq!(PurchaseEnd::Paid.outcome(), "paid");
+		assert_eq!(PurchaseEnd::Unpaid.outcome(), "unpaid");
+		assert_eq!(PurchaseEnd::Void.outcome(), "void");
+		assert_eq!(PurchaseEnd::Delivered.outcome(), "delivered");
+		assert_eq!(PurchaseEnd::NotDelivered.outcome(), "not_delivered");
 	}
 
 	/// The moves: `Signed` to `Locked` to `Paid` or `Unpaid`; `Void` only from `Signed`; a final
