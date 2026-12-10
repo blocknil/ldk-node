@@ -3302,10 +3302,12 @@ async fn the_margin_in_d_after_the_lock_ends_it_unpaid() {
 	s.stop();
 }
 
-/// Item 3, "a retry of a hash offered again", and item 2: the first part is failed back unsold
-/// at the margin and stays in its record as a tombstone. The payer's retry of the hash is offered
-/// again beside it, sold, locked and relayed: the purchase is paid. The tombstone was sold in no
-/// funding, so it is no part of the outcome (counted, it would end the purchase unpaid).
+/// Item 3, "a retry of a hash offered again": the first part is failed back unsold at the margin
+/// and stays in its record as a tombstone. The payer's retry of the hash is offered again beside
+/// it, sold, locked and relayed: the purchase is paid. (Item 2, a tombstone sold in an earlier
+/// funding left out of a later outcome, is the unit test
+/// `an_outcome_counts_only_the_parts_sold_in_its_funding`: this unsold tombstone carries no fee,
+/// so counted or not the outcome is the same for a 128.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_retry_after_an_unsold_part_ended_is_offered_again_and_its_sale_is_paid() {
 	let s = selling_setup(false, sale_rate()).await;
