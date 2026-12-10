@@ -2342,7 +2342,8 @@ async fn a_locked_purchase_is_relayed_with_funding_fee_and_credited_by_identity(
 	// F14: claimed against the fee owed, which is now paid, and kept.
 	until("the fee owed paid", || owed(&s, payment_hash) == vec![(txid, "Paid".into(), fee_msat)])
 		.await;
-	let settled = format!("Some(Settled {{ skimmed_msat: {fee_msat} }})");
+	// Claimed off chain (H2's `onchain`).
+	let settled = format!("Some(Settled {{ skimmed_msat: {fee_msat}, onchain: false }})");
 	until("credited, back in B", || {
 		let (phase, funded, parts) = relay_state(&s, payment_hash);
 		phase == "Offered"
@@ -2413,6 +2414,15 @@ async fn a_fee_owed_whose_lock_cant_be_written_holds_the_claim_until_it_can() {
 			.list_channels()
 			.iter()
 			.any(|c| c.channel_id == channel_id && c.funding_txo.map(|o| o.txid) == Some(txid))
+	})
+	.await;
+	// And its `ChannelReady` handled (the event is given only once its handler is done): a fee
+	// owed saved while the handler still runs would be its lock to write, which fails below, and
+	// its replays would hold the claim behind it. The channel lists the funding before that, so
+	// the listing alone left a race, lost when the save landed within milliseconds of the
+	// promotion (H2's regtest runs).
+	wait_for(&s.customer, "its ChannelReady for the splice", |e| {
+		matches!(e, Event::ChannelReady { funding_txo: Some(o), .. } if o.txid == txid)
 	})
 	.await;
 	// Saved provisional; the 5 s check would lock it before the relay, so it is paused first.
@@ -4323,7 +4333,7 @@ fn messages(p: &ldk_node::OnTheFlyPurchase) -> (bool, bool, bool) {
 /// record after a restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_purchases_api_follows_a_128_sale_to_paid_and_reads_the_same_after_a_restart() {
-	use ldk_node::{OnTheFlyPartEnd, OnTheFlyPurchaseState};
+	use ldk_node::{OnTheFlyPartEnd, OnTheFlyPurchaseCounts, OnTheFlyPurchaseState};
 	let (s, amount_msat) = poor_selling_setup(false, sale_rate()).await;
 	let invoice = s.invoice(amount_msat);
 	let payment_hash = invoice.payment_hash();
@@ -4335,6 +4345,9 @@ async fn the_purchases_api_follows_a_128_sale_to_paid_and_reads_the_same_after_a
 
 	let signed = reported(&s.provider, txid);
 	assert_eq!(signed.state, OnTheFlyPurchaseState::Signed);
+	// The seller's counts (H9's rule), as the node reports them: open, and signed today.
+	let counts = |open, unpaid, last_day| OnTheFlyPurchaseCounts { open, unpaid, last_day };
+	assert_eq!(s.provider.on_the_fly_purchase_counts(&signed.customer), counts(1, 0, 1));
 	assert_eq!(
 		signed.payment_type,
 		ldk_node::lightning::ln::liquidity_ads::PaymentType::FromFutureHtlc
@@ -4378,6 +4391,7 @@ async fn the_purchases_api_follows_a_128_sale_to_paid_and_reads_the_same_after_a
 
 	let paid = reported(&s.provider, txid);
 	assert_eq!(paid.state, OnTheFlyPurchaseState::Paid);
+	assert_eq!(s.provider.on_the_fly_purchase_counts(&paid.customer), counts(0, 0, 1), "paid");
 	assert_eq!((paid.fee_collected_msat, paid.delivered), (Some(fee_msat), Some(true)));
 	assert_eq!(paid.locked_at, locked.locked_at, "set once");
 	let final_at = paid.final_at.unwrap();
