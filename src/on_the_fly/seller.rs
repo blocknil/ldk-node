@@ -176,10 +176,10 @@ pub(crate) fn purchase_end_unrelayed(
 	purchase_end(request, funding_feerate_per_kw, false, 0, false)
 }
 
-/// bLIP-36 F9, stage F design §10 J: whether `tx`, a splice we sign as the seller, holds nothing
-/// of the customer's: every input is one of `ours` but exactly one (the shared input, the
-/// channel's funding), and every output is one of `ours` (each counted once) but exactly one
-/// (the new funding output).
+/// bLIP-36 F9, F8 item 1b checked again: whether `tx`, a splice we sign as the seller, holds
+/// nothing of the customer's: every input is one of `ours` but exactly one (the shared input,
+/// the channel's funding), and every output is one of `ours` (each counted once) but exactly
+/// one (the new funding output).
 pub(crate) fn only_ours_and_shared(
 	tx: &bitcoin::Transaction, ours: Option<&lightning::ln::funding::FundingContribution>,
 ) -> bool {
@@ -401,12 +401,15 @@ pub(crate) fn decide(s: &Snapshot) -> Decision {
 	{
 		return reject(Reason::Rate);
 	}
-	// 1b. The customer adds no funds of its own: type 128 pays from the payment, and a purchase
-	// inside a splice-in or splice-out of the customer's is not sold in stage F (review of F8,
-	// finding 4): a divergence from liquidity ads ("Otherwise: MUST send `will_fund`"),
-	// approved by Esra on 2026-12-09 (`bitcoin-wallet/docs/specs.md`, "Stage F in ldk-node: F8"). It may pay its share of the on-chain fee as the splice's initiator, a negative
-	// contribution of at most that share at the round's feerate (stage F design §10 J; Esra,
-	// 2026-12-09, option a). Any output of its own would take at least the dust limit more.
+	// 1b. The customer adds no funds of its own, for type 128 and type 130 alike: 128 pays from
+	// the payment, 130 from its channel balance, and a purchase of either type inside a
+	// splice-in or splice-out of the customer's is not sold (review of F8, finding 4): a
+	// divergence from liquidity ads ("Otherwise: MUST send `will_fund`"), approved by Esra on
+	// 2026-12-09 for 128 and on 2026-12-10 for 130 (`bitcoin-wallet/docs/specs.md`, "Stage F in
+	// ldk-node: F8"). It may pay its share of the on-chain fee as the splice's initiator, a
+	// negative contribution of at most that share at the round's feerate (stage F design §10 J;
+	// Esra, 2026-12-09, option a). Any output of its own would take at least the dust limit
+	// more.
 	// Paying less than 95% of the share fails the round later, at `tx_complete`, on the fee
 	// check of the initiator's side (BOLT 2's tolerance as rust-lightning applies it), after our
 	// coins are in it: refused here instead (review of the F8 fix, finding 1).
@@ -820,8 +823,8 @@ mod tests {
 		assert!(!paid_in_splice(&request_128(150_000)));
 	}
 
-	/// G7 (stage H §2): a 130 has its fee at the lock and ends delivered when every part settled,
-	/// else not delivered, with the fee paid in the splice whatever the relay collected; a 128 has
+	/// G7 (stage H §2): a 130 has its fee at the lock and ends delivered when claimed (a part
+	/// settled), else not delivered, with the fee paid in the splice whatever the relay collected; a 128 has
 	/// none at the lock and ends as its relay did, with what it collected.
 	#[test]
 	fn a_130_has_its_fee_at_the_lock_and_ends_delivered_or_not() {

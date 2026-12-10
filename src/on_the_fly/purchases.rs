@@ -70,11 +70,12 @@ pub(crate) enum PurchaseState {
 	Unpaid,
 	/// Final: the funding never happened (aborted, or the channel closed before the lock).
 	Void,
-	/// Final, type 130 (G7): every part settled. Its fee was collected at the lock.
+	/// Final, type 130 (G7): claimed, at least one part settled (a part failed beside it is
+	/// another payment of the hash; stage H §2). Its fee was collected at the lock.
 	Delivered,
-	/// Final, type 130 (G7; #371): the parts ended without all being settled (failed at the
-	/// margin, failed by the wallet, the channel closed after the lock). Its fee was collected
-	/// at the lock all the same.
+	/// Final, type 130 (G7; #371): the parts ended with none settled, so not claimed (failed at
+	/// the margin, failed by the wallet, the channel closed after the lock). Its fee was
+	/// collected at the lock all the same.
 	NotDelivered,
 }
 
@@ -108,9 +109,9 @@ pub(crate) enum PurchaseEnd {
 	Unpaid,
 	/// Before the lock: the funding never happened.
 	Void,
-	/// After the lock, type 130 (G7): every part settled.
+	/// After the lock, type 130 (G7): claimed, at least one part settled.
 	Delivered,
-	/// After the lock, type 130 (G7): not every part settled.
+	/// After the lock, type 130 (G7): not claimed, no part settled.
 	NotDelivered,
 }
 
@@ -628,6 +629,14 @@ mod tests {
 				"another hash on a signed funding"
 			);
 			assert_eq!(ps.get(&v.key()).unwrap().payment_hash, purchase(1, 8).payment_hash);
+			// The same hash on another channel is another sale too (F9 checkpoint item 8).
+			let mut elsewhere = purchase(1, 8);
+			elsewhere.channel_id = ChannelId([9; 32]);
+			assert!(
+				rt.block_on(ps.save_signed(elsewhere)).is_err(),
+				"the same hash on another channel"
+			);
+			assert_eq!(ps.get(&v.key()).unwrap().channel_id, purchase(1, 8).channel_id);
 			// A sold funding is never sold again.
 			assert!(rt.block_on(ps.save_signed(purchase(1, 7))).is_err(), "unpaid, final");
 			assert_eq!(ps.get(&key).unwrap().state, PurchaseState::Unpaid);
