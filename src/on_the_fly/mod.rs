@@ -569,9 +569,13 @@ impl OnTheFly {
 	/// a failed save or a refused send before its `will_add_htlc` goes out, or rust-lightning's
 	/// own expiry backstop), or from stage F a funding settles it. bLIP-36 is silent on it
 	/// (design §6, §11 item 5).
+	///
+	/// `phase_a` and `held_since` (stage H, H8): whether `held_payments` held it while the
+	/// customer was offline and woke them, and since when it held it: the round's start, for its
+	/// outcome line.
 	pub(crate) fn offer(
 		self: &Arc<Self>, intercept_id: InterceptId, payment_hash: PaymentHash,
-		customer: PublicKey, amount_msat: u64,
+		customer: PublicKey, amount_msat: u64, phase_a: bool, held_since: Instant,
 	) {
 		let context = match self.context.get() {
 			Some(context) => context,
@@ -665,7 +669,8 @@ impl OnTheFly {
 		let added = if refuse {
 			Err(NotAdded::Full)
 		} else {
-			self.records.add_offered(key, now_secs(), part)
+			let round = store::RoundStart { phase_a, held_since };
+			self.records.add_offered_round(key, now_secs(), part, Some(round))
 		};
 		if let Err(NotAdded::AlreadyThere { live: true }) = added {
 			// The same HTLC is already offered, or being ended, in this run: whatever acts on that
@@ -711,7 +716,7 @@ impl OnTheFly {
 					"Couldn't save the offer of a payment for customer {}; failing it back",
 					customer
 				);
-				this.end_part(&key, intercept_id).await;
+				this.end_part(&key, intercept_id, store::RoundEnd::Failed).await;
 				return;
 			}
 			// Sent only while the part is still offered, checked and queued under the records'
@@ -739,7 +744,10 @@ impl OnTheFly {
 				},
 				// The customer left (and maybe came back) during the save: the part was never
 				// sent. Failed back now, unless the disconnect's own failing got to it first.
-				Some(Err(_)) => this.end_part(&key, intercept_id).await,
+				// Stage H (H8): a disconnect's, as its line says (review of H8, finding 5).
+				Some(Err(_)) => {
+					this.end_part(&key, intercept_id, store::RoundEnd::Disconnect).await
+				},
 			}
 		});
 	}
@@ -863,8 +871,10 @@ impl OnTheFly {
 
 	/// Ends an offered part of this run: marks it ended (a tombstone), fails it upstream, and
 	/// saves the record. Nothing if the part isn't offered any more (another path ended it).
-	async fn end_part(&self, key: &Key, intercept_id: InterceptId) {
-		let ended = self.records.modify(key, now_secs(), |r| r.end_offered(&intercept_id));
+	/// `why`: the outcome its round's line names if this ends the round (stage H, H8).
+	async fn end_part(&self, key: &Key, intercept_id: InterceptId, why: store::RoundEnd) {
+		let ended =
+			self.records.modify_ending(key, now_secs(), why, |r| r.end_offered(&intercept_id));
 		if ended != Some(true) {
 			return;
 		}
@@ -1250,8 +1260,8 @@ impl OnTheFly {
 		// bLIP-36 stage G, G7 (design G7, "The wallet"): the type. 130 when we can pay the fee
 		// from our balance (`can_buy`, the provider's own rule, at the amount we request), else
 		// 128; after a counted ask, what its end calls for (`retry_type`). The share in
-		// `can_buy` is the provider's (`initiator_fee_share_sats`), not our estimate, which can be
-		// a sat under it (review of the G7 wiring, N1): the two sides then compute the same.
+		// `can_buy` is the provider's (`initiator_fee_share_sats`), not our estimate, so the two
+		// sides compute the same (review of the G7 wiring, N1); both count 597 weight units.
 		let payment_type = match self.payment_type(
 			&payment_hash,
 			cm,
@@ -2504,7 +2514,8 @@ impl OnTheFly {
 		}
 		for payment_hash in payment_hashes {
 			let key = (customer, payment_hash);
-			let ended = self.records.modify(&key, now_secs(), |record| {
+			let refused = store::RoundEnd::RefusedProvider;
+			let ended = self.records.modify_ending(&key, now_secs(), refused, |record| {
 				if record.phase != Phase::Offered {
 					return Vec::new();
 				}
@@ -2792,14 +2803,11 @@ impl OnTheFly {
 		#[cfg(feature = "blip36-test-peer")]
 		self.test_hold_after_purchase_save.pass().await;
 		let funding = Funding { channel_id, funding_txid: txid, exchanged: false, locked: false };
-		let stale = match self.records.modify(&key, now_secs(), |r| r.sign(funding, &shares)) {
-			Some(Some(stale)) => stale,
-			_ => {
-				self.purchases
-					.end(&(customer, txid), purchases::PurchaseEnd::Void, None, &[])
-					.await;
-				return self.refuse_to_sign(&channel_id, "its parts changed");
-			},
+		// Stage H (H8): the round's start goes to the purchase only if the record moved to D, under
+		// `sales_check`; if it didn't, the purchase is voided with no outcome line (reviews of H8).
+		let signed = self.records.sign(&key, now_secs(), funding, &shares);
+		let Some(stale) = self.purchases.signed_or_void(&(customer, txid), signed).await else {
+			return self.refuse_to_sign(&channel_id, "its parts changed");
 		};
 		// Parts of an earlier run that rust-lightning no longer holds: tombstones, failed back.
 		self.fail_all(context, &stale);
@@ -3157,9 +3165,8 @@ impl OnTheFly {
 						}
 					}
 					if purchase.state == purchases::PurchaseState::Signed {
-						self.purchases
-							.end(&purchase.key(), purchases::PurchaseEnd::Void, None, &[])
-							.await;
+						// Stage H (H8): with its line, unless its record never moved to D.
+						self.purchases.void_gone(&purchase.key()).await;
 					}
 				},
 			}
