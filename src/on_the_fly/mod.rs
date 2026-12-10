@@ -1716,6 +1716,12 @@ impl OnTheFly {
 			lightning::ln::liquidity_ads::PaymentType::FromFutureHtlc
 		};
 		let payment_msat = amounts.iter().fold(0u64, |sum, a| sum.saturating_add(*a));
+		// bitcoin-wallet N3: our share of the splice's on-chain fee (§10 J), for the history. Taken
+		// here, from the contribution being signed, not from the plan: a re-ask at another feerate
+		// can make the plan's figure stale. rust-lightning moves our balance by exactly
+		// `net_value()` (`our_funding_contribution`); a fee-only contribution's is minus its
+		// estimated fee. The 130 liquidity fee moves apart from it, in the splice's balances.
+		let onchain_share_sat = u64::try_from(-contribution.net_value().to_sat()).unwrap_or(0);
 		if let Err(e) = self
 			.owed
 			.save_provisional(
@@ -1726,6 +1732,7 @@ impl OnTheFly {
 				payment_type,
 				fee_msat,
 				payment_msat,
+				onchain_share_sat,
 				max_cltv_expiry,
 				now_secs(),
 			)
@@ -4211,7 +4218,7 @@ mod tests {
 			let owed = on_the_fly.owed();
 			let t128 = lightning::ln::liquidity_ads::PaymentType::FromFutureHtlc;
 			rt.block_on(
-				owed.save_provisional(hash, txid, channel, provider, t128, 5_000, 0, 900, 1),
+				owed.save_provisional(hash, txid, channel, provider, t128, 5_000, 0, 0, 900, 1),
 			)
 			.unwrap();
 			assert_eq!(rt.block_on(owed.locked(channel, txid, 2)).unwrap(), 1);
@@ -4251,8 +4258,10 @@ mod tests {
 		let txid = Txid::from_byte_array([1; 32]);
 		let t130 = lightning::ln::liquidity_ads::PaymentType::FromChannelBalanceForFutureHtlc;
 		let owed = on_the_fly.owed();
-		rt.block_on(owed.save_provisional(hash, txid, channel, provider, t130, 5_000, 0, 900, 1))
-			.unwrap();
+		rt.block_on(
+			owed.save_provisional(hash, txid, channel, provider, t130, 5_000, 0, 0, 900, 1),
+		)
+		.unwrap();
 		// The first attempt, checked before the lock, then failed back: never claimed.
 		on_the_fly.note_check(hash, &claim::Verdict::Claim { fee_msat: 0, paying: None });
 		assert_eq!(rt.block_on(owed.locked(channel, txid, 2)).unwrap(), 1);

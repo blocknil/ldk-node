@@ -3234,6 +3234,7 @@ async fn the_wallet_asks_at_its_providers_rate_and_signs_only_once_its_record_is
 async fn a_130_sale_is_signed_owing_nothing_from_the_parts_and_delivered() {
 	let logs = Arc::new(CollectingLogWriter::new());
 	let (s, sold, _) = wallet_and_seller(true, Arc::clone(&logs)).await;
+	let balance_before = customer_balance_sat(&s);
 	let payment_hash = s.pay(150_000_000);
 	until("the purchase signed", || {
 		s.provider.blip36_test_purchases().iter().any(|p| p.3 == "Signed")
@@ -3288,7 +3289,50 @@ async fn a_130_sale_is_signed_owing_nothing_from_the_parts_and_delivered() {
 	assert_eq!(records[0].fee_msat, sold[0].fee_msat, "the fee paid in the splice");
 	assert_eq!(records[0].payment_msat, 150_000_000);
 	assert!(!records[0].not_received);
+	onchain_share_reconciles(&s, &records[0], balance_before);
 	s.stop();
+}
+
+/// The customer's balance in its channel with the provider, in sats, as its monitor counts it
+/// (the provider opened the channel, so it pays the commitment fee: none of it is here).
+fn customer_balance_sat(s: &Setup) -> u64 {
+	let (channel_id, _) = customer_channel(s);
+	let amounts: Vec<u64> = s
+		.customer
+		.list_balances()
+		.lightning_balances
+		.into_iter()
+		.filter_map(|b| match b {
+			ldk_node::LightningBalance::ClaimableOnChannelClose {
+				channel_id: c,
+				amount_satoshis,
+				..
+			} if c == channel_id => Some(amount_satoshis),
+			_ => None,
+		})
+		.collect();
+	assert_eq!(amounts.len(), 1, "{amounts:?}");
+	amounts[0]
+}
+
+/// bitcoin-wallet N3: the share of the splice's on-chain fee the wallet's record keeps is what
+/// left its balance besides the liquidity fee: the payment in, less the fee and the share, is
+/// the balance's move, exactly, for 128 (the fee from the payment) and 130 (the fee from the
+/// balance in the splice). It is also the provider's own count of what the customer paid
+/// (`buyer_onchain_paid_sat`, read from the channel), and not 0 here. Called once the payment
+/// succeeded, so the customer's monitor holds its preimage and counts the part.
+fn onchain_share_reconciles(
+	s: &Setup, record: &ldk_node::OnTheFlyFeeRecord, balance_before_sat: u64,
+) {
+	let after = customer_balance_sat(s);
+	assert_eq!(record.payment_msat % 1000, 0);
+	assert_eq!(record.fee_msat % 1000, 0);
+	let gained = record.payment_msat / 1000 - record.fee_msat / 1000;
+	let share = (balance_before_sat + gained).checked_sub(after).expect("the balance moved");
+	assert!(share > 0, "the customer paid a share: before {balance_before_sat}, after {after}");
+	assert_eq!(record.onchain_share_sat, Some(share), "{record:?}");
+	let paid = reported(&s.provider, record.funding_txid).buyer_onchain_paid_sat;
+	assert_eq!(paid, share, "the provider's count of the customer's share");
 }
 
 /// H5: the customer's bLIP-36 purchases for `payment_hash`, as its history reads them.
@@ -3672,6 +3716,7 @@ async fn a_wallet_that_cannot_pay_from_its_balance_buys_with_128_and_owes_the_fe
 	let logs = Arc::new(CollectingLogWriter::new());
 	let (s, sold, asked) = wallet_and_seller(true, Arc::clone(&logs)).await;
 	let amount_msat = drain_customer(&s).await;
+	let balance_before = customer_balance_sat(&s);
 	let payment_hash = s.pay(amount_msat);
 	// Sold (G7 with F9): signed by both, locked, the part relayed with its fee, paid.
 	paid_with_the_wallets_own_record(&s, payment_hash, true).await;
@@ -3701,6 +3746,7 @@ async fn a_wallet_that_cannot_pay_from_its_balance_buys_with_128_and_owes_the_fe
 	assert_eq!(records[0].payment_msat, amount_msat);
 	assert_eq!(records[0].state, ldk_node::OnTheFlyFeeState::Paid);
 	assert!(!records[0].not_received);
+	onchain_share_reconciles(&s, &records[0], balance_before);
 	s.stop();
 }
 
