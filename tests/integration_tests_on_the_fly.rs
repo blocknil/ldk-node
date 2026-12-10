@@ -4065,7 +4065,15 @@ async fn a_retry_after_an_unsold_part_ended_is_offered_again_and_its_sale_is_pai
 	mine_to(&s, cltv_expiry - 40).await;
 	wait_for(&s.payer, "the first payment to fail", is_failed(payment_hash)).await;
 
+	// The retry's expiry is counted from the second payer's height: at the tip, as the provider's,
+	// or the provider finds it too close (inside the margin, or `OutgoingCLTVTooSoon`).
 	let second_payer = s.second_payer.as_ref().unwrap();
+	let tip = s.provider.status().current_best_block.height;
+	second_payer.sync_wallets().unwrap();
+	until("the second payer at the tip", || {
+		second_payer.status().current_best_block.height >= tip
+	})
+	.await;
 	second_payer.bolt11_payment().send(&invoice, None).unwrap();
 	until("the retry offered", || s.parts(payment_hash).len() == 2).await;
 	let states: Vec<_> = s.parts(payment_hash).into_iter().map(|p| p.2).collect();
@@ -4096,7 +4104,15 @@ async fn a_retry_after_an_unsold_part_ended_is_sold_with_130_and_delivered() {
 	mine_to(&s, cltv_expiry - 40).await;
 	wait_for(&s.payer, "the first payment to fail", is_failed(payment_hash)).await;
 
+	// The retry's expiry is counted from the second payer's height: at the tip, as the provider's,
+	// or the provider finds it too close (inside the margin, or `OutgoingCLTVTooSoon`).
 	let second_payer = s.second_payer.as_ref().unwrap();
+	let tip = s.provider.status().current_best_block.height;
+	second_payer.sync_wallets().unwrap();
+	until("the second payer at the tip", || {
+		second_payer.status().current_best_block.height >= tip
+	})
+	.await;
 	second_payer.bolt11_payment().send(&invoice, None).unwrap();
 	until("the retry offered", || s.parts(payment_hash).iter().any(|p| p.2 == "Offered")).await;
 	let states: Vec<_> = s.parts(payment_hash).into_iter().map(|p| p.2).collect();
