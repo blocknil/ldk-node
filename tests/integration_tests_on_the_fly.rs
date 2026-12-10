@@ -1931,15 +1931,16 @@ async fn a_funded_request_is_signed_saved_in_d_and_locks_with_its_purchase() {
 }
 
 /// The seller's count of the customer's share of the on-chain fee (`initiator_fee_share_sats`,
-/// 597 weight units) is what rust-lightning charges the customer's fee-only contribution: at 1,000
-/// sat/kw, where each weight from 596 to 600 gives a different fee in sats. Pins the weight to
-/// rust-lightning's own estimate, so a change there turns this red.
+/// 597 weight units) is what rust-lightning charges the customer's fee-only contribution: at 552
+/// sat/kw, where 597 weight units give 330 sats, 596 give 329 and 598 or 599 give 331 (below the
+/// seller's ceiling here, 3 times the regtest's 253). Pins the weight to rust-lightning's own
+/// estimate, so a change there turns this red.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_sellers_fee_share_is_what_rust_lightning_charges_the_customer() {
-	let (sold, _) = signed_saved_in_d_and_locked(false, Some(1_000)).await;
-	let (grown, share) = signed_saved_in_d_and_locked(true, Some(1_000)).await;
+	let (sold, _) = signed_saved_in_d_and_locked(false, Some(552)).await;
+	let (grown, share) = signed_saved_in_d_and_locked(true, Some(552)).await;
 	assert_eq!(grown, sold - share, "the customer paid exactly the seller's count");
-	assert_eq!(share, 597);
+	assert_eq!(share, 330);
 }
 
 /// The channel's growth, and the customer's share of the fee at the round's feerate: the

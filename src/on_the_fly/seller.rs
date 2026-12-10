@@ -70,8 +70,8 @@ pub struct SellerPolicyRequest {
 /// exactly what the buyer's fee-only contribution pays; with 600 it was over at most feerates
 /// (600 against 597 at 1,000 sat/kw, 300 against 299 at 500), which H2's report showed as
 /// covered by us. The regtest `the_sellers_fee_share_is_what_rust_lightning_charges_the_customer`
-/// pins it to rust-lightning's own estimate, at 1,000 sat/kw, where 596 to 600 weight units each
-/// give a different fee. No spec gives the figure: BOLT 2 says only who pays ("Fee
+/// pins it to rust-lightning's own estimate, at 552 sat/kw, where 597 weight units give a fee
+/// apart from 596's and 598's. No spec gives the figure: BOLT 2 says only who pays ("Fee
 /// Responsibility"; the splice initiator pays for the shared input and the new funding output),
 /// and bLIP-36 says nothing of it. A buyer whose estimate runs higher is refused.
 pub(crate) const INITIATOR_FEE_SHARE_WEIGHT: u64 = 597;
