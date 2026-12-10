@@ -561,8 +561,9 @@ pub(crate) fn decide(s: &Snapshot) -> Decision {
 	// The policy's headroom (option A, Esra 2026-12-10): items 8 and 8a were decided at the
 	// least that fits, and they stay decided there; the headroom only grows the sale where the
 	// parts still fit and, for 130, where the customer can still pay its fee from its balance
-	// (its own rust-lightning checks that at `splice_ack`). `fee_msat` is unchanged: it is on
-	// what was requested.
+	// (its own rust-lightning checks that at `splice_ack`). Liquidity ads lets the seller add
+	// more than requested, so this is no divergence; `fee_msat` is unchanged: the fee stays on
+	// `min(added, requested)`, which is what was requested.
 	let keeps =
 		|added: u64| (s.fits_after)(added) && (from_parts || (s.can_buy)(added) == Some(true));
 	let added_sats =
