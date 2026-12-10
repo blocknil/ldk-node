@@ -2811,16 +2811,16 @@ impl OnTheFly {
 		true
 	}
 
-	/// Stage H (H2, H6): every purchase not yet final, and the final ones that ended at or
-	/// after `since` (all with `None`), newest first ([`crate::Node::on_the_fly_purchases`]).
-	/// From memory: the purchases, the relay's records for an open one's parts, and `channels`
-	/// (rust-lightning's channel details) for the customer's two messages.
 	/// The customer's purchases as the seller counts them for a sale ([`Self::decide`]), now
 	/// (stage H, H2: [`crate::Node::on_the_fly_purchase_counts`]).
 	pub(crate) fn purchase_counts(&self, customer: &PublicKey) -> seller::PurchaseCounts {
 		self.purchases.counts(customer, now_secs())
 	}
 
+	/// Stage H (H2, H6): every purchase not yet final, and the final ones that ended at or
+	/// after `since` (all with `None`), newest first ([`crate::Node::on_the_fly_purchases`]).
+	/// From memory: the purchases, the relay's records for an open one's parts, and `channels`
+	/// (rust-lightning's channel details) for the customer's two messages.
 	pub(crate) fn purchases_report(
 		&self, since: Option<u64>, channels: &[lightning::ln::channel_state::ChannelDetails],
 	) -> Vec<purchases::OnTheFlyPurchase> {

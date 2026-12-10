@@ -84,7 +84,8 @@ pub struct PurchaseCounts {
 	pub open: u64,
 	/// Ended `unpaid`.
 	pub unpaid: u64,
-	/// Signed in the last 24 hours and not `void` (stage H, H9a rule 3).
+	/// Signed in the last 24 hours and not `void` (stage H, H9a rule 3). A purchase saved by a
+	/// build without its signing time isn't counted.
 	pub last_day: u64,
 }
 
