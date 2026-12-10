@@ -1642,6 +1642,25 @@ where
 				// carried, for a regtest to read `funding_fee` at the wallet (F14 checks it).
 				#[cfg(feature = "blip36-test-peer")]
 				self.on_the_fly.test_note_claimable(payment_hash, &update_add_custom_tlvs);
+				// Blocknil patch (bLIP-36, tests only; H7's N2): a wallet that fails a bought payment
+				// instead of claiming it, so a purchase locks and its payment isn't received.
+				#[cfg(feature = "blip36-test-peer")]
+				if self.on_the_fly.test_fails_claimable(&payment_hash) {
+					log_info!(
+						self.logger,
+						"Test: failing back payment {} instead of claiming it",
+						hex_utils::to_string(&payment_hash.0)
+					);
+					self.channel_manager.fail_htlc_backwards(&payment_hash);
+					return Ok(());
+				}
+				// Blocknil patch (bLIP-36, tests only; H7's N2): a wallet that leaves a bought part
+				// unclaimed, as one whose run ends before it claims: the event is replayed (and kept
+				// for the next start) until the switch is let go.
+				#[cfg(feature = "blip36-test-peer")]
+				if self.on_the_fly.test_holds_claimable(&payment_hash) {
+					return Err(ReplayEvent());
+				}
 				#[cfg(not(feature = "blip36-test-peer"))]
 				let _ = update_add_custom_tlvs;
 				let (payment_id, mut payment_info) =
