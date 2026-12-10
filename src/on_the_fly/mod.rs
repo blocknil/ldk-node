@@ -411,6 +411,10 @@ pub enum Blip36TestFault {
 	/// G7, as a provider: item 8a takes every customer as unable to pay, so a 130 is refused
 	/// for the balance ("channel balance cannot pay the liquidity fees").
 	SellBalanceRefused,
+	/// G7, as a provider: item 8a can't compute any customer's figure (`None`), as when the
+	/// channel's funder can't pay one more HTLC's fee, so a 128 is never refused for the balance
+	/// (stage H §5, decision 1 (b)). Regtest can't reach it otherwise (G7's zero-share test).
+	SellBalanceAbsent,
 	/// G7, as a provider: a sale adds this many sats less than it would (never under the
 	/// rate's minimum), so the customer's rust-lightning aborts it at `splice_ack` for adding
 	/// less than it needs (its reason `FundingRequestNotMet`): a bad answer.
@@ -2178,10 +2182,16 @@ impl OnTheFly {
 		let channel_busy = self.records.negotiating_on(&channel_id)
 			|| channel.splice_details.as_ref().is_some_and(|d| !d.candidates.is_empty());
 		#[cfg(feature = "blip36-test-peer")]
-		let forced = self.test_fault_is(Blip36TestFault::SellBalanceRefused).then_some(false);
+		let forced = if self.test_fault_is(Blip36TestFault::SellBalanceRefused) {
+			Some(Some(false))
+		} else if self.test_fault_is(Blip36TestFault::SellBalanceAbsent) {
+			Some(None)
+		} else {
+			None
+		};
 		#[cfg(not(feature = "blip36-test-peer"))]
-		let forced: Option<bool> = None;
-		let can_buy = |added_sats: u64| forced.map(Some).unwrap_or_else(|| can_buy(added_sats));
+		let forced: Option<Option<bool>> = None;
+		let can_buy = |added_sats: u64| forced.unwrap_or_else(|| can_buy(added_sats));
 		let decision = seller::decide(&Snapshot {
 			customer,
 			channel_id,
@@ -3074,11 +3084,6 @@ impl OnTheFly {
 		&self, customer: PublicKey, payment_hash: PaymentHash,
 	) -> Option<bitcoin::Txid> {
 		self.records.test_stored_funding(&(customer, payment_hash)).await
-	}
-
-	/// The rates we sell at, as the seller checks a request against them (G7's tests).
-	pub(crate) fn test_our_rates(&self) -> Vec<lightning::ln::liquidity_ads::FundingRate> {
-		self.context.get().map(|c| c.our_rates.clone()).unwrap_or_default()
 	}
 
 	/// Sends `peer` a `will_fail_htlc` (`malformed`: `None`) or a `will_fail_malformed_htlc`

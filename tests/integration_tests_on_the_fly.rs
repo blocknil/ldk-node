@@ -2472,38 +2472,20 @@ async fn a_paid_mark_that_cant_be_written_is_written_on_the_replay() {
 
 /// F10: a zero share still carries `funding_fee` (line 191), and nothing is relayed before the
 /// lock. A 128 at a free rate, sold on the absent-figure path (stage H §5, decision 1 (b)): the
-/// provider, the channel's funder, has given its whole side to the customer, so neither side's
-/// balance figure can be computed, and the provider never refuses a 128 on an absent figure.
+/// provider's item 8a can't compute the customer's figure, and it never refuses a 128 then.
+///
+/// The absent figure comes from a test fault ([`Blip36TestFault::SellBalanceAbsent`]): regtest
+/// can't reach it otherwise. It needs the channel's funder (the provider) unable to pay one more
+/// HTLC's fee, and LDK caps the funder's outbound so that it always can: no payment empties it
+/// that far, only a feerate rise or a funder already under the commitment fee. Nor can a drained
+/// customer stand in at a free rate: with a fee of 0 a 130 and a 128 ask the same of it (its
+/// share and the new reserve), so a customer that can do the 128 can do the 130, and item 8a
+/// refuses its 128. The fault stands in for the figure only; the rule it runs is production's.
+/// [`a_130s_zero_share_carries_funding_fee_and_nothing_goes_before_the_lock`] runs it as 130.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_zero_share_still_carries_funding_fee_and_nothing_goes_before_the_lock() {
 	let s = selling_setup(false, free_rate()).await;
-	let (channel_id, _) = customer_channel(&s);
-	let room_msat = s
-		.provider
-		.list_channels()
-		.into_iter()
-		.find(|c| c.channel_id == channel_id)
-		.unwrap()
-		.next_outbound_htlc_limit_msat;
-	let emptying = s.pay(room_msat);
-	wait_for(
-		&s.customer,
-		"the provider's side paid out",
-		move |e| matches!(e, Event::PaymentReceived { payment_hash, .. } if *payment_hash == emptying),
-	)
-	.await;
-	let (floor, _) = s.provider.blip36_test_seller_feerate_bounds().unwrap();
-	assert_eq!(
-		s.customer.blip36_test_can_buy(&s.provider.node_id(), &channel_id, 150_000, floor),
-		Ok(None),
-		"the figure is absent, the customer's"
-	);
-	let customer = s.customer.node_id();
-	assert_eq!(
-		s.provider.blip36_test_seller_can_buy(&customer, &channel_id, 150_000, 150_000, floor),
-		Ok(None),
-		"and the provider's (item 8a)"
-	);
+	s.provider.blip36_test_fault(Some(Blip36TestFault::SellBalanceAbsent));
 	zero_share_relayed(&s, false).await;
 	s.stop();
 }
@@ -3188,9 +3170,12 @@ async fn a_130_sale_is_signed_owing_nothing_from_the_parts_and_delivered() {
 	let t130 = ldk_node::lightning::ln::liquidity_ads::PaymentType::FromChannelBalanceForFutureHtlc;
 	assert_eq!(sold[0].payment_type, t130);
 	assert!(sold[0].fee_msat > 0);
+	// The wallet's own record owes nothing from the parts either (`logs` are the customer's).
 	assert!(
-		logs.contains(&format!("for payment {} on channel", payment_hash))
-			&& logs.contains("type 130: a fee of 0 msat from 1 part(s)"),
+		logs.lines()
+			.iter()
+			.any(|l| l.contains(&format!("fee owed for payment {} in {}", payment_hash, txid))
+				&& l.contains(": 0 msat, saved before signing")),
 		"{:#?}",
 		logs.lines()
 	);
