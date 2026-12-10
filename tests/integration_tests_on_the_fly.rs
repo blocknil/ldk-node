@@ -2983,3 +2983,431 @@ async fn a_record_that_cant_be_saved_cancels_the_purchase_before_signing() {
 	assert!(!sold.lock().unwrap().is_empty(), "the provider was asked");
 	s.stop();
 }
+
+// bLIP-36 F9's follow-up (F9 checkpoint items 1, 3, 4 and 5; Esra, 2026-12-10).
+
+/// The customer asks for `requested_sats` for `payment_hash` as [`buy`] does, but leaves while
+/// the provider's phase D save is held: the provider saves the sale in D and signs it with the
+/// customer gone, so the round's signatures aren't exchanged and nothing is broadcast. Its
+/// funding txid and the fee owed.
+async fn signed_with_the_customer_away(
+	s: &Setup, payment_hash: PaymentHash, requested_sats: u64,
+) -> (bitcoin::Txid, u64) {
+	s.customer.blip36_test_hold_asks(true);
+	let (channel_id, _) = customer_channel(s);
+	let (floor, _) = s.provider.blip36_test_seller_feerate_bounds().unwrap();
+	s.provider.blip36_test_hold_saves(true);
+	s.customer
+		.blip36_test_request_funding(
+			&s.provider.node_id(),
+			&channel_id,
+			payment_hash,
+			requested_sats,
+			floor,
+		)
+		.unwrap();
+	until("the phase D save held", || {
+		s.provider.blip36_test_saves_waiting() >= 1
+			&& s.provider.blip36_test_purchases().iter().any(|p| p.3 == "Signed")
+	})
+	.await;
+	let customer = s.customer.node_id();
+	s.customer.stop().unwrap();
+	until("the customer gone", || {
+		!s.provider.list_peers().iter().any(|p| p.node_id == customer && p.is_connected)
+	})
+	.await;
+	s.provider.blip36_test_hold_saves(false);
+	until("saved in D", || relay_state(s, payment_hash).0 == "Signed").await;
+	let (_, txid, fee_owed_msat, _) =
+		s.provider.blip36_test_purchases().into_iter().find(|p| p.3 == "Signed").unwrap();
+	tokio::time::sleep(Duration::from_secs(3)).await;
+	let mempool = s._bitcoind.client.get_raw_mempool().unwrap().into_model().unwrap();
+	assert!(!mempool.0.contains(&txid), "nothing broadcast with the customer away");
+	(txid, fee_owed_msat)
+}
+
+/// A purchase of 150,000 sats for a payment the customer holds unclaimed, relayed: locked,
+/// its part claimable at the customer. The hash, its preimage, the funding txid and the
+/// claimable payment's id.
+async fn relayed_unclaimed(
+	s: &Setup,
+) -> (PaymentHash, PaymentPreimage, bitcoin::Txid, lightning::ln::channelmanager::PaymentId) {
+	let preimage = PaymentPreimage([7; 32]);
+	let payment_hash = PaymentHash(sha256::Hash::hash(&preimage.0).to_byte_array());
+	let description =
+		Bolt11InvoiceDescription::Direct(Description::new("held".to_string()).unwrap());
+	let invoice = s
+		.customer
+		.bolt11_payment()
+		.receive_for_hash(150_000_000, &description, 3600, payment_hash)
+		.unwrap();
+	s.payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("the part offered", || s.parts(payment_hash).len() == 1).await;
+	let (txid, fee_msat) = buy(s, payment_hash, 150_000).await;
+	owe(s, payment_hash, txid, fee_msat);
+	lock_purchase(s, &s.provider, txid).await;
+	let claimable = wait_for(&s.customer, "the part claimable", |e| {
+		matches!(e, Event::PaymentClaimable { .. })
+	})
+	.await;
+	let payment_id = match claimable {
+		Event::PaymentClaimable { payment_id, .. } => payment_id,
+		_ => unreachable!(),
+	};
+	(payment_hash, preimage, txid, payment_id)
+}
+
+/// Item 1 (option a): the customer claims while the provider can't save a purchase, so the
+/// purchase's end can't be saved: the record keeps its funding, in the store too, with its
+/// outcome. The provider then restarts: it finds the outcome in the record it reads back and
+/// ends the purchase paid, and the record goes back to B. Before the fix, the outcome waited in
+/// memory only (and the record's last save had no outcome): the restart left the purchase
+/// locked for good, and F8's item 11 then refused the customer's every later purchase.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_purchase_whose_end_cant_be_saved_is_ended_after_a_restart() {
+	let s = selling_setup(false, sale_rate()).await;
+	let (payment_hash, preimage, txid, payment_id) = relayed_unclaimed(&s).await;
+	let customer = s.customer.node_id();
+	s.provider.blip36_test_fail_purchase_saves(true);
+	s.customer.bolt11_payment().claim_for_id(payment_id, preimage).unwrap();
+	wait_for(&s.payer, "the payer paid", |e| matches!(e, Event::PaymentSuccessful { .. })).await;
+	until("the outcome on the record, in E", || {
+		let (phase, funded, parts) = relay_state(&s, payment_hash);
+		phase == "Relayed" && funded && parts[0].2.starts_with("Some(Settled")
+	})
+	.await;
+	tokio::time::sleep(Duration::from_secs(6)).await;
+	assert_eq!(purchase_state(&s.provider, txid), "Locked", "its end can't be saved");
+	assert_eq!(s.provider.blip36_test_stored_funding(customer, payment_hash).await, Some(txid));
+
+	s.provider.stop().unwrap();
+	let provider = rebuild_provider(&s).await;
+	until("the purchase paid after the restart", || purchase_state(&provider, txid) == "Paid")
+		.await;
+	until("back in B", || {
+		let (phase, funded, _) = provider.blip36_test_relay_state(customer, payment_hash).unwrap();
+		phase == "Offered" && !funded
+	})
+	.await;
+	let _ = provider.stop();
+	s.stop();
+}
+
+/// Item 1: the customer claims while the provider can save neither a record nor a purchase.
+/// The `PaymentForwarded` that credits the part can't be saved, so it is replayed and stays
+/// with rust-lightning; the provider restarts, the event comes again, and the purchase ends
+/// paid. Before the fix the event was taken with nothing saved: the part read back as handed
+/// off with no outcome, and only the backstop would have ended it, unpaid, though the customer
+/// paid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relayed_parts_outcome_that_cant_be_saved_is_replayed_after_a_restart() {
+	let s = selling_setup(false, sale_rate()).await;
+	let (payment_hash, preimage, txid, payment_id) = relayed_unclaimed(&s).await;
+	let customer = s.customer.node_id();
+	s.provider.blip36_test_fault(Some(Blip36TestFault::SaveFails));
+	s.provider.blip36_test_fail_purchase_saves(true);
+	s.customer.bolt11_payment().claim_for_id(payment_id, preimage).unwrap();
+	wait_for(&s.payer, "the payer paid", |e| matches!(e, Event::PaymentSuccessful { .. })).await;
+	tokio::time::sleep(Duration::from_secs(6)).await;
+	assert_eq!(purchase_state(&s.provider, txid), "Locked");
+
+	s.provider.stop().unwrap();
+	let provider = rebuild_provider(&s).await;
+	until("the purchase paid after the restart", || purchase_state(&provider, txid) == "Paid")
+		.await;
+	let (_, funded, parts) = provider.blip36_test_relay_state(customer, payment_hash).unwrap();
+	assert!(!funded && parts[0].2.starts_with("Some(Settled"), "{parts:?}");
+	let _ = provider.stop();
+	s.stop();
+}
+
+/// Item 4: the funding locks while the provider can't save a purchase, so the lock isn't saved;
+/// then the channel closes. The funding happened: the purchase is never voided. Once saves work
+/// it is locked, and, its channel gone with nothing relayed, its parts fail back and it ends
+/// unpaid. Before the fix it was voided.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_purchase_seen_locked_but_not_saved_isnt_voided_when_its_channel_closes() {
+	let s = selling_setup(false, sale_rate()).await;
+	let payment_hash = s.pay(150_000_000);
+	until("the part offered", || s.parts(payment_hash).len() == 1).await;
+	let (txid, fee_msat) = buy(&s, payment_hash, 150_000).await;
+	owe(&s, payment_hash, txid, fee_msat);
+	s.provider.blip36_test_fail_purchase_saves(true);
+	generate_blocks_and_wait(&s._bitcoind.client, &s.electrsd.client, 6).await;
+	s.provider.sync_wallets().unwrap();
+	s.customer.sync_wallets().unwrap();
+	let (channel_id, user_channel_id) = customer_channel(&s);
+	until("the funding locked", || {
+		s.provider
+			.list_channels()
+			.iter()
+			.any(|c| c.channel_id == channel_id && c.funding_txo.is_some_and(|o| o.txid == txid))
+	})
+	.await;
+	// Past a 5 s check: the lock was seen and couldn't be saved.
+	tokio::time::sleep(Duration::from_secs(7)).await;
+	assert_eq!(purchase_state(&s.provider, txid), "Signed");
+
+	s.provider.force_close_channel(&user_channel_id, s.customer.node_id(), None).unwrap();
+	until("the channel closed", || {
+		!s.provider.list_channels().iter().any(|c| c.channel_id == channel_id)
+	})
+	.await;
+	tokio::time::sleep(Duration::from_secs(7)).await;
+	assert_eq!(purchase_state(&s.provider, txid), "Signed", "nothing saved yet");
+	s.provider.blip36_test_fail_purchase_saves(false);
+	until("the purchase ended", || {
+		!["Signed", "Locked"].contains(&purchase_state(&s.provider, txid).as_str())
+	})
+	.await;
+	assert_eq!(purchase_state(&s.provider, txid), "Unpaid", "locked, never void");
+	wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
+	s.stop();
+}
+
+/// Item 3, "a replay, and a sign again" (stage F design §F9, "A record already in D with that
+/// txid"): the signing step of a sale is replayed once it said to sign, as a failed write after
+/// it or a restart replays it. The replay finds the sale in D and signs again, never cancels:
+/// one purchase, and the sale goes on to the lock and the relay, paid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replayed_signing_step_signs_the_sale_again() {
+	let s = selling_setup(false, sale_rate()).await;
+	let payment_hash = s.pay(150_000_000);
+	until("the part offered", || s.parts(payment_hash).len() == 1).await;
+	s.provider.blip36_test_replay_next_sale();
+	let (txid, fee_msat) = buy(&s, payment_hash, 150_000).await;
+	assert_eq!(s.provider.blip36_test_purchases().len(), 1, "one purchase");
+	owe(&s, payment_hash, txid, fee_msat);
+	lock_purchase(&s, &s.provider, txid).await;
+	wait_for(&s.customer, "the relayed part", is_received_amount(150_000_000 - fee_msat)).await;
+	until("the purchase paid", || purchase_state(&s.provider, txid) == "Paid").await;
+	assert_eq!(s.provider.blip36_test_purchases().len(), 1);
+	s.stop();
+}
+
+/// Item 3, "a restart in D before the exchange": the sale is saved in D and signed with the
+/// customer away, so nothing is broadcast, and the provider restarts. At start the sale is kept:
+/// the purchase signed, the record in D with its part held (never failed, never forwarded
+/// plain). With the customer back the round completes, locks, and is relayed, paid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_in_d_before_the_exchange_keeps_the_sale() {
+	let s = selling_setup(false, sale_rate()).await;
+	let payment_hash = s.pay(150_000_000);
+	until("the part offered", || s.parts(payment_hash).len() == 1).await;
+	let (txid, fee_msat) = signed_with_the_customer_away(&s, payment_hash, 150_000).await;
+	let customer = s.customer.node_id();
+	s.provider.stop().unwrap();
+	let provider = rebuild_provider_without(&s, &[&s.payer]).await;
+	tokio::time::sleep(Duration::from_secs(7)).await;
+	let (phase, funded, parts) = provider.blip36_test_relay_state(customer, payment_hash).unwrap();
+	assert_eq!((phase.as_str(), funded), ("Signed", true));
+	assert_eq!(parts[0].1, "Restored", "kept, not failed");
+	assert!(provider.blip36_test_next_hop(parts[0].0).is_some(), "still held");
+	assert!(!has_failed(&s.payer, payment_hash));
+	assert_eq!(purchase_state(&provider, txid), "Signed", "kept at start");
+
+	s.customer.start().unwrap();
+	owe(&s, payment_hash, txid, fee_msat);
+	reconnect(&provider, &[&s.customer]).await;
+	common::wait_for_tx(&s.electrsd.client, txid).await;
+	lock_purchase(&s, &provider, txid).await;
+	wait_for(&s.customer, "the relayed part", is_received_amount(150_000_000 - fee_msat)).await;
+	until("the purchase paid", || purchase_state(&provider, txid) == "Paid").await;
+	let _ = provider.stop();
+	s.stop();
+}
+
+/// The provider rebuilt on its store, reconnected to `nodes` only.
+async fn rebuild_provider_without(s: &Setup, nodes: &[&TestNode]) -> TestNode {
+	let chain_source = TestChainSource::Esplora(&s.electrsd);
+	let provider = setup_node(&chain_source, s.provider_config.clone());
+	reconnect(&provider, nodes).await;
+	provider
+}
+
+/// Item 3, "the margin in D, before the lock" and "the wallet aborting after the margin": the
+/// sale is signed with the customer away and nothing broadcast. Near the part's expiry the margin
+/// fails it back (bLIP-36 lines 203-205); the purchase stays signed, the record goes back to B.
+/// The customer comes back and tries to give the round up, but it can't: it had sent its
+/// `commitment_signed` before it went away, so at the reconnect the splice resumes (BOLT 2,
+/// `next_funding`) and the funding goes out. The design's "the wallet aborts: void" can't happen
+/// once the wallet has signed (an abort before that is the negotiation gone, voided as any
+/// funding gone). The funding locks with the part already failed back: the purchase ends unpaid,
+/// nothing collected, and the record stays in B.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_margin_in_d_before_the_lock_then_the_splice_resumes_and_ends_unpaid() {
+	let s = selling_setup(false, sale_rate()).await;
+	let payment_hash = s.pay(150_000_000);
+	until("the part offered", || s.parts(payment_hash).len() == 1).await;
+	let (txid, _) = signed_with_the_customer_away(&s, payment_hash, 150_000).await;
+	let part = s.parts(payment_hash)[0].0;
+	let cltv_expiry = s.provider.blip36_test_next_hop(part).unwrap().cltv_expiry;
+	mine_to(&s, cltv_expiry - 40).await;
+	wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
+	until("back in B", || {
+		let (phase, funded, parts) = relay_state(&s, payment_hash);
+		phase == "Offered" && !funded && parts[0].1 == "Ended"
+	})
+	.await;
+	assert_eq!(purchase_state(&s.provider, txid), "Signed", "its funding decides");
+
+	s.customer.start().unwrap();
+	reconnect(&s.provider, &[&s.customer]).await;
+	let (channel_id, _) = customer_channel(&s);
+	let ended = s.customer.blip36_test_end_request(&s.provider.node_id(), &channel_id);
+	assert!(
+		ended.as_ref().is_err_and(|e| e.contains("does not have a pending splice negotiation")),
+		"the splice resumed at the reconnect: {ended:?}"
+	);
+	common::wait_for_tx(&s.electrsd.client, txid).await;
+	assert_eq!(purchase_state(&s.provider, txid), "Signed");
+	lock_purchase(&s, &s.provider, txid).await;
+	until("the purchase unpaid", || purchase_state(&s.provider, txid) == "Unpaid").await;
+	let (phase, funded, parts) = relay_state(&s, payment_hash);
+	assert_eq!((phase.as_str(), funded, parts[0].1.as_str()), ("Offered", false, "Ended"));
+	s.stop();
+}
+
+/// Item 3, "the margin in D, after the lock": the purchase locks with the customer away, so
+/// nothing is relayed. Near the part's expiry the margin fails it back and the purchase ends
+/// unpaid, nothing collected; the record goes back to B.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_margin_in_d_after_the_lock_ends_it_unpaid() {
+	let s = selling_setup(false, sale_rate()).await;
+	let invoice = s.invoice(150_000_000);
+	let payment_hash = invoice.payment_hash();
+	s.payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("the part offered", || s.parts(payment_hash).len() == 1).await;
+	let (txid, fee_msat) = buy(&s, payment_hash, 150_000).await;
+	owe(&s, payment_hash, txid, fee_msat);
+	let customer = s.customer.node_id();
+	s.customer.stop().unwrap();
+	until("the customer gone", || {
+		!s.provider.list_peers().iter().any(|p| p.node_id == customer && p.is_connected)
+	})
+	.await;
+	// The customer is away: only the provider syncs.
+	generate_blocks_and_wait(&s._bitcoind.client, &s.electrsd.client, 6).await;
+	s.provider.sync_wallets().unwrap();
+	until("the purchase locked", || purchase_state(&s.provider, txid) == "Locked").await;
+	let part = s.parts(payment_hash)[0].0;
+	let cltv_expiry = s.provider.blip36_test_next_hop(part).unwrap().cltv_expiry;
+	mine_to(&s, cltv_expiry - 40).await;
+	wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
+	until("the purchase unpaid", || purchase_state(&s.provider, txid) == "Unpaid").await;
+	let (phase, funded, parts) = relay_state(&s, payment_hash);
+	assert_eq!((phase.as_str(), funded), ("Offered", false));
+	assert_eq!(parts[0].1, "Ended");
+	s.stop();
+}
+
+/// Item 3, "a retry of a hash offered again", and item 2: the first part is failed back unsold
+/// at the margin and stays in its record as a tombstone. The payer's retry of the hash is offered
+/// again beside it, sold, locked and relayed: the purchase is paid. The tombstone was sold in no
+/// funding, so it is no part of the outcome (counted, it would end the purchase unpaid).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retry_after_an_unsold_part_ended_is_offered_again_and_its_sale_is_paid() {
+	let s = selling_setup(false, sale_rate()).await;
+	let invoice = s.invoice(150_000_000);
+	let payment_hash = invoice.payment_hash();
+	s.payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("the part offered", || s.parts(payment_hash).len() == 1).await;
+	let part = s.parts(payment_hash)[0].0;
+	let cltv_expiry = s.provider.blip36_test_next_hop(part).unwrap().cltv_expiry;
+	mine_to(&s, cltv_expiry - 40).await;
+	wait_for(&s.payer, "the first payment to fail", is_failed(payment_hash)).await;
+
+	s.payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("the retry offered", || s.parts(payment_hash).len() == 2).await;
+	let states: Vec<_> = s.parts(payment_hash).into_iter().map(|p| p.2).collect();
+	assert_eq!(states, vec!["Ended", "Offered"], "one record: the tombstone and the retry");
+	let (txid, fee_msat) = buy(&s, payment_hash, 150_000).await;
+	owe(&s, payment_hash, txid, fee_msat);
+	lock_purchase(&s, &s.provider, txid).await;
+	wait_for(&s.customer, "the relayed part", is_received_amount(150_000_000 - fee_msat)).await;
+	wait_for(&s.payer, "the retry's success", |e| matches!(e, Event::PaymentSuccessful { .. }))
+		.await;
+	until("the purchase paid", || purchase_state(&s.provider, txid) == "Paid").await;
+	s.stop();
+}
+
+/// Item 5, `sales_check` across the signing step's two saves: the sale waits between its
+/// purchase's save and its record's, and the channel closes meanwhile. The check of the sales
+/// waits for the step, then finds the record in D with its funding gone: it fails the part back
+/// at once and voids the purchase. Without the lock the check would void the purchase while the
+/// record was still in C, and the record, moved to D after it, would hold the part until the
+/// margin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sale_between_its_two_saves_is_checked_after_both() {
+	let s = selling_setup(false, sale_rate()).await;
+	let payment_hash = s.pay(150_000_000);
+	until("the part offered", || s.parts(payment_hash).len() == 1).await;
+	s.customer.blip36_test_hold_asks(true);
+	let (channel_id, user_channel_id) = customer_channel(&s);
+	let (floor, _) = s.provider.blip36_test_seller_feerate_bounds().unwrap();
+	s.provider.blip36_test_hold_sales_after_purchase_save(true);
+	s.customer
+		.blip36_test_request_funding(
+			&s.provider.node_id(),
+			&channel_id,
+			payment_hash,
+			150_000,
+			floor,
+		)
+		.unwrap();
+	until("held after the purchase's save", || {
+		s.provider.blip36_test_sales_held_after_purchase_save() == 1
+	})
+	.await;
+	s.provider.force_close_channel(&user_channel_id, s.customer.node_id(), None).unwrap();
+	until("the channel closed", || {
+		!s.provider.list_channels().iter().any(|c| c.channel_id == channel_id)
+	})
+	.await;
+	// Past a 5 s check, which waits for the step.
+	tokio::time::sleep(Duration::from_secs(7)).await;
+	s.provider.blip36_test_hold_sales_after_purchase_save(false);
+	wait_for_within(
+		&s.payer,
+		"the payment to fail",
+		Duration::from_secs(60),
+		is_failed(payment_hash),
+	)
+	.await;
+	let txid = s.provider.blip36_test_purchases()[0].1;
+	until("the purchase void", || purchase_state(&s.provider, txid) == "Void").await;
+	s.stop();
+}
+
+/// Item 5, the stale part's fail at the signing step (review of F9, finding 3): a second
+/// payer's part of the hash is one of an earlier run that rust-lightning didn't hand back
+/// (`Restored`). The sale is for the first part only, and the signing step ends the stale part
+/// and fails it back: the second payer's payment fails at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stale_part_is_failed_back_at_the_signing_step() {
+	let s = selling_setup(true, sale_rate()).await;
+	let second_payer = s.second_payer.as_ref().unwrap();
+	let invoice = s.invoice(150_000_000);
+	let payment_hash = invoice.payment_hash();
+	s.payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("the first part", || s.parts(payment_hash).len() == 1).await;
+	second_payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("the second part", || s.parts(payment_hash).len() == 2).await;
+	let stale = s.parts(payment_hash)[1].0;
+	assert!(s.provider.blip36_test_mark_restored(s.customer.node_id(), payment_hash, stale));
+	let (txid, _) = buy(&s, payment_hash, 150_000).await;
+	wait_for_within(
+		second_payer,
+		"the stale part to fail",
+		Duration::from_secs(30),
+		is_failed(payment_hash),
+	)
+	.await;
+	let parts = s.parts(payment_hash);
+	assert_eq!(parts[1].2, "Ended");
+	assert!(s.provider.blip36_test_next_hop(stale).is_none(), "failed back upstream");
+	assert!(!has_failed(&s.payer, payment_hash), "the sold part is kept");
+	assert_eq!(purchase_state(&s.provider, txid), "Signed");
+	s.stop();
+}
