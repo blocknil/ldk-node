@@ -3141,15 +3141,8 @@ impl OnTheFly {
 						}
 					}
 					if purchase.state == purchases::PurchaseState::Signed {
-						if funded {
-							self.purchases
-								.end(&purchase.key(), purchases::PurchaseEnd::Void, None, &[])
-								.await;
-						} else {
-							// Stage H (H8): its record never reached D, so nothing was sold: no
-							// outcome line, its round logs its own (re-check of H8, finding C).
-							self.purchases.void_unsigned(&purchase.key()).await;
-						}
+						// Stage H (H8): with its line, unless its record never moved to D.
+						self.purchases.void_gone(&purchase.key()).await;
 					}
 				},
 			}

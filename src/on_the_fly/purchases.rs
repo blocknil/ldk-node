@@ -475,6 +475,10 @@ pub(crate) struct Purchases {
 	/// outcome line at [`Self::end`]. In memory only: after a restart the line says
 	/// `phase_a=0 secs=-`.
 	rounds: Mutex<HashMap<PurchaseKey, RoundStart>>,
+	/// Stage H (H8): purchases whose record never moved to D and whose silent void
+	/// ([`Self::void_unsigned`]) failed to save: still Signed, voided silently when their funding
+	/// is gone ([`Self::void_gone`]). In memory only (re-checks of H8, finding C).
+	unsigned: Mutex<std::collections::HashSet<PurchaseKey>>,
 	/// One change at a time, written before it is taken in memory.
 	write_lock: tokio::sync::Mutex<()>,
 	#[cfg(any(test, feature = "blip36-test-peer"))]
@@ -488,6 +492,7 @@ impl Purchases {
 			store,
 			records: Mutex::new(HashMap::new()),
 			rounds: Mutex::new(HashMap::new()),
+			unsigned: Mutex::new(std::collections::HashSet::new()),
 			write_lock: tokio::sync::Mutex::new(()),
 			#[cfg(any(test, feature = "blip36-test-peer"))]
 			test_fail_saves: std::sync::atomic::AtomicBool::new(false),
@@ -662,7 +667,27 @@ impl Purchases {
 	/// didn't: as [`Self::end`] with `Void`, but with no outcome line, as the round never left B
 	/// or C and logs its own (review of H8, finding 1).
 	pub(crate) async fn void_unsigned(&self, key: &PurchaseKey) -> bool {
-		self.end_logged(key, PurchaseEnd::Void, None, &[], false).await
+		let ended = self.end_logged(key, PurchaseEnd::Void, None, &[], false).await;
+		let mut unsigned = self.unsigned.lock().expect("lock");
+		if ended {
+			unsigned.remove(key);
+		} else {
+			unsigned.insert(*key);
+		}
+		ended
+	}
+
+	/// Stage H (H8): voids the Signed purchase at `key` whose funding is gone. With its line, as
+	/// [`Self::end`], unless its record never moved to D (its silent void failed to save,
+	/// [`Self::void_unsigned`]). A purchase still Signed with its record back in B was sold (its
+	/// parts ended before the lock), so "not funded" alone doesn't mean unsigned (second re-check
+	/// of H8, finding C).
+	pub(crate) async fn void_gone(&self, key: &PurchaseKey) -> bool {
+		if self.unsigned.lock().expect("lock").contains(key) {
+			self.void_unsigned(key).await
+		} else {
+			self.end(key, PurchaseEnd::Void, None, &[]).await
+		}
 	}
 
 	async fn end_logged(
@@ -1098,6 +1123,52 @@ mod tests {
 				rt.block_on(ps.signed_or_void(&won.key(), Some((stale.clone(), Some(round)))));
 			assert_eq!(got, Some(stale));
 			assert!(rt.block_on(ps.end(&won.key(), PurchaseEnd::Void, None, &[])));
+			let got = lines.lock().unwrap().clone();
+			assert_eq!(got.len(), 1, "{got:?}");
+			assert!(
+				got[0].starts_with("blip36 outcome=void type=128 phase_a=1 secs=2"),
+				"{}",
+				got[0]
+			);
+		});
+	}
+
+	/// Stage H (H8): a purchase whose silent void failed to save is voided silently when its
+	/// funding is gone; any other Signed purchase (one sold, its record back in B) logs its
+	/// `void` (second re-check of H8, finding C).
+	#[cfg(not(feature = "uniffi"))]
+	#[test]
+	fn a_gone_funding_voids_silently_only_a_purchase_never_signed() {
+		use crate::logger::{LogRecord, LogWriter};
+		struct Keep(Arc<Mutex<Vec<String>>>);
+		impl LogWriter for Keep {
+			fn log<'a>(&self, record: LogRecord<'a>) {
+				let line = format!("{}", record.args);
+				if line.starts_with("blip36 outcome=") {
+					self.0.lock().unwrap().push(line);
+				}
+			}
+		}
+		within(|| {
+			let rt = runtime();
+			let lines = Arc::new(Mutex::new(Vec::new()));
+			let logger = Arc::new(Logger::new_custom_writer(Arc::new(Keep(Arc::clone(&lines)))));
+			let ps = Purchases::new(store(), logger);
+			let (unsigned, sold) = (purchase(1, 7), purchase(2, 8));
+			rt.block_on(ps.save_signed(unsigned.clone())).unwrap();
+			rt.block_on(ps.save_signed(sold.clone())).unwrap();
+			let round = RoundStart {
+				phase_a: true,
+				held_since: std::time::Instant::now() - std::time::Duration::from_secs(20),
+			};
+			ps.note_round(sold.key(), Some(round));
+			ps.test_fail_saves(true);
+			assert!(!rt.block_on(ps.void_unsigned(&unsigned.key())), "its save failed");
+			ps.test_fail_saves(false);
+			assert_eq!(ps.get(&unsigned.key()).unwrap().state, PurchaseState::Signed);
+			assert!(rt.block_on(ps.void_gone(&unsigned.key())));
+			assert!(rt.block_on(ps.void_gone(&sold.key())));
+			assert_eq!(ps.get(&unsigned.key()).unwrap().state, PurchaseState::Void);
 			let got = lines.lock().unwrap().clone();
 			assert_eq!(got.len(), 1, "{got:?}");
 			assert!(
