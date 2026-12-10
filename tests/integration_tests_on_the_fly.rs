@@ -3313,7 +3313,10 @@ async fn a_cancelled_request_is_taken_back_and_asked_once_more_then_the_deadline
 	until("two cancels", || cancels_received(&s) == 2).await;
 	wait_for(&s.payer, "the payment to fail at the wallet's deadline", is_failed(payment_hash))
 		.await;
-	assert_eq!(asked.lock().unwrap().len(), 1, "the policy is shown the same cost once");
+	// The same cost is shown once, or once more if the second attempt came after the yes was
+	// `APPROVAL_MAX_AGE` old (ldk-node#147): never more than once per attempt.
+	let shown = asked.lock().unwrap().len();
+	assert!((1..=2).contains(&shown), "shown at most once per attempt: {shown}");
 	assert_eq!(sold.lock().unwrap().len(), 2, "the provider saw both: {:?}", cancel_reasons(&s));
 	// G7, option (ii): a 130 refused by policy while the wallet can pay is asked once more
 	// with 130, never 128 (line 219).
@@ -3324,6 +3327,35 @@ async fn a_cancelled_request_is_taken_back_and_asked_once_more_then_the_deadline
 	assert_eq!(logs.count("taking our request back"), 2, "{:#?}", logs.lines());
 	assert_eq!(refusals_received(&s).len(), 1, "the deadline's answer");
 	assert!(s.customer.blip36_test_open_offers(payment_hash).is_empty());
+	s.stop();
+}
+
+/// ldk-node#147: the policy's yes holds for the same ask only until it is `APPROVAL_MAX_AGE` (1 s)
+/// old. Here the policy takes 1.1 s to say yes, so by the wallet's second attempt (after the
+/// provider's cancel) its yes is too old, and the same ask is shown to it again, which then reads
+/// what may have changed (the wallet's signed config, the time left in a background run). Red
+/// with the age taken out: the second attempt goes on the first yes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_yes_older_than_its_age_is_asked_again_on_the_next_attempt() {
+	let logs = Arc::new(CollectingLogWriter::new());
+	let (s, _sold, _asked) = wallet_and_seller(false, Arc::clone(&logs)).await;
+	let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+	let seen = Arc::clone(&asked);
+	s.customer.set_on_the_fly_funding_policy(Some(Arc::new(
+		move |request: &ldk_node::OnTheFlyFundingRequest| {
+			std::thread::sleep(Duration::from_millis(1_100));
+			seen.lock().unwrap().push(request.clone());
+			true
+		},
+	)));
+	s.customer.blip36_test_set_offer_deadline(Duration::from_secs(40));
+	let payment_hash = s.pay(150_000_000);
+	until("two cancels", || cancels_received(&s) == 2).await;
+	wait_for(&s.payer, "the payment to fail at the wallet's deadline", is_failed(payment_hash))
+		.await;
+	let asked = asked.lock().unwrap().clone();
+	assert_eq!(asked.len(), 2, "the stale yes is asked again: {asked:?}");
+	assert_eq!(asked[0], asked[1], "the same ask both times");
 	s.stop();
 }
 

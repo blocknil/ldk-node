@@ -1259,20 +1259,23 @@ impl OnTheFly {
 		};
 		// The policy is shown an ask once, and again only if it costs more than what it said
 		// yes to, or is of another type (review of the G7 wiring, B2: with 130 the fee is spent
-		// even if the payment never comes): a busy channel retries on every tick (review of
-		// F12, M3).
+		// even if the payment never comes), or its yes is `APPROVAL_MAX_AGE` old (ldk-node#147:
+		// the policy's inputs, a signed config or the time left, may have changed): a busy
+		// channel retries on every tick (review of F12, M3).
 		let cost_msat = ask.fee_msat.saturating_add(request.onchain_share_sat.saturating_mul(1000));
+		let now = std::time::Instant::now();
 		if purchase::policy_to_be_asked(
 			self.rounds.approved(&payment_hash),
 			cost_msat,
 			payment_type,
+			now,
 		) {
 			let policy = self.policy.lock().expect("lock").clone();
 			if !policy.map_or(false, |policy| policy(&request)) {
 				log_info!(self.logger, "The policy said no to asking for room for {}", hash);
 				return self.refuse_payment(&payment_hash, |o| o.busy_failure());
 			}
-			self.rounds.approve(&payment_hash, cost_msat, payment_type);
+			self.rounds.approve(&payment_hash, cost_msat, payment_type, now);
 		}
 		let funds = RequestFunds {
 			requested_sats: ask.requested_sats,
