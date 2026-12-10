@@ -3573,7 +3573,9 @@ where
 									partially_signed_tx.compute_txid(),
 									channel_id,
 									counterparty_node_id,
+									lightning::ln::liquidity_ads::PaymentType::FromFutureHtlc,
 									fee_msat,
+									0,
 									max_cltv_expiry,
 									crate::held_payments::now_secs(),
 								)

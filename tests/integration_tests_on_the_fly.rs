@@ -3133,15 +3133,19 @@ async fn the_wallet_asks_at_its_providers_rate_and_signs_only_once_its_record_is
 	let saved = logs
 		.lines()
 		.iter()
-		.position(|l| l.contains(&format!("fee owed for payment {}", hash)) && l.contains("saved"));
+		.position(|l| l.contains(&format!("fee for payment {}", hash)) && l.contains("saved"));
 	let signing =
 		logs.lines().iter().position(|l| l.contains(&format!("Signing the purchase for {}", hash)));
 	assert!(saved.is_some() && signing.is_some(), "{:#?}", logs.lines());
 	assert!(saved < signing, "saved before signing");
 	assert!(
-		logs.lines().iter().any(|l| l.contains(&format!("fee owed for payment {} in ", hash))
-			&& l.contains(": 0 msat, saved before signing")),
-		"nothing owed from the payment: {:#?}",
+		logs.lines().iter().any(|l| l.contains(&format!("fee for payment {} in ", hash))
+			&& l.contains(&format!(
+				": type 130, 0 msat owed from the payment, {} msat in the splice, saved before \
+				 signing",
+				sold.fee_msat
+			))),
+		"nothing owed from the payment, the fee in the splice: {:#?}",
 		logs.lines()
 	);
 	assert!(logs.contains(&format!("fee {} msat, paid from our balance", sold.fee_msat)));
@@ -3170,13 +3174,16 @@ async fn a_130_sale_is_signed_owing_nothing_from_the_parts_and_delivered() {
 	let t130 = ldk_node::lightning::ln::liquidity_ads::PaymentType::FromChannelBalanceForFutureHtlc;
 	assert_eq!(sold[0].payment_type, t130);
 	assert!(sold[0].fee_msat > 0);
-	// The wallet's own record owes nothing from the parts either (`logs` are the customer's). The
-	// provider may sign first, so the wallet's line is waited for.
-	let owed_line = format!("fee owed for payment {} in {}", payment_hash, txid);
+	// The wallet's own record owes nothing from the parts either (`logs` are the customer's), and
+	// keeps the fee as paid in the splice (#401). The provider may sign first, so the wallet's line
+	// is waited for.
+	let owed_line = format!("fee for payment {} in {}", payment_hash, txid);
+	let saved = format!(
+		": type 130, 0 msat owed from the payment, {} msat in the splice, saved before signing",
+		sold[0].fee_msat
+	);
 	until("the wallet's record, owing 0", || {
-		logs.lines()
-			.iter()
-			.any(|l| l.contains(&owed_line) && l.contains(": 0 msat, saved before signing"))
+		logs.lines().iter().any(|l| l.contains(&owed_line) && l.contains(&saved))
 	})
 	.await;
 	common::wait_for_tx(&s.electrsd.client, txid).await;
@@ -3196,6 +3203,92 @@ async fn a_130_sale_is_signed_owing_nothing_from_the_parts_and_delivered() {
 	.await;
 	until("the purchase delivered", || purchase_state(&s.provider, txid) == "Delivered").await;
 	assert_eq!(s.provider.blip36_test_purchase_fee_collected(txid), Some(sold[0].fee_msat));
+	// H5, bitcoin-wallet#401: the wallet's own record says 130, with the fee it paid in the
+	// splice, the payment it was for, and paid. Red before: saved as a 128 owing 0.
+	until("the wallet's record paid", || {
+		fee_records(&s, payment_hash).iter().any(|r| r.state == ldk_node::OnTheFlyFeeState::Paid)
+	})
+	.await;
+	let records = fee_records(&s, payment_hash);
+	assert_eq!(records.len(), 1, "{records:?}");
+	assert_eq!((records[0].funding_txid, records[0].payment_type), (txid, 130));
+	assert_eq!(records[0].fee_msat, sold[0].fee_msat, "the fee paid in the splice");
+	assert_eq!(records[0].payment_msat, 150_000_000);
+	assert!(!records[0].not_received);
+	s.stop();
+}
+
+/// H5: the customer's bLIP-36 purchases for `payment_hash`, as its history reads them.
+fn fee_records(s: &Setup, payment_hash: PaymentHash) -> Vec<ldk_node::OnTheFlyFeeRecord> {
+	let all = s.customer.on_the_fly_fee_records();
+	all.into_iter().filter(|r| r.payment_hash == payment_hash).collect()
+}
+
+/// H5, bitcoin-wallet#401, stage H §6: the wallet buys with 130 on its own ask, the splice locks
+/// (the fee leaves its balance), and the payment is not taken (the customer fails it). Its record
+/// stays locked, a 130 with its fee, and turns "paid, payment not received" at its deadline (the
+/// offers' latest expiry less the provider's 40 blocks), not a block before. Red before: the
+/// record was a 128 owing 0, which never is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_130_whose_payment_doesnt_come_is_paid_not_received_at_its_deadline() {
+	let logs = Arc::new(CollectingLogWriter::new());
+	let (s, sold, _) = wallet_and_seller(true, Arc::clone(&logs)).await;
+	// Taken with `receive_for_hash`, so the customer holds the part and fails it.
+	let preimage = PaymentPreimage([9; 32]);
+	let payment_hash = PaymentHash(sha256::Hash::hash(&preimage.0).to_byte_array());
+	let description =
+		Bolt11InvoiceDescription::Direct(Description::new("not taken".to_string()).unwrap());
+	let invoice = s
+		.customer
+		.bolt11_payment()
+		.receive_for_hash(150_000_000, &description, 3600, payment_hash)
+		.unwrap();
+	s.payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("the purchase signed", || {
+		s.provider.blip36_test_purchases().iter().any(|p| p.3 == "Signed")
+	})
+	.await;
+	let (_, txid, _, _) =
+		s.provider.blip36_test_purchases().into_iter().find(|p| p.3 == "Signed").unwrap();
+	let fee_msat = sold.lock().unwrap()[0].fee_msat;
+	common::wait_for_tx(&s.electrsd.client, txid).await;
+	lock_purchase(&s, &s.provider, txid).await;
+	let claimable = wait_for(&s.customer, "the part claimable", |e| {
+		matches!(e, Event::PaymentClaimable { .. })
+	})
+	.await;
+	let payment_id = match claimable {
+		Event::PaymentClaimable { payment_id, .. } => payment_id,
+		_ => unreachable!(),
+	};
+	s.customer.bolt11_payment().fail_for_id(payment_id).unwrap();
+	wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
+	until("the wallet's record locked", || {
+		fee_records(&s, payment_hash).iter().any(|r| r.state == ldk_node::OnTheFlyFeeState::Locked)
+	})
+	.await;
+	let record = fee_records(&s, payment_hash).remove(0);
+	assert_eq!((record.funding_txid, record.payment_type, record.fee_msat), (txid, 130, fee_msat));
+	assert_eq!(record.payment_msat, 150_000_000);
+	assert!(!record.not_received, "still time: {record:?}");
+	// One block short of the deadline: still time.
+	let deadline = record.receive_deadline;
+	let height = |n: &TestNode| n.status().current_best_block.height;
+	let s = &s;
+	let mine = |to: u32| async move {
+		let now = height(&s.customer);
+		assert!(to > now, "already at {now}, past {to}");
+		generate_blocks_and_wait(&s._bitcoind.client, &s.electrsd.client, (to - now) as usize)
+			.await;
+		s.customer.sync_wallets().unwrap();
+		assert_eq!(height(&s.customer), to);
+	};
+	mine(deadline - 1).await;
+	assert!(!fee_records(s, payment_hash)[0].not_received, "one block short");
+	mine(deadline).await;
+	let record = fee_records(s, payment_hash).remove(0);
+	assert!(record.not_received, "at its deadline: {record:?}");
+	assert_eq!(record.state, ldk_node::OnTheFlyFeeState::Locked, "computed, not saved");
 	s.stop();
 }
 
@@ -3486,11 +3579,23 @@ async fn a_wallet_that_cannot_pay_from_its_balance_buys_with_128_and_owes_the_fe
 	let hash = payment_hash.to_string();
 	assert!(logs.contains(&format!("Signing the purchase for {}", hash)), "{:#?}", logs.lines());
 	assert!(
-		logs.lines().iter().any(|l| l.contains(&format!("fee owed for payment {} in ", hash))
-			&& l.contains(&format!(": {} msat, saved before signing", sold[0].fee_msat))),
+		logs.lines().iter().any(|l| l.contains(&format!("fee for payment {} in ", hash))
+			&& l.contains(&format!(
+				": type 128, {} msat owed from the payment, 0 msat in the splice, saved before \
+				 signing",
+				sold[0].fee_msat
+			))),
 		"the provider's fee is owed: {:#?}",
 		logs.lines()
 	);
+	// H5: the wallet's record for its history: a 128, its fee, paid.
+	let records = fee_records(&s, payment_hash);
+	assert_eq!(records.len(), 1, "{records:?}");
+	assert_eq!(records[0].payment_type, 128);
+	assert_eq!(records[0].fee_msat, sold[0].fee_msat);
+	assert_eq!(records[0].payment_msat, amount_msat);
+	assert_eq!(records[0].state, ldk_node::OnTheFlyFeeState::Paid);
+	assert!(!records[0].not_received);
 	s.stop();
 }
 

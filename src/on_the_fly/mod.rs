@@ -1506,8 +1506,15 @@ impl OnTheFly {
 				return Signing::Cancel;
 			},
 		};
-		// What the payment owes: the fee with 128; nothing with 130, whose fee the splice pays.
-		let owed_msat = if from_balance { 0 } else { fee_msat };
+		// The record carries the type signed for and the fee: owed from the payment with 128,
+		// nothing owed with 130, whose fee the splice pays (bitcoin-wallet#401: a 130 was saved as
+		// a 128 owing 0, its fee and type lost). The type is the request's, as signed.
+		let payment_type = if from_balance {
+			lightning::ln::liquidity_ads::PaymentType::FromChannelBalanceForFutureHtlc
+		} else {
+			lightning::ln::liquidity_ads::PaymentType::FromFutureHtlc
+		};
+		let payment_msat = amounts.iter().fold(0u64, |sum, a| sum.saturating_add(*a));
 		if let Err(e) = self
 			.owed
 			.save_provisional(
@@ -1515,7 +1522,9 @@ impl OnTheFly {
 				*funding_txid,
 				*channel_id,
 				*provider,
-				owed_msat,
+				payment_type,
+				fee_msat,
+				payment_msat,
 				max_cltv_expiry,
 				now_secs(),
 			)
@@ -3703,8 +3712,11 @@ mod tests {
 		let (first, later) = (Txid::from_byte_array([1; 32]), Txid::from_byte_array([2; 32]));
 		for txid in [first, later] {
 			let owed = on_the_fly.owed();
-			rt.block_on(owed.save_provisional(hash, txid, channel, provider, 5_000, 900, 1))
-				.unwrap();
+			let t128 = lightning::ln::liquidity_ads::PaymentType::FromFutureHtlc;
+			rt.block_on(
+				owed.save_provisional(hash, txid, channel, provider, t128, 5_000, 0, 900, 1),
+			)
+			.unwrap();
 			assert_eq!(rt.block_on(owed.locked(channel, txid, 2)).unwrap(), 1);
 		}
 		let state = |txid: Txid| {

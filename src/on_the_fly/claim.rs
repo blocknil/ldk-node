@@ -137,6 +137,8 @@ mod tests {
 			),
 			fee_msat: FEE,
 			payment_type: 128,
+			splice_fee_msat: 0,
+			payment_msat: 0,
 			max_cltv_expiry: 900_000,
 			state,
 			changed_at: 0,
