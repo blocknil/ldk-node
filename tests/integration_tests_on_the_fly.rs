@@ -3973,6 +3973,57 @@ async fn a_130_refused_for_the_balance_is_followed_by_one_128_when_the_wallet_no
 	s.stop();
 }
 
+/// G7, stage H decision 1 (b), with the figure absent (`WalletFigureAbsent`; regtest can't reach
+/// it, H7 run 18): the channel's funder decides. The provider funded this channel, so the wallet
+/// asks with 130 and never 128; the 130 is sold, the payment arrives and the purchase ends
+/// delivered. The fault stands in for the figure only: the rule it runs is production's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_the_figure_absent_on_a_channel_the_provider_funded_the_wallet_asks_with_130() {
+	let logs = Arc::new(CollectingLogWriter::new());
+	let (s, sold, asked) = wallet_and_seller(true, Arc::clone(&logs)).await;
+	let ours = s.customer.list_channels();
+	assert!(ours.len() == 1 && !ours[0].is_outbound, "one channel, the provider's: {ours:?}");
+	s.customer.blip36_test_fault(Some(Blip36TestFault::WalletFigureAbsent));
+	let payment_hash = s.pay(150_000_000);
+	paid_with_the_wallets_own_record(&s, payment_hash, false).await;
+	assert!(logs.contains("Test fault: no balance figure for our channel"), "the figure absent");
+	assert_eq!(logs.count("with type 130"), 1, "{:#?}", logs.lines());
+	assert_eq!(logs.count("with type 128"), 0, "never a 128");
+	let t130 = ldk_node::lightning::ln::liquidity_ads::PaymentType::FromChannelBalanceForFutureHtlc;
+	let asked: Vec<_> = asked.lock().unwrap().iter().map(|r| r.payment_type).collect();
+	assert_eq!(asked, vec![t130], "the policy is shown the 130");
+	let sold: Vec<_> = sold.lock().unwrap().iter().map(|r| r.payment_type).collect();
+	assert_eq!(sold, vec![t130]);
+	s.stop();
+}
+
+/// [`with_the_figure_absent_on_a_channel_the_provider_funded_the_wallet_asks_with_130`], with the
+/// provider refusing every 130 for the balance: with the figure absent, the refused 130 is
+/// followed by one 128 (`retry_type`: no figure saying we can pay), which is sold. With the figure
+/// present (`Some(true)` on this channel) the wallet would log the disagreement and ask 130 again,
+/// never 128 (option (ii), above). So the fault is seen by what the wallet does, not only by its
+/// log line, and the retry path runs with the figure absent (review of the hook, finding 1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_the_figure_absent_a_130_refused_for_the_balance_is_followed_by_one_128() {
+	let logs = Arc::new(CollectingLogWriter::new());
+	let (s, sold, asked) = wallet_and_seller(true, Arc::clone(&logs)).await;
+	s.provider.blip36_test_fault(Some(Blip36TestFault::SellBalanceRefused));
+	s.customer.blip36_test_fault(Some(Blip36TestFault::WalletFigureAbsent));
+	let payment_hash = s.pay(150_000_000);
+	paid_with_the_wallets_own_record(&s, payment_hash, true).await;
+	assert!(cancelled_for(&s, "channel balance cannot pay the liquidity fees"));
+	assert_eq!(logs.count("with type 130"), 1, "{:#?}", logs.lines());
+	assert_eq!(logs.count("with type 128"), 1, "{:#?}", logs.lines());
+	assert!(!logs.contains("disagree on can_buy"), "no figure to disagree with");
+	let t128 = ldk_node::lightning::ln::liquidity_ads::PaymentType::FromFutureHtlc;
+	let t130 = ldk_node::lightning::ln::liquidity_ads::PaymentType::FromChannelBalanceForFutureHtlc;
+	let asked: Vec<_> = asked.lock().unwrap().iter().map(|r| r.payment_type).collect();
+	assert_eq!(asked, vec![t130, t128]);
+	let sold: Vec<_> = sold.lock().unwrap().iter().map(|r| r.payment_type).collect();
+	assert_eq!(sold, vec![t128], "8a refuses the 130 before the policy");
+	s.stop();
+}
+
 /// G7 with F12 (design G7, "What counts as a rejected 130"): our own rust-lightning aborting at
 /// `splice_ack` on a bad answer (the seller adds less than we need: its reason
 /// `FundingRequestNotMet`) changes no type: the wallet asks once more with 130, and after the
