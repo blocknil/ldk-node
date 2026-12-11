@@ -2664,10 +2664,21 @@ impl OnTheFly {
 					customer,
 					payment_hash
 				);
-				self.reject(customer, channel_id, request_id, vec![payment_hash], Reason::Busy);
+				self.reject_ended(customer, channel_id, request_id, payment_hash);
 				contribution
 			},
 		}
+	}
+
+	/// [`Self::reject`] with `Busy` for a request whose hash ended while our contribution was
+	/// built (`accept`'s `None`), without noting our refusal on the record (ldk-node#168): that
+	/// round already ended and logged its line, and a part arriving meanwhile may have started a
+	/// new round, which this stale request isn't about.
+	fn reject_ended(
+		self: &Arc<Self>, customer: PublicKey, channel_id: ChannelId, request_id: [u8; 32],
+		payment_hash: PaymentHash,
+	) {
+		self.reject_unnoted(customer, channel_id, request_id, vec![payment_hash], Reason::Busy);
 	}
 
 	/// The rejection (stage F design §F8, "Reject"): rust-lightning is told, the customer gets
@@ -2687,6 +2698,15 @@ impl OnTheFly {
 				self.records.note_provider_refused(&(customer, *payment_hash));
 			}
 		}
+		self.reject_unnoted(customer, channel_id, request_id, payment_hashes, reason);
+	}
+
+	/// [`Self::reject`] without the A12 note: tells rust-lightning and the customer, and fails
+	/// the hash for L1 reasons.
+	fn reject_unnoted(
+		self: &Arc<Self>, customer: PublicKey, channel_id: ChannelId, request_id: [u8; 32],
+		payment_hashes: Vec<PaymentHash>, reason: Reason,
+	) {
 		let context = match self.context.get() {
 			Some(context) => context,
 			None => return,
@@ -3719,6 +3739,26 @@ mod tests {
 		let got = lines.lock().unwrap().clone();
 		assert_eq!(got.len(), 1, "{got:?}");
 		assert!(got[0].starts_with("blip36 outcome=refused_provider type=- "), "{}", got[0]);
+	}
+
+	/// ldk-node#168: `accept`'s rejection of a request whose hash ended meanwhile doesn't note
+	/// our refusal: a new round the hash started since (a part arriving while our contribution
+	/// was built) isn't about that request, and the customer's giving up stays `refused_wallet`.
+	#[test]
+	fn a_stale_request_rejected_after_its_hash_ended_leaves_a_new_round_unrefused() {
+		use super::store::{tests, RoundStart};
+		let (logger, lines) = tests::outcome_logger();
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger));
+		let key = (tests::customer(1), PaymentHash([1; 32]));
+		let round = RoundStart { phase_a: true, held_since: std::time::Instant::now() };
+		on_the_fly.records.add_offered_round(key, 1, tests::offered(1), Some(round)).unwrap();
+		on_the_fly.reject_ended(key.0, ChannelId([5; 32]), [6; 32], key.1);
+		let (run, connection) = (super::store::Run([1; 16]), Connection(1));
+		let offer_id = tests::offered(1).offer_id;
+		assert!(on_the_fly.records.end_refused(&key, 2, &offer_id, run, connection).is_some());
+		let got = lines.lock().unwrap().clone();
+		assert_eq!(got.len(), 1, "{got:?}");
+		assert!(got[0].starts_with("blip36 outcome=refused_wallet "), "{}", got[0]);
 	}
 
 	/// F9 checkpoint item 1 (review of #399, B2a): a record holding an outcome with no purchase
