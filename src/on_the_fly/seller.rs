@@ -63,15 +63,37 @@ pub struct SellerPolicyRequest {
 /// The weight a splice's initiator pays for when it adds no inputs or outputs of its own: the
 /// transaction's common fields, the new funding output (P2WSH) and the input spending the old
 /// funding output, with the 2-of-2 witness. As rust-lightning counts it for an initiator's
-/// contribution (`funding.rs`, `estimate_transaction_fee`, at rust-lightning `6a656105`): 42 +
-/// 172 + 160 + 4 + 222. Exact to those weights: a buyer whose estimate runs higher is refused.
-pub(crate) const INITIATOR_FEE_SHARE_WEIGHT: u64 = 600;
+/// contribution (`funding.rs`, `estimate_transaction_fee`, at rust-lightning `89dcda3`): 42 (the
+/// common fields) + 172 (the P2WSH output) + 160 + 4 (the input and its empty script_sig) + 220
+/// (the witness, `chan_utils::FUNDING_TRANSACTION_WITNESS_WEIGHT`: rust-lightning counts 72-byte
+/// signatures, where BOLT 3's expected weight counts 73 and gives 222), less the 1 weight unit it
+/// takes off for a low-R signature under its `grind_signatures` feature (a default feature, on
+/// in our build). It rounds the fee up, as [`initiator_fee_share_sats`] does, so the share is
+/// exactly what the buyer's fee-only contribution pays; with 600 it was over at most feerates
+/// (600 against 597 at 1,000 sat/kw, 300 against 299 at 500), which H2's report showed as
+/// covered by us. The regtest `the_sellers_fee_share_is_what_rust_lightning_charges_the_customer`
+/// pins it to rust-lightning's own estimate, at 552 sat/kw, where 597 weight units give a fee
+/// apart from 596's and 598's. No spec gives the figure: BOLT 2 says only who pays ("Fee
+/// Responsibility"; the splice initiator pays for the shared input and the new funding output),
+/// and bLIP-36 says nothing of it. A buyer whose estimate runs higher is refused.
+pub(crate) const INITIATOR_FEE_SHARE_WEIGHT: u64 = 597;
 
 /// The most a customer that initiates the splice and adds nothing of its own pays toward its fee
 /// at `funding_feerate_per_kw`: [`INITIATOR_FEE_SHARE_WEIGHT`] at that feerate, rounded up (152
 /// sats at 253 sat/kw).
 pub(crate) fn initiator_fee_share_sats(funding_feerate_per_kw: u32) -> u64 {
 	(INITIATOR_FEE_SHARE_WEIGHT * funding_feerate_per_kw as u64 + 999) / 1000
+}
+
+/// The least a customer that initiates the splice and adds nothing of its own may pay toward its
+/// fee at `funding_feerate_per_kw`, as rust-lightning checks it at `tx_complete`
+/// (`interactivetxs.rs`, `REMOTE_FEE_TOLERANCE_PERCENT`, at `89dcda3`): the weight at 95% of the
+/// feerate (rounded down), the fee rounded up. 95% of the share, rounded down, falls a sat below
+/// that at some feerates (145 against 146 at 256 sat/kw), and a sale paying it would pass here and
+/// fail at `tx_complete`, after our coins are in the round.
+pub(crate) fn initiator_fee_share_least_sats(funding_feerate_per_kw: u32) -> u64 {
+	let feerate = funding_feerate_per_kw as u64 * 95 / 100;
+	(INITIATOR_FEE_SHARE_WEIGHT * feerate + 999) / 1000
 }
 
 /// The provider's policy: [`SellerPolicyAnswer::Sell`] to sell. With none set, nothing is sold.
@@ -88,12 +110,15 @@ pub type SellerPolicy = Arc<dyn Fn(&SellerPolicyRequest) -> SellerPolicyAnswer +
 pub enum SellerPolicyAnswer {
 	/// Don't sell ([`Reason::Policy`]).
 	Refuse,
-	/// Sell, adding at least `add_at_least_sats` in all when that is more than
-	/// [`SellerPolicyRequest::added_sats`]: never more than the rate's maximum, and, for type
-	/// 130, only as much as the customer can still pay its fee from its balance at (see
-	/// [`with_headroom`]). 0 sells exactly `added_sats`. The policy saw the sale at `added_sats`
-	/// and must bound this figure by its own rules: we don't ask it again.
-	Sell { add_at_least_sats: u64 },
+	/// Sell, with the headroom asked for in `add_at_least_sats`.
+	Sell {
+		/// Add at least this in all when it is more than [`SellerPolicyRequest::added_sats`]:
+		/// never more than the rate's maximum, and, for type 130, only as much as the customer
+		/// can still pay its fee from its balance at (see [`with_headroom`]). 0 sells exactly
+		/// `added_sats`. The policy saw the sale at `added_sats` and must bound this figure by
+		/// its own rules: we don't ask it again.
+		add_at_least_sats: u64,
+	},
 }
 
 /// `true` sells exactly [`SellerPolicyRequest::added_sats`] (no headroom), `false` refuses: a
@@ -108,15 +133,18 @@ impl From<bool> for SellerPolicyAnswer {
 	}
 }
 
-/// A customer's purchases, counted from F9's purchase records (stage F design §F8 item 11).
+/// A customer's purchases, counted from F9's purchase records (stage F design §F8 item 11): what
+/// the seller's checks and its policy count (`unpaid_purchases`, `purchases_last_day`). Public
+/// (stage H, H2) as [`crate::Node::on_the_fly_purchase_counts`], so a page reads the same rule.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct PurchaseCounts {
+pub struct PurchaseCounts {
 	/// Not final: `signed` or `locked`.
-	pub(crate) open: u64,
+	pub open: u64,
 	/// Ended `unpaid`.
-	pub(crate) unpaid: u64,
-	/// Saved in the last 24 hours and not `void` (stage H, H9a rule 3).
-	pub(crate) last_day: u64,
+	pub unpaid: u64,
+	/// Signed in the last 24 hours and not `void` (stage H, H9a rule 3). A purchase saved by a
+	/// build without its signing time isn't counted.
+	pub last_day: u64,
 }
 
 /// The fee the customer owes for `request` at `funding_feerate_per_kw`, in msat (item 7): on
@@ -448,7 +476,7 @@ pub(crate) fn decide(s: &Snapshot) -> Decision {
 	// check of the initiator's side (BOLT 2's tolerance as rust-lightning applies it), after our
 	// coins are in it: refused here instead (review of the F8 fix, finding 1).
 	let share_sats = initiator_fee_share_sats(s.funding_feerate_per_kw) as i64;
-	let least_sats = share_sats * 95 / 100;
+	let least_sats = initiator_fee_share_least_sats(s.funding_feerate_per_kw) as i64;
 	let pays = s.their_contribution_sats;
 	if pays != 0 && !(-share_sats..=-least_sats).contains(&pays) {
 		return reject(Reason::TheirContribution);
@@ -818,7 +846,7 @@ mod tests {
 		// round's feerate up to the share, is not refused for it; one sat past either end, or
 		// any funds added, are.
 		let r = request_128(150_000);
-		for feerate in [253, 1_000, 2_501] {
+		for feerate in [253, 256, 1_000, 2_501] {
 			let share = initiator_fee_share_sats(feerate) as i64;
 			let with = |contribution| {
 				reason(decide_with(&r, two_parts(), |s| {
@@ -826,7 +854,7 @@ mod tests {
 					s.their_contribution_sats = contribution;
 				}))
 			};
-			let least = share * 95 / 100;
+			let least = initiator_fee_share_least_sats(feerate) as i64;
 			for contribution in [0, -least, -share] {
 				assert_ne!(with(contribution), Some(Reason::TheirContribution), "{}", contribution);
 			}
@@ -835,7 +863,17 @@ mod tests {
 			}
 		}
 		assert_eq!(initiator_fee_share_sats(253), 152, "§10 J's figure");
-		assert_eq!(initiator_fee_share_sats(1_000), 600);
+		// rust-lightning's own estimate at `89dcda3` (`estimate_transaction_fee` for a fee-only
+		// contribution, with `grind_signatures`) at each feerate; 600 weight units gave 600 and
+		// 300.
+		assert_eq!(initiator_fee_share_sats(1_000), 597);
+		assert_eq!(initiator_fee_share_sats(500), 299);
+		assert_eq!(initiator_fee_share_sats(312), 187);
+		// The least, as rust-lightning's 95% check counts it: at 256 sat/kw, 95% of the share
+		// rounded down (145) would pass here and fail at `tx_complete`.
+		assert_eq!(initiator_fee_share_sats(256), 153);
+		assert_eq!(initiator_fee_share_least_sats(256), 146);
+		assert_eq!(initiator_fee_share_least_sats(253), 144);
 		assert_eq!(initiator_fee_share_sats(0), 0);
 		assert!(!Reason::Rate.fails_the_hash() && !Reason::TheirContribution.fails_the_hash());
 	}

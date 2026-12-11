@@ -184,7 +184,12 @@ pub use message_handler::{
 };
 pub use on_the_fly::owed::{OnTheFlyFeeRecord, OnTheFlyFeeState};
 pub use on_the_fly::purchase::{OnTheFlyFundingPolicy, OnTheFlyFundingRequest};
-pub use on_the_fly::seller::{SellerPolicy, SellerPolicyAnswer, SellerPolicyRequest};
+pub use on_the_fly::purchases::{
+	OnTheFlyPartEnd, OnTheFlyPurchase, OnTheFlyPurchasePart, PurchaseState as OnTheFlyPurchaseState,
+};
+pub use on_the_fly::seller::{
+	PurchaseCounts as OnTheFlyPurchaseCounts, SellerPolicy, SellerPolicyAnswer, SellerPolicyRequest,
+};
 /// Blocknil patch (bLIP-36 4/8): test only (`blip36-test-peer`).
 #[cfg(feature = "blip36-test-peer")]
 pub use on_the_fly::Blip36TestFault;
@@ -2732,6 +2737,45 @@ impl Node {
 		*self.external_funding.signer.write().expect("lock") = Some(signer);
 	}
 
+	/// Blocknil patch (bLIP-36 1/2): gives a claim-only node ([`Config::claim_only`]) its funding
+	/// estimate, which it has no chain source to read: `Some` is the channel-funding estimate the
+	/// wallet bids its bLIP-36 purchases from (×1.25; nothing else changes), `None` says there is
+	/// none, and such a purchase is refused (`temporary_node_failure`). Until either is given, a
+	/// purchase waits for it ([`Node::needs_channel_funding_fee_rate`] says when) and is then
+	/// refused as with `None`: at the first check 5 s or more after it was ready to ask, checks
+	/// coming on the 5 s tick, so 5 to 10 s. A value set is used at once, not at the next tick.
+	/// Without this, the bid would be LDK's fallback, which a seller bounding the feerate by its
+	/// own estimate cancels.
+	///
+	/// Errors with [`Error::NotClaimOnly`] on a node that isn't claim-only: its chain source
+	/// keeps its estimates, and one set here would be overwritten at its next update.
+	///
+	/// [`Config::claim_only`]: crate::config::Config::claim_only
+	pub fn set_channel_funding_fee_rate(
+		&self, rate: Option<bitcoin::FeeRate>,
+	) -> Result<(), Error> {
+		if !self.config.claim_only {
+			return Err(Error::NotClaimOnly);
+		}
+		let state = match rate {
+			Some(rate) => {
+				self.fee_estimator.set_channel_funding(rate);
+				crate::fee_estimator::ClaimOnlyFeerate::Rate(rate)
+			},
+			None => crate::fee_estimator::ClaimOnlyFeerate::NoEstimate,
+		};
+		self.on_the_fly.set_claim_only_feerate(state);
+		Ok(())
+	}
+
+	/// Blocknil patch (bLIP-36 1/2): whether a claim-only node has a bLIP-36 purchase waiting for
+	/// its funding estimate ([`Node::set_channel_funding_fee_rate`]): the moment to fetch one,
+	/// so the application fetches only when a purchase needs it. Cheap: an atomic read, for
+	/// polling. Always `false` on a node that isn't claim-only.
+	pub fn needs_channel_funding_fee_rate(&self) -> bool {
+		self.on_the_fly.needs_claim_only_feerate()
+	}
+
 	/// The fee rate ldk-node would pay for a channel funding transaction right now. A caller
 	/// choosing coins for [`Node::splice_in_with_inputs`] can use it, so that its coins cover what
 	/// the splice will cost.
@@ -4093,6 +4137,13 @@ impl Node {
 		self.on_the_fly.test_set_offer_deadline(deadline);
 	}
 
+	/// bLIP-36 1/2: moves the time a claim-only purchase has waited for its funding estimate by
+	/// `ms` milliseconds (back if negative, to no less than none), so a test crosses the 5 s bound without waiting
+	/// it out, or keeps a purchase waiting past it.
+	pub fn blip36_test_move_feerate_clock(&self, ms: i64) {
+		self.on_the_fly.test_move_feerate_clock(ms);
+	}
+
 	/// ldk-node#147: how long the buyer policy's yes holds for the same ask (1 s outside tests).
 	pub fn blip36_test_set_approval_age(&self, age: Duration) {
 		self.on_the_fly.test_set_approval_age(age);
@@ -4427,6 +4478,34 @@ impl Node {
 		self.on_the_fly.owed().test_fail_saves(fail)
 	}
 
+	/// H7's N2: with `fail`, a payment that bought room is failed back when it becomes claimable,
+	/// not claimed: the purchase locks, and its payment is never received (`unpaid` for a 128,
+	/// `not_delivered` for a 130). Any other payment is claimed as usual.
+	pub fn blip36_test_fail_claimable(&self, fail: bool) {
+		self.on_the_fly.test_set_fail_claimable(fail)
+	}
+
+	/// H7's N2: with `hold`, a payment that bought room is left unclaimed when it becomes
+	/// claimable, neither claimed nor failed: its `PaymentClaimable` is replayed, and kept for the
+	/// next start, until this is let go. As a wallet whose run ended before it could claim.
+	///
+	/// While a claim is held this node's whole event queue stalls behind it (rust-lightning hands
+	/// out events in order, so nothing after it is handled) and the `ChannelManager` is persisted
+	/// again on every retry: keep holds short, and wait for anything a test needs before setting
+	/// it (F9's review of N2).
+	pub fn blip36_test_hold_claimable(&self, hold: bool) {
+		self.on_the_fly.test_set_hold_claimable(hold)
+	}
+
+	/// H7's N2: with `blocked`, `peer` is disconnected and every connection with it, ours or
+	/// theirs, is refused at its `init` until it is let go, as if this node were offline to it.
+	pub fn blip36_test_block_peer(&self, peer: PublicKey, blocked: bool) {
+		self.on_the_fly.test_set_blocked(peer, blocked);
+		if blocked {
+			self.connection_manager.disconnect_peer(peer);
+		}
+	}
+
 	/// F13: with `paused`, the check of the fees owed against the channels (at start, every 5 s,
 	/// at `SpliceNegotiationFailed`) does nothing, so only the events move a record.
 	pub fn blip36_test_pause_owed_check(&self, paused: bool) {
@@ -4447,6 +4526,7 @@ impl Node {
 				counterparty_node_id,
 				lightning::ln::liquidity_ads::PaymentType::FromFutureHtlc,
 				fee_msat,
+				0,
 				0,
 				max_cltv_expiry,
 				crate::held_payments::now_secs(),
@@ -4715,6 +4795,22 @@ impl Node {
 	/// The fee allowances given with [`Node::allow_provider_fee`] and not yet spent or lapsed.
 	pub fn provider_fee_allowances(&self) -> Vec<ProviderFeeAllowance> {
 		self.provider_fees.allowances()
+	}
+
+	/// Blocknil patch (bLIP-36 stage H, H2 and H6): this provider's bLIP-36 purchases, newest
+	/// first: every purchase not yet final, and the final ones whose `final_at` is at or after
+	/// `since` (all of them with `None`). Times are seconds since the Unix epoch. A read of
+	/// memory and of rust-lightning's channel details: no store read, no network. Empty on a node
+	/// that sells none.
+	pub fn on_the_fly_purchases(&self, since: Option<u64>) -> Vec<OnTheFlyPurchase> {
+		self.on_the_fly.purchases_report(since, &self.channel_manager.list_channels())
+	}
+
+	/// Blocknil patch (bLIP-36 stage H, H2 and H9): `customer`'s purchases counted as this
+	/// provider's seller counts them before a sale, now: open, ended unpaid, and signed in the
+	/// last 24 hours. The same function the seller's checks and its policy's request read.
+	pub fn on_the_fly_purchase_counts(&self, customer: &PublicKey) -> OnTheFlyPurchaseCounts {
+		self.on_the_fly.purchase_counts(customer)
 	}
 
 	/// Blocknil patch (bLIP-36 stage H H5, bitcoin-wallet#401): the wallet's bLIP-36 purchases

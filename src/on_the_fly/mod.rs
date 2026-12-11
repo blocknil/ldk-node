@@ -202,6 +202,9 @@ pub(crate) struct Context {
 	pub(crate) fee_estimator: Arc<crate::fee_estimator::OnchainFeeEstimator>,
 	/// bLIP-36 F8: the rates we advertise in `init` (none without a rate).
 	pub(crate) our_rates: Vec<lightning::ln::liquidity_ads::FundingRate>,
+	/// bLIP-36 1/2: `Config::claim_only`. A claim-only node has no chain source, so its funding
+	/// estimate comes from the application ([`OnTheFly::set_claim_only_feerate`]).
+	pub(crate) claim_only: bool,
 }
 
 /// bLIP-36 5/7 (F12, design §10 J): the dust limit a wallet's balance must keep after it pays its
@@ -314,6 +317,22 @@ pub(crate) struct OnTheFly {
 	/// bLIP-36 5/7: the application's yes or no before the wallet asks
 	/// (`Node::set_on_the_fly_funding_policy`). None: no.
 	policy: Mutex<Option<purchase::OnTheFlyFundingPolicy>>,
+	/// bLIP-36 1/2: on a claim-only node, the funding estimate the application gave
+	/// (`Node::set_channel_funding_fee_rate`). Unused on a node with a chain source.
+	claim_only_feerate: Mutex<crate::fee_estimator::ClaimOnlyFeerate>,
+	/// bLIP-36 1/2: a claim-only round is waiting for the application's estimate
+	/// (`Node::needs_channel_funding_fee_rate`). An atomic, as the application polls it often.
+	/// Best effort, never what decides a purchase (review of d7dea420, F7): a setter racing an
+	/// ask can leave it true after the estimate came (one extra fetch at most), and it stays true
+	/// after a waiting round is forgotten (its offers ended), until the next estimate is set.
+	/// Harmless: the estimate the application then sets is only read by a round that asks, and
+	/// a round refused meanwhile is never signed (`begin_signing` names only a round asked).
+	feerate_wanted: std::sync::atomic::AtomicBool,
+	/// Test only (`blip36-test-peer`): milliseconds added to (or, negative, taken from) the time
+	/// a claim-only round has waited, so a test crosses [`purchase::CLAIM_ONLY_FEERATE_WAIT`] without
+	/// waiting it out, or keeps a round waiting past it.
+	#[cfg(feature = "blip36-test-peer")]
+	test_feerate_clock_ms: Mutex<i64>,
 	/// Test only (`blip36-test-peer`): every payment hash whose offers reached its total, in order.
 	#[cfg(feature = "blip36-test-peer")]
 	test_complete: Mutex<Vec<PaymentHash>>,
@@ -343,6 +362,18 @@ pub(crate) struct OnTheFly {
 	/// one per part, as read from its `update_add_htlc`s.
 	#[cfg(feature = "blip36-test-peer")]
 	test_funding_fees: Mutex<HashMap<PaymentHash, Vec<Option<funding_fee::FundingFee>>>>,
+	/// Test only (`blip36-test-peer`, H7's N2): while set, a claimable payment that has a fee
+	/// owed is failed back instead of claimed, as a wallet that couldn't take it would.
+	#[cfg(feature = "blip36-test-peer")]
+	test_fail_claimable: std::sync::atomic::AtomicBool,
+	/// Test only (`blip36-test-peer`, H7's N2): while set, a claimable payment that has a fee
+	/// owed is neither claimed nor failed: its event is replayed, the part left unclaimed.
+	#[cfg(feature = "blip36-test-peer")]
+	test_hold_claimable: std::sync::atomic::AtomicBool,
+	/// Test only (`blip36-test-peer`, H7's N2): peers this node refuses, in both directions, as
+	/// a node offline to them would be.
+	#[cfg(feature = "blip36-test-peer")]
+	test_blocked: Mutex<std::collections::HashSet<PublicKey>>,
 	/// Test only (`blip36-test-peer`): holds a sale in phase C before our accept (F9's gate).
 	#[cfg(feature = "blip36-test-peer")]
 	pub(crate) test_hold_accept: TestGate,
@@ -478,6 +509,10 @@ impl OnTheFly {
 			fee_provider: OnceLock::new(),
 			rounds: purchase::Rounds::new(),
 			policy: Mutex::new(None),
+			claim_only_feerate: Mutex::new(crate::fee_estimator::ClaimOnlyFeerate::Unset),
+			feerate_wanted: std::sync::atomic::AtomicBool::new(false),
+			#[cfg(feature = "blip36-test-peer")]
+			test_feerate_clock_ms: Mutex::new(0),
 			#[cfg(feature = "blip36-test-peer")]
 			test_complete: Mutex::new(Vec::new()),
 			seller_policy: RwLock::new(None),
@@ -493,6 +528,12 @@ impl OnTheFly {
 			test_fault: Mutex::new(None),
 			#[cfg(feature = "blip36-test-peer")]
 			test_funding_fees: Mutex::new(HashMap::new()),
+			#[cfg(feature = "blip36-test-peer")]
+			test_fail_claimable: std::sync::atomic::AtomicBool::new(false),
+			#[cfg(feature = "blip36-test-peer")]
+			test_hold_claimable: std::sync::atomic::AtomicBool::new(false),
+			#[cfg(feature = "blip36-test-peer")]
+			test_blocked: Mutex::new(std::collections::HashSet::new()),
 			#[cfg(feature = "blip36-test-peer")]
 			test_hold_accept: TestGate::default(),
 			#[cfg(feature = "blip36-test-peer")]
@@ -551,9 +592,13 @@ impl OnTheFly {
 	/// a failed save or a refused send before its `will_add_htlc` goes out, or rust-lightning's
 	/// own expiry backstop), or from stage F a funding settles it. bLIP-36 is silent on it
 	/// (design §6, §11 item 5).
+	///
+	/// `phase_a` and `held_since` (stage H, H8): whether `held_payments` held it while the
+	/// customer was offline and woke them, and since when it held it: the round's start, for its
+	/// outcome line.
 	pub(crate) fn offer(
 		self: &Arc<Self>, intercept_id: InterceptId, payment_hash: PaymentHash,
-		customer: PublicKey, amount_msat: u64,
+		customer: PublicKey, amount_msat: u64, phase_a: bool, held_since: Instant,
 	) {
 		let context = match self.context.get() {
 			Some(context) => context,
@@ -647,7 +692,8 @@ impl OnTheFly {
 		let added = if refuse {
 			Err(NotAdded::Full)
 		} else {
-			self.records.add_offered(key, now_secs(), part)
+			let round = store::RoundStart { phase_a, held_since };
+			self.records.add_offered_round(key, now_secs(), part, Some(round))
 		};
 		if let Err(NotAdded::AlreadyThere { live: true }) = added {
 			// The same HTLC is already offered, or being ended, in this run: whatever acts on that
@@ -693,7 +739,7 @@ impl OnTheFly {
 					"Couldn't save the offer of a payment for customer {}; failing it back",
 					customer
 				);
-				this.end_part(&key, intercept_id).await;
+				this.end_part(&key, intercept_id, store::RoundEnd::Failed).await;
 				return;
 			}
 			// Sent only while the part is still offered, checked and queued under the records'
@@ -721,7 +767,10 @@ impl OnTheFly {
 				},
 				// The customer left (and maybe came back) during the save: the part was never
 				// sent. Failed back now, unless the disconnect's own failing got to it first.
-				Some(Err(_)) => this.end_part(&key, intercept_id).await,
+				// Stage H (H8): a disconnect's, as its line says (review of H8, finding 5).
+				Some(Err(_)) => {
+					this.end_part(&key, intercept_id, store::RoundEnd::Disconnect).await
+				},
 			}
 		});
 	}
@@ -845,8 +894,10 @@ impl OnTheFly {
 
 	/// Ends an offered part of this run: marks it ended (a tombstone), fails it upstream, and
 	/// saves the record. Nothing if the part isn't offered any more (another path ended it).
-	async fn end_part(&self, key: &Key, intercept_id: InterceptId) {
-		let ended = self.records.modify(key, now_secs(), |r| r.end_offered(&intercept_id));
+	/// `why`: the outcome its round's line names if this ends the round (stage H, H8).
+	async fn end_part(&self, key: &Key, intercept_id: InterceptId, why: store::RoundEnd) {
+		let ended =
+			self.records.modify_ending(key, now_secs(), why, |r| r.end_offered(&intercept_id));
 		if ended != Some(true) {
 			return;
 		}
@@ -1116,6 +1167,43 @@ impl OnTheFly {
 		*self.policy.lock().expect("lock") = policy;
 	}
 
+	/// bLIP-36 1/2: a claim-only node's funding estimate, from the application
+	/// (`Node::set_channel_funding_fee_rate`): a rate (already in the estimator's cache) or none.
+	/// The rounds waiting for it ask (or are refused) at once, not on the next tick.
+	pub(crate) fn set_claim_only_feerate(&self, state: crate::fee_estimator::ClaimOnlyFeerate) {
+		*self.claim_only_feerate.lock().expect("lock") = state;
+		self.feerate_wanted.store(false, std::sync::atomic::Ordering::Release);
+		log_info!(self.logger, "Claim-only funding estimate from the application: {:?}", state);
+		if self.ask_ready() {
+			self.process_events();
+		}
+	}
+
+	/// bLIP-36 1/2: whether a claim-only round waits for the application's funding estimate. One
+	/// atomic read: no lock, no records.
+	pub(crate) fn needs_claim_only_feerate(&self) -> bool {
+		self.feerate_wanted.load(std::sync::atomic::Ordering::Acquire)
+	}
+
+	/// How long a claim-only round waiting since `since` has waited: the real time, moved by the
+	/// test's offset in tests. The offset moves the time waited, not an `Instant`, which can't go
+	/// back past the machine's boot (review of d7dea420, F9: on a VM up less than an hour, an
+	/// hour back was silently ignored).
+	fn feerate_waited(&self, since: Instant) -> Duration {
+		let waited = Instant::now().saturating_duration_since(since);
+		#[cfg(feature = "blip36-test-peer")]
+		let waited = {
+			let ms = *self.test_feerate_clock_ms.lock().expect("lock");
+			let by = Duration::from_millis(ms.unsigned_abs());
+			if ms >= 0 {
+				waited.saturating_add(by)
+			} else {
+				waited.saturating_sub(by)
+			}
+		};
+		waited
+	}
+
 	/// bLIP-36 5/7 (F12): asks for every round that can ask now (one per provider at a time).
 	/// Runs on the tick and after the events that free a provider. Returns whether a message was
 	/// queued.
@@ -1178,9 +1266,70 @@ impl OnTheFly {
 		// none on a channel where it is zero today (`splice_reserve_sat`).
 		let their_reserve_ppm =
 			if channel.counterparty.unspendable_punishment_reserve == 0 { 0 } else { 10_000 };
+		// bLIP-36 1/2: a claim-only node has no chain source; its estimate is the application's,
+		// or the round waits for it (at most `CLAIM_ONLY_FEERATE_WAIT`), or is refused. Never
+		// LDK's fallback, which a seller bounding the feerate by its own estimate cancels.
+		if context.claim_only {
+			let now = Instant::now();
+			let since = self.rounds.feerate_wait_since(&payment_hash, now).unwrap_or(now);
+			let state = *self.claim_only_feerate.lock().expect("lock");
+			match purchase::claim_only_feerate_step(
+				state,
+				self.feerate_waited(since),
+				purchase::CLAIM_ONLY_FEERATE_WAIT,
+			) {
+				purchase::FeerateStep::Bid => {},
+				purchase::FeerateStep::Wait => {
+					if !self.feerate_wanted.swap(true, std::sync::atomic::Ordering::AcqRel) {
+						log_info!(
+							self.logger,
+							"Waiting for a funding estimate to ask for {}",
+							hash
+						);
+					}
+					return false;
+				},
+				purchase::FeerateStep::Refuse => {
+					// The application isn't asked again for an estimate this round can't use.
+					self.feerate_wanted.store(false, std::sync::atomic::Ordering::Release);
+					log_info!(
+						self.logger,
+						"Not asking our provider for room for {}: no funding estimate ({:?})",
+						hash,
+						state
+					);
+					// bLIP-36 lines 213-217, and design §10 N: `temporary_node_failure`.
+					return self.refuse_payment(&payment_hash, |o| o.busy_failure());
+				},
+			}
+		}
 		let estimate = context.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding);
 		let feerate = purchase::bid_feerate(estimate);
 		let feerate_per_kw = feerate.to_sat_per_kwu().min(u32::MAX as u64) as u32;
+		// bLIP-36 2/2: after a cancel for our feerate, never the same bid again (the seller's
+		// estimate moves only at its next fee update), and on a claim-only node one new
+		// estimate only (`may_ask_after_feerate_cancel`).
+		if let Some((cancelled_bid, cancels, asks)) = self.rounds.feerate_cancelled(&payment_hash) {
+			if !purchase::may_ask_after_feerate_cancel(
+				cancelled_bid,
+				cancels,
+				asks,
+				feerate_per_kw,
+				context.claim_only,
+			) {
+				log_info!(
+					self.logger,
+					"Not asking our provider for room for {} again: our bid {} was cancelled for its feerate ({} time(s), {} ask(s)), now {}",
+					hash,
+					cancelled_bid,
+					cancels,
+					asks,
+					feerate_per_kw
+				);
+				// bLIP-36 lines 213-217, and design §10 N: `temporary_node_failure`.
+				return self.refuse_payment(&payment_hash, |o| o.busy_failure());
+			}
+		}
 		let rates = cm.peer_will_fund_rates(&provider);
 		let ask = match purchase::plan(
 			rates.as_ref(),
@@ -1232,8 +1381,8 @@ impl OnTheFly {
 		// bLIP-36 stage G, G7 (design G7, "The wallet"): the type. 130 when we can pay the fee
 		// from our balance (`can_buy`, the provider's own rule, at the amount we request), else
 		// 128; after a counted ask, what its end calls for (`retry_type`). The share in
-		// `can_buy` is the provider's (`initiator_fee_share_sats`), not our estimate, which can be
-		// a sat under it (review of the G7 wiring, N1): the two sides then compute the same.
+		// `can_buy` is the provider's (`initiator_fee_share_sats`), not our estimate, so the two
+		// sides compute the same (review of the G7 wiring, N1); both count 597 weight units.
 		let payment_type = match self.payment_type(
 			&payment_hash,
 			cm,
@@ -1330,6 +1479,7 @@ impl OnTheFly {
 				return false;
 			},
 		};
+		self.rounds.bidding(&payment_hash, feerate_per_kw);
 		// Locktime 0 (design §7 F12 step 7).
 		match cm.funding_contributed(&channel.channel_id, &provider, contribution, Some(0)) {
 			Ok(()) => {
@@ -1566,6 +1716,12 @@ impl OnTheFly {
 			lightning::ln::liquidity_ads::PaymentType::FromFutureHtlc
 		};
 		let payment_msat = amounts.iter().fold(0u64, |sum, a| sum.saturating_add(*a));
+		// bitcoin-wallet N3: our share of the splice's on-chain fee (§10 J), for the history. Taken
+		// here, from the contribution being signed, not from the plan: a re-ask at another feerate
+		// can make the plan's figure stale. rust-lightning moves our balance by exactly
+		// `net_value()` (`our_funding_contribution`); a fee-only contribution's is minus its
+		// estimated fee. The 130 liquidity fee moves apart from it, in the splice's balances.
+		let onchain_share_sat = u64::try_from(-contribution.net_value().to_sat()).unwrap_or(0);
 		if let Err(e) = self
 			.owed
 			.save_provisional(
@@ -1576,6 +1732,7 @@ impl OnTheFly {
 				payment_type,
 				fee_msat,
 				payment_msat,
+				onchain_share_sat,
 				max_cltv_expiry,
 				now_secs(),
 			)
@@ -1706,9 +1863,34 @@ impl OnTheFly {
 		}
 		// G7: whether the provider refused us for our balance (its item 8a's reason).
 		let for_balance = msg.reason == seller::Reason::CantPayFromBalance.text().as_bytes();
-		if let Some(payment_hash) =
-			self.rounds.cancelled(&msg.channel_id, &msg.payment_hashes, for_balance)
+		// bLIP-36 2/2: or for our feerate (its item 10).
+		let for_feerate = msg.reason == seller::Reason::Feerate.text().as_bytes();
+		if let Some(cancel) =
+			self.rounds.cancelled(&msg.channel_id, &msg.payment_hashes, for_balance, for_feerate)
 		{
+			let payment_hash = cancel.payment_hash;
+			if for_feerate {
+				// A claim-only node asks the application for a new estimate after the round's
+				// first such cancel, with an ask left (`refetch_after_feerate_cancel`): back to
+				// `Unset`, so `needs_channel_funding_fee_rate` says so, and every round's wait
+				// counts again, the estimate being the node's (review of d7dea420, F4).
+				let claim_only = self.context.get().map_or(false, |c| c.claim_only);
+				if purchase::refetch_after_feerate_cancel(
+					claim_only,
+					cancel.feerate_cancels_before,
+					cancel.asks,
+				) {
+					*self.claim_only_feerate.lock().expect("lock") =
+						crate::fee_estimator::ClaimOnlyFeerate::Unset;
+					self.rounds.restart_feerate_waits();
+				}
+				log_info!(
+					self.logger,
+					"Our provider cancelled the funding for {} for its feerate ({} time(s) for this payment)",
+					crate::hex_utils::to_string(&payment_hash.0),
+					cancel.feerate_cancels_before.saturating_add(1)
+				);
+			}
 			log_info!(
 				self.logger,
 				"Our provider cancelled the funding for {}; taking our request back",
@@ -1792,6 +1974,8 @@ impl OnTheFly {
 				);
 			}
 		}
+		// bLIP-36 2/2: the tick lets rounds paced after a cancel ask again.
+		self.rounds.tick();
 		sent |= self.ask_ready();
 		if sent {
 			self.process_events();
@@ -2270,7 +2454,7 @@ impl OnTheFly {
 			channel_busy,
 			min_feerate_per_kw: min_feerate,
 			max_feerate_per_kw: max_feerate,
-			purchases: self.purchases.counts(&customer, now_secs()),
+			purchases: self.purchase_counts(&customer),
 			policy: policy.as_ref(),
 		});
 		#[cfg(feature = "blip36-test-peer")]
@@ -2486,7 +2670,8 @@ impl OnTheFly {
 		}
 		for payment_hash in payment_hashes {
 			let key = (customer, payment_hash);
-			let ended = self.records.modify(&key, now_secs(), |record| {
+			let refused = store::RoundEnd::RefusedProvider;
+			let ended = self.records.modify_ending(&key, now_secs(), refused, |record| {
 				if record.phase != Phase::Offered {
 					return Vec::new();
 				}
@@ -2616,21 +2801,27 @@ impl OnTheFly {
 					SpliceCandidateStatus::AwaitingSignatures {
 						txid,
 						funding_feerate_sat_per_1000_weight,
+						new_channel_value_satoshis,
 						..
 					} => Some((
 						sold.clone(),
 						txid,
 						funding_feerate_sat_per_1000_weight,
 						candidate.contribution.clone(),
+						new_channel_value_satoshis,
 					)),
 					_ => None,
 				}
 			})
 		});
-		let (channel, (sold, txid, feerate, ours)) = match (channel, being_signed) {
-			(Some(channel), Some(signing)) => (channel, signing),
-			_ => return self.refuse_to_sign(&channel_id, "no round selling funds is being signed"),
-		};
+		let (channel, (sold, txid, feerate, ours, new_channel_value_sats)) =
+			match (channel, being_signed) {
+				(Some(channel), Some(signing)) => (channel, signing),
+				_ => {
+					return self
+						.refuse_to_sign(&channel_id, "no round selling funds is being signed")
+				},
+			};
 		// F8 item 1b, checked again before our signature: funds of the customer's own (an input,
 		// even netted by its own change, or an output) are refused, a divergence from liquidity
 		// ads approved by Esra on 2026-12-09 (bitcoin-wallet `docs/specs.md`, "Stage F in
@@ -2718,6 +2909,23 @@ impl OnTheFly {
 		};
 		let shares: Vec<(InterceptId, u64)> =
 			parts.iter().map(|p| p.intercept_id).zip(shares).collect();
+		// Stage H (H2): the customer's share of the on-chain fee as the splice's initiator, and
+		// what it paid of it: the channel's value goes down by what the customer pays and up by
+		// what we add (F8 item 1b: it adds nothing of its own).
+		let liquidity_fee_msat = seller::fee_owed_msat(&request, feerate).unwrap_or(0);
+		let buyer_onchain_target_sat = seller::initiator_fee_share_sats(feerate);
+		let buyer_onchain_paid_sat =
+			(channel.channel_value_satoshis + sold_sats).saturating_sub(new_channel_value_sats);
+		let purchase_parts = parts
+			.iter()
+			.zip(&shares)
+			.map(|(p, (_, fee_msat))| purchases::OnTheFlyPurchasePart {
+				intercept_id: p.intercept_id,
+				amount_msat: p.amount_msat,
+				fee_msat: *fee_msat,
+				end: purchases::OnTheFlyPartEnd::Held,
+			})
+			.collect();
 		// The purchase first: a purchase whose record is lost is still found and checked
 		// (`check_sales`), a record without its purchase would not count for the limits.
 		let purchase = purchases::Purchase {
@@ -2732,6 +2940,14 @@ impl OnTheFly {
 			fee_collected_msat: None,
 			state: purchases::PurchaseState::Signed,
 			created_at: now_secs(),
+			// Provisional until the lock: the rate's fee, owed from the parts (128) or paid in
+			// the splice (130).
+			liquidity_fee_msat,
+			buyer_onchain_target_sat,
+			buyer_onchain_paid_sat,
+			locked_at: None,
+			final_at: None,
+			parts: purchase_parts,
 		};
 		// No check of the sales between the purchase's save and the record's (review of F9,
 		// finding 2): one seeing the round gone would void the purchase while the record moves
@@ -2743,12 +2959,11 @@ impl OnTheFly {
 		#[cfg(feature = "blip36-test-peer")]
 		self.test_hold_after_purchase_save.pass().await;
 		let funding = Funding { channel_id, funding_txid: txid, exchanged: false, locked: false };
-		let stale = match self.records.modify(&key, now_secs(), |r| r.sign(funding, &shares)) {
-			Some(Some(stale)) => stale,
-			_ => {
-				self.purchases.end(&(customer, txid), purchases::PurchaseEnd::Void, None).await;
-				return self.refuse_to_sign(&channel_id, "its parts changed");
-			},
+		// Stage H (H8): the round's start goes to the purchase only if the record moved to D, under
+		// `sales_check`; if it didn't, the purchase is voided with no outcome line (reviews of H8).
+		let signed = self.records.sign(&key, now_secs(), funding, &shares);
+		let Some(stale) = self.purchases.signed_or_void(&(customer, txid), signed).await else {
+			return self.refuse_to_sign(&channel_id, "its parts changed");
 		};
 		// Parts of an earlier run that rust-lightning no longer holds: tombstones, failed back.
 		self.fail_all(context, &stale);
@@ -2758,7 +2973,7 @@ impl OnTheFly {
 			let (ended, _) = self.records.end_unrelayed(&key, now_secs());
 			self.fail_all(context, &ended);
 			let _ = self.records.save(&key).await;
-			self.purchases.end(&(customer, txid), purchases::PurchaseEnd::Void, None).await;
+			self.purchases.end(&(customer, txid), purchases::PurchaseEnd::Void, None, &[]).await;
 			self.finish_ends_checked().await;
 			self.cancel_round(context, &channel_id, &customer);
 			return false;
@@ -2776,6 +2991,52 @@ impl OnTheFly {
 			shares.len()
 		);
 		true
+	}
+
+	/// The customer's purchases as the seller counts them for a sale ([`Self::decide`]), now
+	/// (stage H, H2: [`crate::Node::on_the_fly_purchase_counts`]).
+	pub(crate) fn purchase_counts(&self, customer: &PublicKey) -> seller::PurchaseCounts {
+		self.purchases.counts(customer, now_secs())
+	}
+
+	/// Stage H (H2, H6): every purchase not yet final, and the final ones that ended at or
+	/// after `since` (all with `None`), newest first ([`crate::Node::on_the_fly_purchases`]).
+	/// From memory: the purchases, the relay's records for an open one's parts, and `channels`
+	/// (rust-lightning's channel details) for the customer's two messages.
+	pub(crate) fn purchases_report(
+		&self, since: Option<u64>, channels: &[lightning::ln::channel_state::ChannelDetails],
+	) -> Vec<purchases::OnTheFlyPurchase> {
+		purchases::newest_first(self.purchases.all(), since)
+			.into_iter()
+			.map(|p| {
+				let live = (!p.state.is_final()).then(|| {
+					self.records
+						.get(&(p.customer, p.payment_hash))
+						.map(|r| r.parts_sold_in(&p.funding_txid))
+						.unwrap_or_default()
+				});
+				let channel = channels.iter().find(|c| c.channel_id == p.channel_id);
+				let seen = purchases::funding_seen(
+					channel.and_then(|c| c.funding_txo.map(|o| o.txid)),
+					channel.and_then(|c| c.splice_details.as_ref()),
+					&p.funding_txid,
+				);
+				p.report(live, seen)
+			})
+			.collect()
+	}
+
+	/// Stage H (H2, H6): where each part sold in `funding_txid` is, from the record of `key`.
+	fn part_ends(
+		&self, key: &Key, funding_txid: &bitcoin::Txid,
+	) -> Vec<(InterceptId, purchases::OnTheFlyPartEnd)> {
+		self.records
+			.get(key)
+			.map(|r| r.parts_sold_in(funding_txid))
+			.unwrap_or_default()
+			.into_iter()
+			.map(|p| (p.intercept_id, p.end))
+			.collect()
 	}
 
 	/// Ends the purchase a record's `outcome` is for, as [`seller::purchase_end`] says (128: paid
@@ -2799,11 +3060,25 @@ impl OnTheFly {
 					outcome.fee_collected_msat,
 					outcome.claimed(),
 				);
-				self.purchases.end(&purchase, end, fee_collected_msat).await
+				let part_ends = self.part_ends(key, &outcome.funding.funding_txid);
+				self.purchases.end(&purchase, end, fee_collected_msat, &part_ends).await
 			},
 			None => false,
 		};
-		ended || self.purchases.state(&purchase) != Some(purchases::PurchaseState::Locked)
+		if ended {
+			return true;
+		}
+		match self.purchases.state(&purchase) {
+			Some(purchases::PurchaseState::Locked) => false,
+			// Every part ended before the lock (the margin): their ends are saved on the purchase
+			// before the record lets go of them, so it isn't reported as holding them (stage H,
+			// H2 and H6; review of H2, B1). Its funding's fate ends it later.
+			Some(purchases::PurchaseState::Signed) => {
+				let part_ends = self.part_ends(key, &outcome.funding.funding_txid);
+				self.purchases.save_part_ends(&purchase, &part_ends).await
+			},
+			_ => true,
+		}
 	}
 
 	/// The purchase of the record of `key` has an outcome (F10's relay, the margin, or its funding
@@ -2970,7 +3245,8 @@ impl OnTheFly {
 							&purchase.request,
 							purchase.funding_feerate_per_kw,
 						);
-						self.purchases.end(&purchase.key(), end, fee_collected_msat).await;
+						// Every part ended before the lock: none named, each saved `Failed`.
+						self.purchases.end(&purchase.key(), end, fee_collected_msat, &[]).await;
 					}
 				},
 				Some(FundingPlace::Negotiated) => {
@@ -3045,9 +3321,8 @@ impl OnTheFly {
 						}
 					}
 					if purchase.state == purchases::PurchaseState::Signed {
-						self.purchases
-							.end(&purchase.key(), purchases::PurchaseEnd::Void, None)
-							.await;
+						// Stage H (H8): with its line, unless its record never moved to D.
+						self.purchases.void_gone(&purchase.key()).await;
 					}
 				},
 			}
@@ -3092,6 +3367,12 @@ impl OnTheFly {
 	/// bLIP-36 4/7: shortens the wallet's deadline.
 	pub(crate) fn test_set_offer_deadline(&self, deadline: Duration) {
 		self.buyer.set_deadline(deadline);
+	}
+
+	/// bLIP-36 1/2: moves the time a claim-only round has waited by `ms` milliseconds (back if
+	/// negative): [`Self::feerate_waited`].
+	pub(crate) fn test_move_feerate_clock(&self, ms: i64) {
+		*self.test_feerate_clock_ms.lock().expect("lock") += ms;
 	}
 
 	/// ldk-node#147: the age a policy's yes holds for (review N1).
@@ -3147,6 +3428,51 @@ impl OnTheFly {
 			})
 			.collect();
 		self.test_funding_fees.lock().expect("lock").insert(payment_hash, fees);
+	}
+
+	/// H7's N2: with `fail`, a claimable payment with a fee owed is failed back, not claimed.
+	#[cfg(feature = "blip36-test-peer")]
+	pub(crate) fn test_set_fail_claimable(&self, fail: bool) {
+		self.test_fail_claimable.store(fail, std::sync::atomic::Ordering::Release);
+	}
+
+	/// H7's N2: with `blocked`, `peer` is refused at every connection, either way.
+	#[cfg(feature = "blip36-test-peer")]
+	pub(crate) fn test_set_blocked(&self, peer: PublicKey, blocked: bool) {
+		let mut set = self.test_blocked.lock().expect("lock");
+		if blocked {
+			set.insert(peer);
+		} else {
+			set.remove(&peer);
+		}
+	}
+
+	/// H7's N2: whether a connection with `peer` is to be refused.
+	#[cfg(feature = "blip36-test-peer")]
+	pub(crate) fn test_refuses(&self, peer: &PublicKey) -> bool {
+		self.test_blocked.lock().expect("lock").contains(peer)
+	}
+
+	/// H7's N2: with `hold`, a claimable payment with a fee owed is left unclaimed.
+	#[cfg(feature = "blip36-test-peer")]
+	pub(crate) fn test_set_hold_claimable(&self, hold: bool) {
+		self.test_hold_claimable.store(hold, std::sync::atomic::Ordering::Release);
+	}
+
+	/// H7's N2: whether `payment_hash` is to be left unclaimed: the switch is on and the payment
+	/// has a fee owed (a purchase of ours).
+	#[cfg(feature = "blip36-test-peer")]
+	pub(crate) fn test_holds_claimable(&self, payment_hash: &PaymentHash) -> bool {
+		self.test_hold_claimable.load(std::sync::atomic::Ordering::Acquire)
+			&& !self.owed().for_payment(payment_hash).is_empty()
+	}
+
+	/// H7's N2: whether `payment_hash` is to be failed back rather than claimed: the switch is on
+	/// and the payment has a fee owed (a purchase of ours).
+	#[cfg(feature = "blip36-test-peer")]
+	pub(crate) fn test_fails_claimable(&self, payment_hash: &PaymentHash) -> bool {
+		self.test_fail_claimable.load(std::sync::atomic::Ordering::Acquire)
+			&& !self.owed().for_payment(payment_hash).is_empty()
 	}
 
 	/// bLIP-36 F10: the `funding_fee` of each part of `payment_hash` when it was last claimable:
@@ -3330,7 +3656,7 @@ mod tests {
 		let on_the_fly = OnTheFly::new(true, test_store(), logger());
 		assert!(!on_the_fly.has_open_purchases());
 		let mut record = tests::purchase(true);
-		record.parts[0].relay = Some(Relay::Settled { skimmed_msat: 300 });
+		record.parts[0].relay = Some(Relay::Settled { skimmed_msat: 300, onchain: false });
 		record.parts[1].relay = Some(Relay::Failed { seen: true });
 		assert!(record.finish_if_done().is_some());
 		on_the_fly.records.test_insert((tests::customer(1), PaymentHash([1; 32])), record);
@@ -3892,7 +4218,7 @@ mod tests {
 			let owed = on_the_fly.owed();
 			let t128 = lightning::ln::liquidity_ads::PaymentType::FromFutureHtlc;
 			rt.block_on(
-				owed.save_provisional(hash, txid, channel, provider, t128, 5_000, 0, 900, 1),
+				owed.save_provisional(hash, txid, channel, provider, t128, 5_000, 0, 0, 900, 1),
 			)
 			.unwrap();
 			assert_eq!(rt.block_on(owed.locked(channel, txid, 2)).unwrap(), 1);
@@ -3932,8 +4258,10 @@ mod tests {
 		let txid = Txid::from_byte_array([1; 32]);
 		let t130 = lightning::ln::liquidity_ads::PaymentType::FromChannelBalanceForFutureHtlc;
 		let owed = on_the_fly.owed();
-		rt.block_on(owed.save_provisional(hash, txid, channel, provider, t130, 5_000, 0, 900, 1))
-			.unwrap();
+		rt.block_on(
+			owed.save_provisional(hash, txid, channel, provider, t130, 5_000, 0, 0, 900, 1),
+		)
+		.unwrap();
 		// The first attempt, checked before the lock, then failed back: never claimed.
 		on_the_fly.note_check(hash, &claim::Verdict::Claim { fee_msat: 0, paying: None });
 		assert_eq!(rt.block_on(owed.locked(channel, txid, 2)).unwrap(), 1);

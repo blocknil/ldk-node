@@ -36,6 +36,7 @@ use lightning::util::ser::{Readable, Writeable};
 use lightning::{impl_writeable_tlv_based, impl_writeable_tlv_based_enum_upgradable, io};
 
 use super::manager_writes::ManagerWrites;
+use super::purchases::{OnTheFlyPartEnd, OnTheFlyPurchasePart};
 use super::Connection;
 use crate::hex_utils;
 use crate::logger::{log_error, log_info, LdkLogger, Logger};
@@ -189,6 +190,24 @@ pub(crate) struct Part {
 	pub(crate) sold_in: Option<Txid>,
 }
 
+impl Part {
+	/// Stage H (H2, H6): where it is: held until handed off (or failed back before that, at the
+	/// margin or with its round), then its relay's outcome.
+	pub(crate) fn end(&self) -> OnTheFlyPartEnd {
+		match self.relay {
+			Some(Relay::Settled { skimmed_msat, onchain }) => {
+				OnTheFlyPartEnd::Settled { skimmed_fee_msat: skimmed_msat, onchain }
+			},
+			Some(Relay::Failed { seen }) => OnTheFlyPartEnd::Failed { by_backstop: !seen },
+			Some(Relay::HandedOff { .. }) => OnTheFlyPartEnd::HandedOff,
+			None if self.state == PartState::Ended => {
+				OnTheFlyPartEnd::Failed { by_backstop: false }
+			},
+			None => OnTheFlyPartEnd::Held,
+		}
+	}
+}
+
 /// bLIP-36 F10: a part handed to rust-lightning's forwarding after the lock, and its outcome
 /// (stage F design §F10). Matched by identity only: the intercept id recomputed from the
 /// forward's previous HTLC (N1), never by amounts.
@@ -201,8 +220,9 @@ pub(crate) enum Relay {
 	/// finding 1); `None` if it wasn't found, or for a record written before it.
 	HandedOff { incoming_cltv_expiry: Option<u32>, payer: Option<PublicKey> },
 	/// `PaymentForwarded` named it: the customer claimed it. `skimmed_msat` is what rust-lightning
-	/// reports it kept (65537), credited once.
-	Settled { skimmed_msat: u64 },
+	/// reports it kept (65537), credited once. `onchain`: `PaymentForwarded`'s
+	/// `claim_from_onchain_tx` (stage H, H2); `false` for a record written before it.
+	Settled { skimmed_msat: u64, onchain: bool },
 	/// It failed after the hand-off and nothing is left to retry (§10 B). `seen`: by an event;
 	/// `false` when the expiry backstop ended it with no event seen (stage H decision 3).
 	Failed { seen: bool },
@@ -219,7 +239,7 @@ impl Relay {
 // noted) instead of refusing the store (review F10, finding 10).
 impl_writeable_tlv_based_enum_upgradable!(Relay,
 	(0, HandedOff) => { (1, incoming_cltv_expiry, option), (3, payer, option) },
-	(2, Settled) => { (0, skimmed_msat, required) },
+	(2, Settled) => { (0, skimmed_msat, required), (1, onchain, (default_value, false)) },
 	(4, Failed) => { (0, seen, required) },
 );
 
@@ -266,6 +286,95 @@ pub(crate) struct Record {
 	pub(crate) round_accepted: bool,
 	/// bLIP-36 F9: the funding a record in D or E pays for; `None` in B and C.
 	pub(crate) funding: Option<Funding>,
+	/// bLIP-36 stage H (H8): when this round's parts were first held, and whether in phase A,
+	/// for its outcome line ([`outcome_line`]). Set by the offer, cleared when the round's line
+	/// is logged or its sale is signed (the purchase then carries it). In memory only: after a
+	/// restart a round logs `phase_a=0 secs=-`.
+	pub(crate) round: Option<RoundStart>,
+}
+
+/// bLIP-36 stage H (H8): where a round of a hash started, for its outcome line. Kept in memory
+/// only (stage H design §9: "Nothing new is stored").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RoundStart {
+	/// A part was held while the customer was offline and woken (`held_payments` announced it:
+	/// no usable channel when it was held, and a wake handler set, as the provider sets) before
+	/// it was offered: a closed-app receive, the kind H8 counts.
+	pub(crate) phase_a: bool,
+	/// When its first part was held by `held_payments`.
+	pub(crate) held_since: Instant,
+}
+
+impl RoundStart {
+	/// The round's start with one more part: phase A if any part was, held since the earliest.
+	pub(crate) fn with(self, other: RoundStart) -> RoundStart {
+		RoundStart {
+			phase_a: self.phase_a || other.phase_a,
+			held_since: self.held_since.min(other.held_since),
+		}
+	}
+}
+
+/// bLIP-36 stage H (H8): why a round ended before any sale was signed: the outcome its line
+/// names (infra `release/h8_counts.py`, which parses the line; agreed with F9, 2026-12-10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RoundEnd {
+	/// The customer's `will_fail_htlc`.
+	RefusedWallet,
+	/// Our seller refused its `request_funds` with a reason that fails the hash.
+	RefusedProvider,
+	/// The `will_add_htlc_timeout` timer ran out.
+	Expired,
+	/// A part came within the expiry margin.
+	NearExpiry,
+	/// The customer disconnected, or a part's send was refused because the customer's connection
+	/// changed during its save.
+	Disconnect,
+	/// Our start ended parts offered after the stop's disconnects (`begin_ending_all`). A stop
+	/// disconnects every customer first, which logs `disconnect_*`; a process restart logs no
+	/// line for a round before a sale (its start was in memory).
+	Restart,
+	/// Our own failure: an offer's save failed, or the round couldn't go on (F8: the channel
+	/// closed, or a sale we never sign).
+	Failed,
+}
+
+/// bLIP-36 stage H (H8): the outcome a round's line names; `in_c`: the hash was in phase C
+/// when it ended (only the timer and the disconnect tell B from C).
+pub(crate) fn round_outcome(end: RoundEnd, in_c: bool) -> &'static str {
+	match (end, in_c) {
+		(RoundEnd::RefusedWallet, _) => "refused_wallet",
+		(RoundEnd::RefusedProvider, _) => "refused_provider",
+		(RoundEnd::Expired, false) => "expired_b",
+		(RoundEnd::Expired, true) => "expired_c",
+		(RoundEnd::NearExpiry, _) => "near_expiry",
+		(RoundEnd::Disconnect, false) => "disconnect_b",
+		(RoundEnd::Disconnect, true) => "disconnect_c",
+		(RoundEnd::Restart, _) => "restart",
+		(RoundEnd::Failed, _) => "failed",
+	}
+}
+
+/// bLIP-36 stage H (H8): the line logged once per round's end (stage H design §9), which infra
+/// `release/h8_counts.py` parses: `blip36 outcome=<o> type=<128|130|-> phase_a=<0|1>
+/// secs=<n|-> hash=<16 hex>`. `type`: `None` before a sale (`-`). `round`: `None` after a
+/// restart (`phase_a=0 secs=-`). Nothing in it names the customer.
+pub(crate) fn outcome_line(
+	outcome: &str, payment_type: Option<u8>, round: Option<RoundStart>, payment_hash: &PaymentHash,
+	now: Instant,
+) -> String {
+	let hash: String = payment_hash.0[..8].iter().map(|b| format!("{:02x}", b)).collect();
+	let ptype = payment_type.map_or_else(|| "-".to_string(), |t| t.to_string());
+	let (phase_a, secs) = match round {
+		Some(r) => {
+			(u8::from(r.phase_a), now.saturating_duration_since(r.held_since).as_secs().to_string())
+		},
+		None => (0, "-".to_string()),
+	};
+	format!(
+		"blip36 outcome={} type={} phase_a={} secs={} hash={}",
+		outcome, ptype, phase_a, secs, hash
+	)
 }
 
 /// bLIP-36 F8: the round a record in phase C is funding: where it is and which request it
@@ -352,6 +461,7 @@ impl Record {
 			negotiation: None,
 			round_accepted: false,
 			funding: None,
+			round: None,
 		}
 	}
 
@@ -706,7 +816,7 @@ impl Record {
 		for part in self.parts.iter().filter(|p| p.sold_in == Some(funding.funding_txid)) {
 			outcome.fee_owed_msat += part.fee_msat.unwrap_or(0);
 			match part.relay {
-				Some(Relay::Settled { skimmed_msat }) => {
+				Some(Relay::Settled { skimmed_msat, .. }) => {
 					outcome.settled += 1;
 					outcome.fee_collected_msat += skimmed_msat;
 				},
@@ -715,6 +825,21 @@ impl Record {
 			}
 		}
 		Some(outcome)
+	}
+
+	/// Stage H (H2, H6): the parts sold in `funding_txid`, each with its share of the fee and
+	/// where it is ([`Part::end`]).
+	pub(crate) fn parts_sold_in(&self, funding_txid: &Txid) -> Vec<OnTheFlyPurchasePart> {
+		self.parts
+			.iter()
+			.filter(|p| p.sold_in.as_ref() == Some(funding_txid))
+			.map(|p| OnTheFlyPurchasePart {
+				intercept_id: p.intercept_id,
+				amount_msat: p.amount_msat,
+				fee_msat: p.fee_msat.unwrap_or(0),
+				end: p.end(),
+			})
+			.collect()
 	}
 
 	/// bLIP-36 F9: back to phase B, empty of live parts, once the purchase of `funding_txid` has
@@ -866,6 +991,7 @@ fn decode(mut bytes: &[u8]) -> Result<(Key, Record), DecodeError> {
 			negotiation: None,
 			round_accepted: false,
 			funding: saved.funding,
+			round: None,
 		},
 	))
 }
@@ -912,6 +1038,26 @@ fn leave_c(cancels: &mut Vec<(Key, Negotiation)>, key: &Key, record: &mut Record
 			cancels.push((*key, negotiation));
 		}
 	}
+}
+
+/// bLIP-36 stage H (H8): after a path ended parts of `key`'s record for `end`, logs the round's
+/// outcome line if that ended it: still before a sale (B or C), no part left offered in this run,
+/// and a round start not yet logged. Once per round: the start is cleared with the line. A part
+/// made ending by a disconnect counts as ended here (its fail follows). `in_c`: the record was in
+/// C before the path ran (it is back in B after).
+fn round_ended(logger: &Logger, key: &Key, record: &mut Record, end: RoundEnd, in_c: bool) {
+	if !record.offering() || record.parts.iter().any(|p| p.state == PartState::Offered) {
+		return;
+	}
+	let round = match record.round.take() {
+		Some(round) => round,
+		None => return,
+	};
+	log_info!(
+		logger,
+		"{}",
+		outcome_line(round_outcome(end, in_c), None, Some(round), &key.1, Instant::now())
+	);
 }
 
 /// Blocknil patch (bLIP-36 3/8): the records, in memory and in the store.
@@ -1070,6 +1216,14 @@ impl Records {
 	/// with [`Record::add_offered_dropping`], dropping tombstones whose fail is on disk. Sets its
 	/// `changed_at` to `now`; the caller then saves it with [`Self::save`].
 	pub(crate) fn add_offered(&self, key: Key, now: u64, part: Part) -> Result<(), NotAdded> {
+		self.add_offered_round(key, now, part, None)
+	}
+
+	/// [`Self::add_offered`], noting where its round started (stage H, H8): merged into the
+	/// record's round start once the part is taken.
+	pub(crate) fn add_offered_round(
+		&self, key: Key, now: u64, part: Part, round: Option<RoundStart>,
+	) -> Result<(), NotAdded> {
 		let max = self.max_parts();
 		let mut state = self.state.lock().expect("lock");
 		let State { records, failed, .. } = &mut *state;
@@ -1079,6 +1233,9 @@ impl Records {
 			failed.get(id).is_some_and(|started| self.writes.on_disk_since(*started))
 		};
 		let dropped = record.add_offered_dropping(part, max, &on_disk)?;
+		if let Some(round) = round {
+			record.round = Some(record.round.map_or(round, |r| r.with(round)));
+		}
 		for id in &dropped {
 			failed.remove(id);
 		}
@@ -1129,6 +1286,35 @@ impl Records {
 		Some(f(record))
 	}
 
+	/// [`Self::modify`] for a path that ends parts for `end` (stage H, H8): the round's outcome
+	/// line is logged if that ended it.
+	pub(crate) fn modify_ending<R>(
+		&self, key: &Key, now: u64, end: RoundEnd, f: impl FnOnce(&mut Record) -> R,
+	) -> Option<R> {
+		let mut state = self.state.lock().expect("lock");
+		let record = state.records.get_mut(key)?;
+		record.changed_at = now;
+		let in_c = record.phase == Phase::Negotiating;
+		let result = f(record);
+		round_ended(&self.logger, key, record, end, in_c);
+		Some(result)
+	}
+
+	/// bLIP-36 F9: [`Record::sign`] on `key`'s record, setting its `changed_at` to `now`: the
+	/// stale parts to fail, or `None` if there is no record or it didn't move. Stage H (H8): a
+	/// record that moved to D gives up its round's start, returned with them: the round is the
+	/// purchase's now ([`super::purchases::Purchases::note_round`]), and logs its line when the
+	/// purchase ends, never here.
+	pub(crate) fn sign(
+		&self, key: &Key, now: u64, funding: Funding, shares: &[(InterceptId, u64)],
+	) -> Option<(Vec<InterceptId>, Option<RoundStart>)> {
+		let mut state = self.state.lock().expect("lock");
+		let record = state.records.get_mut(key)?;
+		record.changed_at = now;
+		let stale = record.sign(funding, shares)?;
+		Some((stale, record.round.take()))
+	}
+
 	/// bLIP-36 5/8: runs `send` under the records' lock if `intercept_id`'s part of `key` is
 	/// still offered, so nothing can end it meanwhile (review of 5/8, item 1); `None` otherwise.
 	/// If `send` queued the `will_add_htlc`, (re)starts the hash's timer to run out `timeout`
@@ -1169,11 +1355,13 @@ impl Records {
 		let mut state = self.state.lock().expect("lock");
 		let State { records, cancels, .. } = &mut *state;
 		let record = records.get_mut(key)?;
+		let in_c = record.phase == Phase::Negotiating;
 		let ended = record.end_refused(offer_id, run, connection)?;
 		// bLIP-36 F8: a `will_fail_htlc` in C cancels the round and puts the hash back in B,
 		// its timer as it was (stage F design §F8; line 226).
 		leave_c(cancels, key, record);
 		record.changed_at = now;
+		round_ended(&self.logger, key, record, RoundEnd::RefusedWallet, in_c);
 		Some(ended)
 	}
 
@@ -1187,9 +1375,11 @@ impl Records {
 		let State { records, cancels, .. } = &mut *state;
 		let mut expired = Vec::new();
 		for (key, record) in records.iter_mut() {
+			let in_c = record.phase == Phase::Negotiating;
 			if let Some((ended, connection)) = record.expire(now) {
 				leave_c(cancels, key, record);
 				record.changed_at = now_secs;
+				round_ended(&self.logger, key, record, RoundEnd::Expired, in_c);
 				expired.push((*key, ended, connection));
 			}
 		}
@@ -1204,10 +1394,12 @@ impl Records {
 		let State { records, cancels, .. } = &mut *state;
 		let mut ended = Vec::new();
 		for (key, record) in records.iter_mut() {
+			let in_c = record.phase == Phase::Negotiating;
 			let parts = record.near_expiry(height);
 			if !parts.is_empty() {
 				leave_c(cancels, key, record);
 				record.changed_at = now;
+				round_ended(&self.logger, key, record, RoundEnd::NearExpiry, in_c);
 				ended.push((*key, parts));
 			}
 		}
@@ -1231,10 +1423,12 @@ impl Records {
 			Some(record) => record,
 			None => return Some(Vec::new()),
 		};
+		let in_c = record.phase == Phase::Negotiating;
 		let ended = record.end_all_offered();
 		if !ended.is_empty() {
 			leave_c(cancels, key, record);
 			record.changed_at = now;
+			round_ended(&self.logger, key, record, RoundEnd::NearExpiry, in_c);
 		}
 		Some(ended)
 	}
@@ -1252,10 +1446,12 @@ impl Records {
 		let State { records, cancels, .. } = &mut *state;
 		let mut ending = Vec::new();
 		for (key, record) in records.iter_mut().filter(|(key, _)| &key.0 == customer) {
+			let in_c = record.phase == Phase::Negotiating;
 			let parts = record.begin_ending();
 			if !parts.is_empty() {
 				leave_c(cancels, key, record);
 				record.changed_at = now;
+				round_ended(&self.logger, key, record, RoundEnd::Disconnect, in_c);
 				ending.push((*key, parts));
 			}
 		}
@@ -1272,9 +1468,11 @@ impl Records {
 		let mut state = self.state.lock().expect("lock");
 		let State { records, cancels, .. } = &mut *state;
 		for (key, record) in records.iter_mut() {
+			let in_c = record.phase == Phase::Negotiating;
 			if !record.begin_ending().is_empty() {
 				leave_c(cancels, key, record);
 				record.changed_at = now;
+				round_ended(&self.logger, key, record, RoundEnd::Restart, in_c);
 			}
 		}
 	}
@@ -1616,7 +1814,9 @@ impl Records {
 		let negotiation = record.leave_negotiation()?;
 		let ended = record.end_all_offered();
 		record.changed_at = now;
-		Some((*key, ended, negotiation))
+		let key = *key;
+		round_ended(&self.logger, &key, record, RoundEnd::Failed, true);
+		Some((key, ended, negotiation))
 	}
 
 	/// bLIP-36 F8: whether a record in C has its round on `channel_id`: a purchase is under
@@ -1901,6 +2101,7 @@ pub(crate) mod tests {
 			negotiation: None,
 			round_accepted: false,
 			funding: None,
+			round: None,
 		}
 	}
 
@@ -1916,6 +2117,7 @@ pub(crate) mod tests {
 	fn as_read_back(record: &Record) -> Record {
 		let mut record = record.clone();
 		record.deadline = None;
+		record.round = None;
 		for part in &mut record.parts {
 			part.origin = None;
 			if part.state != PartState::Ended {
@@ -2199,7 +2401,7 @@ pub(crate) mod tests {
 		assert!(!records.past_backstop(own + 144, 144).iter().any(|(_, id, _)| id == &second));
 		assert!(records.past_backstop(own + 145, 144).contains(&(key, second, own + 144)));
 		// Resolved by an event first: the backstop never takes it.
-		records.resolve(&first, Relay::Settled { skimmed_msat: 0 }, NOW);
+		records.resolve(&first, Relay::Settled { skimmed_msat: 0, onchain: false }, NOW);
 		assert!(!records.past_backstop(own + 145, 144).iter().any(|(_, id, _)| id == &first));
 	}
 
@@ -2247,13 +2449,13 @@ pub(crate) mod tests {
 			p.relay = Some(Relay::HandedOff { incoming_cltv_expiry: Some(900), payer: None });
 		}
 		let records = records_with(key, record);
-		let settled = Relay::Settled { skimmed_msat: 100 };
+		let settled = Relay::Settled { skimmed_msat: 100, onchain: false };
 		assert_eq!(records.resolve(&InterceptId([9; 32]), settled, NOW), None, "not a part");
 		assert_eq!(
 			records.resolve(&InterceptId([1; 32]), settled, NOW),
 			Some(Resolved::Taken(key, None))
 		);
-		let again = Relay::Settled { skimmed_msat: 999 };
+		let again = Relay::Settled { skimmed_msat: 999, onchain: false };
 		assert_eq!(
 			records.resolve(&InterceptId([1; 32]), again, NOW),
 			Some(Resolved::Again(key)),
@@ -2297,10 +2499,18 @@ pub(crate) mod tests {
 		let mut record = purchase(true);
 		record.phase = Phase::Relayed;
 		let records = records_with(key, record);
-		records.resolve(&InterceptId([1; 32]), Relay::Settled { skimmed_msat: 100 }, NOW).unwrap();
-		let Some(Resolved::Taken(_, Some(outcome))) =
-			records.resolve(&InterceptId([2; 32]), Relay::Settled { skimmed_msat: 200 }, NOW)
-		else {
+		records
+			.resolve(
+				&InterceptId([1; 32]),
+				Relay::Settled { skimmed_msat: 100, onchain: false },
+				NOW,
+			)
+			.unwrap();
+		let Some(Resolved::Taken(_, Some(outcome))) = records.resolve(
+			&InterceptId([2; 32]),
+			Relay::Settled { skimmed_msat: 200, onchain: false },
+			NOW,
+		) else {
 			panic!("done")
 		};
 		assert!(outcome.paid());
@@ -2338,9 +2548,11 @@ pub(crate) mod tests {
 		let mut record = purchase(true);
 		record.parts[0].relay = Some(Relay::HandedOff { incoming_cltv_expiry: None, payer: None });
 		records.state.lock().unwrap().records.insert(key, record);
-		let Some(Resolved::Taken(_, None)) =
-			records.resolve(&InterceptId([1; 32]), Relay::Settled { skimmed_msat: 100 }, NOW)
-		else {
+		let Some(Resolved::Taken(_, None)) = records.resolve(
+			&InterceptId([1; 32]),
+			Relay::Settled { skimmed_msat: 100, onchain: false },
+			NOW,
+		) else {
 			panic!("taken")
 		};
 		assert!(records.outcomes().is_empty(), "a part still out");
@@ -2378,7 +2590,7 @@ pub(crate) mod tests {
 	#[test]
 	fn an_outcome_counts_only_the_parts_sold_in_its_funding() {
 		let mut record = purchase(true);
-		record.parts[0].relay = Some(Relay::Settled { skimmed_msat: 100 });
+		record.parts[0].relay = Some(Relay::Settled { skimmed_msat: 100, onchain: false });
 		record.parts[1].relay = Some(Relay::Failed { seen: true });
 		assert!(record.finish_if_done().is_some());
 		assert!(record.back_to_b(&funding(true).funding_txid));
@@ -2418,7 +2630,7 @@ pub(crate) mod tests {
 			record.parts[1].fee_msat = Some(0);
 			record.parts[0].relay =
 				Some(Relay::HandedOff { incoming_cltv_expiry: Some(900), payer: None });
-			record.parts[1].relay = Some(Relay::Settled { skimmed_msat: 0 });
+			record.parts[1].relay = Some(Relay::Settled { skimmed_msat: 0, onchain: false });
 			let (read_key, read) = decode(&encode(&key, &record)).unwrap();
 			assert_eq!(read_key, key);
 			assert_eq!(read, as_read_back(&record));
@@ -3527,5 +3739,254 @@ pub(crate) mod tests {
 		r.parts[0].relay = None;
 		assert_eq!(r.near_expiry(height_near_1 - 1), vec![], "not yet near");
 		assert_eq!(r.near_expiry(height_near_1), vec![InterceptId([1; 32]), InterceptId([2; 32])]);
+	}
+
+	/// Stage H (H2, H6): each part's end, and only the parts sold in the funding are reported.
+	#[test]
+	fn a_parts_end_follows_its_relay_and_only_parts_sold_in_the_funding_are_reported() {
+		let funding = Txid::from_byte_array([7; 32]);
+		let with = |id, state, relay| Part { relay, sold_in: Some(funding), ..part(id, state) };
+		let settled = Relay::Settled { skimmed_msat: 5, onchain: true };
+		let handed = Relay::HandedOff { incoming_cltv_expiry: None, payer: None };
+		let mut parts = vec![
+			with(1, PartState::Offered, None),
+			with(2, PartState::Offered, Some(handed)),
+			with(3, PartState::Offered, Some(settled)),
+			with(4, PartState::Ended, Some(Relay::Failed { seen: false })),
+			with(5, PartState::Ended, Some(Relay::Failed { seen: true })),
+			with(6, PartState::Ended, None),
+		];
+		parts.push(Part { sold_in: None, ..part(7, PartState::Ended) });
+		let r = record(Phase::Offered, parts, 0);
+		let ends: Vec<_> = r.parts_sold_in(&funding).into_iter().map(|p| p.end).collect();
+		assert_eq!(
+			ends,
+			vec![
+				OnTheFlyPartEnd::Held,
+				OnTheFlyPartEnd::HandedOff,
+				OnTheFlyPartEnd::Settled { skimmed_fee_msat: 5, onchain: true },
+				OnTheFlyPartEnd::Failed { by_backstop: true },
+				OnTheFlyPartEnd::Failed { by_backstop: false },
+				OnTheFlyPartEnd::Failed { by_backstop: false },
+			]
+		);
+	}
+
+	/// Stage H (H2): a settled part's `onchain` reads back.
+	#[test]
+	fn a_settled_parts_onchain_claim_reads_back() {
+		use lightning::util::ser::{MaybeReadable, Writeable};
+		for onchain in [true, false] {
+			let settled = Relay::Settled { skimmed_msat: 7, onchain };
+			let read = Relay::read(&mut &settled.encode()[..]).unwrap();
+			assert_eq!(read, Some(settled));
+		}
+	}
+
+	/// Stage H (H8): a logger that keeps the outcome lines it is given, for the tests below.
+	#[cfg(not(feature = "uniffi"))]
+	fn outcome_logger() -> (Arc<Logger>, Arc<Mutex<Vec<String>>>) {
+		use crate::logger::{LogRecord, LogWriter};
+		struct Keep(Arc<Mutex<Vec<String>>>);
+		impl LogWriter for Keep {
+			fn log<'a>(&self, record: LogRecord<'a>) {
+				let line = format!("{}", record.args);
+				if line.starts_with("blip36 outcome=") {
+					self.0.lock().unwrap().push(line);
+				}
+			}
+		}
+		let lines = Arc::new(Mutex::new(Vec::new()));
+		(Arc::new(Logger::new_custom_writer(Arc::new(Keep(Arc::clone(&lines))))), lines)
+	}
+
+	/// Stage H (H8): the line's exact text, as infra `release/h8_counts.py` parses it: a change
+	/// here must change the script and its test with it.
+	#[test]
+	fn the_outcome_line_is_the_text_the_counting_script_parses() {
+		let now = Instant::now();
+		let hash = PaymentHash([0xab; 32]);
+		let round = RoundStart { phase_a: true, held_since: now - Duration::from_secs(12) };
+		assert_eq!(
+			outcome_line("paid", Some(128), Some(round), &hash, now),
+			"blip36 outcome=paid type=128 phase_a=1 secs=12 hash=abababababababab"
+		);
+		let open_app = RoundStart { phase_a: false, held_since: now };
+		assert_eq!(
+			outcome_line("expired_c", None, Some(open_app), &hash, now),
+			"blip36 outcome=expired_c type=- phase_a=0 secs=0 hash=abababababababab"
+		);
+		assert_eq!(
+			outcome_line("delivered", Some(130), None, &hash, now),
+			"blip36 outcome=delivered type=130 phase_a=0 secs=- hash=abababababababab"
+		);
+	}
+
+	#[test]
+	fn each_round_end_names_its_outcome_and_only_the_timer_and_a_disconnect_tell_c_from_b() {
+		let names = |end| (round_outcome(end, false), round_outcome(end, true));
+		assert_eq!(names(RoundEnd::RefusedWallet), ("refused_wallet", "refused_wallet"));
+		assert_eq!(names(RoundEnd::RefusedProvider), ("refused_provider", "refused_provider"));
+		assert_eq!(names(RoundEnd::Expired), ("expired_b", "expired_c"));
+		assert_eq!(names(RoundEnd::NearExpiry), ("near_expiry", "near_expiry"));
+		assert_eq!(names(RoundEnd::Disconnect), ("disconnect_b", "disconnect_c"));
+		assert_eq!(names(RoundEnd::Restart), ("restart", "restart"));
+		assert_eq!(names(RoundEnd::Failed), ("failed", "failed"));
+	}
+
+	#[test]
+	fn a_round_start_is_phase_a_if_any_part_was_and_held_since_the_earliest() {
+		let t0 = Instant::now();
+		let first = RoundStart { phase_a: false, held_since: t0 + Duration::from_secs(5) };
+		let second = RoundStart { phase_a: true, held_since: t0 };
+		assert_eq!(first.with(second), RoundStart { phase_a: true, held_since: t0 });
+		assert_eq!(second.with(first), RoundStart { phase_a: true, held_since: t0 });
+	}
+
+	/// Stage H (H8): one line when the round's last offered part ends, none before, none twice.
+	#[cfg(not(feature = "uniffi"))]
+	#[test]
+	fn a_round_logs_one_line_when_its_last_offered_part_ends() {
+		let (logger, lines) = outcome_logger();
+		let records = Records::new(store(), logger);
+		let key = (customer(1), PaymentHash([0x11; 32]));
+		let start = Instant::now() - Duration::from_secs(30);
+		let (run, connection) = (Run([1; 16]), Connection(1));
+		let open = RoundStart { phase_a: false, held_since: start + Duration::from_secs(10) };
+		let woken = RoundStart { phase_a: true, held_since: start };
+		records.add_offered_round(key, NOW, offered(1), Some(open)).unwrap();
+		records.add_offered_round(key, NOW, offered(2), Some(woken)).unwrap();
+		// The customer refuses one part: another is still offered, no line.
+		assert!(records.end_refused(&key, NOW, &offered(1).offer_id, run, connection).is_some());
+		assert!(lines.lock().unwrap().is_empty());
+		// It refuses the last one: the round's line, phase A from the second part, held since
+		// the earliest.
+		assert!(records.end_refused(&key, NOW, &offered(2).offer_id, run, connection).is_some());
+		let got = lines.lock().unwrap().clone();
+		assert_eq!(got.len(), 1, "{got:?}");
+		assert!(
+			got[0].starts_with("blip36 outcome=refused_wallet type=- phase_a=1 secs=3"),
+			"{}",
+			got[0]
+		);
+		assert!(got[0].ends_with(" hash=1111111111111111"), "{}", got[0]);
+		// Nothing more for this round (a disconnect now finds nothing offered and no start).
+		assert!(records.begin_ending(&customer(1), NOW, || ()).is_empty());
+		records.begin_ending_all(NOW);
+		assert_eq!(lines.lock().unwrap().len(), 1);
+		// The payer's retry is a new round, with its own line.
+		let retry = RoundStart { phase_a: true, held_since: Instant::now() };
+		records.add_offered_round(key, NOW, offered(3), Some(retry)).unwrap();
+		records.begin_ending(&customer(1), NOW, || ());
+		let got = lines.lock().unwrap().clone();
+		assert_eq!(got.len(), 2, "{got:?}");
+		assert!(
+			got[1].starts_with("blip36 outcome=disconnect_b type=- phase_a=1 secs=0 "),
+			"{}",
+			got[1]
+		);
+	}
+
+	/// Stage H (H8): each path that ends a round names its own outcome; the timer and a
+	/// disconnect in C say `_c`.
+	#[cfg(not(feature = "uniffi"))]
+	#[test]
+	fn each_path_that_ends_a_round_logs_its_own_outcome() {
+		let (logger, lines) = outcome_logger();
+		let records = Records::new(store(), logger);
+		let round = Some(RoundStart { phase_a: true, held_since: Instant::now() });
+		let key = |n: u8| (customer(n), PaymentHash([n; 32]));
+		for n in 1..=9 {
+			records.add_offered_round(key(n), NOW, offered(n), round).unwrap();
+		}
+		// 7: the timer in B.
+		records.update(key(7), NOW, |r| r.deadline = Some(Instant::now() - Duration::from_secs(1)));
+		// 8: a part arriving within the expiry margin ends the hash's others.
+		let ended = records.arriving_near_expiry(&key(8), 800_000, 800_000, NOW).unwrap();
+		assert_eq!(ended, vec![InterceptId([8; 32])]);
+		// 9: its round in C can't go on (F8: the channel closed).
+		records.update(key(9), NOW, |r| {
+			r.phase = Phase::Negotiating;
+			r.negotiation = Some(negotiation(9));
+		});
+		assert!(records.fail_negotiation(&negotiation(9).channel_id, NOW).is_some());
+		// 1: the timer in C.
+		records.update(key(1), NOW, |r| {
+			r.phase = Phase::Negotiating;
+			r.deadline = Some(Instant::now() - Duration::from_secs(1));
+		});
+		assert_eq!(records.expire(Instant::now(), NOW).len(), 2);
+		// 2: a disconnect in C.
+		records.update(key(2), NOW, |r| r.phase = Phase::Negotiating);
+		records.begin_ending(&customer(2), NOW, || ());
+		// 3: our seller's refusal.
+		records.modify_ending(&key(3), NOW, RoundEnd::RefusedProvider, |r| {
+			r.end_offered(&InterceptId([3; 32]))
+		});
+		// 4: the expiry margin.
+		assert_eq!(records.near_expiry(800_004 - EXPIRY_MARGIN_BLOCKS, NOW).len(), 1);
+		// 5: our start.
+		records.update(key(6), NOW, |r| r.round = None); // 6 has no start: no line.
+		records.begin_ending_all(NOW);
+		let mut got: Vec<String> = lines
+			.lock()
+			.unwrap()
+			.iter()
+			.map(|l| l.split(" type=").next().unwrap().into())
+			.collect();
+		got.sort();
+		assert_eq!(
+			got,
+			[
+				"blip36 outcome=disconnect_c",
+				"blip36 outcome=expired_b",
+				"blip36 outcome=expired_c",
+				"blip36 outcome=failed",
+				"blip36 outcome=near_expiry",
+				"blip36 outcome=near_expiry",
+				"blip36 outcome=refused_provider",
+				"blip36 outcome=restart",
+			]
+		);
+	}
+
+	/// Stage H (H8): a round whose sale is signed logs no line of its own: signing takes its
+	/// start for the purchase, so the payer's retry after the sale went back to B is a new round,
+	/// with its own start (review of H8, finding 2).
+	#[cfg(not(feature = "uniffi"))]
+	#[test]
+	fn signing_takes_the_rounds_start_and_a_retry_after_it_starts_afresh() {
+		let (logger, lines) = outcome_logger();
+		let records = Records::new(store(), logger);
+		let key = (customer(1), PaymentHash([1; 32]));
+		let old =
+			RoundStart { phase_a: true, held_since: Instant::now() - Duration::from_secs(60) };
+		records.add_offered_round(key, NOW, offered(1), Some(old)).unwrap();
+		records.update(key, NOW, |r| {
+			r.phase = Phase::Negotiating;
+			r.negotiation = Some(negotiation(5));
+		});
+		let shares = [(InterceptId([1; 32]), 700)];
+		assert_eq!(records.sign(&key, NOW, funding_on(6), &shares), None, "another channel");
+		let (stale, round) = records.sign(&key, NOW, funding_on(5), &shares).unwrap();
+		assert_eq!((stale, round), (Vec::new(), Some(old)));
+		assert_eq!(records.get(&key).unwrap().round, None, "taken from the record");
+		// The sale ends and the record goes back to B: nothing logged by the record.
+		records.update(key, NOW, |r| {
+			r.parts[0].relay = Some(Relay::Settled { skimmed_msat: 700, onchain: false });
+		});
+		assert!(records.back_to_b(&key, &funding_on(5).funding_txid, NOW));
+		assert!(lines.lock().unwrap().is_empty());
+		// The payer's retry: its own start, not merged with the sold round's.
+		let retry = RoundStart { phase_a: false, held_since: Instant::now() };
+		records.add_offered_round(key, NOW, offered(2), Some(retry)).unwrap();
+		records.begin_ending(&customer(1), NOW, || ());
+		let got = lines.lock().unwrap().clone();
+		assert_eq!(got.len(), 1, "{got:?}");
+		assert!(
+			got[0].starts_with("blip36 outcome=disconnect_b type=- phase_a=0 secs=0 "),
+			"{}",
+			got[0]
+		);
 	}
 }

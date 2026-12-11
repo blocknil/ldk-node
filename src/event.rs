@@ -1642,6 +1642,25 @@ where
 				// carried, for a regtest to read `funding_fee` at the wallet (F14 checks it).
 				#[cfg(feature = "blip36-test-peer")]
 				self.on_the_fly.test_note_claimable(payment_hash, &update_add_custom_tlvs);
+				// Blocknil patch (bLIP-36, tests only; H7's N2): a wallet that fails a bought payment
+				// instead of claiming it, so a purchase locks and its payment isn't received.
+				#[cfg(feature = "blip36-test-peer")]
+				if self.on_the_fly.test_fails_claimable(&payment_hash) {
+					log_info!(
+						self.logger,
+						"Test: failing back payment {} instead of claiming it",
+						hex_utils::to_string(&payment_hash.0)
+					);
+					self.channel_manager.fail_htlc_backwards(&payment_hash);
+					return Ok(());
+				}
+				// Blocknil patch (bLIP-36, tests only; H7's N2): a wallet that leaves a bought part
+				// unclaimed, as one whose run ends before it claims: the event is replayed (and kept
+				// for the next start) until the switch is let go.
+				#[cfg(feature = "blip36-test-peer")]
+				if self.on_the_fly.test_holds_claimable(&payment_hash) {
+					return Err(ReplayEvent());
+				}
 				#[cfg(not(feature = "blip36-test-peer"))]
 				let _ = update_add_custom_tlvs;
 				let (payment_id, mut payment_info) =
@@ -2797,8 +2816,9 @@ where
 				// Blocknil patch (bLIP-36 F10): a relayed part of a purchase is credited by identity
 				// (the payer's HTLC named in `prev_htlcs`, stage H decision 3), once. Its record is
 				// saved before the event is done; replayed if it can't be (F9 checkpoint item 1).
+				// Whether it was claimed on chain goes with it (stage H, H2).
 				self.on_the_fly
-					.forwarded(&prev_htlcs, skimmed_fee_msat)
+					.forwarded(&prev_htlcs, skimmed_fee_msat, claim_from_onchain_tx)
 					.await
 					.map_err(|_| ReplayEvent())?;
 
@@ -3601,6 +3621,7 @@ where
 										counterparty_node_id,
 										lightning::ln::liquidity_ads::PaymentType::FromFutureHtlc,
 										fee_msat,
+										0,
 										0,
 										max_cltv_expiry,
 										crate::held_payments::now_secs(),
