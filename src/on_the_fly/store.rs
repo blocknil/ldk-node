@@ -295,7 +295,9 @@ pub(crate) struct Record {
 	/// that keeps the hash offered (class L2, such as H9's `Policy`), so the round stayed open.
 	/// If the round then ends with no sale, because the customer gives up or its timer or margin
 	/// runs out, its line names the provider's refusal, not the end that followed it (H7 scenario
-	/// 9; Esra, 2026-12-11). Cleared when a new round starts. In memory only, like the start.
+	/// 9; Esra, 2026-12-11). Cleared when a new round starts and when our seller accepts a later
+	/// ask of this round (it moves to C): the round's end is then the accept's to explain. In
+	/// memory only, like the start.
 	pub(crate) provider_refused: bool,
 }
 
@@ -327,7 +329,9 @@ impl RoundStart {
 pub(crate) enum RoundEnd {
 	/// The customer's `will_fail_htlc`.
 	RefusedWallet,
-	/// Our seller refused its `request_funds` with a reason that fails the hash.
+	/// Our seller refused its `request_funds` with a reason that fails the hash; or, with a
+	/// reason that kept the hash offered, and the round then ended with no sale and no later
+	/// accept (the customer giving up, the timer, the margin; A12, [`Record::provider_refused`]).
 	RefusedProvider,
 	/// The `will_add_htlc_timeout` timer ran out.
 	Expired,
@@ -1804,6 +1808,9 @@ impl Records {
 		}
 		record.phase = Phase::Negotiating;
 		record.negotiation = Some(negotiation);
+		// Stage H (A12): our seller accepted this ask, so an earlier refusal no longer explains
+		// how the round ends (review of A12, finding 1). A refusal after this one notes it again.
+		record.provider_refused = false;
 		true
 	}
 
@@ -4049,6 +4056,23 @@ pub(crate) mod tests {
 		let got = lines.lock().unwrap().clone();
 		assert_eq!(got.len(), before + 1, "{got:?}");
 		assert!(got[before].starts_with("blip36 outcome=refused_wallet "), "{}", got[before]);
+		// A refusal, then our accept of the next ask (C): the timer in C is `expired_c`, not the
+		// refusal (review of A12, finding 1).
+		records.add_offered_round(key(6), NOW, offered(9), round).unwrap();
+		records.note_provider_refused(&key(6));
+		assert!(records.begin_negotiation(&key(6), &[InterceptId([9; 32])], negotiation(6)));
+		records.update(key(6), NOW, |r| r.deadline = Some(Instant::now() - Duration::from_secs(1)));
+		let before = lines.lock().unwrap().len();
+		assert_eq!(records.expire(Instant::now(), NOW).len(), 1);
+		let got = lines.lock().unwrap().clone();
+		assert_eq!(got.len(), before + 1, "{got:?}");
+		assert!(got[before].starts_with("blip36 outcome=expired_c "), "{}", got[before]);
+		// A refusal, then our stop: `restart` keeps its name.
+		records.add_offered_round(key(7), NOW, offered(10), round).unwrap();
+		records.note_provider_refused(&key(7));
+		records.begin_ending_all(NOW);
+		let last = lines.lock().unwrap().last().unwrap().clone();
+		assert!(last.starts_with("blip36 outcome=restart "), "{last}");
 		// No round under way (after a restart): nothing to note.
 		records.update(key(9), NOW, |r| r.round = None);
 		records.note_provider_refused(&key(9));
