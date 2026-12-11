@@ -1487,14 +1487,19 @@ mod tests {
 		assert_eq!(spec_fee, FEE_MSAT);
 		assert_eq!(added(&sell(5_000_000)), Some(1_000_000), "the rate's maximum");
 		assert_eq!(*shown.lock().unwrap(), vec![150_500; 3], "the policy saw the least");
-		// The fit is checked at the headroom too: where more stops fitting, no more is added.
+		// A fit that holds only in a band, here 150_500 to 180_000, can't reach the headroom:
+		// item 8 checks the fit at its `most` (requested plus the parts, 300_000 here) before it
+		// searches, and refuses with `NotCured` where it doesn't hold there. Real fits never get
+		// worse with more funds (see `added_for_room`), so such a band never happens; this pins
+		// what the code does with one. Without the check at `most`, the search would sell
+		// 300_000, an amount that doesn't fit.
 		let band = |added: u64| (150_500..=180_000).contains(&added);
 		let policy = headroom(200_000, Arc::clone(&shown));
 		let decision = decide_with(&r, two_parts(), |s| {
 			s.fits_after = &band;
 			s.policy = Some(&policy);
 		});
-		assert_eq!(added(&decision), Some(180_000));
+		assert_eq!(reason(decision), Some(Reason::NotCured));
 	}
 
 	/// Headroom on 130: only while the customer can still pay its fee from its balance at it
