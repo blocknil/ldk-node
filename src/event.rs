@@ -1149,7 +1149,7 @@ where
 			};
 			// What a contribution for `amount_sats` adds is what our coins leave after BDK's
 			// change, less LDK's fee estimate. BDK's fee comes out over it (ldk-node#160: 1, 2
-			// and 6 sats at 253, 506 and 2,530 sat/kw), so the sale is never short; were it, the
+			// and 6 sats at 253, 506 and 2,530 sat/kw), so the sale was never short; were it, the
 			// buyer and our check before signing would refuse it.
 			log_debug!(
 				self.logger,

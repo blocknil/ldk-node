@@ -181,8 +181,9 @@ pub(crate) fn sale_type(request: &RequestFunds, payment_hash: &PaymentHash) -> O
 
 /// The type of the sale being signed, as [`sale_type`], if it sells at least what `request`
 /// asked for: never short (liquidity ads lets the seller add more than requested, never less).
-/// What our contribution adds is never under it, BDK's fee never being under LDK's estimate
-/// (ldk-node#160); this refuses our signature should that change.
+/// What our contribution adds was measured never under it, BDK's fee coming out over LDK's
+/// estimate (ldk-node#160: one input, 253, 506 and 2,530 sat/kw); this refuses our signature
+/// should that change.
 pub(crate) fn signed_sale_type(
 	request: &RequestFunds, payment_hash: &PaymentHash, sold_sats: u64,
 ) -> Option<PaymentType> {

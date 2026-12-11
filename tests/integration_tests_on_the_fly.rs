@@ -2028,10 +2028,11 @@ async fn the_sellers_fee_share_is_what_rust_lightning_charges_the_customer() {
 /// ldk-node#160: a sale of exactly what was requested is never short, and the extra is ours.
 /// The seller builds its contribution at its lowest feerate, and what it adds is what its coins
 /// leave after BDK's change, less LDK's fee estimate. BDK weighs our splice-in a few WU over LDK
-/// and rounds up more than once, so its fee is never under LDK's estimate and the sale comes out
-/// over by a few sats that grow with the feerate: here 1 sat at the regtest's 253 sat/kw, 2 at
-/// 506 and 6 at 2,530 (one wallet input). Checked at those three lowest feerates: each round is
-/// signed, sold at least what was requested and at most 3 WU's fee and two roundings over, the
+/// and rounds up more than once, so its fee comes out over LDK's estimate, as measured, and the
+/// sale over by a few sats that grow with the feerate: here 1 sat at the regtest's 253 sat/kw, 2
+/// at 506 and 6 at 2,530 (one wallet input). Checked at those three lowest feerates: each round
+/// is built for what was requested and signed, sold at least that and at most 3 WU's fee and two
+/// roundings over, the
 /// channel grown by what was sold, and the customer's fee that of what it requested. Should
 /// either estimate change so that a contribution adds less, this goes red, and our check before
 /// signing refuses the short sale (`a_sale_short_of_the_request_is_not_signed`).
@@ -2039,12 +2040,14 @@ async fn the_sellers_fee_share_is_what_rust_lightning_charges_the_customer() {
 async fn a_sale_of_the_requested_amount_is_never_short_at_the_sellers_feerate() {
 	for percent in [100, 200, 1_000] {
 		let round = signed_saved_in_d_and_locked_with(false, None, Some((percent, percent))).await;
-		let SignedRound { grown, feerate, requested, fee_owed_msat, sold_sats, .. } = round;
+		let SignedRound { grown, feerate, requested, added, fee_owed_msat, sold_sats, .. } = round;
 		assert_eq!(feerate, 253 * percent as u32 / 100, "the seller's lowest feerate");
+		// Built for exactly what was requested: no room was needed (F8 item 8).
+		assert_eq!(added, requested, "at {feerate}: built for what was requested");
 		let over = (feerate as u64 * 3).div_ceil(1_000) + 2;
 		assert!(
-			(requested..=requested + over).contains(&sold_sats),
-			"at {feerate}: sold {sold_sats} for {requested}"
+			(added..=added + over).contains(&sold_sats),
+			"at {feerate}: sold {sold_sats} for {added}"
 		);
 		assert_eq!(grown, sold_sats, "at {feerate}: the channel grew by what was sold");
 		// `sale_rate`: 50 basis points of what was requested, and 668 WU at the feerate.
@@ -2063,13 +2066,14 @@ async fn signed_saved_in_d_and_locked(
 }
 
 /// A round [`signed_saved_in_d_and_locked`] saw through: the channel's growth, the customer's
-/// share, its feerate, what it requested, the fee it owes, and what the purchase record says was
-/// sold.
+/// share, its feerate, what it requested, what the seller built its contribution for (the
+/// policy's `added_sats`), the fee it owes, and what the purchase record says was sold.
 struct SignedRound {
 	grown: u64,
 	share: u64,
 	feerate: u32,
 	requested: u64,
+	added: u64,
 	fee_owed_msat: u64,
 	sold_sats: u64,
 }
@@ -2083,6 +2087,8 @@ async fn signed_saved_in_d_and_locked_with(
 	// (bLIP-36 line 184).
 	let (s, payment_hash, _, channel_id, floor, requested) =
 		offered_to_a_customer_that_cannot_pay_at(Some(true), feerate_percents).await;
+	// Sells as `Some(true)` does (the least that fits), recording what the policy is shown.
+	let shown = headroom_policy(&s, |_| 0);
 	let floor = feerate_per_kw.unwrap_or(floor);
 	let provider = s.provider.node_id();
 	let before = channel_value(&s.provider, &channel_id);
@@ -2132,7 +2138,8 @@ async fn signed_saved_in_d_and_locked_with(
 	until("the purchase paid", || purchase_state(&s.provider, txid) == "Paid").await;
 	let sold_sats = reported(&s.provider, txid).sold_sats;
 	s.stop();
-	SignedRound { grown, share, feerate: floor, requested, fee_owed_msat, sold_sats }
+	let added = shown.lock().unwrap()[0].added_sats;
+	SignedRound { grown, share, feerate: floor, requested, added, fee_owed_msat, sold_sats }
 }
 
 /// bLIP-36 F9 (F9 design §4, §5; F8 item 11): while a purchase is open, the customer's next
