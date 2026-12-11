@@ -1225,39 +1225,13 @@ impl OnTheFly {
 	/// back to waiting (no usable channel, a pending contribution, a claim-only node waiting for
 	/// its estimate) holds its provider until the tick, as before, so a passing fault doesn't
 	/// spend every waiting round's asks (`MAX_ASKS`) in one call (review of 503ad5b6, N1 and
-	/// N2). Each hash is asked at most once per call, so this can't loop.
+	/// N2). Each hash is asked at most once per call, so this can't loop ([`Rounds::ask_each`]).
 	pub(crate) fn ask_ready(&self) -> bool {
 		#[cfg(feature = "blip36-test-peer")]
 		if self.test_hold_asks.load(std::sync::atomic::Ordering::Acquire) {
 			return false;
 		}
-		let mut sent = false;
-		let mut asked: Vec<PaymentHash> = Vec::new();
-		// The providers to ask for: every one at first, then those an ask freed.
-		let mut freed: Option<Vec<PublicKey>> = None;
-		loop {
-			let ready: Vec<(PaymentHash, PublicKey)> = self
-				.rounds
-				.to_ask()
-				.into_iter()
-				.filter(|(payment_hash, provider)| {
-					!asked.contains(payment_hash)
-						&& freed.as_ref().map_or(true, |freed| freed.contains(provider))
-				})
-				.collect();
-			if ready.is_empty() {
-				return sent;
-			}
-			let mut now_freed = Vec::new();
-			for (payment_hash, provider) in ready {
-				asked.push(payment_hash);
-				sent |= self.ask(payment_hash, provider);
-				if matches!(self.rounds.phase(&payment_hash), None | Some(purchase::Phase::Done)) {
-					now_freed.push(provider);
-				}
-			}
-			freed = Some(now_freed);
-		}
+		self.rounds.ask_each(|payment_hash, provider| self.ask(payment_hash, provider))
 	}
 
 	/// bLIP-36 5/7 (F12; design §7 F12 steps 1-8): asks `provider` for room for `payment_hash`,
