@@ -1213,16 +1213,25 @@ impl OnTheFly {
 	/// bLIP-36 5/7 (F12): asks for every round that can ask now (one per provider at a time).
 	/// Runs on the tick and after the events that free a provider. Returns whether a message was
 	/// queued.
+	///
+	/// An ask can itself free its provider: a round the policy says no to is refused and
+	/// forgotten at once (or ended `Done`). The next round for that provider is then asked in
+	/// this same call, not on the next tick (`FALLBACK_TICK`, 5 s): a wallet's closed-app run
+	/// stops soon after a refusal with nothing else asked, and it stopped before the payment it
+	/// wanted was asked about (bitcoin-wallet I8, regtest
+	/// `blip36_a_background_run_refusing_one_payment_still_receives_the_one_it_bought`).
+	///
+	/// Only a provider whose round is gone or `Done` after its ask is asked again: a round put
+	/// back to waiting (no usable channel, a pending contribution, a claim-only node waiting for
+	/// its estimate) holds its provider until the tick, as before, so a passing fault doesn't
+	/// spend every waiting round's asks (`MAX_ASKS`) in one call (review of 503ad5b6, N1 and
+	/// N2). Each hash is asked at most once per call, so this can't loop ([`Rounds::ask_each`]).
 	pub(crate) fn ask_ready(&self) -> bool {
 		#[cfg(feature = "blip36-test-peer")]
 		if self.test_hold_asks.load(std::sync::atomic::Ordering::Acquire) {
 			return false;
 		}
-		let mut sent = false;
-		for (payment_hash, provider) in self.rounds.to_ask() {
-			sent |= self.ask(payment_hash, provider);
-		}
-		sent
+		self.rounds.ask_each(|payment_hash, provider| self.ask(payment_hash, provider))
 	}
 
 	/// bLIP-36 5/7 (F12; design §7 F12 steps 1-8): asks `provider` for room for `payment_hash`,
