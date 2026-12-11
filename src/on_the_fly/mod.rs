@@ -202,6 +202,9 @@ pub(crate) struct Context {
 	pub(crate) fee_estimator: Arc<crate::fee_estimator::OnchainFeeEstimator>,
 	/// bLIP-36 F8: the rates we advertise in `init` (none without a rate).
 	pub(crate) our_rates: Vec<lightning::ln::liquidity_ads::FundingRate>,
+	/// bLIP-36 1/2: `Config::claim_only`. A claim-only node has no chain source, so its funding
+	/// estimate comes from the application ([`OnTheFly::set_claim_only_feerate`]).
+	pub(crate) claim_only: bool,
 }
 
 /// bLIP-36 5/7 (F12, design §10 J): the dust limit a wallet's balance must keep after it pays its
@@ -314,6 +317,22 @@ pub(crate) struct OnTheFly {
 	/// bLIP-36 5/7: the application's yes or no before the wallet asks
 	/// (`Node::set_on_the_fly_funding_policy`). None: no.
 	policy: Mutex<Option<purchase::OnTheFlyFundingPolicy>>,
+	/// bLIP-36 1/2: on a claim-only node, the funding estimate the application gave
+	/// (`Node::set_channel_funding_fee_rate`). Unused on a node with a chain source.
+	claim_only_feerate: Mutex<crate::fee_estimator::ClaimOnlyFeerate>,
+	/// bLIP-36 1/2: a claim-only round is waiting for the application's estimate
+	/// (`Node::needs_channel_funding_fee_rate`). An atomic, as the application polls it often.
+	/// Best effort, never what decides a purchase (review of d7dea420, F7): a setter racing an
+	/// ask can leave it true after the estimate came (one extra fetch at most), and it stays true
+	/// after a waiting round is forgotten (its offers ended), until the next estimate is set.
+	/// Harmless: the estimate the application then sets is only read by a round that asks, and
+	/// a round refused meanwhile is never signed (`begin_signing` names only a round asked).
+	feerate_wanted: std::sync::atomic::AtomicBool,
+	/// Test only (`blip36-test-peer`): milliseconds added to (or, negative, taken from) the time
+	/// a claim-only round has waited, so a test crosses [`purchase::CLAIM_ONLY_FEERATE_WAIT`] without
+	/// waiting it out, or keeps a round waiting past it.
+	#[cfg(feature = "blip36-test-peer")]
+	test_feerate_clock_ms: Mutex<i64>,
 	/// Test only (`blip36-test-peer`): every payment hash whose offers reached its total, in order.
 	#[cfg(feature = "blip36-test-peer")]
 	test_complete: Mutex<Vec<PaymentHash>>,
@@ -490,6 +509,10 @@ impl OnTheFly {
 			fee_provider: OnceLock::new(),
 			rounds: purchase::Rounds::new(),
 			policy: Mutex::new(None),
+			claim_only_feerate: Mutex::new(crate::fee_estimator::ClaimOnlyFeerate::Unset),
+			feerate_wanted: std::sync::atomic::AtomicBool::new(false),
+			#[cfg(feature = "blip36-test-peer")]
+			test_feerate_clock_ms: Mutex::new(0),
 			#[cfg(feature = "blip36-test-peer")]
 			test_complete: Mutex::new(Vec::new()),
 			seller_policy: RwLock::new(None),
@@ -1144,6 +1167,43 @@ impl OnTheFly {
 		*self.policy.lock().expect("lock") = policy;
 	}
 
+	/// bLIP-36 1/2: a claim-only node's funding estimate, from the application
+	/// (`Node::set_channel_funding_fee_rate`): a rate (already in the estimator's cache) or none.
+	/// The rounds waiting for it ask (or are refused) at once, not on the next tick.
+	pub(crate) fn set_claim_only_feerate(&self, state: crate::fee_estimator::ClaimOnlyFeerate) {
+		*self.claim_only_feerate.lock().expect("lock") = state;
+		self.feerate_wanted.store(false, std::sync::atomic::Ordering::Release);
+		log_info!(self.logger, "Claim-only funding estimate from the application: {:?}", state);
+		if self.ask_ready() {
+			self.process_events();
+		}
+	}
+
+	/// bLIP-36 1/2: whether a claim-only round waits for the application's funding estimate. One
+	/// atomic read: no lock, no records.
+	pub(crate) fn needs_claim_only_feerate(&self) -> bool {
+		self.feerate_wanted.load(std::sync::atomic::Ordering::Acquire)
+	}
+
+	/// How long a claim-only round waiting since `since` has waited: the real time, moved by the
+	/// test's offset in tests. The offset moves the time waited, not an `Instant`, which can't go
+	/// back past the machine's boot (review of d7dea420, F9: on a VM up less than an hour, an
+	/// hour back was silently ignored).
+	fn feerate_waited(&self, since: Instant) -> Duration {
+		let waited = Instant::now().saturating_duration_since(since);
+		#[cfg(feature = "blip36-test-peer")]
+		let waited = {
+			let ms = *self.test_feerate_clock_ms.lock().expect("lock");
+			let by = Duration::from_millis(ms.unsigned_abs());
+			if ms >= 0 {
+				waited.saturating_add(by)
+			} else {
+				waited.saturating_sub(by)
+			}
+		};
+		waited
+	}
+
 	/// bLIP-36 5/7 (F12): asks for every round that can ask now (one per provider at a time).
 	/// Runs on the tick and after the events that free a provider. Returns whether a message was
 	/// queued.
@@ -1206,9 +1266,70 @@ impl OnTheFly {
 		// none on a channel where it is zero today (`splice_reserve_sat`).
 		let their_reserve_ppm =
 			if channel.counterparty.unspendable_punishment_reserve == 0 { 0 } else { 10_000 };
+		// bLIP-36 1/2: a claim-only node has no chain source; its estimate is the application's,
+		// or the round waits for it (at most `CLAIM_ONLY_FEERATE_WAIT`), or is refused. Never
+		// LDK's fallback, which a seller bounding the feerate by its own estimate cancels.
+		if context.claim_only {
+			let now = Instant::now();
+			let since = self.rounds.feerate_wait_since(&payment_hash, now).unwrap_or(now);
+			let state = *self.claim_only_feerate.lock().expect("lock");
+			match purchase::claim_only_feerate_step(
+				state,
+				self.feerate_waited(since),
+				purchase::CLAIM_ONLY_FEERATE_WAIT,
+			) {
+				purchase::FeerateStep::Bid => {},
+				purchase::FeerateStep::Wait => {
+					if !self.feerate_wanted.swap(true, std::sync::atomic::Ordering::AcqRel) {
+						log_info!(
+							self.logger,
+							"Waiting for a funding estimate to ask for {}",
+							hash
+						);
+					}
+					return false;
+				},
+				purchase::FeerateStep::Refuse => {
+					// The application isn't asked again for an estimate this round can't use.
+					self.feerate_wanted.store(false, std::sync::atomic::Ordering::Release);
+					log_info!(
+						self.logger,
+						"Not asking our provider for room for {}: no funding estimate ({:?})",
+						hash,
+						state
+					);
+					// bLIP-36 lines 213-217, and design §10 N: `temporary_node_failure`.
+					return self.refuse_payment(&payment_hash, |o| o.busy_failure());
+				},
+			}
+		}
 		let estimate = context.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding);
 		let feerate = purchase::bid_feerate(estimate);
 		let feerate_per_kw = feerate.to_sat_per_kwu().min(u32::MAX as u64) as u32;
+		// bLIP-36 2/2: after a cancel for our feerate, never the same bid again (the seller's
+		// estimate moves only at its next fee update), and on a claim-only node one new
+		// estimate only (`may_ask_after_feerate_cancel`).
+		if let Some((cancelled_bid, cancels, asks)) = self.rounds.feerate_cancelled(&payment_hash) {
+			if !purchase::may_ask_after_feerate_cancel(
+				cancelled_bid,
+				cancels,
+				asks,
+				feerate_per_kw,
+				context.claim_only,
+			) {
+				log_info!(
+					self.logger,
+					"Not asking our provider for room for {} again: our bid {} was cancelled for its feerate ({} time(s), {} ask(s)), now {}",
+					hash,
+					cancelled_bid,
+					cancels,
+					asks,
+					feerate_per_kw
+				);
+				// bLIP-36 lines 213-217, and design §10 N: `temporary_node_failure`.
+				return self.refuse_payment(&payment_hash, |o| o.busy_failure());
+			}
+		}
 		let rates = cm.peer_will_fund_rates(&provider);
 		let ask = match purchase::plan(
 			rates.as_ref(),
@@ -1358,6 +1479,7 @@ impl OnTheFly {
 				return false;
 			},
 		};
+		self.rounds.bidding(&payment_hash, feerate_per_kw);
 		// Locktime 0 (design §7 F12 step 7).
 		match cm.funding_contributed(&channel.channel_id, &provider, contribution, Some(0)) {
 			Ok(()) => {
@@ -1594,6 +1716,12 @@ impl OnTheFly {
 			lightning::ln::liquidity_ads::PaymentType::FromFutureHtlc
 		};
 		let payment_msat = amounts.iter().fold(0u64, |sum, a| sum.saturating_add(*a));
+		// bitcoin-wallet N3: our share of the splice's on-chain fee (§10 J), for the history. Taken
+		// here, from the contribution being signed, not from the plan: a re-ask at another feerate
+		// can make the plan's figure stale. rust-lightning moves our balance by exactly
+		// `net_value()` (`our_funding_contribution`); a fee-only contribution's is minus its
+		// estimated fee. The 130 liquidity fee moves apart from it, in the splice's balances.
+		let onchain_share_sat = u64::try_from(-contribution.net_value().to_sat()).unwrap_or(0);
 		if let Err(e) = self
 			.owed
 			.save_provisional(
@@ -1604,6 +1732,7 @@ impl OnTheFly {
 				payment_type,
 				fee_msat,
 				payment_msat,
+				onchain_share_sat,
 				max_cltv_expiry,
 				now_secs(),
 			)
@@ -1734,9 +1863,34 @@ impl OnTheFly {
 		}
 		// G7: whether the provider refused us for our balance (its item 8a's reason).
 		let for_balance = msg.reason == seller::Reason::CantPayFromBalance.text().as_bytes();
-		if let Some(payment_hash) =
-			self.rounds.cancelled(&msg.channel_id, &msg.payment_hashes, for_balance)
+		// bLIP-36 2/2: or for our feerate (its item 10).
+		let for_feerate = msg.reason == seller::Reason::Feerate.text().as_bytes();
+		if let Some(cancel) =
+			self.rounds.cancelled(&msg.channel_id, &msg.payment_hashes, for_balance, for_feerate)
 		{
+			let payment_hash = cancel.payment_hash;
+			if for_feerate {
+				// A claim-only node asks the application for a new estimate after the round's
+				// first such cancel, with an ask left (`refetch_after_feerate_cancel`): back to
+				// `Unset`, so `needs_channel_funding_fee_rate` says so, and every round's wait
+				// counts again, the estimate being the node's (review of d7dea420, F4).
+				let claim_only = self.context.get().map_or(false, |c| c.claim_only);
+				if purchase::refetch_after_feerate_cancel(
+					claim_only,
+					cancel.feerate_cancels_before,
+					cancel.asks,
+				) {
+					*self.claim_only_feerate.lock().expect("lock") =
+						crate::fee_estimator::ClaimOnlyFeerate::Unset;
+					self.rounds.restart_feerate_waits();
+				}
+				log_info!(
+					self.logger,
+					"Our provider cancelled the funding for {} for its feerate ({} time(s) for this payment)",
+					crate::hex_utils::to_string(&payment_hash.0),
+					cancel.feerate_cancels_before.saturating_add(1)
+				);
+			}
 			log_info!(
 				self.logger,
 				"Our provider cancelled the funding for {}; taking our request back",
@@ -1820,6 +1974,8 @@ impl OnTheFly {
 				);
 			}
 		}
+		// bLIP-36 2/2: the tick lets rounds paced after a cancel ask again.
+		self.rounds.tick();
 		sent |= self.ask_ready();
 		if sent {
 			self.process_events();
@@ -3213,6 +3369,12 @@ impl OnTheFly {
 		self.buyer.set_deadline(deadline);
 	}
 
+	/// bLIP-36 1/2: moves the time a claim-only round has waited by `ms` milliseconds (back if
+	/// negative): [`Self::feerate_waited`].
+	pub(crate) fn test_move_feerate_clock(&self, ms: i64) {
+		*self.test_feerate_clock_ms.lock().expect("lock") += ms;
+	}
+
 	/// ldk-node#147: the age a policy's yes holds for (review N1).
 	pub(crate) fn test_set_approval_age(&self, age: Duration) {
 		*self.test_approval_age.lock().expect("lock") = age;
@@ -4056,7 +4218,7 @@ mod tests {
 			let owed = on_the_fly.owed();
 			let t128 = lightning::ln::liquidity_ads::PaymentType::FromFutureHtlc;
 			rt.block_on(
-				owed.save_provisional(hash, txid, channel, provider, t128, 5_000, 0, 900, 1),
+				owed.save_provisional(hash, txid, channel, provider, t128, 5_000, 0, 0, 900, 1),
 			)
 			.unwrap();
 			assert_eq!(rt.block_on(owed.locked(channel, txid, 2)).unwrap(), 1);
@@ -4096,8 +4258,10 @@ mod tests {
 		let txid = Txid::from_byte_array([1; 32]);
 		let t130 = lightning::ln::liquidity_ads::PaymentType::FromChannelBalanceForFutureHtlc;
 		let owed = on_the_fly.owed();
-		rt.block_on(owed.save_provisional(hash, txid, channel, provider, t130, 5_000, 0, 900, 1))
-			.unwrap();
+		rt.block_on(
+			owed.save_provisional(hash, txid, channel, provider, t130, 5_000, 0, 0, 900, 1),
+		)
+		.unwrap();
 		// The first attempt, checked before the lock, then failed back: never claimed.
 		on_the_fly.note_check(hash, &claim::Verdict::Claim { fee_msat: 0, paying: None });
 		assert_eq!(rt.block_on(owed.locked(channel, txid, 2)).unwrap(), 1);

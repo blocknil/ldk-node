@@ -224,6 +224,7 @@ enum NodeError {
 	"LspsNotificationNotEnabled",
 	"QuiescenceUnsupported",
 	"QuiescenceFailed",
+	"NotClaimOnly",
 };
 
 typedef dictionary NodeStatus;

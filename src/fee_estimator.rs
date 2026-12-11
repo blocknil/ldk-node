@@ -63,6 +63,28 @@ impl OnchainFeeEstimator {
 			false
 		}
 	}
+
+	/// Blocknil patch (bLIP-36 1/2): sets the channel-funding estimate alone, for a claim-only
+	/// node, which has no chain source to fill the cache (`Node::set_channel_funding_fee_rate`).
+	/// Every other target is left as it is, and the estimate is still clamped when it is read
+	/// ([`FeeEstimator::estimate_fee_rate`]).
+	pub(crate) fn set_channel_funding(&self, rate: FeeRate) {
+		self.fee_rate_cache.write().expect("lock").insert(ConfirmationTarget::ChannelFunding, rate);
+	}
+}
+
+/// Blocknil patch (bLIP-36 1/2): where a claim-only node's channel-funding estimate stands. Its
+/// cache holds only what the application gave it ([`OnchainFeeEstimator::set_channel_funding`]),
+/// so the buyer must tell "nothing given yet" from "no estimate to be had" rather than bid the
+/// fallback, which a seller bounding the feerate by its own estimate cancels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClaimOnlyFeerate {
+	/// Nothing given yet: the buyer waits for it, at most `CLAIM_ONLY_FEERATE_WAIT`.
+	Unset,
+	/// The application has no estimate: the buyer refuses the payment.
+	NoEstimate,
+	/// The application's estimate, now in the cache.
+	Rate(FeeRate),
 }
 
 impl FeeEstimator for OnchainFeeEstimator {
@@ -208,6 +230,39 @@ pub(crate) fn rbf_splice_feerates(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn set_channel_funding_sets_that_target_alone_and_is_clamped_when_read() {
+		let estimator = OnchainFeeEstimator::new();
+		estimator.set_channel_funding(FeeRate::from_sat_per_kwu(400));
+		assert_eq!(
+			estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding).to_sat_per_kwu(),
+			400
+		);
+		// Every other target still reads its fallback.
+		for target in get_all_conf_targets() {
+			if target != ConfirmationTarget::ChannelFunding {
+				let fallback = get_fallback_rate_for_target(target) as u64;
+				let floor = FEERATE_FLOOR_SATS_PER_KW as u64;
+				assert_eq!(
+					estimator.estimate_fee_rate(target).to_sat_per_kwu(),
+					fallback.max(floor),
+					"{target:?}"
+				);
+			}
+		}
+		// The clamp is kept: below the relay floor reads the floor, above the cap the cap.
+		estimator.set_channel_funding(FeeRate::from_sat_per_kwu(1));
+		assert_eq!(
+			estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding).to_sat_per_kwu(),
+			FEERATE_FLOOR_SATS_PER_KW as u64
+		);
+		estimator.set_channel_funding(FeeRate::from_sat_per_kwu(u64::MAX / 4));
+		assert_eq!(
+			estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding).to_sat_per_kwu(),
+			MAX_FEERATE_SATS_PER_KW
+		);
+	}
 
 	#[test]
 	fn rbf_splice_feerates_target_and_max() {
