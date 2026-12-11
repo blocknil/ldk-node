@@ -473,6 +473,12 @@ pub enum Blip36TestFault {
 	/// G7, as a wallet: our `can_buy` figure says we can pay on a first ask and can't on the
 	/// one after, so the switch from a refused 130 to a 128 is tested.
 	WalletFigureFlips,
+	/// Stage H, H7 scenario 6e: our `can_buy` figure is absent on every ask, as when the
+	/// channel's funder can't pay the anchors and one more HTLC's fee, so the absent-figure rules
+	/// of [`payment_type::first_type`] and [`payment_type::retry_type`] run (the funder decides:
+	/// 130 on a channel the provider funded; a refused 130 is followed by one 128). Regtest can't reach the absent figure otherwise (H7 run 18). It stands in for the
+	/// figure only: it proves the choice made without it, not how it goes missing in life.
+	WalletFigureAbsent,
 }
 
 /// Test only (`blip36-test-peer`): a bLIP-36 message a node received, as on the wire after its
@@ -1539,6 +1545,9 @@ impl OnTheFly {
 		#[cfg(feature = "blip36-test-peer")]
 		let can_buy = if self.test_fault_is(Blip36TestFault::WalletFigureFlips) {
 			Some(self.rounds.before(payment_hash).is_none())
+		} else if self.test_fault_is(Blip36TestFault::WalletFigureAbsent) {
+			log_info!(self.logger, "Test fault: no balance figure for our channel");
+			None
 		} else {
 			can_buy
 		};
