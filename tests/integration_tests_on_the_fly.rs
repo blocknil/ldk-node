@@ -2516,11 +2516,9 @@ async fn a_fee_owed_whose_lock_cant_be_written_holds_the_claim_until_it_can() {
 	// its replays would hold the claim behind it. The channel lists the funding before that, so
 	// the listing alone left a race, lost when the save landed within milliseconds of the
 	// promotion (H2's regtest runs).
-	wait_for(
-		&s.customer,
-		"its ChannelReady for the splice",
-		|e| matches!(e, Event::ChannelReady { funding_txo: Some(o), .. } if o.txid == txid),
-	)
+	wait_for(&s.customer, "its ChannelReady for the splice", |e| {
+		matches!(e, Event::ChannelReady { funding_txo: Some(o), .. } if o.txid == txid)
+	})
 	.await;
 	// Saved provisional; the 5 s check would lock it before the relay, so it is paused first.
 	s.customer.blip36_test_pause_owed_check(true);
