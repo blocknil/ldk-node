@@ -1214,14 +1214,18 @@ impl OnTheFly {
 	/// Runs on the tick and after the events that free a provider. Returns whether a message was
 	/// queued.
 	///
-	/// An ask can itself free its provider: a round refused in [`Self::ask`] (the policy's no, no
-	/// usable channel, no funding estimate) is forgotten at once. The next round for that
-	/// provider is then asked in this same call, not on the next tick (`FALLBACK_TICK`, 5 s):
-	/// a wallet's closed-app run stops soon after a refusal with nothing else asked, and it
-	/// stopped before the payment it wanted was asked about (bitcoin-wallet I8, regtest
-	/// `blip36_a_background_run_refusing_one_payment_still_receives_the_one_it_bought`). Each
-	/// hash is asked at most once per call, so a round that stays waiting (for an estimate)
-	/// can't loop.
+	/// An ask can itself free its provider: a round the policy says no to is refused and
+	/// forgotten at once (or ended `Done`). The next round for that provider is then asked in
+	/// this same call, not on the next tick (`FALLBACK_TICK`, 5 s): a wallet's closed-app run
+	/// stops soon after a refusal with nothing else asked, and it stopped before the payment it
+	/// wanted was asked about (bitcoin-wallet I8, regtest
+	/// `blip36_a_background_run_refusing_one_payment_still_receives_the_one_it_bought`).
+	///
+	/// Only a provider whose round is gone or `Done` after its ask is asked again: a round put
+	/// back to waiting (no usable channel, a pending contribution, a claim-only node waiting for
+	/// its estimate) holds its provider until the tick, as before, so a passing fault doesn't
+	/// spend every waiting round's asks (`MAX_ASKS`) in one call (review of 503ad5b6, N1 and
+	/// N2). Each hash is asked at most once per call, so this can't loop.
 	pub(crate) fn ask_ready(&self) -> bool {
 		#[cfg(feature = "blip36-test-peer")]
 		if self.test_hold_asks.load(std::sync::atomic::Ordering::Acquire) {
@@ -1229,20 +1233,30 @@ impl OnTheFly {
 		}
 		let mut sent = false;
 		let mut asked: Vec<PaymentHash> = Vec::new();
+		// The providers to ask for: every one at first, then those an ask freed.
+		let mut freed: Option<Vec<PublicKey>> = None;
 		loop {
 			let ready: Vec<(PaymentHash, PublicKey)> = self
 				.rounds
 				.to_ask()
 				.into_iter()
-				.filter(|(payment_hash, _)| !asked.contains(payment_hash))
+				.filter(|(payment_hash, provider)| {
+					!asked.contains(payment_hash)
+						&& freed.as_ref().map_or(true, |freed| freed.contains(provider))
+				})
 				.collect();
 			if ready.is_empty() {
 				return sent;
 			}
+			let mut now_freed = Vec::new();
 			for (payment_hash, provider) in ready {
 				asked.push(payment_hash);
 				sent |= self.ask(payment_hash, provider);
+				if matches!(self.rounds.phase(&payment_hash), None | Some(purchase::Phase::Done)) {
+					now_freed.push(provider);
+				}
 			}
+			freed = Some(now_freed);
 		}
 	}
 

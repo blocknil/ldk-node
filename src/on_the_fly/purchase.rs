@@ -750,7 +750,8 @@ impl Rounds {
 		asked
 	}
 
-	#[cfg(test)]
+	/// `payment_hash`'s round's phase, if it has one (`ask_ready`: whether an ask freed its
+	/// provider).
 	pub(crate) fn phase(&self, payment_hash: &PaymentHash) -> Option<Phase> {
 		self.rounds.lock().expect("lock").get(payment_hash).map(|r| r.phase)
 	}
