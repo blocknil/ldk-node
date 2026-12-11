@@ -469,6 +469,7 @@ impl Rounds {
 	/// signed. One request at a time per provider, so per channel (the wallet has one with its
 	/// provider): a second hash waits until the first purchase's payment is claimed, as the
 	/// provider takes no second purchase before the first is paid (design §7 F12, F8 item 11).
+	#[cfg(test)]
 	pub(crate) fn to_ask(&self) -> Vec<(PaymentHash, PublicKey)> {
 		self.to_ask_except(&[])
 	}
@@ -509,7 +510,9 @@ impl Rounds {
 			let ready: Vec<(PaymentHash, PublicKey)> = self
 				.to_ask_except(&asked)
 				.into_iter()
-				.filter(|(_, provider)| freed.as_ref().map_or(true, |freed| freed.contains(provider)))
+				.filter(|(_, provider)| {
+					freed.as_ref().map_or(true, |freed| freed.contains(provider))
+				})
 				.collect();
 			if ready.is_empty() {
 				return sent;
