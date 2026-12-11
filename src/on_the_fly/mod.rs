@@ -2422,6 +2422,32 @@ impl OnTheFly {
 				None
 			},
 		};
+		// The headroom on 128 (review of headroom, 2026-12-11): the customer's balance meets its
+		// share and its reserve on the new value, with no fee from it (a 128's fee is from the
+		// parts): `can_buy_from_balance` at the request's rate with every fee term zero.
+		let no_fee_rate = lightning::ln::liquidity_ads::FundingRate {
+			funding_weight: 0,
+			funding_fee_basis: 0,
+			funding_fee_base_sat: 0,
+			channel_creation_fee_sat: 0,
+			..request.funding_rate
+		};
+		let can_take = |added_sats: u64| match manager.can_buy_from_balance(
+			&channel_id,
+			&customer,
+			false,
+			&no_fee_rate,
+			funding_feerate_per_kw,
+			request.requested_sats,
+			added_sats,
+			seller::initiator_fee_share_sats(funding_feerate_per_kw),
+		) {
+			Ok(answer) => answer,
+			Err(e) => {
+				log_error!(self.logger, "Couldn't check the customer's balance: {:?}", e);
+				None
+			},
+		};
 		let policy = self.seller_policy.read().expect("lock").clone();
 		let channel_busy = self.records.negotiating_on(&channel_id)
 			|| channel.splice_details.as_ref().is_some_and(|d| !d.candidates.is_empty());
@@ -2451,6 +2477,7 @@ impl OnTheFly {
 				.unwrap_or(channel.next_outbound_htlc_minimum_msat),
 			fits_after: &fits_after,
 			can_buy: &can_buy,
+			can_take: &can_take,
 			channel_busy,
 			min_feerate_per_kw: min_feerate,
 			max_feerate_per_kw: max_feerate,
@@ -2460,16 +2487,22 @@ impl OnTheFly {
 		#[cfg(feature = "blip36-test-peer")]
 		let decision = match (decision, *self.test_fault.lock().expect("lock")) {
 			(
-				Decision::Accept { payment_hash, parts, added_sats, payment_type, fee_msat },
+				Decision::Accept {
+					payment_hash, parts, added_sats, payment_type, fee_msat, ..
+				},
 				Some(Blip36TestFault::SellerAddsLess(less)),
-			) => Decision::Accept {
-				payment_hash,
-				parts,
-				added_sats: added_sats
+			) => {
+				let less = added_sats
 					.saturating_sub(less)
-					.max(request.funding_rate.min_funding_amount_sat as u64),
-				payment_type,
-				fee_msat,
+					.max(request.funding_rate.min_funding_amount_sat as u64);
+				Decision::Accept {
+					payment_hash,
+					parts,
+					added_sats: less,
+					least_sats: less,
+					payment_type,
+					fee_msat,
+				}
 			},
 			(decision, _) => decision,
 		};
