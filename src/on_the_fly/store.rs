@@ -4067,6 +4067,25 @@ pub(crate) mod tests {
 		let got = lines.lock().unwrap().clone();
 		assert_eq!(got.len(), before + 1, "{got:?}");
 		assert!(got[before].starts_with("blip36 outcome=expired_c "), "{}", got[before]);
+		// A refusal, then our accept, then the negotiation fails back to B and the customer gives
+		// up: `refused_wallet`, the accept having cleared the refusal (re-check of A12, finding 5).
+		// A refusal after that notes it again (`abandon` rejects after the negotiation ended).
+		records.add_offered_round(key(8), NOW, offered(11), round).unwrap();
+		records.note_provider_refused(&key(8));
+		assert!(records.begin_negotiation(&key(8), &[InterceptId([11; 32])], negotiation(8)));
+		let n8 = negotiation(8);
+		assert_eq!(records.end_negotiation(&n8.channel_id, Some(&n8.request_id)), Some(key(8)));
+		records.update(key(8), NOW, |r| assert!(!r.provider_refused));
+		records.note_provider_refused(&key(8));
+		records.update(key(8), NOW, |r| assert!(r.provider_refused));
+		records.update(key(8), NOW, |r| r.provider_refused = false);
+		let before = lines.lock().unwrap().len();
+		assert!(records
+			.end_refused(&key(8), NOW, &offered(11).offer_id, run, connection)
+			.is_some());
+		let got = lines.lock().unwrap().clone();
+		assert_eq!(got.len(), before + 1, "{got:?}");
+		assert!(got[before].starts_with("blip36 outcome=refused_wallet "), "{}", got[before]);
 		// A refusal, then our stop: `restart` keeps its name.
 		records.add_offered_round(key(7), NOW, offered(10), round).unwrap();
 		records.note_provider_refused(&key(7));
