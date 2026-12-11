@@ -2302,6 +2302,60 @@ async fn without_a_policy_the_wallet_refuses_the_offers_and_asks_nothing() {
 	s.stop();
 }
 
+/// F12: a round refused while it is asked (here: no policy) frees the provider for the next
+/// round, which is asked in the same pass, not on the next tick (`FALLBACK_TICK`, 5 s). Two
+/// payments are offered together and their asks held until both are complete; once let go,
+/// both are refused within the same tick. Red before: the second waited a tick, and a wallet's
+/// closed-app run, which stops soon after a refusal with nothing more asked, stopped before
+/// the payment it wanted was asked about (bitcoin-wallet I8, regtest
+/// `blip36_a_background_run_refusing_one_payment_still_receives_the_one_it_bought`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_round_lets_the_next_one_ask_at_once() {
+	let s = setup_wallet(false, Duration::from_secs(600)).await;
+	let first = s.pay(150_000_000);
+	let second = s.pay(160_000_000);
+	until("both payments gathered complete", || {
+		let complete = s.customer.blip36_test_offers_complete();
+		complete.contains(&first) && complete.contains(&second)
+	})
+	.await;
+	assert!(refusals_received(&s).is_empty(), "nothing asked while held");
+	// The payments refused so far, by the hash of the offer each refusal names.
+	let refused = |s: &Setup| -> Vec<[u8; 32]> {
+		let offers = s.offers_received();
+		let mut hashes: Vec<[u8; 32]> = refusals_received(s)
+			.iter()
+			.filter_map(|id| offers.iter().find(|o| o.id == *id).map(|o| o.payment_hash))
+			.collect();
+		hashes.sort();
+		hashes.dedup();
+		hashes
+	};
+	s.customer.blip36_test_hold_asks(false);
+	until("a payment refused", || !refused(&s).is_empty()).await;
+	let one_refused = tokio::time::Instant::now();
+	until("both payments refused", || refused(&s).len() == 2).await;
+	assert!(
+		one_refused.elapsed() < Duration::from_secs(2),
+		"the second round waited {:?}, a tick, after the first was refused",
+		one_refused.elapsed()
+	);
+	// Either may be refused first (the rounds are in a map): wait for both failures in any order.
+	let mut failed = Vec::new();
+	while failed.len() < 2 {
+		let event = wait_for(&s.payer, "a payment to fail", |e| {
+			is_failed(first)(e) || is_failed(second)(e)
+		})
+		.await;
+		if let Event::PaymentFailed { payment_hash: Some(h), .. } = event {
+			if !failed.contains(&h) {
+				failed.push(h);
+			}
+		}
+	}
+	s.stop();
+}
+
 /// F12: a policy is shown what the wallet would ask for, and its no refuses the offers as no
 /// policy does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
