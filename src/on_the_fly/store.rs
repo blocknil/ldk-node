@@ -1351,10 +1351,14 @@ impl Records {
 	/// bLIP-36 stage H (H8, A12): notes that our seller refused `key`'s round with a reason that
 	/// keeps the hash offered ([`Record::provider_refused`]). Nothing if there is no record or no
 	/// round under way (after a restart a round logs no line). In memory only: nothing to save.
+	///
+	/// Only in B (ldk-node#168): a refusal while the record is in C or later answers another
+	/// request for a hash our seller is already selling (`Purchasing`), not this round's ask, so
+	/// the round's end in C keeps its own name (`expired_c`, not `refused_provider`).
 	pub(crate) fn note_provider_refused(&self, key: &Key) {
 		let mut state = self.state.lock().expect("lock");
 		if let Some(record) = state.records.get_mut(key) {
-			if record.round.is_some() {
+			if record.round.is_some() && record.phase == Phase::Offered {
 				record.provider_refused = true;
 			}
 		}
@@ -4096,6 +4100,37 @@ pub(crate) mod tests {
 		records.update(key(9), NOW, |r| r.round = None);
 		records.note_provider_refused(&key(9));
 		records.update(key(9), NOW, |r| assert!(!r.provider_refused));
+	}
+
+	/// ldk-node#168: a refusal while the round is in C answers another request for a hash our
+	/// seller is already selling (`Purchasing`), so the C round's timer stays `expired_c`
+	/// (review of #165, a). And the margin on a new block, after a refusal in B, names the
+	/// refusal like the margin on an arriving part (review of #165, b).
+	#[cfg(not(feature = "uniffi"))]
+	#[test]
+	fn a_refusal_in_c_leaves_the_round_its_own_end_and_the_block_margin_names_one_in_b() {
+		let (logger, lines) = outcome_logger();
+		let records = Records::new(store(), logger);
+		let round = Some(RoundStart { phase_a: true, held_since: Instant::now() });
+		let key = |n: u8| (customer(n), PaymentHash([n; 32]));
+		let past = Instant::now() - Duration::from_secs(1);
+		// In C: our accept of 1's ask, then a `Busy` for another request of the same hash, then
+		// the timer.
+		records.add_offered_round(key(1), NOW, offered(1), round).unwrap();
+		assert!(records.begin_negotiation(&key(1), &[InterceptId([1; 32])], negotiation(1)));
+		records.note_provider_refused(&key(1));
+		records.update(key(1), NOW, |r| r.deadline = Some(past));
+		assert_eq!(records.expire(Instant::now(), NOW).len(), 1);
+		let got = lines.lock().unwrap().clone();
+		assert_eq!(got.len(), 1, "{got:?}");
+		assert!(got[0].starts_with("blip36 outcome=expired_c "), "{}", got[0]);
+		// In B: a refusal, then the margin on a new block.
+		records.add_offered_round(key(2), NOW, offered(2), round).unwrap();
+		records.note_provider_refused(&key(2));
+		assert_eq!(records.near_expiry(u32::MAX, NOW).len(), 1);
+		let got = lines.lock().unwrap().clone();
+		assert_eq!(got.len(), 2, "{got:?}");
+		assert!(got[1].starts_with("blip36 outcome=refused_provider "), "{}", got[1]);
 	}
 
 	/// Stage H (H8): a round whose sale is signed logs no line of its own: signing takes its

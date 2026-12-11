@@ -2601,12 +2601,21 @@ impl OnTheFly {
 
 	/// The sale can't go on before rust-lightning was asked (our coins can't cover it): the
 	/// record goes back to B and the request is rejected, the hash kept (§10 G).
+	///
+	/// Our refusal is noted on the record (A12) only if this request still held it in C. If the
+	/// round ended while our coins were chosen (the timer, the margin, a disconnect), its line is
+	/// logged, and a part arriving since may have started a new round, which this stale request
+	/// isn't about (ldk-node#168, review finding 1).
 	pub(crate) fn abandon(
 		self: &Arc<Self>, customer: PublicKey, channel_id: ChannelId, request_id: [u8; 32],
 		payment_hash: PaymentHash, reason: Reason,
 	) {
-		self.records.end_negotiation(&channel_id, Some(&request_id));
-		self.reject(customer, channel_id, request_id, vec![payment_hash], reason);
+		let ended = self.records.end_negotiation(&channel_id, Some(&request_id));
+		if ended == Some((customer, payment_hash)) {
+			self.reject(customer, channel_id, request_id, vec![payment_hash], reason);
+		} else {
+			self.reject_unnoted(customer, channel_id, request_id, vec![payment_hash], reason);
+		}
 	}
 
 	/// The accept: rust-lightning answers with `splice_ack` and a signed `will_fund`, under the
@@ -2623,16 +2632,27 @@ impl OnTheFly {
 			Some(context) => context,
 			None => return Some(contribution),
 		};
-		let mut contribution = Some(contribution);
-		let key = (customer, payment_hash);
-		let negotiation = Negotiation { channel_id, request_id };
-		let accepted = self.records.while_negotiating(&key, &negotiation, || {
+		self.accept_with(customer, channel_id, request_id, payment_hash, contribution, |c| {
 			context.channel_manager.accept_splice_funding_request(
 				&channel_id,
 				&customer,
 				&request_id,
-				contribution.take().expect("taken once"),
+				c,
 			)
+		})
+	}
+
+	/// [`Self::accept`] with rust-lightning's step as `send`, so its answers can be tested
+	/// without a channel manager (ldk-node#168, review finding 2).
+	fn accept_with<C, E: core::fmt::Debug>(
+		self: &Arc<Self>, customer: PublicKey, channel_id: ChannelId, request_id: [u8; 32],
+		payment_hash: PaymentHash, contribution: C, send: impl FnOnce(C) -> Result<(), E>,
+	) -> Option<C> {
+		let mut contribution = Some(contribution);
+		let key = (customer, payment_hash);
+		let negotiation = Negotiation { channel_id, request_id };
+		let accepted = self.records.while_negotiating(&key, &negotiation, || {
+			send(contribution.take().expect("taken once"))
 		});
 		match accepted {
 			Some(Ok(())) => {
@@ -2664,10 +2684,21 @@ impl OnTheFly {
 					customer,
 					payment_hash
 				);
-				self.reject(customer, channel_id, request_id, vec![payment_hash], Reason::Busy);
+				self.reject_ended(customer, channel_id, request_id, payment_hash);
 				contribution
 			},
 		}
+	}
+
+	/// [`Self::reject`] with `Busy` for a request whose hash ended while our contribution was
+	/// built (`accept`'s `None`), without noting our refusal on the record (ldk-node#168): that
+	/// round already ended and logged its line, and a part arriving meanwhile may have started a
+	/// new round, which this stale request isn't about.
+	fn reject_ended(
+		self: &Arc<Self>, customer: PublicKey, channel_id: ChannelId, request_id: [u8; 32],
+		payment_hash: PaymentHash,
+	) {
+		self.reject_unnoted(customer, channel_id, request_id, vec![payment_hash], Reason::Busy);
 	}
 
 	/// The rejection (stage F design §F8, "Reject"): rust-lightning is told, the customer gets
@@ -2687,6 +2718,15 @@ impl OnTheFly {
 				self.records.note_provider_refused(&(customer, *payment_hash));
 			}
 		}
+		self.reject_unnoted(customer, channel_id, request_id, payment_hashes, reason);
+	}
+
+	/// [`Self::reject`] without the A12 note: tells rust-lightning and the customer, and fails
+	/// the hash for L1 reasons.
+	fn reject_unnoted(
+		self: &Arc<Self>, customer: PublicKey, channel_id: ChannelId, request_id: [u8; 32],
+		payment_hashes: Vec<PaymentHash>, reason: Reason,
+	) {
 		let context = match self.context.get() {
 			Some(context) => context,
 			None => return,
@@ -3719,6 +3759,57 @@ mod tests {
 		let got = lines.lock().unwrap().clone();
 		assert_eq!(got.len(), 1, "{got:?}");
 		assert!(got[0].starts_with("blip36 outcome=refused_provider type=- "), "{}", got[0]);
+	}
+
+	/// ldk-node#168: a request whose round ended while our coins were chosen (here the timer,
+	/// in C) is stale. A part arriving since starts a new round, and rejecting the stale request,
+	/// from `accept` (the record left C: nothing sent) or from `abandon` (our coins couldn't
+	/// cover it), doesn't note our refusal on the new round: the customer's giving up stays
+	/// `refused_wallet`. While the request still holds the record in C, `abandon` notes it, and
+	/// the round's end is `refused_provider` (review of #168, findings 1 and 2).
+	#[test]
+	fn a_stale_request_rejected_after_its_round_ended_leaves_a_new_round_unrefused() {
+		use super::store::{tests, Negotiation, RoundStart};
+		let (logger, lines) = tests::outcome_logger();
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger));
+		let records = &on_the_fly.records;
+		let round = Some(RoundStart { phase_a: true, held_since: std::time::Instant::now() });
+		let (run, connection) = (super::store::Run([1; 16]), Connection(1));
+		let past = std::time::Instant::now() - std::time::Duration::from_secs(1);
+		let last = || lines.lock().unwrap().last().unwrap().clone();
+		for (n, stale_answer) in [(1u8, "accept"), (2, "abandon"), (3, "abandon, not stale")] {
+			let key = (tests::customer(n), PaymentHash([n; 32]));
+			let request = Negotiation { channel_id: ChannelId([n; 32]), request_id: [n + 50; 32] };
+			let (first, second) = (tests::offered(10 * n), tests::offered(10 * n + 1));
+			records.add_offered_round(key, 1, first.clone(), round).unwrap();
+			let ids = [first.intercept_id];
+			assert!(records.begin_negotiation(&key, &ids, request), "{stale_answer}");
+			if n != 3 {
+				// The round ends in C while our coins are chosen, and a new part starts a new one.
+				records.update(key, 1, |r| r.deadline = Some(past));
+				assert_eq!(records.expire(std::time::Instant::now(), 1).len(), 1);
+				assert!(last().starts_with("blip36 outcome=expired_c "), "{}", last());
+				records.add_offered_round(key, 2, second.clone(), round).unwrap();
+			}
+			let (channel_id, request_id) = (request.channel_id, request.request_id);
+			if n == 1 {
+				let send = |()| -> Result<(), ()> { panic!("a stale request is never sent") };
+				let sent = on_the_fly.accept_with(key.0, channel_id, request_id, key.1, (), send);
+				assert_eq!(sent, Some(()), "the contribution comes back");
+			} else {
+				on_the_fly.abandon(key.0, channel_id, request_id, key.1, Reason::NoCoins);
+			}
+			let offer_id = if n == 3 { first.offer_id } else { second.offer_id };
+			let before = lines.lock().unwrap().len();
+			assert!(records.end_refused(&key, 3, &offer_id, run, connection).is_some());
+			assert_eq!(lines.lock().unwrap().len(), before + 1, "{stale_answer}");
+			let want = if n == 3 { "refused_provider" } else { "refused_wallet" };
+			assert!(
+				last().starts_with(&format!("blip36 outcome={want} ")),
+				"{stale_answer}: {}",
+				last()
+			);
+		}
 	}
 
 	/// F9 checkpoint item 1 (review of #399, B2a): a record holding an outcome with no purchase
