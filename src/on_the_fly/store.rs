@@ -291,6 +291,12 @@ pub(crate) struct Record {
 	/// is logged or its sale is signed (the purchase then carries it). In memory only: after a
 	/// restart a round logs `phase_a=0 secs=-`.
 	pub(crate) round: Option<RoundStart>,
+	/// bLIP-36 stage H (H8, A12): our seller refused this round's `request_funds` with a reason
+	/// that keeps the hash offered (class L2, such as H9's `Policy`), so the round stayed open.
+	/// If the round then ends with no sale, because the customer gives up or its timer or margin
+	/// runs out, its line names the provider's refusal, not the end that followed it (H7 scenario
+	/// 9; Esra, 2026-12-11). Cleared when a new round starts. In memory only, like the start.
+	pub(crate) provider_refused: bool,
 }
 
 /// bLIP-36 stage H (H8): where a round of a hash started, for its outcome line. Kept in memory
@@ -462,6 +468,7 @@ impl Record {
 			round_accepted: false,
 			funding: None,
 			round: None,
+			provider_refused: false,
 		}
 	}
 
@@ -992,6 +999,7 @@ fn decode(mut bytes: &[u8]) -> Result<(Key, Record), DecodeError> {
 			round_accepted: false,
 			funding: saved.funding,
 			round: None,
+			provider_refused: false,
 		},
 	))
 }
@@ -1053,11 +1061,27 @@ fn round_ended(logger: &Logger, key: &Key, record: &mut Record, end: RoundEnd, i
 		Some(round) => round,
 		None => return,
 	};
+	let end = if record.provider_refused { after_refusal(end) } else { end };
 	log_info!(
 		logger,
 		"{}",
 		outcome_line(round_outcome(end, in_c), None, Some(round), &key.1, Instant::now())
 	);
+}
+
+/// bLIP-36 stage H (H8, A12): how a round's end reads after our seller refused it with a reason
+/// that kept the hash offered ([`Record::provider_refused`]). The ends that only follow from no
+/// sale, the customer giving up or the timer or margin running out, name the provider's refusal.
+/// The others name an event of their own (a disconnect, a restart, our own failure) and keep it.
+fn after_refusal(end: RoundEnd) -> RoundEnd {
+	match end {
+		RoundEnd::RefusedWallet | RoundEnd::Expired | RoundEnd::NearExpiry => {
+			RoundEnd::RefusedProvider
+		},
+		RoundEnd::RefusedProvider | RoundEnd::Disconnect | RoundEnd::Restart | RoundEnd::Failed => {
+			end
+		},
+	}
 }
 
 /// Blocknil patch (bLIP-36 3/8): the records, in memory and in the store.
@@ -1234,6 +1258,11 @@ impl Records {
 		};
 		let dropped = record.add_offered_dropping(part, max, &on_disk)?;
 		if let Some(round) = round {
+			if record.round.is_none() {
+				// A new round (the last one logged its line, was sold, or was lost to a restart):
+				// a refusal of an earlier round isn't this one's (A12).
+				record.provider_refused = false;
+			}
 			record.round = Some(record.round.map_or(round, |r| r.with(round)));
 		}
 		for id in &dropped {
@@ -1313,6 +1342,18 @@ impl Records {
 		record.changed_at = now;
 		let stale = record.sign(funding, shares)?;
 		Some((stale, record.round.take()))
+	}
+
+	/// bLIP-36 stage H (H8, A12): notes that our seller refused `key`'s round with a reason that
+	/// keeps the hash offered ([`Record::provider_refused`]). Nothing if there is no record or no
+	/// round under way (after a restart a round logs no line). In memory only: nothing to save.
+	pub(crate) fn note_provider_refused(&self, key: &Key) {
+		let mut state = self.state.lock().expect("lock");
+		if let Some(record) = state.records.get_mut(key) {
+			if record.round.is_some() {
+				record.provider_refused = true;
+			}
+		}
 	}
 
 	/// bLIP-36 5/8: runs `send` under the records' lock if `intercept_id`'s part of `key` is
@@ -2102,6 +2143,7 @@ pub(crate) mod tests {
 			round_accepted: false,
 			funding: None,
 			round: None,
+			provider_refused: false,
 		}
 	}
 
@@ -2118,6 +2160,7 @@ pub(crate) mod tests {
 		let mut record = record.clone();
 		record.deadline = None;
 		record.round = None;
+		record.provider_refused = false;
 		for part in &mut record.parts {
 			part.origin = None;
 			if part.state != PartState::Ended {
@@ -2940,7 +2983,7 @@ pub(crate) mod tests {
 		assert!(records.state.lock().unwrap().save_locks.is_empty());
 	}
 
-	fn offered(id: u8) -> Part {
+	pub(crate) fn offered(id: u8) -> Part {
 		let mut part = part(id, PartState::Offered);
 		part.origin = Some(Origin { run: Run([1; 16]), connection: Connection(1) });
 		part
@@ -3785,7 +3828,7 @@ pub(crate) mod tests {
 
 	/// Stage H (H8): a logger that keeps the outcome lines it is given, for the tests below.
 	#[cfg(not(feature = "uniffi"))]
-	fn outcome_logger() -> (Arc<Logger>, Arc<Mutex<Vec<String>>>) {
+	pub(crate) fn outcome_logger() -> (Arc<Logger>, Arc<Mutex<Vec<String>>>) {
 		use crate::logger::{LogRecord, LogWriter};
 		struct Keep(Arc<Mutex<Vec<String>>>);
 		impl LogWriter for Keep {
@@ -3948,6 +3991,68 @@ pub(crate) mod tests {
 				"blip36 outcome=restart",
 			]
 		);
+	}
+
+	/// Stage H (H8, A12): after our seller refused a round with a reason that keeps the hash
+	/// offered, the ends that only follow from no sale (the customer giving up, the timer, the
+	/// margin) name the provider's refusal; a disconnect keeps its own name. The note is the
+	/// round's: the payer's retry after the line is a new round, named by its own end.
+	#[cfg(not(feature = "uniffi"))]
+	#[test]
+	fn a_round_our_seller_refused_names_the_refusal_when_it_ends_with_no_sale() {
+		let (logger, lines) = outcome_logger();
+		let records = Records::new(store(), logger);
+		let round = Some(RoundStart { phase_a: true, held_since: Instant::now() });
+		let key = |n: u8| (customer(n), PaymentHash([n; 32]));
+		let (run, connection) = (Run([1; 16]), Connection(1));
+		for n in 1..=4 {
+			records.add_offered_round(key(n), NOW, offered(n), round).unwrap();
+			records.note_provider_refused(&key(n));
+		}
+		// 1: the customer gives up. 2: the timer. 3: the margin. 4: a disconnect.
+		assert!(records.end_refused(&key(1), NOW, &offered(1).offer_id, run, connection).is_some());
+		records.update(key(2), NOW, |r| r.deadline = Some(Instant::now() - Duration::from_secs(1)));
+		assert_eq!(records.expire(Instant::now(), NOW).len(), 1);
+		assert!(records.arriving_near_expiry(&key(3), 800_000, 800_000, NOW).is_some());
+		records.begin_ending(&customer(4), NOW, || ());
+		let mut got: Vec<String> = lines
+			.lock()
+			.unwrap()
+			.iter()
+			.map(|l| l.split(" type=").next().unwrap().into())
+			.collect();
+		got.sort();
+		assert_eq!(
+			got,
+			[
+				"blip36 outcome=disconnect_b",
+				"blip36 outcome=refused_provider",
+				"blip36 outcome=refused_provider",
+				"blip36 outcome=refused_provider",
+			]
+		);
+		// The retry of 1 is a new round: the customer's refusal is its own again.
+		records.add_offered_round(key(1), NOW, offered(5), round).unwrap();
+		assert!(records.end_refused(&key(1), NOW, &offered(5).offer_id, run, connection).is_some());
+		let got = lines.lock().unwrap().clone();
+		assert_eq!(got.len(), 5, "{got:?}");
+		assert!(got[4].starts_with("blip36 outcome=refused_wallet "), "{}", got[4]);
+		// A round sold after a refusal gives up its start (`sign`); the payer's retry is a new
+		// round, not refused.
+		records.add_offered_round(key(5), NOW, offered(7), round).unwrap();
+		records.note_provider_refused(&key(5));
+		records.update(key(5), NOW, |r| r.round = None);
+		assert!(records.end_refused(&key(5), NOW, &offered(7).offer_id, run, connection).is_some());
+		let before = lines.lock().unwrap().len();
+		records.add_offered_round(key(5), NOW, offered(8), round).unwrap();
+		assert!(records.end_refused(&key(5), NOW, &offered(8).offer_id, run, connection).is_some());
+		let got = lines.lock().unwrap().clone();
+		assert_eq!(got.len(), before + 1, "{got:?}");
+		assert!(got[before].starts_with("blip36 outcome=refused_wallet "), "{}", got[before]);
+		// No round under way (after a restart): nothing to note.
+		records.update(key(9), NOW, |r| r.round = None);
+		records.note_provider_refused(&key(9));
+		records.update(key(9), NOW, |r| assert!(!r.provider_refused));
 	}
 
 	/// Stage H (H8): a round whose sale is signed logs no line of its own: signing takes its
