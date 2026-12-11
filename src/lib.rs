@@ -188,7 +188,7 @@ pub use on_the_fly::purchases::{
 	OnTheFlyPartEnd, OnTheFlyPurchase, OnTheFlyPurchasePart, PurchaseState as OnTheFlyPurchaseState,
 };
 pub use on_the_fly::seller::{
-	PurchaseCounts as OnTheFlyPurchaseCounts, SellerPolicy, SellerPolicyRequest,
+	PurchaseCounts as OnTheFlyPurchaseCounts, SellerPolicy, SellerPolicyAnswer, SellerPolicyRequest,
 };
 /// Blocknil patch (bLIP-36 4/8): test only (`blip36-test-peer`).
 #[cfg(feature = "blip36-test-peer")]
@@ -4662,7 +4662,9 @@ impl Node {
 
 	/// Blocknil patch (bLIP-36 F8): the provider's policy for selling funds to a customer that
 	/// asks for them in a splice (bLIP-36 on-the-fly funding, payment type 128). It is shown each
-	/// sale that passed every other check, with its figures, and answers whether to sell. **With
+	/// sale that passed every other check, with its figures, and answers whether to sell, and
+	/// how much headroom to add beyond what the payment needs ([`SellerPolicyAnswer`]; liquidity
+	/// ads lets the seller add more than requested, the fee staying on what was requested). **With
 	/// none set, nothing is sold**: every request is rejected and the payment stays offered.
 	/// LDK Node keeps one limit of its own whatever the policy says: one open purchase per
 	/// customer. It runs on the node's event handling, so it must not block.

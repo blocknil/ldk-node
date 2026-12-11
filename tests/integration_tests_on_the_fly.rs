@@ -1912,7 +1912,7 @@ async fn offered_for_sale(
 ) -> (Setup, PaymentHash, InterceptId, ldk_node::lightning::ln::types::ChannelId, u32) {
 	let s = setup_rate(true, true, false, None, None, Some(sale_rate())).await;
 	if let Some(sell) = policy {
-		s.provider.set_on_the_fly_funding_seller_policy(Arc::new(move |_| sell));
+		s.provider.set_on_the_fly_funding_seller_policy(Arc::new(move |_| sell.into()));
 	}
 	let payment_hash = s.pay(150_000_000);
 	until("the offer", || s.offers_received().len() == 1).await;
@@ -1969,7 +1969,7 @@ async fn a_request_not_funded_is_cancelled_and_its_hash_failed_or_kept_by_cause(
 	s.customer.blip36_test_end_request(&provider, &channel_id).unwrap();
 
 	// Too small a request: cancelled, the hash failed.
-	s.provider.set_on_the_fly_funding_seller_policy(Arc::new(|_| true));
+	s.provider.set_on_the_fly_funding_seller_policy(Arc::new(|_| true.into()));
 	until("the customer's round to end", || {
 		s.customer
 			.blip36_test_request_funding(&provider, &channel_id, payment_hash, 100_000, floor)
@@ -2287,7 +2287,7 @@ fn customer_channel(s: &Setup) -> (lightning::ln::types::ChannelId, ldk_node::Us
 /// A provider that sells at `rate` (its policy says yes), with a timer long enough for a test.
 async fn selling_setup(second_payer: bool, rate: ldk_node::config::LiquidityAdsRate) -> Setup {
 	let s = setup_rate(true, true, second_payer, None, Some(3600), Some(rate)).await;
-	s.provider.set_on_the_fly_funding_seller_policy(Arc::new(|_| true));
+	s.provider.set_on_the_fly_funding_seller_policy(Arc::new(|_| true.into()));
 	s
 }
 
@@ -3151,7 +3151,7 @@ async fn wallet_and_seller(
 	let seen = Arc::clone(&sold);
 	s.provider.set_on_the_fly_funding_seller_policy(Arc::new(move |request| {
 		seen.lock().unwrap().push(request.clone());
-		sell
+		sell.into()
 	}));
 	s.customer.set_fee_provider(Some(s.provider.node_id()));
 	let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -3654,14 +3654,22 @@ async fn sold_and_paid(
 /// [`offered_to_a_customer_that_cannot_pay`]), and returns a payment amount to it that doesn't
 /// fit: 3,000 sats more than the provider's room to it, within the channel's 300,000.
 async fn drain_customer(s: &Setup) -> u64 {
+	drain_customer_leaving(s, 4_000).await
+}
+
+/// [`drain_customer`], leaving the customer `leave_sats` above what it can't send (its reserve).
+async fn drain_customer_leaving(s: &Setup, leave_sats: u64) -> u64 {
 	let channel_with = |node: &TestNode, peer| {
 		node.list_channels().into_iter().find(|c| c.counterparty.node_id == peer).unwrap()
 	};
 	let limit_msat = channel_with(&s.customer, s.provider.node_id()).next_outbound_htlc_limit_msat;
 	let description =
 		Bolt11InvoiceDescription::Direct(Description::new("drain".to_string()).unwrap());
-	let drain =
-		s.provider.bolt11_payment().receive(limit_msat - 4_000_000, &description, 3600).unwrap();
+	let drain = s
+		.provider
+		.bolt11_payment()
+		.receive(limit_msat - leave_sats * 1000, &description, 3600)
+		.unwrap();
 	s.customer.bolt11_payment().send(&drain, None).unwrap();
 	wait_for(&s.customer, "the drain", |e| matches!(e, Event::PaymentSuccessful { .. })).await;
 	let room_msat = channel_with(&s.provider, s.customer.node_id()).next_outbound_htlc_limit_msat;
@@ -3686,7 +3694,7 @@ async fn offered_to_a_customer_that_cannot_pay(
 ) -> (Setup, PaymentHash, InterceptId, ldk_node::lightning::ln::types::ChannelId, u32, u64) {
 	let s = setup_rate(true, true, false, None, None, Some(sale_rate())).await;
 	if let Some(sell) = policy {
-		s.provider.set_on_the_fly_funding_seller_policy(Arc::new(move |_| sell));
+		s.provider.set_on_the_fly_funding_seller_policy(Arc::new(move |_| sell.into()));
 	}
 	let provider = s.provider.node_id();
 	let channel_with = |node: &TestNode, peer| {
@@ -3794,6 +3802,120 @@ async fn a_wallet_that_cannot_pay_from_its_balance_buys_with_128_and_owes_the_fe
 	assert_eq!(records[0].state, ldk_node::OnTheFlyFeeState::Paid);
 	assert!(!records[0].not_received);
 	onchain_share_reconciles(&s, &records[0], balance_before);
+	s.stop();
+}
+
+/// Has the provider's seller policy answer every request with `add_at_least` from what it was
+/// shown (the least that fits), recording each request it was shown.
+fn headroom_policy(
+	s: &Setup, add_at_least: impl Fn(u64) -> u64 + Send + Sync + 'static,
+) -> Arc<std::sync::Mutex<Vec<ldk_node::SellerPolicyRequest>>> {
+	let shown = Arc::new(std::sync::Mutex::new(Vec::new()));
+	let seen = Arc::clone(&shown);
+	s.provider.set_on_the_fly_funding_seller_policy(Arc::new(move |request| {
+		seen.lock().unwrap().push(request.clone());
+		ldk_node::SellerPolicyAnswer::Sell { add_at_least_sats: add_at_least(request.added_sats) }
+	}));
+	shown
+}
+
+/// A purchase the wallet made on its own ask, with the provider's policy adding headroom: what
+/// the policy was shown, and what the provider's purchase record says it sold (`sold_sats`).
+/// Checks the wallet's fee record is the fee the policy was shown at the least (liquidity ads:
+/// on `min(added, requested)`, so headroom costs nothing), and that its on-chain share
+/// reconciles (N3).
+async fn bought_with_headroom(
+	s: &Setup, shown: &std::sync::Mutex<Vec<ldk_node::SellerPolicyRequest>>, amount_msat: u64,
+	from_parts: bool,
+) -> (ldk_node::SellerPolicyRequest, u64) {
+	let balance_before = customer_balance_sat(s);
+	let payment_hash = s.pay(amount_msat);
+	paid_with_the_wallets_own_record(s, payment_hash, from_parts).await;
+	let shown = shown.lock().unwrap().clone();
+	assert_eq!(shown.len(), 1, "{shown:?}");
+	let records = fee_records(s, payment_hash);
+	assert_eq!(records.len(), 1, "{records:?}");
+	assert_eq!(records[0].fee_msat, shown[0].fee_msat, "the fee at the least: none for headroom");
+	onchain_share_reconciles(s, &records[0], balance_before);
+	let purchase = reported(&s.provider, records[0].funding_txid);
+	assert_eq!(purchase.requested_sats, shown[0].requested_sats);
+	(shown[0].clone(), purchase.sold_sats)
+}
+
+/// Whether the purchase record's `sold_sats` is what the seller asked rust-lightning to add,
+/// `added`. The contribution rust-lightning negotiates reads a sat above it here, with and
+/// without headroom alike (its rounding at coin selection), so one sat over is allowed.
+fn sold_is(sold: u64, added: u64) -> bool {
+	(added..=added + 1).contains(&sold)
+}
+
+/// Headroom (option A, Esra 2026-12-10; infra's headroom design note), end to end with the
+/// wallet's own ask, type 128: the policy adds 60,000 sats to the least that fits, which the
+/// customer's balance takes (its reserve on the new value). That is what is sold, for the fee
+/// the policy was shown at the least; the on-chain share reconciles (N3); and a second payment
+/// that fits in the headroom arrives with no second ask and no second purchase. Without the
+/// headroom, the first sale leaves no room, and the second payment is a second purchase.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_policys_headroom_is_sold_at_the_requested_fee_and_the_next_payment_needs_no_purchase()
+{
+	let logs = Arc::new(CollectingLogWriter::new());
+	let (s, _sold, asked) = wallet_and_seller(true, Arc::clone(&logs)).await;
+	let shown = headroom_policy(&s, |least| least + 60_000);
+	let amount_msat = drain_customer(&s).await;
+	let (request, sold) = bought_with_headroom(&s, &shown, amount_msat, true).await;
+	assert!(
+		sold_is(sold, request.added_sats + 60_000),
+		"the headroom was sold: {sold}, {request:?}"
+	);
+
+	let second = s.pay(40_000_000);
+	wait_for(
+		&s.payer,
+		"the second payment to succeed",
+		|e| matches!(e, Event::PaymentSuccessful { payment_hash: h, .. } if *h == second),
+	)
+	.await;
+	assert_eq!(asked.lock().unwrap().len(), 1, "no second ask");
+	assert_eq!(s.provider.blip36_test_purchases().len(), 1, "no second purchase");
+	assert!(fee_records(&s, second).is_empty(), "no fee for the second payment");
+	s.stop();
+}
+
+/// Headroom on 128 bounded by the customer's balance (review of headroom, 2026-12-11): a
+/// customer left with about 7,000 sats meets its share and the reserve at the least but not at
+/// 200,000 more (the reserve is 1% of the new value), and its own rust-lightning would refuse
+/// such a splice at `splice_ack`. The headroom stops where its balance still takes it: more
+/// than the least is sold, less than the policy asked, and the payment arrives. Before, the
+/// sale was never signed and the payment failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_128_headroom_stops_where_the_customers_reserve_still_fits_and_the_payment_arrives() {
+	let logs = Arc::new(CollectingLogWriter::new());
+	let (s, _sold, _asked) = wallet_and_seller(true, Arc::clone(&logs)).await;
+	let shown = headroom_policy(&s, |least| least + 200_000);
+	let amount_msat = drain_customer(&s).await;
+	let (request, sold) = bought_with_headroom(&s, &shown, amount_msat, true).await;
+	assert!(
+		sold > request.added_sats + 1 && sold < request.added_sats + 200_000,
+		"between the least {} and the ask: {sold}",
+		request.added_sats
+	);
+	s.stop();
+}
+
+/// Headroom bounded by our coins (review of headroom, finding 3; Esra, 2026-12-11): a policy
+/// that asks for more than the provider's coins can fund (about 1,700,000 sats here) is sold
+/// item 8's least, not abandoned with `NoCoins`, which would keep the hash until its timer
+/// ends: the payment arrives. The customer keeps 60,000 sats, so it buys with 130 and its
+/// balance takes even the policy's ask: only our coins bound it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_headroom_our_coins_cant_fund_is_sold_at_the_least_and_the_payment_arrives() {
+	let logs = Arc::new(CollectingLogWriter::new());
+	let (s, _sold, _asked) = wallet_and_seller(true, Arc::clone(&logs)).await;
+	// Within the rate's maximum (2,000,000), beyond the provider's coins.
+	let shown = headroom_policy(&s, |_| 1_990_000);
+	let amount_msat = drain_customer_leaving(&s, 60_000).await;
+	let (request, sold) = bought_with_headroom(&s, &shown, amount_msat, false).await;
+	assert!(sold_is(sold, request.added_sats), "sold the least: {sold}, {request:?}");
 	s.stop();
 }
 
@@ -4711,7 +4833,7 @@ async fn claim_only_wallet_and_seller(
 	let seen = Arc::clone(&sold);
 	s.provider.set_on_the_fly_funding_seller_policy(Arc::new(move |request| {
 		seen.lock().unwrap().push(request.clone());
-		sell
+		sell.into()
 	}));
 	let invoices = (0..invoices).map(|_| s.invoice(150_000_000)).collect();
 	s.customer.stop().unwrap();
@@ -4895,7 +5017,7 @@ async fn a_feerate_cancel_is_never_asked_again_at_the_same_bid() {
 	let seen = Arc::clone(&sold);
 	s.provider.set_on_the_fly_funding_seller_policy(Arc::new(move |request| {
 		seen.lock().unwrap().push(request.clone());
-		true
+		true.into()
 	}));
 	s.customer.set_fee_provider(Some(s.provider.node_id()));
 	s.customer

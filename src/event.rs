@@ -1059,7 +1059,7 @@ where
 		their_contribution_sats: i64,
 	) {
 		use crate::on_the_fly::seller::{Decision, Reason};
-		let (payment_hash, added_sats) = match self.on_the_fly.decide(
+		let (payment_hash, added_sats, least_sats) = match self.on_the_fly.decide(
 			customer,
 			channel_id,
 			request,
@@ -1070,7 +1070,7 @@ where
 				self.on_the_fly.reject(customer, channel_id, request_id, payment_hashes, reason);
 				return;
 			},
-			Decision::Accept { payment_hash, parts, added_sats, .. } => {
+			Decision::Accept { payment_hash, parts, added_sats, least_sats, .. } => {
 				if !self.on_the_fly.begin_sale(
 					customer,
 					channel_id,
@@ -1083,7 +1083,7 @@ where
 				// F9's gate: a test holds the sale here, in phase C before our accept.
 				#[cfg(feature = "blip36-test-peer")]
 				self.on_the_fly.test_hold_accept.pass().await;
-				(payment_hash, added_sats)
+				(payment_hash, added_sats, least_sats)
 			},
 		};
 		let abandon = |reason| {
@@ -1110,43 +1110,71 @@ where
 			crate::total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
 		let available_sats =
 			self.wallet.get_confirmed_unlocked_amount_sats().saturating_sub(anchor_reserve_sats);
-		if available_sats < added_sats {
-			log_error!(
-				self.logger,
-				"Not enough confirmed funds to sell {} sats on channel {}: {} sats",
-				added_sats,
-				channel_id,
-				available_sats,
-			);
-			return abandon(Reason::NoCoins);
+		// The policy's headroom is bounded by our coins (review of headroom, finding 3; Esra,
+		// 2026-12-11): the sale is funded with the headroom if our coins can, else with item 8's
+		// least, which was checked as the headroom was; only if neither can is it NoCoins. The
+		// policy sees neither the coins nor the anchor reserve, so a large ask must never turn a
+		// sale we can fund into a NoCoins that keeps the hash until its timer ends.
+		let mut amounts = vec![added_sats];
+		if least_sats < added_sats {
+			amounts.push(least_sats);
 		}
-		let contribution = match template
-			.splice_in(
-				bitcoin::Amount::from_sat(added_sats),
-				FeeRate::from_sat_per_kwu(floor as u64),
-				FeeRate::from_sat_per_kwu(ceiling as u64),
-				crate::wallet::ChangeKeepingWallet(Arc::clone(&self.wallet)),
-			)
-			.await
-		{
-			Ok(contribution) => contribution,
-			Err(e) => {
-				log_error!(self.logger, "No coins to sell {} sats: {}", added_sats, e);
-				return abandon(Reason::NoCoins);
-			},
+		let mut funded = None;
+		for amount_sats in amounts {
+			if available_sats < amount_sats {
+				log_error!(
+					self.logger,
+					"Not enough confirmed funds to sell {} sats on channel {}: {} sats",
+					amount_sats,
+					channel_id,
+					available_sats,
+				);
+				continue;
+			}
+			let contribution = match template
+				.clone()
+				.splice_in(
+					bitcoin::Amount::from_sat(amount_sats),
+					FeeRate::from_sat_per_kwu(floor as u64),
+					FeeRate::from_sat_per_kwu(ceiling as u64),
+					crate::wallet::ChangeKeepingWallet(Arc::clone(&self.wallet)),
+				)
+				.await
+			{
+				Ok(contribution) => contribution,
+				Err(e) => {
+					log_error!(self.logger, "No coins to sell {} sats: {}", amount_sats, e);
+					continue;
+				},
+			};
+			// The fee may rise to the ceiling, paid from the change: what we may spend at most
+			// must leave the anchor reserve (as `check_sufficient_onchain_funds_for_contribution`).
+			if crate::max_wallet_spend_sats(&contribution) > available_sats {
+				log_error!(
+					self.logger,
+					"Selling {} sats on channel {} would take the anchor reserve",
+					amount_sats,
+					channel_id,
+				);
+				self.release_contribution(contribution).await;
+				continue;
+			}
+			if amount_sats < added_sats {
+				log_info!(
+					self.logger,
+					"Selling {} sats on channel {}, not the policy's {}: our coins can't fund it",
+					amount_sats,
+					channel_id,
+					added_sats,
+				);
+			}
+			funded = Some(contribution);
+			break;
+		}
+		let contribution = match funded {
+			Some(contribution) => contribution,
+			None => return abandon(Reason::NoCoins),
 		};
-		// The fee may rise to the ceiling, paid from the change: what we may spend at most must
-		// leave the anchor reserve (as `check_sufficient_onchain_funds_for_contribution`).
-		if crate::max_wallet_spend_sats(&contribution) > available_sats {
-			log_error!(
-				self.logger,
-				"Selling {} sats on channel {} would take the anchor reserve",
-				added_sats,
-				channel_id,
-			);
-			self.release_contribution(contribution).await;
-			return abandon(Reason::NoCoins);
-		}
 		if let Some(unused) =
 			self.on_the_fly.accept(customer, channel_id, request_id, payment_hash, contribution)
 		{
