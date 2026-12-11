@@ -469,7 +469,14 @@ impl Rounds {
 	/// signed. One request at a time per provider, so per channel (the wallet has one with its
 	/// provider): a second hash waits until the first purchase's payment is claimed, as the
 	/// provider takes no second purchase before the first is paid (design §7 F12, F8 item 11).
+	#[cfg(test)]
 	pub(crate) fn to_ask(&self) -> Vec<(PaymentHash, PublicKey)> {
+		self.to_ask_except(&[])
+	}
+
+	/// [`Self::to_ask`], leaving out the rounds of `skip` (those [`Self::ask_each`] asked), so
+	/// the choice doesn't depend on the map's order.
+	fn to_ask_except(&self, skip: &[PaymentHash]) -> Vec<(PaymentHash, PublicKey)> {
 		let rounds = self.rounds.lock().expect("lock");
 		let busy: Vec<PublicKey> = rounds
 			.values()
@@ -479,6 +486,7 @@ impl Rounds {
 		let mut ask: Vec<(PaymentHash, PublicKey)> = Vec::new();
 		for (hash, r) in rounds.iter() {
 			if r.phase == Phase::Waiting
+				&& !skip.contains(hash)
 				&& !r.paced
 				&& !busy.contains(&r.provider)
 				&& !ask.iter().any(|(_, p)| *p == r.provider)
@@ -487,6 +495,38 @@ impl Rounds {
 			}
 		}
 		ask
+	}
+
+	/// `ask_ready`'s loop: calls `ask` for every round [`Self::to_ask`] gives, then again for
+	/// the providers an ask freed (its round gone or `Done`), each hash at most once. A round
+	/// `ask` puts back to waiting holds its provider until the next call. Returns whether any
+	/// `ask` queued a message.
+	pub(crate) fn ask_each(&self, mut ask: impl FnMut(PaymentHash, PublicKey) -> bool) -> bool {
+		let mut sent = false;
+		let mut asked: Vec<PaymentHash> = Vec::new();
+		// The providers to ask for: every one at first, then those an ask freed.
+		let mut freed: Option<Vec<PublicKey>> = None;
+		loop {
+			let ready: Vec<(PaymentHash, PublicKey)> = self
+				.to_ask_except(&asked)
+				.into_iter()
+				.filter(|(_, provider)| {
+					freed.as_ref().map_or(true, |freed| freed.contains(provider))
+				})
+				.collect();
+			if ready.is_empty() {
+				return sent;
+			}
+			let mut now_freed = Vec::new();
+			for (payment_hash, provider) in ready {
+				asked.push(payment_hash);
+				sent |= ask(payment_hash, provider);
+				if matches!(self.phase(&payment_hash), None | Some(Phase::Done)) {
+					now_freed.push(provider);
+				}
+			}
+			freed = Some(now_freed);
+		}
 	}
 
 	/// The request for `payment_hash`, with `payment_type`, was handed in on `channel_id`.
@@ -750,7 +790,8 @@ impl Rounds {
 		asked
 	}
 
-	#[cfg(test)]
+	/// `payment_hash`'s round's phase, if it has one ([`Self::ask_each`]: whether an ask freed
+	/// its provider).
 	pub(crate) fn phase(&self, payment_hash: &PaymentHash) -> Option<Phase> {
 		self.rounds.lock().expect("lock").get(payment_hash).map(|r| r.phase)
 	}
@@ -914,6 +955,59 @@ mod tests {
 	}
 	fn h(b: u8) -> PaymentHash {
 		PaymentHash([b; 32])
+	}
+
+	/// ldk-node#174: a round refused and forgotten by its ask frees its provider, and the
+	/// provider's next round is asked in the same call. Red before: one round per provider per
+	/// call, the next on the tick.
+	#[test]
+	fn a_round_forgotten_by_its_ask_lets_the_providers_next_round_ask_at_once() {
+		let rounds = Rounds::new();
+		rounds.handed(h(1), node(1));
+		rounds.handed(h(2), node(1));
+		let mut asked = Vec::new();
+		rounds.ask_each(|hash, _| {
+			asked.push(hash);
+			rounds.forget(&hash);
+			true
+		});
+		asked.sort_by_key(|hash| hash.0);
+		assert_eq!(asked, vec![h(1), h(2)], "both asked in one call");
+	}
+
+	/// ldk-node#174 (review of 503ad5b6, N2): a round its ask puts back to waiting (no usable
+	/// channel) holds its provider until the next call, so the provider's other rounds don't
+	/// spend their asks on the same passing fault; another provider is asked as usual. A round
+	/// ended `Done` frees its provider as a forgotten one does.
+	#[test]
+	fn a_round_put_back_to_waiting_holds_its_provider_until_the_next_call() {
+		let rounds = Rounds::new();
+		rounds.handed(h(1), node(1));
+		rounds.handed(h(2), node(1));
+		rounds.handed(h(3), node(2));
+		let mut asked = Vec::new();
+		rounds.ask_each(|hash, _| {
+			asked.push(hash);
+			rounds.refused(&hash, Ended::Over);
+			false
+		});
+		let mine: Vec<_> = asked.iter().filter(|hash| **hash != h(3)).collect();
+		assert_eq!(mine.len(), 1, "one of node 1's rounds asked, the other held: {asked:?}");
+		assert!(asked.contains(&h(3)), "node 2's asked as usual: {asked:?}");
+		assert_eq!(rounds.phase(mine[0]), Some(Phase::Waiting), "back to waiting");
+
+		// A round its ask ends `Done` (no asks left) frees its provider as a forgotten one does.
+		let rounds = Rounds::new();
+		rounds.handed(h(1), node(1));
+		rounds.handed(h(2), node(1));
+		let mut asked = Vec::new();
+		rounds.ask_each(|hash, _| {
+			asked.push(hash);
+			rounds.done(&hash);
+			false
+		});
+		asked.sort_by_key(|hash| hash.0);
+		assert_eq!(asked, vec![h(1), h(2)], "both asked in one call");
 	}
 
 	#[test]
