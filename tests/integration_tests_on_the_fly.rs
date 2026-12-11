@@ -1017,27 +1017,74 @@ fn has_failed(node: &TestNode, payment_hash: PaymentHash) -> bool {
 	false
 }
 
-/// Has each of `nodes` connect to `provider` again, until the provider sees it connected. A
+/// Has each of `nodes` connect to `provider` again, until both sides see it connected. A
 /// provider that starts dials its saved peers itself: when both sides dial at once, the two
 /// connections can close each other, and neither side dials again for 60 s
 /// (`PEER_RECONNECTION_INTERVAL`), so the dial is repeated until one holds (review of 7/8, S2).
+///
+/// A connection one side has just dropped (its `disconnect`, or its `stop`) is still listed by
+/// the other until that side reads the socket's close. This helper used to look at the
+/// provider's list only, so run right after `customer.disconnect(..)` it could find the old
+/// connection still listed and return without dialing; the connection then came back only at
+/// the provider's own redial, about 50 s later, after the 50 s `DEFAULT_HOLD` had given a held
+/// part up (`another_payment_that_fits_waits_until_the_purchase_is_relayed`, one full run in
+/// 97). So a node seen connected from one side only is waited on, within the same deadline,
+/// until neither side lists the connection, and only then dialed.
 async fn reconnect(provider: &TestNode, nodes: &[&TestNode]) {
 	let address = provider.listening_addresses().unwrap()[0].clone();
 	let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+	let seen_by_provider = |node: &TestNode| {
+		provider.list_peers().iter().any(|p| p.node_id == node.node_id() && p.is_connected)
+	};
+	let seen_by_node = |node: &TestNode| {
+		node.list_peers().iter().any(|p| p.node_id == provider.node_id() && p.is_connected)
+	};
+	// How long each node was waited on for an old connection to close, before its first dial:
+	// printed, so a run shows when the race was waited out.
+	let mut waited: Vec<Duration> = vec![Duration::ZERO; nodes.len()];
+	let mut dialed = vec![false; nodes.len()];
 	loop {
-		let connected = |node: &TestNode| {
-			provider.list_peers().iter().any(|p| p.node_id == node.node_id() && p.is_connected)
-		};
-		let away: Vec<_> = nodes.iter().filter(|node| !connected(node)).collect();
-		if away.is_empty() {
+		let (mut away, mut one_sided) = (Vec::new(), Vec::new());
+		for (i, node) in nodes.iter().enumerate() {
+			match (seen_by_provider(node), seen_by_node(node)) {
+				(true, true) => {},
+				(false, false) => away.push(i),
+				(by_provider, by_node) => one_sided.push((i, by_provider, by_node)),
+			}
+		}
+		if away.is_empty() && one_sided.is_empty() {
+			for (node, waited) in nodes.iter().zip(waited) {
+				if !waited.is_zero() {
+					println!(
+						"reconnect: waited {} ms for the old connection to {} to close before dialing",
+						waited.as_millis(),
+						node.node_id()
+					);
+				}
+			}
 			return;
 		}
-		assert!(tokio::time::Instant::now() < deadline, "timed out reconnecting to the provider");
-		for node in away {
-			let _ = node.connect(provider.node_id(), address.clone(), true);
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"timed out reconnecting to the provider: away {:?}; seen connected from one side only, \
+			 a disconnect that never showed on the other (node, by the provider, by the node): {:?}",
+			away.iter().map(|&i| nodes[i].node_id()).collect::<Vec<_>>(),
+			one_sided.iter().map(|&(i, p, n)| (nodes[i].node_id(), p, n)).collect::<Vec<_>>(),
+		);
+		// After a dial, long enough for crossed dials to have closed each other; with only old
+		// connections still closing, a short look again, dialing nothing yet.
+		let pause =
+			if away.is_empty() { Duration::from_millis(100) } else { Duration::from_secs(2) };
+		for &(i, _, _) in &one_sided {
+			if !dialed[i] {
+				waited[i] += pause;
+			}
 		}
-		// Long enough for crossed dials to have closed each other.
-		tokio::time::sleep(Duration::from_secs(2)).await;
+		for i in away {
+			dialed[i] = true;
+			let _ = nodes[i].connect(provider.node_id(), address.clone(), true);
+		}
+		tokio::time::sleep(pause).await;
 	}
 }
 
