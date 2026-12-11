@@ -359,6 +359,7 @@ async fn setup_rate(
 		rate,
 		false,
 		None,
+		None,
 	)
 	.await
 }
@@ -370,7 +371,7 @@ async fn setup_stores(
 	provider_on_the_fly: bool, customer_on_the_fly: bool, second_payer: bool,
 	customer_logs: Option<Arc<CollectingLogWriter>>, timeout_secs: Option<u64>,
 	rate: Option<ldk_node::config::LiquidityAdsRate>, customer_sqlite: bool,
-	provider_max_feerate_percent: Option<u16>,
+	provider_max_feerate_percent: Option<u16>, provider_min_feerate_percent: Option<u16>,
 ) -> Setup {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = TestChainSource::Esplora(&electrsd);
@@ -395,6 +396,9 @@ async fn setup_stores(
 	provider_config.node_config.on_the_fly_funding_rate = rate;
 	if let Some(percent) = provider_max_feerate_percent {
 		provider_config.node_config.on_the_fly_funding_max_feerate_percent = percent;
+	}
+	if let Some(percent) = provider_min_feerate_percent {
+		provider_config.node_config.on_the_fly_funding_min_feerate_percent = percent;
 	}
 	let provider = setup_node(&chain_source, provider_config.clone());
 	let mut customer_config = random_config();
@@ -2021,15 +2025,64 @@ async fn the_sellers_fee_share_is_what_rust_lightning_charges_the_customer() {
 	assert_eq!(share, 330);
 }
 
+/// ldk-node#160: a sale of exactly what was requested is never short, and the extra is ours.
+/// The seller builds its contribution at its lowest feerate, and what it adds is what its coins
+/// leave after BDK's change, less LDK's fee estimate. BDK weighs our splice-in a few WU over LDK
+/// and rounds up more than once, so its fee is never under LDK's estimate and the sale comes out
+/// over by a few sats that grow with the feerate: here 1 sat at the regtest's 253 sat/kw, 2 at
+/// 506 and 6 at 2,530 (one wallet input). Checked at those three lowest feerates: each round is
+/// signed, sold at least what was requested and at most 3 WU's fee and two roundings over, the
+/// channel grown by what was sold, and the customer's fee that of what it requested. Should
+/// either estimate change so that a contribution adds less, this goes red, and our check before
+/// signing refuses the short sale (`a_sale_short_of_the_request_is_not_signed`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sale_of_the_requested_amount_is_never_short_at_the_sellers_feerate() {
+	for percent in [100, 200, 1_000] {
+		let round = signed_saved_in_d_and_locked_with(false, None, Some((percent, percent))).await;
+		let SignedRound { grown, feerate, requested, fee_owed_msat, sold_sats, .. } = round;
+		assert_eq!(feerate, 253 * percent as u32 / 100, "the seller's lowest feerate");
+		let over = (feerate as u64 * 3).div_ceil(1_000) + 2;
+		assert!(
+			(requested..=requested + over).contains(&sold_sats),
+			"at {feerate}: sold {sold_sats} for {requested}"
+		);
+		assert_eq!(grown, sold_sats, "at {feerate}: the channel grew by what was sold");
+		// `sale_rate`: 50 basis points of what was requested, and 668 WU at the feerate.
+		let fee_sats = requested * 50 / 10_000 + 668 * feerate as u64 / 1_000;
+		assert_eq!(fee_owed_msat, fee_sats * 1_000, "at {feerate}: the fee is the request's");
+	}
+}
+
 /// The channel's growth, and the customer's share of the fee at the round's feerate: the
 /// provider's lowest, or `feerate_per_kw`.
 async fn signed_saved_in_d_and_locked(
 	pays_its_share: bool, feerate_per_kw: Option<u32>,
 ) -> (u64, u64) {
+	let round = signed_saved_in_d_and_locked_with(pays_its_share, feerate_per_kw, None).await;
+	(round.grown, round.share)
+}
+
+/// A round [`signed_saved_in_d_and_locked`] saw through: the channel's growth, the customer's
+/// share, its feerate, what it requested, the fee it owes, and what the purchase record says was
+/// sold.
+struct SignedRound {
+	grown: u64,
+	share: u64,
+	feerate: u32,
+	requested: u64,
+	fee_owed_msat: u64,
+	sold_sats: u64,
+}
+
+/// [`signed_saved_in_d_and_locked`], with the provider's lowest and highest feerates as percents
+/// of its estimate if given, and the round's figures.
+async fn signed_saved_in_d_and_locked_with(
+	pays_its_share: bool, feerate_per_kw: Option<u32>, feerate_percents: Option<(u16, u16)>,
+) -> SignedRound {
 	// A customer that can't pay from its balance: since G7 a 128 from one that can is refused
 	// (bLIP-36 line 184).
 	let (s, payment_hash, _, channel_id, floor, requested) =
-		offered_to_a_customer_that_cannot_pay(Some(true)).await;
+		offered_to_a_customer_that_cannot_pay_at(Some(true), feerate_percents).await;
 	let floor = feerate_per_kw.unwrap_or(floor);
 	let provider = s.provider.node_id();
 	let before = channel_value(&s.provider, &channel_id);
@@ -2077,8 +2130,9 @@ async fn signed_saved_in_d_and_locked(
 	}
 	wait_for(&s.payer, "its success", |e| matches!(e, Event::PaymentSuccessful { .. })).await;
 	until("the purchase paid", || purchase_state(&s.provider, txid) == "Paid").await;
+	let sold_sats = reported(&s.provider, txid).sold_sats;
 	s.stop();
-	(grown, share)
+	SignedRound { grown, share, feerate: floor, requested, fee_owed_msat, sold_sats }
 }
 
 /// bLIP-36 F9 (F9 design §4, §5; F8 item 11): while a purchase is open, the customer's next
@@ -3692,7 +3746,16 @@ async fn drain_customer_leaving(s: &Setup, leave_sats: u64) -> u64 {
 async fn offered_to_a_customer_that_cannot_pay(
 	policy: Option<bool>,
 ) -> (Setup, PaymentHash, InterceptId, ldk_node::lightning::ln::types::ChannelId, u32, u64) {
-	let s = setup_rate(true, true, false, None, None, Some(sale_rate())).await;
+	offered_to_a_customer_that_cannot_pay_at(policy, None).await
+}
+
+/// [`offered_to_a_customer_that_cannot_pay`], with the provider's lowest and highest feerates
+/// as percents of its estimate if given.
+async fn offered_to_a_customer_that_cannot_pay_at(
+	policy: Option<bool>, feerate_percents: Option<(u16, u16)>,
+) -> (Setup, PaymentHash, InterceptId, ldk_node::lightning::ln::types::ChannelId, u32, u64) {
+	let (min, max) = (feerate_percents.map(|p| p.0), feerate_percents.map(|p| p.1));
+	let s = setup_stores(true, true, false, None, None, Some(sale_rate()), false, max, min).await;
 	if let Some(sell) = policy {
 		s.provider.set_on_the_fly_funding_seller_policy(Arc::new(move |_| sell.into()));
 	}
@@ -3843,8 +3906,9 @@ async fn bought_with_headroom(
 }
 
 /// Whether the purchase record's `sold_sats` is what the seller asked rust-lightning to add,
-/// `added`. The contribution rust-lightning negotiates reads a sat above it here, with and
-/// without headroom alike (its rounding at coin selection), so one sat over is allowed.
+/// `added`. Never under it (ldk-node#160: BDK's fee is never under LDK's estimate). Over it by
+/// what BDK's fee exceeds LDK's estimate: 1 sat at the regtest's 253 sat/kw, with and without
+/// headroom alike, which these tests run at.
 fn sold_is(sold: u64, added: u64) -> bool {
 	(added..=added + 1).contains(&sold)
 }
@@ -4879,7 +4943,8 @@ async fn claim_only_wallet_and_seller(
 	Arc<std::sync::Mutex<Vec<ldk_node::OnTheFlyFundingRequest>>>,
 ) {
 	let mut s =
-		setup_stores(true, true, false, Some(logs), None, Some(sale_rate()), true, None).await;
+		setup_stores(true, true, false, Some(logs), None, Some(sale_rate()), true, None, None)
+			.await;
 	let sold = Arc::new(std::sync::Mutex::new(Vec::new()));
 	let seen = Arc::clone(&sold);
 	s.provider.set_on_the_fly_funding_seller_policy(Arc::new(move |request| {
@@ -5062,6 +5127,7 @@ async fn a_feerate_cancel_is_never_asked_again_at_the_same_bid() {
 		Some(sale_rate()),
 		false,
 		Some(100),
+		None,
 	)
 	.await;
 	let sold = Arc::new(std::sync::Mutex::new(Vec::new()));

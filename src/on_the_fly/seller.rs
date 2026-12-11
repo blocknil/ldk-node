@@ -179,6 +179,16 @@ pub(crate) fn sale_type(request: &RequestFunds, payment_hash: &PaymentHash) -> O
 	}
 }
 
+/// The type of the sale being signed, as [`sale_type`], if it sells at least what `request`
+/// asked for: never short (liquidity ads lets the seller add more than requested, never less).
+/// What our contribution adds is never under it, BDK's fee never being under LDK's estimate
+/// (ldk-node#160); this refuses our signature should that change.
+pub(crate) fn signed_sale_type(
+	request: &RequestFunds, payment_hash: &PaymentHash, sold_sats: u64,
+) -> Option<PaymentType> {
+	sale_type(request, payment_hash).filter(|_| sold_sats >= request.requested_sats)
+}
+
 /// bLIP-36 G7 (stage G design §10 G7): what the parts owe of a sale's `fee_msat`: all of it with
 /// 128; nothing with 130, whose fee the customer pays in the splice, so every part's share is 0
 /// and the relay sends `funding_fee { 0, txid }` (bLIP-36 lines 191, 219-221 and 251-253).
@@ -971,6 +981,20 @@ mod tests {
 		assert_eq!(sale_type(&request(150_000, t128_two), &HASH), None);
 		assert_eq!(sale_type(&request(150_000, t130_two), &HASH), None);
 		assert_eq!(sale_type(&request(150_000, PaymentDetails::FromChannelBalance), &HASH), None);
+	}
+
+	/// ldk-node#160: a sale is signed only if it sells at least what was requested; one sat
+	/// short is refused, of either type, and more than requested is signed.
+	#[test]
+	fn a_sale_short_of_the_request_is_not_signed() {
+		use PaymentType::{FromChannelBalanceForFutureHtlc as T130, FromFutureHtlc as T128};
+		for (request, sale_type) in [(request_128(150_000), T128), (request_130(150_000), T130)] {
+			assert_eq!(signed_sale_type(&request, &HASH, 150_000), Some(sale_type));
+			assert_eq!(signed_sale_type(&request, &HASH, 150_006), Some(sale_type));
+			assert_eq!(signed_sale_type(&request, &HASH, 149_999), None);
+			assert_eq!(signed_sale_type(&request, &HASH, 0), None);
+			assert_eq!(signed_sale_type(&request, &PaymentHash([2; 32]), 150_000), None);
+		}
 	}
 
 	/// G7 (stage G design §10 G7): with 130 the parts owe nothing, so every share is 0, and the

@@ -1147,6 +1147,20 @@ where
 					continue;
 				},
 			};
+			// What a contribution for `amount_sats` adds is what our coins leave after BDK's
+			// change, less LDK's fee estimate. BDK's fee comes out over it (ldk-node#160: 1, 2
+			// and 6 sats at 253, 506 and 2,530 sat/kw), so the sale is never short; were it, the
+			// buyer and our check before signing would refuse it.
+			log_debug!(
+				self.logger,
+				"Our contribution for {} sats at {} sat/kw: {} input(s), {} sats of change, LDK's fee {}, adds {}",
+				amount_sats,
+				floor,
+				contribution.inputs().len(),
+				contribution.change_output().map_or(0, |o| o.value.to_sat()),
+				contribution.estimated_fee().to_sat(),
+				contribution.net_value().to_sat(),
+			);
 			// The fee may rise to the ceiling, paid from the change: what we may spend at most
 			// must leave the anchor reserve (as `check_sufficient_onchain_funds_for_contribution`).
 			if crate::max_wallet_spend_sats(&contribution) > available_sats {

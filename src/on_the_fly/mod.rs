@@ -2939,12 +2939,10 @@ impl OnTheFly {
 			None => return self.refuse_to_sign(&channel_id, "no payment is negotiated there"),
 		};
 		let (request, sold_sats) = sold;
-		// 128, or (G7) 130, naming the hash alone.
-		let sale_type = seller::sale_type(&request, &key.1);
+		// 128, or (G7) 130, naming the hash alone, and never short (ldk-node#160).
+		let sale_type = seller::signed_sale_type(&request, &key.1, sold_sats);
 		let sale_type = match sale_type {
-			Some(sale_type) if key.0 == customer && sold_sats >= request.requested_sats => {
-				sale_type
-			},
+			Some(sale_type) if key.0 == customer => sale_type,
 			_ => {
 				log_error!(
 					self.logger,
