@@ -2032,10 +2032,9 @@ async fn the_sellers_fee_share_is_what_rust_lightning_charges_the_customer() {
 /// sale over by a few sats that grow with the feerate: here 1 sat at the regtest's 253 sat/kw, 2
 /// at 506 and 6 at 2,530 (one wallet input). Checked at those three lowest feerates: each round
 /// is built for what was requested and signed, sold at least that and at most 3 WU's fee and two
-/// roundings over, the
-/// channel grown by what was sold, and the customer's fee that of what it requested. Should
-/// either estimate change so that a contribution adds less, this goes red, and our check before
-/// signing refuses the short sale (`a_sale_short_of_the_request_is_not_signed`).
+/// roundings over, the channel grown by what was sold, and the customer's fee that of what it
+/// requested. Should either estimate change so that a contribution adds less, this goes red, and
+/// our check before signing refuses the short sale (`a_sale_short_of_the_request_is_not_signed`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sale_of_the_requested_amount_is_never_short_at_the_sellers_feerate() {
 	for percent in [100, 200, 1_000] {
@@ -2138,7 +2137,9 @@ async fn signed_saved_in_d_and_locked_with(
 	until("the purchase paid", || purchase_state(&s.provider, txid) == "Paid").await;
 	let sold_sats = reported(&s.provider, txid).sold_sats;
 	s.stop();
-	let added = shown.lock().unwrap()[0].added_sats;
+	let shown = shown.lock().unwrap();
+	assert_eq!(shown.len(), 1, "one request, one round");
+	let added = shown[0].added_sats;
 	SignedRound { grown, share, feerate: floor, requested, added, fee_owed_msat, sold_sats }
 }
 
