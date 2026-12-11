@@ -2636,6 +2636,15 @@ impl OnTheFly {
 		self: &Arc<Self>, customer: PublicKey, channel_id: ChannelId, request_id: [u8; 32],
 		payment_hashes: Vec<PaymentHash>, reason: Reason,
 	) {
+		if !reason.fails_the_hash() {
+			// Stage H (H8, A12): the hash stays offered and its round open (below), but if the
+			// round then ends with no sale, its line names this refusal, not the customer's giving
+			// up that follows (H7 scenario 9; Esra, 2026-12-11). Noted first, so that a refusal
+			// whose rust-lightning step or cancel fails is still counted.
+			for payment_hash in &payment_hashes {
+				self.records.note_provider_refused(&(customer, *payment_hash));
+			}
+		}
 		let context = match self.context.get() {
 			Some(context) => context,
 			None => return,
@@ -3645,6 +3654,29 @@ mod tests {
 
 	fn has_bit(features: &InitFeatures, bit: usize) -> bool {
 		features.le_flags().get(bit / 8).map_or(false, |byte| byte & (1 << (bit % 8)) != 0)
+	}
+
+	/// Stage H (H8, A12; H7 scenario 9): our seller's refusal that keeps the hash offered
+	/// (`Policy`, H9's too-many-unpaid rule) leaves the round open, and the line of its end, when
+	/// the customer then gives up, names the provider's refusal, not `refused_wallet`. Without
+	/// the note in `reject` the line says `refused_wallet` and H8 undercounts our refusals.
+	#[test]
+	fn a_policy_refusal_names_the_round_the_customer_then_gives_up() {
+		use super::store::{tests, RoundStart};
+		let (logger, lines) = tests::outcome_logger();
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger));
+		let key = (tests::customer(1), PaymentHash([1; 32]));
+		let round = RoundStart { phase_a: true, held_since: std::time::Instant::now() };
+		on_the_fly.records.add_offered_round(key, 1, tests::offered(1), Some(round)).unwrap();
+		on_the_fly.reject(key.0, ChannelId([5; 32]), [6; 32], vec![key.1], Reason::Policy);
+		// The round stays open: its part is still offered, and no line yet.
+		assert!(lines.lock().unwrap().is_empty());
+		let (run, connection) = (super::store::Run([1; 16]), Connection(1));
+		let offer_id = tests::offered(1).offer_id;
+		assert!(on_the_fly.records.end_refused(&key, 2, &offer_id, run, connection).is_some());
+		let got = lines.lock().unwrap().clone();
+		assert_eq!(got.len(), 1, "{got:?}");
+		assert!(got[0].starts_with("blip36 outcome=refused_provider type=- "), "{}", got[0]);
 	}
 
 	/// F9 checkpoint item 1 (review of #399, B2a): a record holding an outcome with no purchase
