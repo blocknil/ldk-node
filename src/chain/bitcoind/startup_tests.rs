@@ -29,7 +29,7 @@ use lightning_block_sync::{
 	BlockSourceResult,
 };
 
-use super::synchronize_chain_listeners;
+use super::{synced_tip_from_poll, synchronize_chain_listeners};
 use crate::builder::NodeBuilder;
 use crate::entropy::NodeEntropy;
 use crate::io::test_utils::InMemoryStore;
@@ -105,6 +105,75 @@ fn next_block(parent: &Block, txdata: Vec<Transaction>, time_offset: u32) -> Blo
 		block.header.nonce += 1;
 	}
 	block
+}
+
+/// A listener that takes every block and does nothing with it.
+struct NoopListener;
+
+impl Listen for NoopListener {
+	fn filtered_block_connected(
+		&self, _: &Header, _: &lightning::chain::transaction::TransactionData, _: u32,
+	) {
+	}
+	fn blocks_disconnected(&self, _: BlockLocator) {}
+}
+
+/// Upstream #1267 (Blocknil, Test): a poll that finds a better tip but can't connect its blocks,
+/// here because the block fetch fails, is a failed sync. Before #1267 it counted as success, and
+/// the sync timestamps were bumped while the node fell behind. A source whose fetch works then
+/// syncs to the same tip.
+#[test]
+fn poll_with_a_failing_block_fetch_is_a_failed_sync() {
+	let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+	runtime.block_on(async {
+		let logger = crate::logger::Logger::new_log_facade();
+		let genesis = genesis_block(Network::Testnet);
+		let block = next_block(&genesis, Vec::new(), 1);
+		let source_at = |fail_block_fetch: bool| {
+			let mut source = ForkedBlockSource::new(&genesis);
+			source.add_block(&block);
+			source.best_block = block.block_hash();
+			source.fail_block_fetch = fail_block_fetch;
+			source
+		};
+		let genesis_source = ForkedBlockSource::new(&genesis);
+		let start = lightning_block_sync::init::validate_best_block_header(&genesis_source)
+			.await
+			.unwrap();
+
+		let failing = source_at(true);
+		let mut spv = lightning_block_sync::SpvClient::new(
+			start,
+			lightning_block_sync::poll::ChainPoller::new(&failing, Network::Testnet),
+			lightning_block_sync::HeaderCache::new(),
+			&NoopListener,
+		);
+		let poll = spv.poll_best_tip().await;
+		match &poll {
+			Ok((lightning_block_sync::poll::ChainTip::Better(tip), false)) => {
+				assert_eq!(tip.block_hash, block.block_hash())
+			},
+			other => panic!("expected a better tip whose block wasn't connected, got {:?}", other),
+		}
+		assert_eq!(
+			synced_tip_from_poll(poll, std::time::SystemTime::now(), &logger),
+			Err(Error::TxSyncFailed),
+			"a tip whose blocks failed to connect must fail the sync",
+		);
+
+		let working = source_at(false);
+		let mut spv = lightning_block_sync::SpvClient::new(
+			start,
+			lightning_block_sync::poll::ChainPoller::new(&working, Network::Testnet),
+			lightning_block_sync::HeaderCache::new(),
+			&NoopListener,
+		);
+		let synced =
+			synced_tip_from_poll(spv.poll_best_tip().await, std::time::SystemTime::now(), &logger)
+				.unwrap()
+				.expect("the new tip");
+		assert_eq!(synced.block_hash, block.block_hash());
+	});
 }
 
 fn read_monitor(bytes: &[u8], keys: &KeysManager) -> ChannelMonitor<InMemorySigner> {

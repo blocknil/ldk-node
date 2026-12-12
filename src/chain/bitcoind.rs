@@ -62,6 +62,32 @@ type BitcoindSpvClient =
 #[cfg(test)]
 mod startup_tests;
 
+/// What a poll of the best tip means for a sync: the new tip if its blocks were connected, `None`
+/// if there was nothing new. A better tip whose blocks couldn't be connected (`(Better, false)`,
+/// e.g. a block fetch failed) is a failed sync, as a failed poll is (upstream #1267), so the sync
+/// timestamps aren't bumped while the node falls behind. Blocknil patch (Test, #1267): the match
+/// is #1267's, moved out of `poll_and_update_listeners_inner` so a test can drive it.
+fn synced_tip_from_poll(
+	poll: BlockSourceResult<(ChainTip, bool)>, polled_at: SystemTime, logger: &Logger,
+) -> Result<Option<ValidatedBlockHeader>, Error> {
+	match poll {
+		Ok((ChainTip::Better(tip), true)) => {
+			let elapsed_ms = polled_at.elapsed().map(|d| d.as_millis()).unwrap_or(0);
+			log_trace!(logger, "Finished polling best tip in {}ms", elapsed_ms);
+			Ok(Some(tip))
+		},
+		Ok((ChainTip::Better(tip), false)) => {
+			log_error!(logger, "Failed to sync to new chain tip at height {}", tip.height);
+			Err(Error::TxSyncFailed)
+		},
+		Ok(_) => Ok(None),
+		Err(e) => {
+			log_error!(logger, "Failed to poll for chain data: {:?}", e);
+			Err(Error::TxSyncFailed)
+		},
+	}
+}
+
 /// Replays chain data to one restored monitor before aggregate polling begins.
 struct ChannelMonitorListener<'a> {
 	channel_id: ChannelId,
@@ -517,21 +543,9 @@ impl BitcoindChainSource {
 		let spv_client = spv_client_lock.as_mut().expect("initialized above");
 
 		let now = SystemTime::now();
-		match spv_client.poll_best_tip().await {
-			Ok((ChainTip::Better(tip), true)) => {
-				let elapsed_ms = now.elapsed().map(|d| d.as_millis()).unwrap_or(0);
-				log_trace!(self.logger, "Finished polling best tip in {}ms", elapsed_ms);
-				*self.latest_chain_tip.write().expect("lock") = Some(tip);
-			},
-			Ok((ChainTip::Better(tip), false)) => {
-				log_error!(self.logger, "Failed to sync to new chain tip at height {}", tip.height);
-				return Err(Error::TxSyncFailed);
-			},
-			Ok(_) => {},
-			Err(e) => {
-				log_error!(self.logger, "Failed to poll for chain data: {:?}", e);
-				return Err(Error::TxSyncFailed);
-			},
+		let poll = spv_client.poll_best_tip().await;
+		if let Some(tip) = synced_tip_from_poll(poll, now, &*self.logger)? {
+			*self.latest_chain_tip.write().expect("lock") = Some(tip);
 		}
 		drop(spv_client_lock);
 
