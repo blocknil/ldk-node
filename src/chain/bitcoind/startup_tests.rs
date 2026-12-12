@@ -151,7 +151,7 @@ fn poll_with_a_failing_block_fetch_is_a_failed_sync() {
 		let poll = spv.poll_best_tip().await;
 		match &poll {
 			Ok((lightning_block_sync::poll::ChainTip::Better(tip), false)) => {
-				assert_eq!(tip.block_hash, block.block_hash())
+				assert_eq!(tip.header.block_hash(), block.block_hash())
 			},
 			other => panic!("expected a better tip whose block wasn't connected, got {:?}", other),
 		}
@@ -172,7 +172,7 @@ fn poll_with_a_failing_block_fetch_is_a_failed_sync() {
 			synced_tip_from_poll(spv.poll_best_tip().await, std::time::SystemTime::now(), &logger)
 				.unwrap()
 				.expect("the new tip");
-		assert_eq!(synced.block_hash, block.block_hash());
+		assert_eq!(synced.header.block_hash(), block.block_hash());
 	});
 }
 
