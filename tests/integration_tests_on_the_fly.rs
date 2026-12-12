@@ -5251,6 +5251,9 @@ async fn a_feerate_cancel_is_never_asked_again_at_the_same_bid() {
 	assert_eq!(cancels_received(&s), 1, "{:?}", cancel_reasons(&s));
 	assert!(cancel_reasons(&s)[0].contains("feerate out of bounds"), "{:?}", cancel_reasons(&s));
 	assert!(sold.lock().unwrap().is_empty(), "rejected before the policy");
+	// Fix (#447, option E): the seller counted its own refusal, by reason.
+	let rejections = s.provider.on_the_fly_rejections();
+	assert_eq!(rejections.get("feerate"), Some(&1), "{rejections:?}");
 	assert_eq!(logs.count("Asked our provider for"), 1, "one ask: {:#?}", logs.lines());
 	assert!(logs.contains("was cancelled for its feerate"), "{:#?}", logs.lines());
 	assert!(!logs.contains("The wallet's deadline ran out"), "refused, not left to the deadline");

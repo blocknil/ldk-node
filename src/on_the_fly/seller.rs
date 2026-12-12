@@ -413,6 +413,31 @@ impl Reason {
 		)
 	}
 
+	/// Blocknil patch (Fix #447, option E): the reason's name in our own counts of refusals
+	/// (`Node::on_the_fly_rejections`), snake case, as the provider's `/v1/settings`
+	/// `on_the_fly.refused` names its policy's (none of those names is one of these).
+	pub(crate) fn name(self) -> &'static str {
+		match self {
+			Reason::PaymentType => "payment_type",
+			Reason::Rate => "rate",
+			Reason::TheirContribution => "their_contribution",
+			Reason::NotOneHash => "not_one_hash",
+			Reason::NotOffered => "not_offered",
+			Reason::NotHeld => "not_held",
+			Reason::Expiring => "expiring",
+			Reason::RequestTooSmall => "request_too_small",
+			Reason::CantPayFee => "cant_pay_fee",
+			Reason::CanPayFromBalance => "can_pay_from_balance",
+			Reason::CantPayFromBalance => "cant_pay_from_balance",
+			Reason::NotCured => "not_cured",
+			Reason::Busy => "busy",
+			Reason::Feerate => "feerate",
+			Reason::OpenPurchase => "open_purchase",
+			Reason::Policy => "policy",
+			Reason::NoCoins => "no_coins",
+		}
+	}
+
 	/// The `reason` of `cancel_on_the_fly_funding`: short ASCII, as eclair sends.
 	pub(crate) fn text(self) -> &'static str {
 		match self {
