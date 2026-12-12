@@ -13195,3 +13195,24 @@ async fn an_invoice_for_another_network_is_refused() {
 	);
 	node.stop().unwrap();
 }
+
+/// Blocknil patch (bitcoin-wallet#446, review of #447 N3): an Esplora node reads the mempool's
+/// fee histogram from a real electrs at its fee update, and its channel-funding estimate on an
+/// empty regtest mempool is at most the relay floor (253 sat/kwu). Regtest's electrs has no fee
+/// estimates, so the estimate is Esplora's 1 sat/vB fallback (250) with or without the cap: this
+/// checks the wiring (the histogram read, no "not capped" fallback), and the unit test
+/// `esplora_estimates_are_capped_by_the_mempool_for_what_can_wait` the cap itself.
+#[test]
+fn an_esplora_fee_update_reads_the_mempool_and_funds_at_the_floor_on_an_empty_mempool() {
+	let (_bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let logs = Arc::new(CollectingLogWriter::new());
+	let mut config = random_config();
+	config.log_writer = TestLogWriter::Custom(logs.clone());
+	let node = setup_node(&TestChainSource::Esplora(&electrsd), config);
+	let funding = node.channel_funding_fee_rate().to_sat_per_kwu();
+	assert!(funding <= 253, "{}", funding);
+	assert!(logs.contains("Mempool histogram for fee estimates"), "{:#?}", logs.lines());
+	assert!(!logs.contains("fee estimates are not capped"), "{:#?}", logs.lines());
+	println!("channel funding on an empty regtest mempool: {} sat/kwu", funding);
+	node.stop().unwrap();
+}
