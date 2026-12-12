@@ -1217,6 +1217,16 @@ impl OnTheFly {
 		rejections.iter().map(|(name, count)| (name.to_string(), *count)).collect()
 	}
 
+	/// bLIP-34 (#447, B3): the funding feerate range (min, max, sat/kw) our provider recommends
+	/// now, if it sent one on its current connection and the range is usable (floor at least
+	/// 253, min not above max): what the wallet's own opens and splices keep to.
+	pub(crate) fn provider_funding_range(&self) -> Option<(u32, u32)> {
+		let provider = self.fee_provider.get().and_then(|p| *p.read().expect("lock"))?;
+		let (min, max) = self.provider_recommendation(&provider)?.funding_feerate_range?;
+		let floor = lightning::chain::chaininterface::FEERATE_FLOOR_SATS_PER_KW;
+		(min >= floor && min <= max).then_some((min, max))
+	}
+
 	/// bLIP-34 4/4: payments refused because our provider recommended no feerate in time.
 	pub(crate) fn refused_without_feerates(&self) -> u64 {
 		self.refused_without_feerates.load(std::sync::atomic::Ordering::Acquire)
@@ -4209,6 +4219,31 @@ mod tests {
 		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
 		assert_ne!(on_the_fly.connection(&peer(1)), Some(connection));
 		assert_eq!(on_the_fly.provider_recommendation(&peer(1)), None);
+	}
+
+	/// #447, B3: the funding range the wallet's own opens and splices keep to is our provider's,
+	/// from its current connection; another peer's isn't ours, and a range under the relay floor
+	/// isn't usable.
+	#[test]
+	fn the_providers_funding_range_is_its_current_recommendations() {
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
+		let provider = Arc::new(RwLock::new(None));
+		on_the_fly.set_fee_provider(Arc::clone(&provider));
+		for p in [peer(1), peer(2)] {
+			on_the_fly.peer_connected(p, &with_bit(Some(561)));
+		}
+		let keep = |p: PublicKey, msg| {
+			let connection = on_the_fly.connection(&p).unwrap();
+			assert!(on_the_fly.keep_recommendation(Some(ChainHash::REGTEST), p, connection, msg));
+		};
+		keep(peer(2), recommendation(ChainHash::REGTEST, 2_000));
+		assert_eq!(on_the_fly.provider_funding_range(), None, "no provider yet");
+		*provider.write().unwrap() = Some(peer(1));
+		assert_eq!(on_the_fly.provider_funding_range(), None, "another peer's isn't ours");
+		keep(peer(1), recommendation(ChainHash::REGTEST, 1_000));
+		assert_eq!(on_the_fly.provider_funding_range(), Some((1_000, 3_000)));
+		keep(peer(1), recommendation(ChainHash::REGTEST, 200));
+		assert_eq!(on_the_fly.provider_funding_range(), None, "under the floor");
 	}
 
 	/// Review of #447, N1: a seller sends its recommendation on connect to a peer that set

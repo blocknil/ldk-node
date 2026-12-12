@@ -2794,6 +2794,14 @@ impl Node {
 		self.on_the_fly.refused_without_feerates()
 	}
 
+	/// Blocknil patch (bLIP-34, #447 B3): the funding feerate range, (min, max) in sat/kw, our
+	/// provider (`set_fee_provider`) recommends now in `recommended_feerates`, if it sent a usable
+	/// one on its current connection. bLIP-34's receiver "SHOULD NOT" fund outside it, so the
+	/// application keeps its own channel opens and splices with the provider inside it.
+	pub fn provider_funding_feerate_range(&self) -> Option<(u32, u32)> {
+		self.on_the_fly.provider_funding_range()
+	}
+
 	/// The fee rate ldk-node would pay for a channel funding transaction right now. A caller
 	/// choosing coins for [`Node::splice_in_with_inputs`] can use it, so that its coins cover what
 	/// the splice will cost.
