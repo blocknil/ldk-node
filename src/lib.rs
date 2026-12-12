@@ -4350,6 +4350,13 @@ impl Node {
 		self.on_the_fly.test_hold_asks(hold);
 	}
 
+	/// bLIP-34 (#447, review N4): as a wallet, bids `sat_per_kw` in place of its provider's
+	/// recommendation (`None`: the recommendation again), so a test can bid outside a seller's
+	/// range when the seller has no test hooks.
+	pub fn blip36_test_bid_at(&self, sat_per_kw: Option<u32>) {
+		self.on_the_fly.test_bid_at(sat_per_kw);
+	}
+
 	/// bLIP-34 (#447, review B2): while `nothing`, the wallet's 5 s tick asks for no round, so
 	/// only a recommendation's wake can ask.
 	pub fn blip36_test_tick_asks_nothing(&self, nothing: bool) {
