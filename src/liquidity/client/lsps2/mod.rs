@@ -79,6 +79,10 @@ const LEASE_NEGOTIATION_MAX_ATTEMPTS: usize = 3;
 enum LeaseNegotiationError {
 	Local(Error),
 	Rejected(LSPSResponseError),
+	/// Blocknil (#448): every offer the LSPs made expires before the lease would have to end.
+	/// Asking again gets the same lifetimes, so this isn't retried. It is what a cache refill
+	/// gets from an LSP whose offers are shorter than [`MIN_CACHED_LEASE_REMAINING_SECS`].
+	OffersExpireTooSoon,
 }
 
 impl LeaseNegotiationError {
@@ -87,6 +91,7 @@ impl LeaseNegotiationError {
 			Self::Local(error) => *error == Error::LiquidityRequestFailed,
 			// bLIP-52: INVALID_OPENING_FEE_PARAMS. Fetch fresh parameters before buying again.
 			Self::Rejected(error) => error.code == 201,
+			Self::OffersExpireTooSoon => false,
 		}
 	}
 }
@@ -102,6 +107,7 @@ impl From<LeaseNegotiationError> for Error {
 		match error {
 			LeaseNegotiationError::Local(error) => error,
 			LeaseNegotiationError::Rejected(_) => Self::LiquidityRequestFailed,
+			LeaseNegotiationError::OffersExpireTooSoon => Self::LiquidityRequestFailed,
 		}
 	}
 }
@@ -112,6 +118,9 @@ impl std::fmt::Display for LeaseNegotiationError {
 			Self::Local(error) => error.fmt(f),
 			Self::Rejected(error) => {
 				write!(f, "LSPS2 request rejected ({}): {}", error.code, error.message)
+			},
+			Self::OffersExpireTooSoon => {
+				write!(f, "every LSPS2 offer expires before the requested lease would end")
 			},
 		}
 	}
@@ -152,6 +161,22 @@ fn opening_fee_params_valid_for(params: &LSPS2OpeningFeeParams, min_remaining_se
 	};
 	let now = now_secs();
 	valid_until > now && valid_until.saturating_sub(now) >= min_remaining_secs
+}
+
+/// Blocknil (#448): fails with [`LeaseNegotiationError::OffersExpireTooSoon`] when the LSPs made
+/// offers and every one expires too soon for `min_remaining_secs`, so the caller stops there
+/// rather than asking for offers again. No offers at all, or any long enough, passes.
+fn check_offers_outlive(
+	offers: &[(LspConfig, LSPS2FeeResponse)], min_remaining_secs: u64,
+) -> Result<(), LeaseNegotiationError> {
+	let mut menu =
+		offers.iter().flat_map(|(_, resp)| resp.opening_fee_params_menu.iter()).peekable();
+	if menu.peek().is_some()
+		&& menu.all(|params| !opening_fee_params_valid_for(params, min_remaining_secs))
+	{
+		return Err(LeaseNegotiationError::OffersExpireTooSoon);
+	}
+	Ok(())
 }
 
 async fn try_lease_candidates<T, K, R, KF, AF, Fut>(
@@ -487,7 +512,7 @@ where
 	async fn negotiate_fixed_lease(
 		self: &Arc<Self>, amount_msat: u64, min_remaining_secs: u64,
 		connection_manager: &Arc<ConnectionManager<L>>,
-	) -> Result<(PaymentLease, u64, LspConfig), Error> {
+	) -> Result<(PaymentLease, u64, LspConfig), LeaseNegotiationError> {
 		let mut attempt = 1;
 		loop {
 			let result = self
@@ -503,7 +528,7 @@ where
 					);
 					attempt += 1;
 				},
-				result => return result.map_err(Error::from),
+				result => return result,
 			}
 		}
 	}
@@ -513,6 +538,10 @@ where
 		connection_manager: &Arc<ConnectionManager<L>>,
 	) -> Result<(PaymentLease, u64, LspConfig), LeaseNegotiationError> {
 		let all_offers = self.gather_lsps2_offers(connection_manager).await?;
+		check_offers_outlive(&all_offers, min_remaining_secs).map_err(|error| {
+			log_debug!(self.logger, "Every LSP's JIT offer expires before the requested invoice");
+			error
+		})?;
 		let mut candidates = all_offers
 			.into_iter()
 			.flat_map(|(lsp, resp)| {
@@ -631,7 +660,7 @@ where
 	async fn negotiate_variable_lease(
 		self: &Arc<Self>, amount_msat: Option<u64>, min_remaining_secs: u64,
 		connection_manager: &Arc<ConnectionManager<L>>,
-	) -> Result<(PaymentLease, u64, LspConfig), Error> {
+	) -> Result<(PaymentLease, u64, LspConfig), LeaseNegotiationError> {
 		let mut attempt = 1;
 		loop {
 			let result = self
@@ -647,7 +676,7 @@ where
 					);
 					attempt += 1;
 				},
-				result => return result.map_err(Error::from),
+				result => return result,
 			}
 		}
 	}
@@ -657,6 +686,10 @@ where
 		connection_manager: &Arc<ConnectionManager<L>>,
 	) -> Result<(PaymentLease, u64, LspConfig), LeaseNegotiationError> {
 		let all_offers = self.gather_lsps2_offers(connection_manager).await?;
+		check_offers_outlive(&all_offers, min_remaining_secs).map_err(|error| {
+			log_debug!(self.logger, "Every LSP's JIT offer expires before the requested invoice");
+			error
+		})?;
 		let mut rejected_for_fee = false;
 		let mut candidates = all_offers
 			.into_iter()
@@ -782,10 +815,10 @@ where
 		) {
 			return Ok(());
 		}
-		let (lease, _, _) = self
+		let negotiation = self
 			.negotiate_fixed_lease(amount_msat, MIN_CACHED_LEASE_REMAINING_SECS, connection_manager)
-			.await?;
-		self.store_cached_lease(lease).await
+			.await;
+		self.store_refilled_lease(negotiation).await
 	}
 
 	async fn cache_variable_lease(
@@ -807,10 +840,30 @@ where
 		{
 			return Ok(());
 		}
-		let (lease, _, _) = self
+		let negotiation = self
 			.negotiate_variable_lease(None, MIN_CACHED_LEASE_REMAINING_SECS, connection_manager)
-			.await?;
-		self.store_cached_lease(lease).await
+			.await;
+		self.store_refilled_lease(negotiation).await
+	}
+
+	/// Stores a refill's lease. Blocknil (#448): an LSP whose offers are too short to cache is
+	/// not a failure: it only means invoices negotiate their lease when asked for, so it is
+	/// logged once at debug, not as a failed refill.
+	async fn store_refilled_lease(
+		&self, negotiation: Result<(PaymentLease, u64, LspConfig), LeaseNegotiationError>,
+	) -> Result<(), Error> {
+		match negotiation {
+			Ok((lease, _, _)) => self.store_cached_lease(lease).await,
+			Err(LeaseNegotiationError::OffersExpireTooSoon) => {
+				log_debug!(
+					self.logger,
+					"Not caching an LSPS2 payment lease: every LSP offer expires within {}s",
+					MIN_CACHED_LEASE_REMAINING_SECS
+				);
+				Ok(())
+			},
+			Err(error) => Err(error.into()),
+		}
 	}
 
 	async fn store_cached_lease(&self, lease: PaymentLease) -> Result<(), Error> {
@@ -1700,9 +1753,9 @@ mod tests {
 				tokio::time::timeout(Duration::from_secs(1), async {
 					let negotiation = async {
 						if fixed_amount {
-							client.negotiate_fixed_lease(1_000, 3_600, &node.connection_manager).await
+							client.negotiate_fixed_lease(1_000, 3_600, &node.connection_manager).await.map_err(Error::from)
 						} else {
-							client.negotiate_variable_lease(Some(1_000), 3_600, &node.connection_manager).await
+							client.negotiate_variable_lease(Some(1_000), 3_600, &node.connection_manager).await.map_err(Error::from)
 						}
 					};
 					let rejections = async {
@@ -1727,6 +1780,77 @@ mod tests {
 				}).await.expect("rejected fee queries must finish without waiting for request timeouts");
 				assert_eq!(rejection_count, 1);
 				assert!(client.pending_lsps2_fee_requests.lock().unwrap().is_empty());
+			}
+		});
+	}
+
+	/// Blocknil (#448): an LSP whose offers live 2 h 15 min (our provider's) can never fill the
+	/// lease cache, which wants a day. A refill asks for offers once, buys nothing, caches nothing
+	/// and isn't a failure; before, it asked three times and failed.
+	#[test]
+	fn refill_asks_once_when_every_offer_expires_too_soon() {
+		let (node, node_id) = rejection_test_node();
+		let client = node.liquidity_source.lsps2_client();
+		let short_params = || LSPS2OpeningFeeParams {
+			min_fee_msat: 1,
+			proportional: 1,
+			valid_until: (chrono::Utc::now() + chrono::Duration::minutes(2 * 60 + 15))
+				.to_rfc3339()
+				.parse()
+				.unwrap(),
+			min_lifetime: 1,
+			max_client_to_self_delay: 1,
+			min_payment_size_msat: 1,
+			max_payment_size_msat: 1_000_000,
+			promise: String::new(),
+		};
+		node.runtime.block_on(async {
+			for fixed_amount in [true, false] {
+				let mut fee_queries = 0;
+				let result = tokio::time::timeout(Duration::from_secs(1), async {
+					let refill = async {
+						if fixed_amount {
+							client.cache_fixed_lease(1_000, &node.connection_manager).await
+						} else {
+							client.cache_variable_lease(&node.connection_manager).await
+						}
+					};
+					let responses = async {
+						loop {
+							assert!(
+								client.pending_buy_requests.lock().unwrap().is_empty(),
+								"nothing is bought on offers that expire too soon"
+							);
+							let request_id = client
+								.pending_lsps2_fee_requests
+								.lock()
+								.unwrap()
+								.keys()
+								.next()
+								.cloned();
+							if let Some(request_id) = request_id {
+								fee_queries += 1;
+								client
+									.handle_event(LSPS2ClientEvent::OpeningParametersReady {
+										request_id,
+										counterparty_node_id: node_id,
+										opening_fee_params_menu: vec![short_params()],
+									})
+									.await;
+							}
+							tokio::task::yield_now().await;
+						}
+					};
+					tokio::select! {
+						result = refill => result,
+						_ = responses => unreachable!(),
+					}
+				})
+				.await
+				.expect("the refill must finish without waiting for request timeouts");
+				assert_eq!(result, Ok(()), "offers too short to cache don't fail the refill");
+				assert_eq!(fee_queries, 1, "asking again gets the same lifetimes");
+				assert!(client.lease_store.list_filter(|_| true).await.is_empty());
 			}
 		});
 	}
@@ -2072,6 +2196,7 @@ mod tests {
 									&node.connection_manager,
 								)
 								.await
+								.map_err(Error::from)
 						} else {
 							client
 								.negotiate_variable_lease(
@@ -2080,6 +2205,7 @@ mod tests {
 									&node.connection_manager,
 								)
 								.await
+								.map_err(Error::from)
 						}
 					};
 					let responses = async {
