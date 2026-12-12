@@ -344,6 +344,9 @@ pub(crate) struct OnTheFly {
 	/// bLIP-34 4/4: the wallet's side: the last `recommended_feerates` from its provider, with the
 	/// connection it came on; gone with that connection. What the wallet bids.
 	provider_feerates: Mutex<Option<(PublicKey, Connection, msgs::RecommendedFeerates)>>,
+	/// Fix (#447, option E): our own refusals as a seller since we started, by
+	/// [`seller::Reason::name`]; the policy's "no" is not one (the application counts it).
+	rejections: Mutex<std::collections::BTreeMap<&'static str, u64>>,
 	/// bLIP-34 4/4: how many payments were refused for want of a recommendation
 	/// (`Node::on_the_fly_refused_without_feerates`), so the application can say why.
 	refused_without_feerates: std::sync::atomic::AtomicU64,
@@ -545,6 +548,7 @@ impl OnTheFly {
 			seller_policy: RwLock::new(None),
 			recommended: Mutex::new(recommended::Recommendations::default()),
 			provider_feerates: Mutex::new(None),
+			rejections: Mutex::new(std::collections::BTreeMap::new()),
 			refused_without_feerates: std::sync::atomic::AtomicU64::new(0),
 			#[cfg(feature = "blip36-test-peer")]
 			test_funding_estimate: Mutex::new(None),
@@ -1145,6 +1149,12 @@ impl OnTheFly {
 		let connection = self.connection(provider)?;
 		let kept = *self.provider_feerates.lock().expect("lock");
 		kept.filter(|(peer, on, _)| peer == provider && *on == connection).map(|(_, _, r)| r)
+	}
+
+	/// Fix (#447, option E): our own refusals as a seller since we started, by reason name.
+	pub(crate) fn rejections(&self) -> std::collections::BTreeMap<String, u64> {
+		let rejections = self.rejections.lock().expect("lock");
+		rejections.iter().map(|(name, count)| (name.to_string(), *count)).collect()
 	}
 
 	/// bLIP-34 4/4: payments refused because our provider recommended no feerate in time.
@@ -2875,6 +2885,13 @@ impl OnTheFly {
 		self: &Arc<Self>, customer: PublicKey, channel_id: ChannelId, request_id: [u8; 32],
 		payment_hashes: Vec<PaymentHash>, reason: Reason,
 	) {
+		// Fix (#447, option E): every refusal of ours passes here (`reject`, `abandon`,
+		// `reject_ended`), one per request. The policy's "no" (and, with it, no bounds or no
+		// context, which mean nothing to sell) is the application's to count: its own policy
+		// said it (H8 saw an empty `refused` while ldk-node cancelled two bids for their feerate).
+		if reason != Reason::Policy {
+			*self.rejections.lock().expect("lock").entry(reason.name()).or_insert(0) += 1;
+		}
 		let context = match self.context.get() {
 			Some(context) => context,
 			None => return,
@@ -3925,6 +3942,23 @@ mod tests {
 		let got = lines.lock().unwrap().clone();
 		assert_eq!(got.len(), 1, "{got:?}");
 		assert!(got[0].starts_with("blip36 outcome=refused_provider type=- "), "{}", got[0]);
+	}
+
+	/// Fix (#447, option E): our own refusals are counted by reason, one per request; the
+	/// policy's "no" is not (the application counts it). Red without the count: nothing is.
+	#[test]
+	fn our_refusals_are_counted_by_reason_but_the_policys_no_is_not() {
+		let (logger, _) = super::store::tests::outcome_logger();
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger));
+		let customer = super::store::tests::customer(1);
+		let (channel_id, hash) = (ChannelId([5; 32]), PaymentHash([1; 32]));
+		on_the_fly.reject(customer, channel_id, [6; 32], vec![hash], Reason::Policy);
+		assert!(on_the_fly.rejections().is_empty(), "the policy's no isn't ours");
+		on_the_fly.reject(customer, channel_id, [7; 32], vec![hash], Reason::Feerate);
+		on_the_fly.abandon(customer, channel_id, [8; 32], hash, Reason::NoCoins);
+		on_the_fly.reject(customer, channel_id, [9; 32], vec![hash, hash], Reason::Feerate);
+		let counted: Vec<(String, u64)> = on_the_fly.rejections().into_iter().collect();
+		assert_eq!(counted, vec![("feerate".to_string(), 2), ("no_coins".to_string(), 1)]);
 	}
 
 	/// ldk-node#168: a request whose round ended while our coins were chosen (here the timer,
