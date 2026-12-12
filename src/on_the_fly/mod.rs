@@ -377,6 +377,11 @@ pub(crate) struct OnTheFly {
 	/// as gathered, and the wallet's deadline alone ends them.
 	#[cfg(feature = "blip36-test-peer")]
 	test_hold_asks: std::sync::atomic::AtomicBool,
+	/// Test only (`blip36-test-peer`, review of #447 N4): a bid (sat/kw) the wallet makes in
+	/// place of its provider's recommendation, so a test can bid outside the seller's range
+	/// against a seller with no test hooks (the provider binary).
+	#[cfg(feature = "blip36-test-peer")]
+	test_bid: Mutex<Option<u32>>,
 	/// Test only (`blip36-test-peer`, review B2): while set, the 5 s tick asks for no round, so
 	/// only the wake a recommendation brings can ask.
 	#[cfg(feature = "blip36-test-peer")]
@@ -574,6 +579,8 @@ impl OnTheFly {
 			test_quiet_recommendations: std::sync::atomic::AtomicBool::new(false),
 			#[cfg(feature = "blip36-test-peer")]
 			test_hold_asks: std::sync::atomic::AtomicBool::new(false),
+			#[cfg(feature = "blip36-test-peer")]
+			test_bid: Mutex::new(None),
 			#[cfg(feature = "blip36-test-peer")]
 			test_tick_asks_nothing: std::sync::atomic::AtomicBool::new(false),
 			#[cfg(feature = "blip36-test-peer")]
@@ -1430,6 +1437,8 @@ impl OnTheFly {
 				return self.refuse_payment(&payment_hash, |o| o.busy_failure());
 			},
 		};
+		#[cfg(feature = "blip36-test-peer")]
+		let feerate_per_kw = self.test_bid.lock().expect("lock").unwrap_or(feerate_per_kw);
 		let feerate = bitcoin::FeeRate::from_sat_per_kwu(feerate_per_kw as u64);
 		// bLIP-36 2/2: after a cancel for our feerate, never the same bid again (the seller's
 		// recommendation moves only at its next fee update), and on a claim-only node one new
@@ -3720,6 +3729,10 @@ impl OnTheFly {
 
 	pub(crate) fn test_hold_asks(&self, hold: bool) {
 		self.test_hold_asks.store(hold, std::sync::atomic::Ordering::Release);
+	}
+
+	pub(crate) fn test_bid_at(&self, sat_per_kw: Option<u32>) {
+		*self.test_bid.lock().expect("lock") = sat_per_kw;
 	}
 
 	pub(crate) fn test_tick_asks_nothing(&self, nothing: bool) {
