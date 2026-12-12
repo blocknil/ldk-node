@@ -22,6 +22,8 @@
 //! two of H8's three closed-app receives failed (bitcoin-wallet#447; infra
 //! `docs/notes/blip36-447-feerate-floor-design.md`). With bLIP-34 the buyer bids the seller's figure.
 
+use std::time::{Duration, Instant};
+
 use bitcoin::constants::ChainHash;
 
 use super::msgs::RecommendedFeerates;
@@ -47,11 +49,13 @@ pub(crate) fn recommendation(
 
 /// The recommendation we send now, and the one before it. bLIP-34 3/4 takes a bid inside either
 /// (as eclair keeps its previous one: a customer may be bidding from it while the new one is on
-/// its way).
+/// its way), the previous one only for a while after the change ([`Self::bounds_for`]).
 #[derive(Debug, Default)]
 pub(crate) struct Recommendations {
 	current: Option<RecommendedFeerates>,
 	previous: Option<RecommendedFeerates>,
+	/// When `current` replaced `previous`.
+	changed_at: Option<Instant>,
 }
 
 impl Recommendations {
@@ -61,27 +65,40 @@ impl Recommendations {
 	}
 
 	/// Makes `next` the current recommendation, the current one the previous, if `next` differs
-	/// from it. Whether it did: then it is sent to every customer connected.
-	pub(crate) fn update(&mut self, next: RecommendedFeerates) -> bool {
+	/// from it, at `now`. Whether it did: then it is sent to every customer connected.
+	pub(crate) fn update(&mut self, next: RecommendedFeerates, now: Instant) -> bool {
 		if self.current == Some(next) {
 			return false;
 		}
 		self.previous = self.current.replace(next);
+		self.changed_at = Some(now);
 		true
 	}
-	/// bLIP-34 3/4: the bounds item 10 checks `bid` against: the current recommendation's range if
-	/// it takes the bid, else the previous one's if it does (bLIP-34: the sender "SHOULD accept
-	/// feerates that are inside the ranges it advertised"; eclair keeps its previous one for a peer
-	/// bidding from it while the new one is on its way, `fundingFeerateOk`), else the current
-	/// range, which then refuses it. `None` before the first recommendation.
-	pub(crate) fn bounds_for(&self, bid: u32) -> Option<(u32, u32)> {
+
+	/// bLIP-34 3/4: the bounds item 10 checks `bid` against at `now`: the current
+	/// recommendation's range if it takes the bid, else the previous one's if it does and the
+	/// change is at most `previous_for` old, else the current range, which then refuses it.
+	/// `None` before the first recommendation.
+	///
+	/// bLIP-34: the sender "SHOULD accept feerates that are inside the ranges it advertised".
+	/// eclair keeps its previous one for a peer bidding from it while the new one is on its way
+	/// (`fundingFeerateOk`), one fee update old. Ours changes only at a fee-cache update, so the
+	/// next change could be hours away: the previous range is taken for one fee-cache interval
+	/// after the change (`previous_for`), long enough for the new one to reach a customer, and
+	/// no longer (review of #447, N2).
+	pub(crate) fn bounds_for(
+		&self, bid: u32, now: Instant, previous_for: Duration,
+	) -> Option<(u32, u32)> {
 		let range = |r: &Option<RecommendedFeerates>| r.and_then(|r| r.funding_feerate_range);
 		let takes = |r: (u32, u32)| (r.0..=r.1).contains(&bid);
 		let current = range(&self.current)?;
 		if takes(current) {
 			return Some(current);
 		}
-		Some(range(&self.previous).filter(|&previous| takes(previous)).unwrap_or(current))
+		let recent =
+			self.changed_at.map_or(false, |at| now.saturating_duration_since(at) <= previous_for);
+		let previous = range(&self.previous).filter(|&previous| recent && takes(previous));
+		Some(previous.unwrap_or(current))
 	}
 }
 
@@ -107,19 +124,22 @@ mod tests {
 		assert_eq!(floored.funding_feerate_per_kw, 253);
 	}
 
+	const INTERVAL: Duration = Duration::from_secs(600);
+
 	#[test]
 	fn an_update_moves_the_current_to_previous_only_when_it_changes() {
+		let now = Instant::now();
 		let mut recommendations = Recommendations::default();
 		assert_eq!(recommendations.current(), None);
-		assert!(recommendations.update(at(707)), "the first is a change");
-		assert!(!recommendations.update(at(707)), "the same again is not");
+		assert!(recommendations.update(at(707), now), "the first is a change");
+		assert!(!recommendations.update(at(707), now), "the same again is not");
 		assert_eq!((recommendations.current, recommendations.previous), (Some(at(707)), None));
-		assert!(recommendations.update(at(253)));
+		assert!(recommendations.update(at(253), now));
 		assert_eq!(
 			(recommendations.current, recommendations.previous),
 			(Some(at(253)), Some(at(707)))
 		);
-		assert!(recommendations.update(at(937)));
+		assert!(recommendations.update(at(937), now));
 		assert_eq!(
 			(recommendations.current, recommendations.previous),
 			(Some(at(937)), Some(at(253)))
@@ -128,18 +148,41 @@ mod tests {
 
 	#[test]
 	fn a_bid_in_the_current_or_the_previous_range_is_taken_with_that_range() {
+		let now = Instant::now();
+		let bounds = |r: &Recommendations, bid| r.bounds_for(bid, now, INTERVAL);
 		let mut recommendations = Recommendations::default();
-		assert_eq!(recommendations.bounds_for(707), None, "nothing recommended yet");
-		recommendations.update(at(707));
-		assert_eq!(recommendations.bounds_for(884), Some((707, 2121)));
-		recommendations.update(at(1_000));
+		assert_eq!(bounds(&recommendations, 707), None, "nothing recommended yet");
+		recommendations.update(at(707), now);
+		assert_eq!(bounds(&recommendations, 884), Some((707, 2121)));
+		recommendations.update(at(1_000), now);
 		// The bid from the 707 recommendation, while 1,000 was on its way: the previous range.
-		assert_eq!(recommendations.bounds_for(884), Some((707, 2121)));
-		assert_eq!(recommendations.bounds_for(1_200), Some((1_000, 3_000)), "the current first");
+		assert_eq!(bounds(&recommendations, 884), Some((707, 2121)));
+		assert_eq!(bounds(&recommendations, 1_200), Some((1_000, 3_000)), "the current first");
 		// Taken by neither: the current range, which refuses it.
-		assert_eq!(recommendations.bounds_for(600), Some((1_000, 3_000)));
-		recommendations.update(at(2_500));
+		assert_eq!(bounds(&recommendations, 600), Some((1_000, 3_000)));
+		recommendations.update(at(2_500), now);
 		// Two recommendations on, 884 is in neither.
-		assert_eq!(recommendations.bounds_for(884), Some((2_500, 7_500)));
+		assert_eq!(bounds(&recommendations, 884), Some((2_500, 7_500)));
+	}
+
+	/// Review of #447, N2: the previous range takes a bid for one fee-cache interval after the
+	/// change, to its last instant, and not after, though no new change came. Red without the
+	/// age check: the 707 bid was still taken an hour on.
+	#[test]
+	fn the_previous_range_takes_a_bid_only_for_one_interval_after_the_change() {
+		let changed = Instant::now();
+		let mut recommendations = Recommendations::default();
+		recommendations.update(at(707), changed);
+		recommendations.update(at(1_000), changed);
+		let at_age = |age: Duration| recommendations.bounds_for(884, changed + age, INTERVAL);
+		assert_eq!(at_age(Duration::ZERO), Some((707, 2121)));
+		assert_eq!(at_age(INTERVAL), Some((707, 2121)), "to its last instant");
+		assert_eq!(at_age(INTERVAL + Duration::from_millis(1)), Some((1_000, 3_000)));
+		assert_eq!(at_age(Duration::from_secs(3_600)), Some((1_000, 3_000)), "an hour on");
+		// The current range is never aged out.
+		assert_eq!(
+			recommendations.bounds_for(1_200, changed + Duration::from_secs(3_600), INTERVAL),
+			Some((1_000, 3_000))
+		);
 	}
 }

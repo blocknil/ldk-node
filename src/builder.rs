@@ -2719,6 +2719,7 @@ fn build_with_store_internal(
 		fee_estimator: Arc::clone(&fee_estimator),
 		our_rates: will_fund_rates(&config).map(|rates| rates.funding_rates).unwrap_or_default(),
 		claim_only: config.claim_only,
+		fee_update_interval: fee_update_interval(chain_data_source_config),
 	});
 	// Blocknil patch (bLIP-36 3/8): bLIP-36's held records, after the `ChannelManager` is read so
 	// a part rust-lightning still holds is known, whatever the config. An unreadable record, or
@@ -3561,5 +3562,36 @@ mod tests {
 		assert!(rates.payment_types.supports(PaymentType::FromFutureHtlc));
 		assert!(rates.payment_types.supports(PaymentType::FromChannelBalanceForFutureHtlc));
 		assert!(!rates.payment_types.supports(PaymentType::FromChannelBalance));
+	}
+}
+
+/// Blocknil patch (bLIP-34 3/4, review of #447 N2): how often the chain source configured
+/// updates its fee estimates: Esplora's and Electrum's background fee-cache interval, bitcoind's
+/// refresh, or the default without a chain source or a background sync.
+fn fee_update_interval(
+	chain_data_source_config: Option<&ChainDataSourceConfig>,
+) -> std::time::Duration {
+	use std::time::Duration;
+	let background = |b: Option<&crate::config::BackgroundSyncConfig>| {
+		Duration::from_secs(
+			b.map_or(crate::config::DEFAULT_FEE_RATE_CACHE_UPDATE_INTERVAL_SECS, |b| {
+				b.fee_rate_cache_update_interval_secs
+			}),
+		)
+	};
+	match chain_data_source_config {
+		#[cfg(feature = "chain-esplora")]
+		Some(ChainDataSourceConfig::Esplora { sync_config, .. }) => {
+			background(sync_config.clone().unwrap_or_default().background_sync_config.as_ref())
+		},
+		#[cfg(feature = "chain-electrum")]
+		Some(ChainDataSourceConfig::Electrum { sync_config, .. }) => {
+			background(sync_config.clone().unwrap_or_default().background_sync_config.as_ref())
+		},
+		#[cfg(feature = "chain-bitcoind")]
+		Some(ChainDataSourceConfig::Bitcoind { .. }) => {
+			Duration::from_secs(crate::chain::bitcoind::FEE_RATE_REFRESH_INTERVAL_SECS)
+		},
+		_ => background(None),
 	}
 }

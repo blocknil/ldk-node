@@ -206,6 +206,9 @@ pub(crate) struct Context {
 	/// bLIP-36 1/2: `Config::claim_only`. A claim-only node has no chain source, so its funding
 	/// estimate comes from the application ([`OnTheFly::set_claim_only_feerate`]).
 	pub(crate) claim_only: bool,
+	/// bLIP-34 3/4 (review of #447, N2): how often our chain source updates its fee estimates,
+	/// so how long a previous recommendation's range still takes a bid after it changed.
+	pub(crate) fee_update_interval: Duration,
 }
 
 /// bLIP-36 5/7 (F12, design §10 J): the dust limit a wallet's balance must keep after it pays its
@@ -2486,7 +2489,9 @@ impl OnTheFly {
 	/// that takes it, current or previous ([`recommended::Recommendations::bounds_for`]); before
 	/// any recommendation, our bounds now ([`Self::feerate_bounds`]), as before bLIP-34.
 	pub(crate) fn sale_bounds(&self, bid: u32) -> Option<(u32, u32)> {
-		let recommended = self.recommended.lock().expect("lock").bounds_for(bid);
+		let previous_for = self.context.get().map_or(Duration::ZERO, |c| c.fee_update_interval);
+		let recommended =
+			self.recommended.lock().expect("lock").bounds_for(bid, Instant::now(), previous_for);
 		recommended.or_else(|| self.feerate_bounds())
 	}
 
@@ -2534,7 +2539,7 @@ impl OnTheFly {
 	fn current_recommendation(&self) -> Option<msgs::RecommendedFeerates> {
 		let mut recommended = self.recommended.lock().expect("lock");
 		if recommended.current().is_none() {
-			recommended.update(self.our_recommendation()?);
+			recommended.update(self.our_recommendation()?, Instant::now());
 		}
 		recommended.current()
 	}
@@ -2545,7 +2550,7 @@ impl OnTheFly {
 	/// doesn't say, and only bLIP-36 customers bid from it).
 	pub(crate) fn recommend_tick(&self) {
 		let Some(next) = self.our_recommendation() else { return };
-		if !self.recommended.lock().expect("lock").update(next) {
+		if !self.recommended.lock().expect("lock").update(next, Instant::now()) {
 			return;
 		}
 		#[cfg(feature = "blip36-test-peer")]
