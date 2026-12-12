@@ -54,7 +54,7 @@ const CHAIN_POLLING_INTERVAL_SECS: u64 = 2;
 const CHAIN_POLLING_TIMEOUT_SECS: u64 = 10;
 // Bitcoin Core's mempool-based fee estimation can change estimates between blocks, so we also
 // refresh fee rate estimates periodically rather than only on new blocks.
-const FEE_RATE_REFRESH_INTERVAL_SECS: u64 = 30;
+pub(crate) const FEE_RATE_REFRESH_INTERVAL_SECS: u64 = 30;
 
 type BitcoindSpvClient =
 	SpvClient<ChainPoller<Arc<BitcoindClient>, BitcoindClient>, Arc<ChainListener>>;
