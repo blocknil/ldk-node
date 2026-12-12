@@ -14,7 +14,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use bitcoin::secp256k1::PublicKey;
-use bitcoin::{FeeRate, Txid};
+use bitcoin::Txid;
 use lightning::ln::liquidity_ads::{fees, FundingRate, PaymentType, WillFundRates};
 
 use super::payment_type::Refusal;
@@ -90,49 +90,61 @@ pub(crate) enum NoAsk {
 	Stop,
 }
 
-/// The wallet's bid for the splice's feerate: 1.25 times its own funding estimate, so a small
-/// difference from the provider's own estimate (its floor) isn't a rejection (stage F design
-/// §10 D).
-pub(crate) fn bid_feerate(estimate: FeeRate) -> FeeRate {
-	let kwu = estimate.to_sat_per_kwu();
-	FeeRate::from_sat_per_kwu(kwu.saturating_add(kwu.div_ceil(4)))
-}
+/// Blocknil patch (bLIP-34 4/4): how long a round waits for its provider's
+/// `recommended_feerates`, counted from when it was first ready to ask. The provider sends one on
+/// each connection, before its offers, so a round normally finds it there; this is the backstop
+/// for a provider that sent none. Past it the round is refused (`temporary_node_failure`), never
+/// bid from an estimate of our own. 5 s, as the wait for the application's estimate before
+/// bLIP-34. Checked on the asks (the 5 s tick and the events that ask, a recommendation
+/// arriving among them).
+pub(crate) const RECOMMENDATION_WAIT: Duration = Duration::from_secs(5);
 
-/// Blocknil patch (bLIP-36 1/2): how long a claim-only node's round waits for the application's
-/// funding estimate ([`crate::Node::set_channel_funding_fee_rate`]), counted from when the round
-/// was first ready to ask. 5 s: the wallet's fetch is capped at 3 s, plus 2 s of margin. Past it
-/// the round is refused as with no estimate, never left to hang: the wallet sets a value (an
-/// estimate or none) within its cap in the usual case, so this is the backstop. It is checked on
-/// the asks (the 5 s tick and the events that ask), so a refusal comes at the first ask at or
-/// past it: 5 to 10 s after the round was first ready, inside the extension's 20 s run.
-pub(crate) const CLAIM_ONLY_FEERATE_WAIT: Duration = Duration::from_secs(5);
-
-/// What a claim-only node's ask does with its funding estimate ([`claim_only_feerate_step`]).
+/// What an ask bids, from its provider's latest recommendation ([`recommended_bid`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FeerateStep {
-	/// Bid from the estimate in the cache.
-	Bid,
-	/// Not yet: the round stays waiting, and the application is told it is needed.
+pub(crate) enum RecommendedBid {
+	/// Bid this, per 1000 weight units.
+	Bid(u32),
+	/// Not yet: no recommendation, and the round hasn't waited [`RECOMMENDATION_WAIT`].
 	Wait,
-	/// Refuse the payment (`temporary_node_failure`): no estimate, or none within the wait.
-	Refuse,
+	/// Refuse the payment (`temporary_node_failure`), for this reason.
+	Refuse(&'static str),
 }
 
-/// Blocknil patch (bLIP-36 1/2): on a claim-only node, whether a round that has waited `waited`
-/// bids, waits or is refused, the estimate being `state`. A claim-only
-/// node has no chain source, so without the application's estimate it would bid LDK's fallback
-/// (1000 sat/kw, ×1.25), which a seller bounding the feerate by its own estimate cancels: that
-/// bid is never sent.
-pub(crate) fn claim_only_feerate_step(
-	state: crate::fee_estimator::ClaimOnlyFeerate, waited: Duration, wait: Duration,
-) -> FeerateStep {
-	use crate::fee_estimator::ClaimOnlyFeerate;
-	match state {
-		ClaimOnlyFeerate::Rate(_) => FeerateStep::Bid,
-		ClaimOnlyFeerate::NoEstimate => FeerateStep::Refuse,
-		ClaimOnlyFeerate::Unset if waited >= wait => FeerateStep::Refuse,
-		ClaimOnlyFeerate::Unset => FeerateStep::Wait,
+/// Blocknil patch (bLIP-34 4/4): the wallet's bid for the splice's feerate is its provider's
+/// recommended `funding_feerate_per_kw`, exactly (bitcoin-wallet#447; Esra, 2026-12-12, option
+/// A-1). It replaces 1.25 times our own estimate, which a seller bounding the feerate by its own
+/// estimate cancelled whenever the two differed by more (two of H8's three closed-app receives).
+/// bLIP-34's receiver "SHOULD NOT send ... `splice_init` ... using feerates that are outside of
+/// the advertised ranges": a recommendation outside its own `funding_feerate_range`, or under
+/// the relay floor (253), isn't bid (a seller sending one is broken). Nothing caps a high one
+/// but the payment's fee limit (bLIP-36: a fee too high MUST fail; option A-1, no cap of ours).
+/// With none, the round waits up to `wait`, then is refused.
+///
+/// Divergence from bLIP-34 (approved, "not now": Esra, 2026-12-12; bitcoin-wallet docs/specs.md):
+/// the recommendation's `commitment_feerate_per_kw` and `commitment_feerate_range` are read but
+/// not used. A wallet that funded its own channel sends `update_fee` from its own estimate, and
+/// rust-lightning has no hook to hold it inside the provider's commitment range. The provider
+/// checks only a lower bound on a peer's `update_fee`, so nothing fails meanwhile; the change is
+/// a follow-up issue.
+pub(crate) fn recommended_bid(
+	recommended: Option<super::msgs::RecommendedFeerates>, waited: Duration, wait: Duration,
+) -> RecommendedBid {
+	use lightning::chain::chaininterface::FEERATE_FLOOR_SATS_PER_KW;
+	let Some(recommended) = recommended else {
+		return if waited >= wait {
+			RecommendedBid::Refuse("no feerate recommended by our provider")
+		} else {
+			RecommendedBid::Wait
+		};
+	};
+	let bid = recommended.funding_feerate_per_kw;
+	if bid < FEERATE_FLOOR_SATS_PER_KW {
+		return RecommendedBid::Refuse("our provider recommends a feerate under the relay floor");
 	}
+	if recommended.funding_feerate_range.is_some_and(|(min, max)| !(min..=max).contains(&bid)) {
+		return RecommendedBid::Refuse("our provider recommends a feerate outside its own range");
+	}
+	RecommendedBid::Bid(bid)
 }
 
 /// Blocknil patch (bLIP-36 2/2): whether a round whose ask was cancelled for its feerate
@@ -142,22 +154,14 @@ pub(crate) fn claim_only_feerate_step(
 /// about 1 ms after the first was cancelled). `cancelled_bid`: the bid last cancelled for its
 /// feerate; `cancels`: how many of the round's asks were; `asks`: its counted asks.
 /// - Never at the bid cancelled, nor past [`MAX_ASKS`].
-/// - A claim-only node (no chain source) gets one new estimate from the application after its
-///   first such cancel (the caller sets it back to `Unset`); a second such cancel refuses.
-/// - A node with a chain source asks again only at another bid, after a fee update.
+/// - A claim-only node asks again once only (a second such cancel refuses), at its provider's
+///   next recommendation (bLIP-34 4/4: before it, the application's next estimate).
+/// - A node with a chain source asks again only at another bid, its provider's next
+///   recommendation.
 pub(crate) fn may_ask_after_feerate_cancel(
 	cancelled_bid: u32, cancels: u8, asks: u8, bid: u32, claim_only: bool,
 ) -> bool {
 	bid != cancelled_bid && asks < MAX_ASKS && !(claim_only && cancels >= 2)
-}
-
-/// Blocknil patch (bLIP-36 2/2): whether a claim-only node asks the application for a new
-/// estimate after a cancel for its feerate (back to `Unset`): on the round's first such cancel
-/// (`cancels_before` 0), and only with an ask left (`asks` counted, under [`MAX_ASKS`]); a fetch
-/// for a round that can't ask again would only delay its refusal (review of d7dea420, F5). A
-/// second such cancel refuses ([`may_ask_after_feerate_cancel`]) without asking for anything.
-pub(crate) fn refetch_after_feerate_cancel(claim_only: bool, cancels_before: u8, asks: u8) -> bool {
-	claim_only && cancels_before == 0 && asks < MAX_ASKS
 }
 
 /// Whether an invoice whose payment expires at `expiry_secs` (from the payment secret; `None`
@@ -363,8 +367,8 @@ struct Round {
 	asked_type: Option<PaymentType>,
 	/// The provider cancelled the ask in flight for our balance ([`Refusal::Cancelled`]).
 	cancelled_for_balance: bool,
-	/// bLIP-36 1/2: on a claim-only node, when the round was first ready to ask with no funding
-	/// estimate given ([`CLAIM_ONLY_FEERATE_WAIT`] counts from here).
+	/// bLIP-36 1/2, since bLIP-34 4/4: when the round was first ready to ask, the time its wait for
+	/// a recommendation from its provider counts from ([`RECOMMENDATION_WAIT`]).
 	feerate_wait_since: Option<Instant>,
 	/// bLIP-36 2/2: the bid of the ask in flight, sat/kw. Read only by the end of a counted ask
 	/// ([`Self::end`]), so a hand-in refused before it counted leaves it to the next ask.
@@ -443,18 +447,9 @@ impl Rounds {
 		r.feerate_cancels.map(|(bid, n)| (bid, n, r.asks))
 	}
 
-	/// bLIP-36 2/2: the claim-only wait starts again for every round: the node's estimate went
-	/// back to `Unset` after a feerate cancel, and it is node-wide, so a round that began waiting
-	/// earlier waits for the new estimate too rather than being refused at once without the
-	/// application asked (review of d7dea420, F4).
-	pub(crate) fn restart_feerate_waits(&self) {
-		for r in self.rounds.lock().expect("lock").values_mut() {
-			r.feerate_wait_since = None;
-		}
-	}
-
-	/// bLIP-36 1/2: when the round for `payment_hash` began waiting for a funding estimate; `now`
-	/// if this is its first wait. `None` if there is no such round.
+	/// bLIP-36 1/2: when the round for `payment_hash` was first ready to ask (since bLIP-34 4/4,
+	/// what its wait for a recommendation counts from); `now` if this is its first ask. `None` if
+	/// there is no such round.
 	pub(crate) fn feerate_wait_since(
 		&self, payment_hash: &PaymentHash, now: Instant,
 	) -> Option<Instant> {
@@ -819,31 +814,49 @@ mod tests {
 
 	const T128: &[PaymentType] = &[PaymentType::FromFutureHtlc];
 
+	fn recommendation(
+		bid: u32, range: Option<(u32, u32)>,
+	) -> super::super::msgs::RecommendedFeerates {
+		super::super::msgs::RecommendedFeerates {
+			chain_hash: bitcoin::constants::ChainHash::REGTEST,
+			funding_feerate_per_kw: bid,
+			commitment_feerate_per_kw: 253,
+			funding_feerate_range: range,
+			commitment_feerate_range: None,
+		}
+	}
+
+	/// bLIP-34 4/4 (#447): the bid is the provider's figure, exactly: receive 3's 937 had the
+	/// seller's estimate above it; now the seller's own figure is bid, whatever ours.
 	#[test]
-	fn a_claim_only_round_bids_from_a_rate_refuses_without_one_and_waits_until_the_bound() {
-		use crate::fee_estimator::ClaimOnlyFeerate;
-		let wait = CLAIM_ONLY_FEERATE_WAIT;
+	fn the_bid_is_the_providers_recommendation_and_none_waits_then_refuses() {
+		let wait = RECOMMENDATION_WAIT;
 		let zero = Duration::ZERO;
-		assert_eq!(wait, Duration::from_secs(5), "the wallet's 3 s fetch cap plus 2 s");
-		let rate = ClaimOnlyFeerate::Rate(FeeRate::from_sat_per_kwu(253));
-		// A rate set before the bound is used, at any time.
-		assert_eq!(claim_only_feerate_step(rate, zero, wait), FeerateStep::Bid);
-		assert_eq!(claim_only_feerate_step(rate, wait * 2, wait), FeerateStep::Bid);
-		// No estimate: refused at once.
-		let none = ClaimOnlyFeerate::NoEstimate;
-		assert_eq!(claim_only_feerate_step(none, zero, wait), FeerateStep::Refuse);
-		// Nothing given: waits until the bound, not before; refused at it.
-		let unset = ClaimOnlyFeerate::Unset;
-		assert_eq!(claim_only_feerate_step(unset, zero, wait), FeerateStep::Wait);
+		assert_eq!(wait, Duration::from_secs(5));
+		let r = recommendation(1_172, Some((1_172, 3_516)));
+		assert_eq!(recommended_bid(Some(r), zero, wait), RecommendedBid::Bid(1_172));
+		assert_eq!(recommended_bid(Some(r), wait * 2, wait), RecommendedBid::Bid(1_172));
+		let no_range = recommendation(253, None);
+		assert_eq!(recommended_bid(Some(no_range), zero, wait), RecommendedBid::Bid(253));
+		// None: waits until the bound, not before; refused at it.
+		assert_eq!(recommended_bid(None, zero, wait), RecommendedBid::Wait);
 		let just_before = wait - Duration::from_millis(1);
-		assert_eq!(claim_only_feerate_step(unset, just_before, wait), FeerateStep::Wait);
-		assert_eq!(claim_only_feerate_step(unset, wait, wait), FeerateStep::Refuse);
+		assert_eq!(recommended_bid(None, just_before, wait), RecommendedBid::Wait);
+		assert!(matches!(recommended_bid(None, wait, wait), RecommendedBid::Refuse(_)));
 	}
 
 	#[test]
-	fn an_estimate_of_253_bids_317_not_the_fallbacks_1250() {
-		assert_eq!(bid_feerate(FeeRate::from_sat_per_kwu(253)).to_sat_per_kwu(), 317);
-		assert_eq!(bid_feerate(FeeRate::from_sat_per_kwu(1000)).to_sat_per_kwu(), 1250);
+	fn a_recommendation_outside_its_own_range_or_under_the_floor_is_not_bid() {
+		let outside = recommendation(5_000, Some((1_000, 3_000)));
+		assert!(matches!(
+			recommended_bid(Some(outside), Duration::ZERO, RECOMMENDATION_WAIT),
+			RecommendedBid::Refuse(_)
+		));
+		let under = recommendation(200, None);
+		assert!(matches!(
+			recommended_bid(Some(under), Duration::ZERO, RECOMMENDATION_WAIT),
+			RecommendedBid::Refuse(_)
+		));
 	}
 
 	#[test]
@@ -928,12 +941,6 @@ mod tests {
 		let r = rates(vec![rate(1, 1_000_000, 0, 0)], T128);
 		let ask = plan(Some(&r), 150_000_000, 200_000_000, 0, 253).unwrap();
 		assert_eq!((ask.requested_sats, ask.min_funding_sats), (150_000, 1));
-	}
-
-	#[test]
-	fn the_bid_is_a_quarter_above_the_estimate_rounded_up() {
-		assert_eq!(bid_feerate(FeeRate::from_sat_per_kwu(253)).to_sat_per_kwu(), 317);
-		assert_eq!(bid_feerate(FeeRate::from_sat_per_kwu(1000)).to_sat_per_kwu(), 1250);
 	}
 
 	#[test]
@@ -1365,32 +1372,6 @@ mod tests {
 		rounds.cancelled(&CH, &[h(1)], false, true);
 		rounds.negotiation_failed(&CH, Ended::Over, Refusal::Interrupted, &[]);
 		assert_eq!(rounds.feerate_cancelled(&h(1)), Some((1250, 1, 1)));
-	}
-
-	/// Review of d7dea420, F1 and F5: a claim-only node asks for a new estimate after its first
-	/// feerate cancel only, and only with an ask left; never on a node with a chain source.
-	#[test]
-	fn a_claim_only_node_refetches_once_and_only_with_an_ask_left() {
-		assert!(refetch_after_feerate_cancel(true, 0, 1), "the first cancel, an ask left");
-		assert!(!refetch_after_feerate_cancel(true, 1, 1), "a second cancel");
-		assert!(!refetch_after_feerate_cancel(true, 0, MAX_ASKS), "no ask left");
-		assert!(!refetch_after_feerate_cancel(false, 0, 1), "a chain source");
-	}
-
-	/// Review of d7dea420, F4 and F8: going back to `Unset` restarts every round's wait, not only
-	/// the cancelled one's: a round that began waiting earlier counts again from its next wait.
-	#[test]
-	fn going_back_to_unset_restarts_every_rounds_wait() {
-		let rounds = Rounds::new();
-		let t0 = Instant::now();
-		let later = t0 + Duration::from_secs(8);
-		rounds.handed(h(1), node(1));
-		rounds.handed(h(2), node(2));
-		assert_eq!(rounds.feerate_wait_since(&h(1), t0), Some(t0));
-		assert_eq!(rounds.feerate_wait_since(&h(2), t0), Some(t0));
-		rounds.restart_feerate_waits();
-		assert_eq!(rounds.feerate_wait_since(&h(1), later), Some(later));
-		assert_eq!(rounds.feerate_wait_since(&h(2), later), Some(later), "the other round too");
 	}
 
 	#[test]

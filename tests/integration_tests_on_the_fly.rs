@@ -4986,18 +4986,20 @@ async fn the_purchases_api_shows_a_held_part_until_the_margin_fails_it() {
 	s.stop();
 }
 
-// bLIP-36 1/2: a claim-only wallet's funding estimate. The notification extension starts the
-// wallet's node claim-only: no chain source, so no fee estimate. Its bid used to be LDK's fallback
-// (1000 sat/kw, ×1.25 = 1250), which a seller bounding the feerate by its own estimate (1 to 3×,
-// 253 on regtest) cancels at once (H7 run 5). Now the application gives the estimate
-// (`Node::set_channel_funding_fee_rate`), and until it does a purchase waits, at most
-// `CLAIM_ONLY_FEERATE_WAIT` (5 s).
+// bLIP-34 4/4 (#447): the wallet's bid is its provider's `recommended_feerates`. The notification
+// extension starts the wallet's node claim-only (no chain source, so no estimate of its own); a
+// node with a chain source has one, but a seller bounding the feerate by its own estimate
+// cancelled a bid made from it whenever the two differed (H8, #447). Both now bid the
+// recommendation exactly; with none, a purchase waits `RECOMMENDATION_WAIT` (5 s), then is
+// refused. (Before 4/4: bLIP-36 1/2's application estimate, `set_channel_funding_fee_rate`, ×1.25.)
 
 /// [`wallet_and_seller`] with the customer rebuilt claim-only on its store after the setup, as
 /// the extension starts it, and `invoices` of 150,000 sats made by the app before it closed.
-/// Its provider and policy are set again, as the extension's start sets them.
+/// Its provider and policy are set again, as the extension's start sets them. `recommend`: false
+/// has the seller recommend nothing (`blip36_test_stop_recommending`) before the customer is
+/// rebuilt, so it connects to none.
 async fn claim_only_wallet_and_seller(
-	sell: bool, logs: Arc<CollectingLogWriter>, invoices: usize,
+	sell: bool, logs: Arc<CollectingLogWriter>, invoices: usize, recommend: bool,
 ) -> (
 	Setup,
 	Vec<Bolt11Invoice>,
@@ -5015,6 +5017,9 @@ async fn claim_only_wallet_and_seller(
 	}));
 	let invoices = (0..invoices).map(|_| s.invoice(150_000_000)).collect();
 	s.customer.stop().unwrap();
+	if !recommend {
+		s.provider.blip36_test_stop_recommending(true);
+	}
 	let mut config = s.customer_config.clone();
 	config.node_config.claim_only = true;
 	s.customer = setup_node(&TestChainSource::Esplora(&s.electrsd), config);
@@ -5032,9 +5037,27 @@ async fn claim_only_wallet_and_seller(
 	(s, invoices, sold, asked)
 }
 
-/// The wallet's bid for an estimate of `kwu` sat/kw: ×1.25, rounded up (`bid_feerate`).
-fn bid_for(kwu: u32) -> u32 {
-	kwu + kwu.div_ceil(4)
+/// Polls every millisecond (not [`until`]'s 50 ms) until `check`, then holds the customer's asks
+/// at once: a round cancelled for its feerate asks again on its next tick (up to 5 s later), and
+/// a test that must send a new recommendation first holds it before then.
+async fn hold_asks_once(s: &Setup, what: &str, check: impl Fn() -> bool) {
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+	while !check() {
+		assert!(tokio::time::Instant::now() < deadline, "timed out waiting for {}", what);
+		tokio::time::sleep(Duration::from_millis(1)).await;
+	}
+	s.customer.blip36_test_hold_asks(true);
+}
+
+/// The seller's estimate moves twice, to `kwu` less 100 and then `kwu`, without its customers
+/// being told (its recommendations quiet): a bid from the recommendation they had is in neither
+/// its current range nor its previous one (3/4), and is cancelled for its feerate, as with fee
+/// updates the customer hadn't heard of. Its next recommendations stay quiet until
+/// `blip36_test_quiet_recommendations(false)`.
+fn seller_moves_silently_to(s: &Setup, kwu: u32) {
+	s.provider.blip36_test_quiet_recommendations(true);
+	s.provider.blip36_test_set_funding_estimate(Some(kwu - 100));
+	s.provider.blip36_test_set_funding_estimate(Some(kwu));
 }
 
 /// bLIP-36 1/2: only a claim-only node takes its funding estimate from the application; a node
@@ -5053,130 +5076,149 @@ async fn a_node_that_isnt_claim_only_refuses_a_funding_estimate() {
 	node.stop().unwrap();
 }
 
-/// bLIP-36 1/2: a claim-only wallet with a payment to buy room for asks nothing while it has no
-/// estimate, says it needs one, and bids from the estimate it is given (×1.25), which the seller
-/// takes: the purchase is signed. Red before: it bid the fallback's 1250 and was cancelled.
+/// bLIP-34 4/4: a claim-only wallet bids exactly its provider's recommendation (1,500 sat/kw here,
+/// against the chain's 253), never asking the application for an estimate, and the seller takes
+/// it: the purchase is signed. Red without 4/4: the wallet waited for an application estimate
+/// that never came, and refused the payment after 5 s.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_claim_only_wallet_waits_for_its_estimate_and_bids_from_it() {
+async fn a_claim_only_wallet_bids_its_providers_recommendation_and_is_signed() {
 	let logs = Arc::new(CollectingLogWriter::new());
-	let (s, invoices, sold, asked) = claim_only_wallet_and_seller(true, Arc::clone(&logs), 1).await;
-	let (floor, ceiling) = s.provider.blip36_test_seller_feerate_bounds().unwrap();
-	assert!(!s.customer.needs_channel_funding_fee_rate(), "nothing to buy yet");
+	let (s, invoices, sold, asked) =
+		claim_only_wallet_and_seller(true, Arc::clone(&logs), 1, true).await;
+	s.provider.blip36_test_set_funding_estimate(Some(1_500));
+	until("the recommendation", || {
+		recommendations_received(&s.customer).iter().any(|(funding, _)| *funding == 1_500)
+	})
+	.await;
 	s.payer.bolt11_payment().send(&invoices[0], None).unwrap();
-	until("the wallet needs an estimate", || s.customer.needs_channel_funding_fee_rate()).await;
-	// The wait began; its clock an hour back, far from the bound: a refusal here would be the
-	// wait failing, not the bound.
-	s.customer.blip36_test_move_feerate_clock(-3_600_000);
-	// A tick and more: still nothing asked, nothing refused.
-	tokio::time::sleep(Duration::from_secs(6)).await;
-	assert!(sold.lock().unwrap().is_empty(), "no bid without an estimate");
-	assert!(asked.lock().unwrap().is_empty());
-	assert!(refusals_received(&s).is_empty());
-	s.customer
-		.set_channel_funding_fee_rate(Some(bitcoin::FeeRate::from_sat_per_kwu(floor as u64)))
-		.unwrap();
-	assert!(!s.customer.needs_channel_funding_fee_rate());
 	until("the purchase signed", || {
 		s.provider.blip36_test_purchases().iter().any(|p| p.3 == "Signed")
 	})
 	.await;
+	assert!(!s.customer.needs_channel_funding_fee_rate(), "no estimate asked of the application");
 	let sold = sold.lock().unwrap().clone();
 	let asked = asked.lock().unwrap().clone();
 	assert_eq!(sold.len(), 1, "{sold:?}");
-	assert_eq!(asked[0].feerate_per_kw, bid_for(floor), "the estimate given, ×1.25");
-	assert_eq!(sold[0].funding_feerate_per_kw, bid_for(floor));
-	assert!((floor..=ceiling).contains(&bid_for(floor)));
+	assert_eq!(asked[0].feerate_per_kw, 1_500, "the recommendation, exactly");
+	assert_eq!(sold[0].funding_feerate_per_kw, 1_500);
 	assert!(cancel_reasons(&s).is_empty(), "{:?}", cancel_reasons(&s));
+	assert_eq!(s.customer.on_the_fly_refused_without_feerates(), 0);
 	s.stop();
 }
 
-/// bLIP-36 1/2: a claim-only wallet whose application has no estimate (`None`) refuses the
-/// payment at once (`temporary_node_failure`), asking nothing; the part fails back.
+/// bLIP-34 4/4, #447 itself: a wallet with a chain source (its estimate 253 on regtest) whose
+/// seller's estimate is 1,500 bids the seller's recommendation, and is signed. Red without 4/4:
+/// it bid 1.25 times its own estimate (317), under the seller's floors (1,400 and 1,500), and was
+/// cancelled for its feerate, as two of H8's three closed-app receives were.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_claim_only_wallet_without_an_estimate_refuses_at_once() {
+async fn a_wallet_whose_estimate_differs_from_its_sellers_bids_the_recommendation() {
 	let logs = Arc::new(CollectingLogWriter::new());
-	let (s, invoices, sold, asked) = claim_only_wallet_and_seller(true, Arc::clone(&logs), 1).await;
-	s.customer.set_channel_funding_fee_rate(None).unwrap();
-	let payment_hash = invoices[0].payment_hash();
-	s.payer.bolt11_payment().send(&invoices[0], None).unwrap();
-	wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
-	assert!(sold.lock().unwrap().is_empty() && asked.lock().unwrap().is_empty());
-	assert_eq!(refusals_received(&s).len(), 1);
-	assert!(logs.contains("no funding estimate (NoEstimate)"), "{:#?}", logs.lines());
-	assert!(s.customer.blip36_test_open_offers(payment_hash).is_empty());
-	assert!(!s.customer.needs_channel_funding_fee_rate());
+	let s = setup_stores(
+		true,
+		true,
+		false,
+		Some(Arc::clone(&logs)),
+		None,
+		Some(sale_rate()),
+		false,
+		None,
+		None,
+	)
+	.await;
+	s.provider.set_on_the_fly_funding_seller_policy(Arc::new(|_| true.into()));
+	s.customer.set_fee_provider(Some(s.provider.node_id()));
+	s.customer
+		.set_on_the_fly_funding_policy(Some(Arc::new(|_: &ldk_node::OnTheFlyFundingRequest| true)));
+	// Two fee updates, so that neither the seller's current recommendation nor its previous one
+	// (3/4) is the chain's 253: a bid made from the wallet's own estimate is out of both.
+	s.provider.blip36_test_set_funding_estimate(Some(1_400));
+	s.provider.blip36_test_set_funding_estimate(Some(1_500));
+	until("the recommendation", || {
+		recommendations_received(&s.customer).iter().any(|(funding, _)| *funding == 1_500)
+	})
+	.await;
+	s.pay(150_000_000);
+	until("the purchase signed", || {
+		s.provider.blip36_test_purchases().iter().any(|p| p.3 == "Signed")
+	})
+	.await;
+	assert!(cancel_reasons(&s).is_empty(), "{:?}", cancel_reasons(&s));
+	assert!(logs.contains("Our provider recommends feerates"), "{:#?}", logs.lines());
 	s.stop();
 }
 
-/// bLIP-36 1/2: a claim-only round given nothing waits until `CLAIM_ONLY_FEERATE_WAIT` (5 s) from
-/// when it was first ready to ask, not less, and is then refused as with no estimate: never
-/// asked, its part failed back, nothing held.
+/// bLIP-34 4/4: a wallet whose provider recommends nothing waits `RECOMMENDATION_WAIT` (5 s) from
+/// when it was first ready to ask, not less, and is then refused (`temporary_node_failure`):
+/// never asked, its part failed back, nothing held, and the refusal counted for the application
+/// (`on_the_fly_refused_without_feerates`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_claim_only_round_given_nothing_is_refused_at_the_bound_not_before() {
+async fn a_wallet_without_a_recommendation_is_refused_at_the_bound_not_before() {
 	let logs = Arc::new(CollectingLogWriter::new());
 	let (s, invoices, sold, _asked) =
-		claim_only_wallet_and_seller(true, Arc::clone(&logs), 1).await;
+		claim_only_wallet_and_seller(true, Arc::clone(&logs), 1, false).await;
 	let payment_hash = invoices[0].payment_hash();
 	s.payer.bolt11_payment().send(&invoices[0], None).unwrap();
-	until("the wallet needs an estimate", || s.customer.needs_channel_funding_fee_rate()).await;
+	until("the offers held", || !s.customer.blip36_test_open_offers(payment_hash).is_empty()).await;
 	// The wait's clock held a minute back across the next tick: short of the bound, still
 	// waiting (the exact edge is `purchase`'s unit test).
 	s.customer.blip36_test_move_feerate_clock(-60_000);
 	tokio::time::sleep(Duration::from_secs(6)).await;
 	assert!(!s.customer.blip36_test_open_offers(payment_hash).is_empty(), "still waiting");
 	assert!(refusals_received(&s).is_empty());
-	assert!(s.customer.needs_channel_funding_fee_rate());
+	assert_eq!(s.customer.on_the_fly_refused_without_feerates(), 0);
 	// Then 5 s ahead of the real clock: past the bound, refused at the next ask.
 	s.customer.blip36_test_move_feerate_clock(60_000 + 5_000);
 	wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
-	assert!(logs.contains("no funding estimate (Unset)"), "{:#?}", logs.lines());
+	assert!(logs.contains("no feerate recommended by our provider"), "{:#?}", logs.lines());
 	assert!(sold.lock().unwrap().is_empty(), "never asked");
 	assert_eq!(refusals_received(&s).len(), 1);
 	assert!(s.customer.blip36_test_open_offers(payment_hash).is_empty(), "nothing held");
+	assert_eq!(s.customer.on_the_fly_refused_without_feerates(), 1);
 	assert!(!s.customer.needs_channel_funding_fee_rate());
 	s.stop();
 }
 
-/// bLIP-36 1/2: a claim-only round waiting for its estimate still ends at the wallet's deadline
-/// as before: its part answered (`mpp_timeout`), none held past it, and nothing asked after it,
-/// even when the estimate comes later.
+/// bLIP-34 4/4: a round waiting for a recommendation still ends at the wallet's deadline: its
+/// part answered (`mpp_timeout`), none held past it, and nothing asked after it, even when a
+/// recommendation comes later.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_claim_only_round_waiting_for_its_estimate_ends_at_the_wallets_deadline() {
+async fn a_round_waiting_for_a_recommendation_ends_at_the_wallets_deadline() {
 	let logs = Arc::new(CollectingLogWriter::new());
 	let (s, invoices, sold, _asked) =
-		claim_only_wallet_and_seller(true, Arc::clone(&logs), 1).await;
+		claim_only_wallet_and_seller(true, Arc::clone(&logs), 1, false).await;
 	s.customer.blip36_test_set_offer_deadline(Duration::from_secs(12));
 	let payment_hash = invoices[0].payment_hash();
 	s.payer.bolt11_payment().send(&invoices[0], None).unwrap();
-	until("the wallet needs an estimate", || s.customer.needs_channel_funding_fee_rate()).await;
-	// The wait began; its clock an hour back, so the bound never passes here: only the
-	// deadline can end the round.
+	until("the offers held", || !s.customer.blip36_test_open_offers(payment_hash).is_empty()).await;
+	// The wait's clock an hour back, so the bound never passes here: only the deadline can end
+	// the round.
 	s.customer.blip36_test_move_feerate_clock(-3_600_000);
 	wait_for(&s.payer, "the payment to fail at the deadline", is_failed(payment_hash)).await;
 	assert!(logs.contains("The wallet's deadline ran out"), "{:#?}", logs.lines());
-	assert!(!logs.contains("no funding estimate"));
+	assert!(!logs.contains("no feerate recommended"));
+	assert_eq!(s.customer.on_the_fly_refused_without_feerates(), 0, "the deadline's, not ours");
 	assert!(s.customer.blip36_test_open_offers(payment_hash).is_empty(), "none held past it");
 	assert_eq!(refusals_received(&s).len(), 1, "the deadline's answer");
-	// An estimate after the deadline asks nothing.
-	let (floor, _) = s.provider.blip36_test_seller_feerate_bounds().unwrap();
-	s.customer
-		.set_channel_funding_fee_rate(Some(bitcoin::FeeRate::from_sat_per_kwu(floor as u64)))
-		.unwrap();
+	// A recommendation after the deadline asks nothing.
+	s.provider.blip36_test_stop_recommending(false);
+	s.provider.blip36_test_set_funding_estimate(Some(253));
+	until("the recommendation", || !recommendations_received(&s.customer).is_empty()).await;
 	tokio::time::sleep(Duration::from_secs(6)).await;
 	assert!(sold.lock().unwrap().is_empty(), "nothing asked after the deadline");
 	s.stop();
 }
 
-// bLIP-36 2/2: no same-bid re-ask after a feerate cancel. The seller compares a bid with its own
-// estimate, which moves only at its next fee update, so the same bid again is cancelled again. In
-// H7 run 5 the wallet's second ask repeated the same bid about 1 ms after the first was
-// cancelled ("feerate out of bounds", the seller's item 10).
+// bLIP-36 2/2: no same-bid re-ask after a feerate cancel. The seller compares a bid with its
+// recommendations, which move only at its fee updates, so the same bid again is cancelled again.
+// In H7 run 5 the wallet's second ask repeated the same bid about 1 ms after the first was
+// cancelled ("feerate out of bounds", the seller's item 10). Since bLIP-34 4/4 the bid is the
+// provider's recommendation, so a cancel needs a seller whose estimate moved without telling its
+// customer ([`seller_moves_silently_to`]).
 
-/// bLIP-36 2/2: a wallet with a chain source whose bid the seller cancels for its feerate (the
-/// provider sells at no more than its own estimate, and the wallet bids 1.25 times its own, the
-/// same) doesn't ask again at the same bid: the payment is refused (`temporary_node_failure`)
-/// after one request, not left for a second one the seller is sure to cancel. Red before: the
-/// provider saw the same bid twice.
+/// bLIP-36 2/2: a wallet with a chain source whose bid the seller cancels for its feerate doesn't
+/// ask again at the same bid: the payment is refused (`temporary_node_failure`) after one
+/// request, not left for a second one the seller is sure to cancel. Red before 2/2: the provider
+/// saw the same bid twice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_feerate_cancel_is_never_asked_again_at_the_same_bid() {
 	let logs = Arc::new(CollectingLogWriter::new());
@@ -5188,7 +5230,7 @@ async fn a_feerate_cancel_is_never_asked_again_at_the_same_bid() {
 		None,
 		Some(sale_rate()),
 		false,
-		Some(100),
+		None,
 		None,
 	)
 	.await;
@@ -5202,6 +5244,8 @@ async fn a_feerate_cancel_is_never_asked_again_at_the_same_bid() {
 	s.customer
 		.set_on_the_fly_funding_policy(Some(Arc::new(|_: &ldk_node::OnTheFlyFundingRequest| true)));
 	s.customer.blip36_test_set_offer_deadline(Duration::from_secs(40));
+	until("the recommendation", || !recommendations_received(&s.customer).is_empty()).await;
+	seller_moves_silently_to(&s, 3_000);
 	let payment_hash = s.pay(150_000_000);
 	wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
 	assert_eq!(cancels_received(&s), 1, "{:?}", cancel_reasons(&s));
@@ -5215,22 +5259,17 @@ async fn a_feerate_cancel_is_never_asked_again_at_the_same_bid() {
 	s.stop();
 }
 
-/// bLIP-36 2/2: a claim-only wallet whose bid is cancelled for its feerate asks its application
-/// for a new estimate once; given the same one, it refuses the payment without a second ask.
+/// bLIP-36 2/2 with bLIP-34 4/4: a claim-only wallet whose bid is cancelled for its feerate, and
+/// that has no new recommendation, refuses the payment without asking again at the same bid.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_claim_only_wallet_refetches_once_and_refuses_the_same_bid() {
+async fn a_claim_only_wallet_with_no_new_recommendation_refuses_the_same_bid() {
 	let logs = Arc::new(CollectingLogWriter::new());
 	let (s, invoices, _sold, _asked) =
-		claim_only_wallet_and_seller(true, Arc::clone(&logs), 1).await;
-	let (_, ceiling) = s.provider.blip36_test_seller_feerate_bounds().unwrap();
-	// 1.25 times the ceiling: out of bounds.
-	let high = bitcoin::FeeRate::from_sat_per_kwu(ceiling as u64);
-	s.customer.set_channel_funding_fee_rate(Some(high)).unwrap();
+		claim_only_wallet_and_seller(true, Arc::clone(&logs), 1, true).await;
+	until("the recommendation", || !recommendations_received(&s.customer).is_empty()).await;
+	seller_moves_silently_to(&s, 3_000);
 	let payment_hash = invoices[0].payment_hash();
 	s.payer.bolt11_payment().send(&invoices[0], None).unwrap();
-	until("the feerate cancel", || cancels_received(&s) == 1).await;
-	until("a new estimate needed", || s.customer.needs_channel_funding_fee_rate()).await;
-	s.customer.set_channel_funding_fee_rate(Some(high)).unwrap();
 	wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
 	assert_eq!(logs.count("Asked our provider for"), 1, "{:#?}", logs.lines());
 	assert_eq!(cancels_received(&s), 1);
@@ -5240,65 +5279,65 @@ async fn a_claim_only_wallet_refetches_once_and_refuses_the_same_bid() {
 	s.stop();
 }
 
-/// bLIP-36 2/2: a claim-only wallet whose bid is cancelled for its feerate, given a new estimate
-/// the seller takes, asks again at its bid (on the next tick, not on the cancel's own events)
-/// and is signed.
+/// bLIP-36 2/2 with bLIP-34 4/4: a claim-only wallet whose bid is cancelled for its feerate, given
+/// a new recommendation the seller takes before its next ask, asks again at it and is signed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_claim_only_wallet_with_a_new_estimate_after_a_feerate_cancel_is_signed() {
+async fn a_claim_only_wallet_with_a_new_recommendation_after_a_feerate_cancel_is_signed() {
 	let logs = Arc::new(CollectingLogWriter::new());
 	let (s, invoices, sold, _asked) =
-		claim_only_wallet_and_seller(true, Arc::clone(&logs), 1).await;
-	let (floor, ceiling) = s.provider.blip36_test_seller_feerate_bounds().unwrap();
-	s.customer
-		.set_channel_funding_fee_rate(Some(bitcoin::FeeRate::from_sat_per_kwu(ceiling as u64)))
-		.unwrap();
+		claim_only_wallet_and_seller(true, Arc::clone(&logs), 1, true).await;
+	until("the recommendation", || !recommendations_received(&s.customer).is_empty()).await;
+	seller_moves_silently_to(&s, 3_000);
 	s.payer.bolt11_payment().send(&invoices[0], None).unwrap();
-	until("the feerate cancel", || cancels_received(&s) == 1).await;
-	until("a new estimate needed", || s.customer.needs_channel_funding_fee_rate()).await;
-	s.customer
-		.set_channel_funding_fee_rate(Some(bitcoin::FeeRate::from_sat_per_kwu(floor as u64)))
-		.unwrap();
+	hold_asks_once(&s, "the feerate cancel", || cancels_received(&s) == 1).await;
+	// The seller's next fee update reaches the customer: 3,100.
+	s.provider.blip36_test_quiet_recommendations(false);
+	s.provider.blip36_test_set_funding_estimate(Some(3_100));
+	until("the new recommendation", || {
+		recommendations_received(&s.customer).iter().any(|(funding, _)| *funding == 3_100)
+	})
+	.await;
+	s.customer.blip36_test_hold_asks(false);
 	until("the purchase signed", || {
 		s.provider.blip36_test_purchases().iter().any(|p| p.3 == "Signed")
 	})
 	.await;
 	let sold = sold.lock().unwrap().clone();
 	assert_eq!(sold.len(), 1, "the first was rejected before the policy: {sold:?}");
-	assert_eq!(sold[0].funding_feerate_per_kw, bid_for(floor));
+	assert_eq!(sold[0].funding_feerate_per_kw, 3_100);
 	assert_eq!(logs.count("Asked our provider for"), 2, "{:#?}", logs.lines());
 	s.stop();
 }
 
-/// bLIP-36 2/2: a claim-only wallet whose second bid is cancelled for its feerate too refuses
-/// the payment, asking no third time and no further estimate.
+/// bLIP-36 2/2 with bLIP-34 4/4: a claim-only wallet whose second bid (a new recommendation) is
+/// cancelled for its feerate too refuses the payment at once, asking no third time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_claim_only_wallet_refuses_after_a_second_feerate_cancel() {
 	let logs = Arc::new(CollectingLogWriter::new());
 	let (s, invoices, _sold, _asked) =
-		claim_only_wallet_and_seller(true, Arc::clone(&logs), 1).await;
-	let (_, ceiling) = s.provider.blip36_test_seller_feerate_bounds().unwrap();
-	s.customer
-		.set_channel_funding_fee_rate(Some(bitcoin::FeeRate::from_sat_per_kwu(ceiling as u64)))
-		.unwrap();
+		claim_only_wallet_and_seller(true, Arc::clone(&logs), 1, true).await;
+	until("the recommendation", || !recommendations_received(&s.customer).is_empty()).await;
+	seller_moves_silently_to(&s, 3_000);
 	let payment_hash = invoices[0].payment_hash();
 	s.payer.bolt11_payment().send(&invoices[0], None).unwrap();
-	until("the feerate cancel", || cancels_received(&s) == 1).await;
-	until("a new estimate needed", || s.customer.needs_channel_funding_fee_rate()).await;
-	s.customer
-		.set_channel_funding_fee_rate(Some(bitcoin::FeeRate::from_sat_per_kwu(2 * ceiling as u64)))
-		.unwrap();
+	hold_asks_once(&s, "the feerate cancel", || cancels_received(&s) == 1).await;
+	// A new recommendation (400) reaches the customer, then the seller moves again silently.
+	s.provider.blip36_test_quiet_recommendations(false);
+	s.provider.blip36_test_set_funding_estimate(Some(400));
+	until("the new recommendation", || {
+		recommendations_received(&s.customer).iter().any(|(funding, _)| *funding == 400)
+	})
+	.await;
+	seller_moves_silently_to(&s, 3_000);
+	s.customer.blip36_test_hold_asks(false);
 	wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
 	assert_eq!(cancels_received(&s), 2, "{:?}", cancel_reasons(&s));
 	assert_eq!(logs.count("Asked our provider for"), 2, "{:#?}", logs.lines());
-	assert!(!s.customer.needs_channel_funding_fee_rate(), "no third estimate asked for");
 	assert_eq!(refusals_received(&s).len(), 1);
 	assert!(!logs.contains("The wallet's deadline ran out"), "refused, not left to the deadline");
-	// Refused for the second cancel itself, at once (review of d7dea420, F1): not set back to
-	// `Unset` and refused 5 to 10 s later as with no estimate.
 	assert!(logs.contains("for its feerate (2 time(s) for this payment)"), "{:#?}", logs.lines());
 	assert!(logs.contains("again: our bid"), "{:#?}", logs.lines());
-	assert!(!logs.contains("no funding estimate"), "{:#?}", logs.lines());
-	assert_eq!(logs.count("Waiting for a funding estimate"), 1, "the one refetch only");
+	assert!(!logs.contains("no feerate recommended"), "{:#?}", logs.lines());
 	s.stop();
 }
 
@@ -5560,7 +5599,14 @@ async fn a_bid_from_the_previous_recommendation_is_taken_after_a_fee_update() {
 
 	let provider = s.provider.node_id();
 	s.customer
-		.blip36_test_request_funding_with(&provider, &channel_id, payment_hash, requested, bid, false)
+		.blip36_test_request_funding_with(
+			&provider,
+			&channel_id,
+			payment_hash,
+			requested,
+			bid,
+			false,
+		)
 		.unwrap();
 	until("the splice to be broadcast", || {
 		!s._bitcoind.client.get_raw_mempool().unwrap().into_model().unwrap().0.is_empty()
