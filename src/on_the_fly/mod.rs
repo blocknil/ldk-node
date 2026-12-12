@@ -2418,6 +2418,14 @@ impl OnTheFly {
 		Some((floor, scale(max_percent).max(floor)))
 	}
 
+	/// bLIP-34 3/4: the bounds item 10 checks a bid of `bid` against: those of the recommendation
+	/// that takes it, current or previous ([`recommended::Recommendations::bounds_for`]); before
+	/// any recommendation, our bounds now ([`Self::feerate_bounds`]), as before bLIP-34.
+	pub(crate) fn sale_bounds(&self, bid: u32) -> Option<(u32, u32)> {
+		let recommended = self.recommended.lock().expect("lock").bounds_for(bid);
+		recommended.or_else(|| self.feerate_bounds())
+	}
+
 	/// Our 12-block funding estimate, per 1000 weight units (in tests, the pinned one if any).
 	fn funding_estimate(&self, context: &Context) -> u32 {
 		use crate::fee_estimator::FeeEstimator as _;
@@ -2508,7 +2516,7 @@ impl OnTheFly {
 			reason,
 		};
 		let (context, (min_feerate, max_feerate)) =
-			match (self.context.get(), self.feerate_bounds()) {
+			match (self.context.get(), self.sale_bounds(funding_feerate_per_kw)) {
 				(Some(context), Some(bounds)) => (context, bounds),
 				_ => return reject_all(Reason::Policy),
 			};
@@ -2616,7 +2624,13 @@ impl OnTheFly {
 		let decision = match (decision, *self.test_fault.lock().expect("lock")) {
 			(
 				Decision::Accept {
-					payment_hash, parts, added_sats, payment_type, fee_msat, ..
+					payment_hash,
+					parts,
+					added_sats,
+					payment_type,
+					fee_msat,
+					feerate_bounds,
+					..
 				},
 				Some(Blip36TestFault::SellerAddsLess(less)),
 			) => {
@@ -2630,6 +2644,7 @@ impl OnTheFly {
 					least_sats: less,
 					payment_type,
 					fee_msat,
+					feerate_bounds,
 				}
 			},
 			(decision, _) => decision,

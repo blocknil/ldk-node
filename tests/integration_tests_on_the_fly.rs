@@ -5538,3 +5538,36 @@ async fn a_seller_recommends_its_feerates_on_connect_and_when_they_change() {
 	tokio::time::sleep(Duration::from_secs(7)).await;
 	assert_eq!(recommendations_received(&s.customer).len(), 2, "unchanged, not sent again");
 }
+
+/// bLIP-34 3/4: the seller's estimate rises (a fee update) after the customer had its
+/// recommendation; the customer's bid, made from that one, is taken on the previous range, and the
+/// splice is signed and broadcast. Red without 3/4: the seller checks its bounds now (the new
+/// estimate, 1,000 to 3,000) and cancels the bid of 300 "for its feerate", as in #447.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bid_from_the_previous_recommendation_is_taken_after_a_fee_update() {
+	let (s, payment_hash, _, channel_id, floor, requested) =
+		offered_to_a_customer_that_cannot_pay_at(Some(true), None).await;
+	until("the customer's recommendation", || !recommendations_received(&s.customer).is_empty())
+		.await;
+	let (recommended, range) = recommendations_received(&s.customer)[0];
+	assert_eq!(recommended, floor);
+	let bid = 300;
+	assert!(range.is_some_and(|(min, max)| (min..=max).contains(&bid)), "{range:?}");
+	// The fee update: the seller now recommends 1,000 (1,000 to 3,000); 300 is in its previous
+	// range only.
+	s.provider.blip36_test_set_funding_estimate(Some(1_000));
+	until("the new recommendation", || recommendations_received(&s.customer).len() == 2).await;
+
+	let provider = s.provider.node_id();
+	s.customer
+		.blip36_test_request_funding_with(&provider, &channel_id, payment_hash, requested, bid, false)
+		.unwrap();
+	until("the splice to be broadcast", || {
+		!s._bitcoind.client.get_raw_mempool().unwrap().into_model().unwrap().0.is_empty()
+	})
+	.await;
+	assert_eq!(cancels_received(&s), 0, "{:?}", cancel_reasons(&s));
+	let purchases = s.provider.blip36_test_purchases();
+	assert_eq!(purchases.len(), 1, "{purchases:?}");
+	s.stop();
+}

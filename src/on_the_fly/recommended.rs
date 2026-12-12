@@ -69,6 +69,20 @@ impl Recommendations {
 		self.previous = self.current.replace(next);
 		true
 	}
+	/// bLIP-34 3/4: the bounds item 10 checks `bid` against: the current recommendation's range if
+	/// it takes the bid, else the previous one's if it does (bLIP-34: the sender "SHOULD accept
+	/// feerates that are inside the ranges it advertised"; eclair keeps its previous one for a peer
+	/// bidding from it while the new one is on its way, `fundingFeerateOk`), else the current
+	/// range, which then refuses it. `None` before the first recommendation.
+	pub(crate) fn bounds_for(&self, bid: u32) -> Option<(u32, u32)> {
+		let range = |r: &Option<RecommendedFeerates>| r.and_then(|r| r.funding_feerate_range);
+		let takes = |r: (u32, u32)| (r.0..=r.1).contains(&bid);
+		let current = range(&self.current)?;
+		if takes(current) {
+			return Some(current);
+		}
+		Some(range(&self.previous).filter(|&previous| takes(previous)).unwrap_or(current))
+	}
 }
 
 #[cfg(test)]
@@ -110,5 +124,22 @@ mod tests {
 			(recommendations.current, recommendations.previous),
 			(Some(at(937)), Some(at(253)))
 		);
+	}
+
+	#[test]
+	fn a_bid_in_the_current_or_the_previous_range_is_taken_with_that_range() {
+		let mut recommendations = Recommendations::default();
+		assert_eq!(recommendations.bounds_for(707), None, "nothing recommended yet");
+		recommendations.update(at(707));
+		assert_eq!(recommendations.bounds_for(884), Some((707, 2121)));
+		recommendations.update(at(1_000));
+		// The bid from the 707 recommendation, while 1,000 was on its way: the previous range.
+		assert_eq!(recommendations.bounds_for(884), Some((707, 2121)));
+		assert_eq!(recommendations.bounds_for(1_200), Some((1_000, 3_000)), "the current first");
+		// Taken by neither: the current range, which refuses it.
+		assert_eq!(recommendations.bounds_for(600), Some((1_000, 3_000)));
+		recommendations.update(at(2_500));
+		// Two recommendations on, 884 is in neither.
+		assert_eq!(recommendations.bounds_for(884), Some((2_500, 7_500)));
 	}
 }
