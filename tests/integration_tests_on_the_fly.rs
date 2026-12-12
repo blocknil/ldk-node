@@ -5499,3 +5499,42 @@ async fn a_130_whose_customer_goes_offline_after_the_lock_ends_not_delivered_wit
 	s.customer.blip36_test_block_peer(provider, false);
 	s.stop();
 }
+
+/// bLIP-34 2/4: the `recommended_feerates` a customer received, as (funding, range): what follows
+/// the chain hash (32 bytes), the funding and commitment feerates, and TLV 1 (type, length 8).
+fn recommendations_received(customer: &TestNode) -> Vec<(u32, Option<(u32, u32)>)> {
+	let u32_at = |b: &[u8], at: usize| u32::from_be_bytes(b[at..at + 4].try_into().unwrap());
+	customer
+		.blip36_test_peer_received()
+		.into_iter()
+		.filter(|m| m.message_type == 39409)
+		.map(|m| {
+			let range = (m.body.len() >= 50 && m.body[40] == 1 && m.body[41] == 8)
+				.then(|| (u32_at(&m.body, 42), u32_at(&m.body, 46)));
+			(u32_at(&m.body, 32), range)
+		})
+		.collect()
+}
+
+/// bLIP-34 2/4: a seller sends its customer its funding estimate and its bounds on connecting, and
+/// again when its estimate changes; the same estimate isn't sent twice. Red without 2/4: nothing
+/// is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seller_recommends_its_feerates_on_connect_and_when_they_change() {
+	let s = setup_rate(true, true, false, None, None, Some(sale_rate())).await;
+	until("the first recommendation", || !recommendations_received(&s.customer).is_empty()).await;
+	let (floor, ceiling) = s.provider.blip36_test_seller_feerate_bounds().unwrap();
+	let first = recommendations_received(&s.customer)[0];
+	assert_eq!(
+		first,
+		(floor, Some((floor, ceiling))),
+		"the estimate (253 on regtest) and the bounds"
+	);
+
+	s.provider.blip36_test_set_funding_estimate(Some(1_500));
+	until("the changed one", || recommendations_received(&s.customer).len() == 2).await;
+	assert_eq!(recommendations_received(&s.customer)[1], (1_500, Some((1_500, 4_500))));
+	// The 5 s tick finds no change, so nothing more.
+	tokio::time::sleep(Duration::from_secs(7)).await;
+	assert_eq!(recommendations_received(&s.customer).len(), 2, "unchanged, not sent again");
+}

@@ -959,6 +959,8 @@ impl Node {
 							on_the_fly.expire_offers();
 							// bLIP-36 F10: relay what is locked and may go now, and the backstop.
 							on_the_fly.relay_tick();
+							// bLIP-34 2/4: a changed recommendation goes to our customers.
+							on_the_fly.recommend_tick();
 						},
 					}
 				}
@@ -4306,6 +4308,18 @@ impl Node {
 	) -> Option<(String, bool, Vec<(lightning::ln::channelmanager::InterceptId, String, String)>)>
 	{
 		self.on_the_fly.test_relay_state(customer, payment_hash)
+	}
+
+	/// bLIP-34: as a seller, pins its funding estimate at `sat_per_kwu` (`None`: the chain's again)
+	/// for its bounds and its recommendation, and sends a changed recommendation at once.
+	pub fn blip36_test_set_funding_estimate(&self, sat_per_kwu: Option<u32>) {
+		self.on_the_fly.test_set_funding_estimate(sat_per_kwu);
+	}
+
+	/// bLIP-34: as a seller, recommends nothing while `stop` (a customer then has no feerate to
+	/// bid).
+	pub fn blip36_test_stop_recommending(&self, stop: bool) {
+		self.on_the_fly.test_stop_recommending(stop);
 	}
 
 	/// Stage F 5/7: holds the wallet's asks for room (`true`), so the offers it gathers stay
