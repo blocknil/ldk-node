@@ -879,6 +879,11 @@ async fn accept_underpaying_is_set_again_at_start_and_on_channel_ready() {
 	assert_eq!(underpaying(&customer), vec![true]);
 	let _ = customer.connect(provider.node_id(), provider_address.clone(), true);
 	open_channel(&provider, &customer, 200_000, false, &electrsd).await;
+	// Without a configured LSP the provider isn't a trusted zero-conf peer: the channel needs
+	// its confirmations before it's ready.
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	provider.sync_wallets().unwrap();
+	customer.sync_wallets().unwrap();
 	wait_for(&customer, "the new channel", is_ready_with(provider.node_id())).await;
 	wait_for(&provider, "the new channel", is_ready_with(customer.node_id())).await;
 	assert_eq!(underpaying(&customer), vec![true, true]);
