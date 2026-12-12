@@ -5178,6 +5178,31 @@ async fn a_wallet_without_a_recommendation_is_refused_at_the_bound_not_before() 
 	s.stop();
 }
 
+/// bLIP-34 4/4 (review B2): a round waiting for a recommendation asks as soon as one comes,
+/// woken on the tick's task, not inside the `PeerManager` that receives it. The wallet's 5 s tick
+/// is kept from asking here, so only that wake can ask: red without it (never asked).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_round_waiting_for_a_recommendation_asks_when_one_comes() {
+	let logs = Arc::new(CollectingLogWriter::new());
+	let (s, invoices, sold, _asked) =
+		claim_only_wallet_and_seller(true, Arc::clone(&logs), 1, false).await;
+	s.customer.blip36_test_tick_asks_nothing(true);
+	// The wait's clock an hour back: the round waits, never refused for want of one.
+	s.customer.blip36_test_move_feerate_clock(-3_600_000);
+	let payment_hash = invoices[0].payment_hash();
+	s.payer.bolt11_payment().send(&invoices[0], None).unwrap();
+	until("the offers held", || !s.customer.blip36_test_open_offers(payment_hash).is_empty()).await;
+	tokio::time::sleep(Duration::from_secs(6)).await;
+	assert!(sold.lock().unwrap().is_empty(), "nothing to bid yet");
+	s.provider.blip36_test_stop_recommending(false);
+	s.provider.blip36_test_set_funding_estimate(Some(1_500));
+	until("the recommendation", || !recommendations_received(&s.customer).is_empty()).await;
+	until_within("the seller asked", Duration::from_secs(10), || !sold.lock().unwrap().is_empty())
+		.await;
+	assert_eq!(s.customer.on_the_fly_refused_without_feerates(), 0);
+	s.stop();
+}
+
 /// bLIP-34 4/4: a round waiting for a recommendation still ends at the wallet's deadline: its
 /// part answered (`mpp_timeout`), none held past it, and nothing asked after it, even when a
 /// recommendation comes later.

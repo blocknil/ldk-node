@@ -353,6 +353,11 @@ pub(crate) struct OnTheFly {
 	/// bLIP-34 4/4: how many payments were refused for want of a recommendation
 	/// (`Node::on_the_fly_refused_without_feerates`), so the application can say why.
 	refused_without_feerates: std::sync::atomic::AtomicU64,
+	/// Fix (#447, review B2): our provider's recommendation came. The on-the-fly tick's task
+	/// waits on it and asks for the rounds that were waiting, outside the `PeerManager`
+	/// ([`Self::feerates_recommended`]). A `Notify` keeps one wake when nothing waits yet, so
+	/// none is lost between two of the task's turns.
+	recommendation_came: tokio::sync::Notify,
 	/// Test only (`blip36-test-peer`, bLIP-34): our funding estimate pinned (sat/kwu), in place of
 	/// the chain's, for the bounds and the recommendation: on regtest every node's estimate is
 	/// 253, so a test can't otherwise make a seller's differ from its customer's (#447).
@@ -369,6 +374,10 @@ pub(crate) struct OnTheFly {
 	/// as gathered, and the wallet's deadline alone ends them.
 	#[cfg(feature = "blip36-test-peer")]
 	test_hold_asks: std::sync::atomic::AtomicBool,
+	/// Test only (`blip36-test-peer`, review B2): while set, the 5 s tick asks for no round, so
+	/// only the wake a recommendation brings can ask.
+	#[cfg(feature = "blip36-test-peer")]
+	test_tick_asks_nothing: std::sync::atomic::AtomicBool,
 	/// Test only (`blip36-test-peer`): the age a policy's yes holds for, in place of
 	/// [`purchase::APPROVAL_MAX_AGE`], so a test of F12's M3 guard isn't crossed by it (review
 	/// of ldk-node#147, N1).
@@ -553,6 +562,7 @@ impl OnTheFly {
 			peer_feerates: Mutex::new(HashMap::new()),
 			rejections: Mutex::new(std::collections::BTreeMap::new()),
 			refused_without_feerates: std::sync::atomic::AtomicU64::new(0),
+			recommendation_came: tokio::sync::Notify::new(),
 			#[cfg(feature = "blip36-test-peer")]
 			test_funding_estimate: Mutex::new(None),
 			#[cfg(feature = "blip36-test-peer")]
@@ -561,6 +571,8 @@ impl OnTheFly {
 			test_quiet_recommendations: std::sync::atomic::AtomicBool::new(false),
 			#[cfg(feature = "blip36-test-peer")]
 			test_hold_asks: std::sync::atomic::AtomicBool::new(false),
+			#[cfg(feature = "blip36-test-peer")]
+			test_tick_asks_nothing: std::sync::atomic::AtomicBool::new(false),
 			#[cfg(feature = "blip36-test-peer")]
 			test_approval_age: Mutex::new(purchase::APPROVAL_MAX_AGE),
 			#[cfg(feature = "blip36-test-peer")]
@@ -1133,8 +1145,10 @@ impl OnTheFly {
 	/// chain's is dropped). Only our provider's is ever bid ([`Self::provider_recommendation`]),
 	/// whoever is our provider when a round asks: the one a seller sends on connect may come
 	/// before the application sets its provider (#447 fix). If it is our provider's, the rounds
-	/// waiting for one ask now; their messages leave when the `PeerManager`, which runs this,
-	/// next processes its events.
+	/// waiting for one ask soon: not here, as the `PeerManager` runs this, and an ask calls the
+	/// application's policy and LDK's splice API (Stage D; as [`Self::offers_complete`]). The
+	/// tick's task is woken instead ([`Self::recommendation_woken`]) and asks at once (review
+	/// B2).
 	fn feerates_recommended(
 		&self, peer: PublicKey, connection: Connection, msg: msgs::RecommendedFeerates,
 	) {
@@ -1147,9 +1161,23 @@ impl OnTheFly {
 		let ours = self.fee_provider.get().and_then(|p| *p.read().expect("lock"));
 		if ours == Some(peer) {
 			log_info!(self.logger, "Our provider recommends feerates: {:?}", msg);
-			self.ask_ready();
+			self.recommendation_came.notify_one();
 		} else {
 			log_debug!(self.logger, "{} recommends feerates: {:?}", peer, msg);
+		}
+	}
+
+	/// Fix (#447, review B2): resolves once our provider's recommendation came, for the
+	/// on-the-fly tick's task, which then runs [`Self::ask_after_recommendation`].
+	pub(crate) async fn recommendation_woken(&self) {
+		self.recommendation_came.notified().await;
+	}
+
+	/// Fix (#447, review B2): the rounds waiting for a recommendation ask, on the tick's task,
+	/// and their messages leave now rather than at the `PeerManager`'s next events.
+	pub(crate) fn ask_after_recommendation(&self) {
+		if self.ask_ready() {
+			self.process_events();
 		}
 	}
 
@@ -2046,7 +2074,13 @@ impl OnTheFly {
 		}
 		// bLIP-36 2/2: the tick lets rounds paced after a cancel ask again.
 		self.rounds.tick();
-		sent |= self.ask_ready();
+		#[cfg(feature = "blip36-test-peer")]
+		let ask = !self.test_tick_asks_nothing.load(std::sync::atomic::Ordering::Acquire);
+		#[cfg(not(feature = "blip36-test-peer"))]
+		let ask = true;
+		if ask {
+			sent |= self.ask_ready();
+		}
 		if sent {
 			self.process_events();
 		}
@@ -3668,6 +3702,10 @@ impl OnTheFly {
 
 	pub(crate) fn test_hold_asks(&self, hold: bool) {
 		self.test_hold_asks.store(hold, std::sync::atomic::Ordering::Release);
+	}
+
+	pub(crate) fn test_tick_asks_nothing(&self, nothing: bool) {
+		self.test_tick_asks_nothing.store(nothing, std::sync::atomic::Ordering::Release);
 	}
 
 	pub(crate) fn test_hook_request(&self, payment_hash: PaymentHash) {

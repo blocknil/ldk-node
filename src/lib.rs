@@ -962,6 +962,9 @@ impl Node {
 							// bLIP-34 2/4: a changed recommendation goes to our customers.
 							on_the_fly.recommend_tick();
 						},
+						// Fix (#447, review B2): our provider's recommendation came; the rounds
+						// waiting for one ask here, not inside the `PeerManager`.
+						_ = on_the_fly.recommendation_woken() => on_the_fly.ask_after_recommendation(),
 					}
 				}
 			});
@@ -4345,6 +4348,12 @@ impl Node {
 	/// open until its deadline, or lets them go.
 	pub fn blip36_test_hold_asks(&self, hold: bool) {
 		self.on_the_fly.test_hold_asks(hold);
+	}
+
+	/// bLIP-34 (#447, review B2): while `nothing`, the wallet's 5 s tick asks for no round, so
+	/// only a recommendation's wake can ask.
+	pub fn blip36_test_tick_asks_nothing(&self, nothing: bool) {
+		self.on_the_fly.test_tick_asks_nothing(nothing);
 	}
 
 	/// Every bLIP-36 message this node received, in order (4/8).
