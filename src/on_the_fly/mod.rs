@@ -341,9 +341,12 @@ pub(crate) struct OnTheFly {
 	seller_policy: RwLock<Option<SellerPolicy>>,
 	/// bLIP-34 2/4: what a seller recommends to its customers now, and before.
 	recommended: Mutex<recommended::Recommendations>,
-	/// bLIP-34 4/4: the wallet's side: the last `recommended_feerates` from its provider, with the
-	/// connection it came on; gone with that connection. What the wallet bids.
-	provider_feerates: Mutex<Option<(PublicKey, Connection, msgs::RecommendedFeerates)>>,
+	/// bLIP-34 4/4: the wallet's side: the last `recommended_feerates` from each connected peer,
+	/// with the connection it came on; gone with that connection. Our provider's is what the
+	/// wallet bids. Kept from every peer, not only the provider set when it came (#447 fix): a
+	/// seller sends it on connect, which can come before the application sets its provider, and
+	/// again only when it changes.
+	peer_feerates: Mutex<HashMap<PublicKey, (Connection, msgs::RecommendedFeerates)>>,
 	/// Fix (#447, option E): our own refusals as a seller since we started, by
 	/// [`seller::Reason::name`]; the policy's "no" is not one (the application counts it).
 	rejections: Mutex<std::collections::BTreeMap<&'static str, u64>>,
@@ -547,7 +550,7 @@ impl OnTheFly {
 			test_complete: Mutex::new(Vec::new()),
 			seller_policy: RwLock::new(None),
 			recommended: Mutex::new(recommended::Recommendations::default()),
-			provider_feerates: Mutex::new(None),
+			peer_feerates: Mutex::new(HashMap::new()),
 			rejections: Mutex::new(std::collections::BTreeMap::new()),
 			refused_without_feerates: std::sync::atomic::AtomicU64::new(0),
 			#[cfg(feature = "blip36-test-peer")]
@@ -1126,29 +1129,35 @@ impl OnTheFly {
 		}
 	}
 
-	/// bLIP-34 4/4: a `recommended_feerates`, kept as what we bid if it comes from our provider
-	/// for our chain (from anyone else it is dropped, as an offer is). The rounds waiting for one
-	/// ask now; their messages leave when the `PeerManager`, which runs this, next processes its
-	/// events.
+	/// bLIP-34 4/4: a `recommended_feerates` for our chain, kept as the peer's latest (another
+	/// chain's is dropped). Only our provider's is ever bid ([`Self::provider_recommendation`]),
+	/// whoever is our provider when a round asks: the one a seller sends on connect may come
+	/// before the application sets its provider (#447 fix). If it is our provider's, the rounds
+	/// waiting for one ask now; their messages leave when the `PeerManager`, which runs this,
+	/// next processes its events.
 	fn feerates_recommended(
 		&self, peer: PublicKey, connection: Connection, msg: msgs::RecommendedFeerates,
 	) {
-		let ours = self.fee_provider.get().and_then(|p| *p.read().expect("lock"));
 		let chain_hash = self.context.get().map(|c| c.chain_hash);
-		if ours != Some(peer) || chain_hash != Some(msg.chain_hash) {
+		if chain_hash != Some(msg.chain_hash) {
 			log_debug!(self.logger, "Dropped recommended_feerates from {}: {:?}", peer, msg);
 			return;
 		}
-		log_info!(self.logger, "Our provider recommends feerates: {:?}", msg);
-		*self.provider_feerates.lock().expect("lock") = Some((peer, connection, msg));
-		self.ask_ready();
+		self.peer_feerates.lock().expect("lock").insert(peer, (connection, msg));
+		let ours = self.fee_provider.get().and_then(|p| *p.read().expect("lock"));
+		if ours == Some(peer) {
+			log_info!(self.logger, "Our provider recommends feerates: {:?}", msg);
+			self.ask_ready();
+		} else {
+			log_debug!(self.logger, "{} recommends feerates: {:?}", peer, msg);
+		}
 	}
 
 	/// bLIP-34 4/4: our provider's latest recommendation, if it came on its current connection.
 	fn provider_recommendation(&self, provider: &PublicKey) -> Option<msgs::RecommendedFeerates> {
 		let connection = self.connection(provider)?;
-		let kept = *self.provider_feerates.lock().expect("lock");
-		kept.filter(|(peer, on, _)| peer == provider && *on == connection).map(|(_, _, r)| r)
+		let kept = self.peer_feerates.lock().expect("lock").get(provider).copied();
+		kept.filter(|(on, _)| *on == connection).map(|(_, r)| r)
 	}
 
 	/// Fix (#447, option E): our own refusals as a seller since we started, by reason name.
@@ -2168,6 +2177,8 @@ impl OnTheFly {
 		self.buyer.peer_gone(peer);
 		// bLIP-36 5/7 (F12): as at a new connection.
 		let _ = self.rounds.provider_gone(peer);
+		// bLIP-34 4/4: its recommendation was for that connection.
+		self.peer_feerates.lock().expect("lock").remove(peer);
 		self.end_offers(peer, || {
 			let mut state = self.state.lock().expect("lock");
 			state.counter += 1;
