@@ -36,6 +36,7 @@ pub(crate) mod owed;
 pub(crate) mod payment_type;
 pub mod purchase;
 pub(crate) mod purchases;
+pub(crate) mod recommended;
 pub(crate) mod relay;
 pub(crate) mod seller;
 pub(crate) mod send_only;
@@ -338,6 +339,16 @@ pub(crate) struct OnTheFly {
 	test_complete: Mutex<Vec<PaymentHash>>,
 	/// bLIP-36 F8: the provider's policy for a sale. None: nothing is sold.
 	seller_policy: RwLock<Option<SellerPolicy>>,
+	/// bLIP-34 2/4: what a seller recommends to its customers now, and before.
+	recommended: Mutex<recommended::Recommendations>,
+	/// Test only (`blip36-test-peer`, bLIP-34): our funding estimate pinned (sat/kwu), in place of
+	/// the chain's, for the bounds and the recommendation: on regtest every node's estimate is
+	/// 253, so a test can't otherwise make a seller's differ from its customer's (#447).
+	#[cfg(feature = "blip36-test-peer")]
+	test_funding_estimate: Mutex<Option<u32>>,
+	/// Test only (`blip36-test-peer`, bLIP-34): while set, a seller recommends nothing.
+	#[cfg(feature = "blip36-test-peer")]
+	test_no_recommendations: std::sync::atomic::AtomicBool,
 	/// Test only (`blip36-test-peer`): F12 doesn't ask while set, so F11's tests see the offers
 	/// as gathered, and the wallet's deadline alone ends them.
 	#[cfg(feature = "blip36-test-peer")]
@@ -522,6 +533,11 @@ impl OnTheFly {
 			#[cfg(feature = "blip36-test-peer")]
 			test_complete: Mutex::new(Vec::new()),
 			seller_policy: RwLock::new(None),
+			recommended: Mutex::new(recommended::Recommendations::default()),
+			#[cfg(feature = "blip36-test-peer")]
+			test_funding_estimate: Mutex::new(None),
+			#[cfg(feature = "blip36-test-peer")]
+			test_no_recommendations: std::sync::atomic::AtomicBool::new(false),
 			#[cfg(feature = "blip36-test-peer")]
 			test_hold_asks: std::sync::atomic::AtomicBool::new(false),
 			#[cfg(feature = "blip36-test-peer")]
@@ -2112,6 +2128,16 @@ impl OnTheFly {
 			state.warnings.retain(|(to, _, _)| *to != peer);
 			state.peers.insert(peer, Peer { connection, supports });
 		});
+		// bLIP-34 2/4: a seller's recommendation, first on the new connection, before any offer
+		// on it. Queued here, inside the `PeerManager`, which sends it once it processes its
+		// events after this `init`.
+		if supports {
+			if let (Some(next), Some(connection)) =
+				(self.current_recommendation(), self.connection(&peer))
+			{
+				let _ = self.send(peer, connection, OnTheFlyMessage::RecommendedFeerates(next));
+			}
+		}
 		// bLIP-36 F10: a purchase locked while the customer was away is relayed by the tick
 		// once their channel is reestablished (after this), not here (review F10, finding 3).
 	}
@@ -2381,17 +2407,93 @@ impl OnTheFly {
 	/// our funding estimate times the min percent, never below 253 (the relay minimum); the
 	/// ceiling is the estimate times the max percent.
 	pub(crate) fn feerate_bounds(&self) -> Option<(u32, u32)> {
-		use crate::fee_estimator::FeeEstimator as _;
 		use lightning::chain::chaininterface::FEERATE_FLOOR_SATS_PER_KW;
 		let context = self.context.get()?;
-		let estimate = crate::fee_estimator::ConfirmationTarget::ChannelFunding;
-		let estimate = context.fee_estimator.estimate_fee_rate(estimate).to_sat_per_kwu();
+		let estimate = self.funding_estimate(context) as u64;
 		let (min_percent, max_percent) = context.feerate_percents;
 		let scale = |percent: u16| {
 			u32::try_from(estimate.saturating_mul(percent as u64) / 100).unwrap_or(u32::MAX)
 		};
 		let floor = scale(min_percent).max(FEERATE_FLOOR_SATS_PER_KW);
 		Some((floor, scale(max_percent).max(floor)))
+	}
+
+	/// Our 12-block funding estimate, per 1000 weight units (in tests, the pinned one if any).
+	fn funding_estimate(&self, context: &Context) -> u32 {
+		use crate::fee_estimator::FeeEstimator as _;
+		#[cfg(feature = "blip36-test-peer")]
+		if let Some(pinned) = *self.test_funding_estimate.lock().expect("lock") {
+			return pinned;
+		}
+		let target = crate::fee_estimator::ConfirmationTarget::ChannelFunding;
+		let estimate = context.fee_estimator.estimate_fee_rate(target).to_sat_per_kwu();
+		u32::try_from(estimate).unwrap_or(u32::MAX)
+	}
+
+	/// bLIP-34 2/4: what we would recommend now ([`recommended::recommendation`]): only as a
+	/// seller (a node with a rate to sell at), once built.
+	fn our_recommendation(&self) -> Option<msgs::RecommendedFeerates> {
+		use crate::fee_estimator::FeeEstimator as _;
+		use lightning::chain::chaininterface::ConfirmationTarget as Ldk;
+		let context = self.context.get()?;
+		if context.our_rates.is_empty() {
+			return None;
+		}
+		#[cfg(feature = "blip36-test-peer")]
+		if self.test_no_recommendations.load(std::sync::atomic::Ordering::Acquire) {
+			return None;
+		}
+		let bounds = self.feerate_bounds()?;
+		let rate = |target: Ldk| {
+			let kwu = context.fee_estimator.estimate_fee_rate(target.into()).to_sat_per_kwu();
+			u32::try_from(kwu).unwrap_or(u32::MAX)
+		};
+		Some(recommended::recommendation(
+			context.chain_hash,
+			self.funding_estimate(context),
+			bounds,
+			rate(Ldk::AnchorChannelFee),
+			(rate(Ldk::MinAllowedAnchorChannelRemoteFee), rate(Ldk::MaximumFeeEstimate)),
+		))
+	}
+
+	/// bLIP-34 2/4: the recommendation a customer connecting now is sent: the current one, or a
+	/// first one made now.
+	fn current_recommendation(&self) -> Option<msgs::RecommendedFeerates> {
+		let mut recommended = self.recommended.lock().expect("lock");
+		if recommended.current().is_none() {
+			recommended.update(self.our_recommendation()?);
+		}
+		recommended.current()
+	}
+
+	/// bLIP-34 2/4, on the 5 s on-the-fly tick: when what we would recommend differs from what we
+	/// last did (our estimate moves at a fee-cache update), the new one goes to every customer
+	/// connected that set bLIP-36's bit (bLIP-34: the sender "SHOULD frequently send"; to whom it
+	/// doesn't say, and only bLIP-36 customers bid from it).
+	pub(crate) fn recommend_tick(&self) {
+		let Some(next) = self.our_recommendation() else { return };
+		if !self.recommended.lock().expect("lock").update(next) {
+			return;
+		}
+		log_info!(self.logger, "Recommending feerates to our customers: {:?}", next);
+		let customers: Vec<(PublicKey, Connection)> = {
+			let state = self.state.lock().expect("lock");
+			state
+				.peers
+				.iter()
+				.filter(|(_, p)| p.supports)
+				.map(|(k, p)| (*k, p.connection))
+				.collect()
+		};
+		let mut sent = false;
+		for (customer, connection) in customers {
+			let msg = OnTheFlyMessage::RecommendedFeerates(next);
+			sent |= self.send(customer, connection, msg).is_ok();
+		}
+		if sent {
+			self.process_events();
+		}
 	}
 
 	/// Decides on a request rust-lightning raised (`SpliceFundingRequested`), with every
@@ -3487,6 +3589,17 @@ impl OnTheFly {
 	}
 
 	/// bLIP-36 5/7: holds F12's asks (`true`) or lets them go.
+	/// bLIP-34: pins our funding estimate (`None`: the chain's again), and recommends at once.
+	pub(crate) fn test_set_funding_estimate(&self, sat_per_kwu: Option<u32>) {
+		*self.test_funding_estimate.lock().expect("lock") = sat_per_kwu;
+		self.recommend_tick();
+	}
+
+	/// bLIP-34: while `stop`, a seller recommends nothing.
+	pub(crate) fn test_stop_recommending(&self, stop: bool) {
+		self.test_no_recommendations.store(stop, std::sync::atomic::Ordering::Release);
+	}
+
 	pub(crate) fn test_hold_asks(&self, hold: bool) {
 		self.test_hold_asks.store(hold, std::sync::atomic::Ordering::Release);
 	}
