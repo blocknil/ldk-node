@@ -2564,6 +2564,7 @@ where
 			LdkEvent::OpenChannelRequest {
 				temporary_channel_id,
 				counterparty_node_id,
+				inbound_channel_request_counter,
 				funding_satoshis,
 				channel_type,
 				channel_negotiation_type: _,
@@ -2734,6 +2735,10 @@ where
 					self.channel_manager.accept_inbound_channel_from_trusted_peer(
 						&temporary_channel_id,
 						&counterparty_node_id,
+						// Blocknil patch (LDK API, rust-lightning #5742): this event's own counter,
+						// verbatim, so a request the peer withdrew and replaced under the same
+						// `temporary_channel_id` while this event waited is never the one accepted.
+						inbound_channel_request_counter,
 						user_channel_id,
 						trusted_features,
 						channel_override_config,
@@ -2742,6 +2747,8 @@ where
 					self.channel_manager.accept_inbound_channel(
 						&temporary_channel_id,
 						&counterparty_node_id,
+						// Blocknil patch (LDK API, rust-lightning #5742): as above.
+						inbound_channel_request_counter,
 						user_channel_id,
 						channel_override_config,
 					)
