@@ -11456,16 +11456,25 @@ async fn lsps2_short_offer_lifetime_refill_asks_once_and_jit_invoice_is_paid() {
 	const NOT_CACHED: &str = "Not caching an LSPS2 payment lease";
 	const ASKED: &str = "Every LSP's JIT offer expires before the requested invoice";
 	assert!(client_log.wait_for(NOT_CACHED).await, "the refill stops on offers too short to cache");
-	// A second refill may follow when LSP discovery completes: let any settle.
-	tokio::time::sleep(Duration::from_secs(3)).await;
-	assert_eq!(
-		client_log.count(ASKED),
-		client_log.count(NOT_CACHED),
-		"each refill asks for offers once"
-	);
-	assert_eq!(client_log.count("LSPS2 lease negotiation attempt"), 0, "no retry");
-	assert_eq!(client_log.count("Failed refilling LSPS2 payment lease"), 0);
-	assert_eq!(client_log.count("Failed to handle response from liquidity service"), 0);
+	// Each refill logs ASKED once, then NOT_CACHED once it has given up; a second refill may
+	// follow when LSP discovery completes. Wait until every ask has finished as "not cached"
+	// rather than for a fixed time, so the counts aren't read between the two lines.
+	let mut asks_settled = false;
+	for _ in 0..100 {
+		if client_log.count(ASKED) == client_log.count(NOT_CACHED) {
+			asks_settled = true;
+			break;
+		}
+		tokio::time::sleep(Duration::from_millis(100)).await;
+	}
+	assert!(asks_settled, "each refill asks for offers once");
+	let assert_no_retry_or_failure = || {
+		assert_eq!(client_log.count("LSPS2 lease negotiation attempt"), 0, "no retry");
+		assert_eq!(client_log.count("Failed refilling LSPS2 payment lease"), 0);
+		assert_eq!(client_log.count("Failed to handle response from liquidity service"), 0);
+		assert_eq!(client_log.count("Can't get an LSPS2 lease for this invoice"), 0);
+	};
+	assert_no_retry_or_failure();
 
 	// The same target on demand: a no-amount JIT invoice with the wallet's one-hour expiry is
 	// made on the 2 h 15 min offer and paid over a new JIT channel.
@@ -11485,6 +11494,9 @@ async fn lsps2_short_offer_lifetime_refill_asks_once_and_jit_invoice_is_paid() {
 	expect_channel_ready_event!(client_node, service_node.node_id());
 	expect_payment_successful_event!(payer_node, payment_id, None);
 	expect_payment_received_event!(client_node, jit_amount_msat * 99 / 100);
+	// A refill that started after the check above (when LSP discovery completed) didn't fail
+	// or retry either, and the on-demand lease wasn't refused for short offers.
+	assert_no_retry_or_failure();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
