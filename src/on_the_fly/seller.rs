@@ -387,7 +387,7 @@ pub(crate) enum Reason {
 	NotCured,
 	/// 9: a purchase or a splice is under way on the channel, or for the hash.
 	Busy,
-	/// 10: the feerate is outside our bounds (§10 D).
+	/// 10: the feerate is outside our bounds (§10 D): since bLIP-34 3/4, the ranges we recommended.
 	Feerate,
 	/// 11: the customer has a purchase open.
 	OpenPurchase,
@@ -452,6 +452,10 @@ pub(crate) enum Decision {
 		/// whole.
 		payment_type: PaymentType,
 		fee_msat: u64,
+		/// bLIP-34 3/4: the feerate bounds (floor, ceiling) that took the bid, item 10's: our
+		/// contribution is built inside them, so rust-lightning, which takes its floor as the
+		/// lowest feerate it accepts, takes the bid too.
+		feerate_bounds: (u32, u32),
 	},
 	Reject {
 		payment_hashes: Vec<PaymentHash>,
@@ -637,6 +641,7 @@ pub(crate) fn decide(s: &Snapshot) -> Decision {
 		least_sats,
 		payment_type,
 		fee_msat,
+		feerate_bounds: (s.min_feerate_per_kw, s.max_feerate_per_kw),
 	}
 }
 
@@ -955,6 +960,7 @@ mod tests {
 				least_sats: 150_000,
 				payment_type: PaymentType::FromFutureHtlc,
 				fee_msat: FEE_MSAT,
+				feerate_bounds: (500, 1_500),
 			}
 		);
 	}
@@ -1129,6 +1135,7 @@ mod tests {
 				least_sats: 150_500,
 				payment_type: PaymentType::FromFutureHtlc,
 				fee_msat: FEE_MSAT,
+				feerate_bounds: (500, 1_500),
 			}
 		);
 		// Never fits (the HTLC count): rejected, the hash failed.
@@ -1279,6 +1286,7 @@ mod tests {
 				least_sats: 150_000,
 				payment_type: PaymentType::FromChannelBalanceForFutureHtlc,
 				fee_msat: FEE_MSAT,
+				feerate_bounds: (500, 1_500),
 			}
 		);
 		// One sat short: rejected, the hash kept for the 128 that follows.
@@ -1552,6 +1560,7 @@ mod tests {
 				least_sats: 150_500,
 				payment_type: PaymentType::FromFutureHtlc,
 				fee_msat: FEE_MSAT,
+				feerate_bounds: (500, 1_500),
 			}
 		);
 		// The fee is liquidity ads' on `min(added, requested)`, which headroom doesn't change.
