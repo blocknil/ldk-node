@@ -1024,14 +1024,17 @@ impl OnTheFly {
 		}
 	}
 
-	/// Whether `message_type` is one of the four messages and we read them (the config is on).
+	/// Whether `message_type` is one of the four messages, or bLIP-34's `recommended_feerates`,
+	/// and we read them (the config is on).
 	/// With the config off LDK sees no reader for them, as before this patch: it ignores 41041 and
 	/// 41043 and, as BOLT 1 says for an unknown even type, closes the connection on 41042 or 41044.
 	/// Only a peer that saw our bit has a reason to send them.
 	pub(crate) fn reads(&self, message_type: u16) -> bool {
 		self.enabled
-			&& (msgs::WILL_ADD_HTLC_TYPE..=msgs::CANCEL_ON_THE_FLY_FUNDING_TYPE)
+			&& ((msgs::WILL_ADD_HTLC_TYPE..=msgs::CANCEL_ON_THE_FLY_FUNDING_TYPE)
 				.contains(&message_type)
+				// bLIP-34 1/4: odd, so with the config off LDK ignores it, as before.
+				|| message_type == msgs::RECOMMENDED_FEERATES_TYPE)
 	}
 
 	/// `CustomMessageReader::read` for the four messages. `Ok(None)` for any other type, or with
@@ -1048,7 +1051,8 @@ impl OnTheFly {
 	/// A message from `peer`. Dropped from a peer that didn't set the bit. bLIP-36 6/8 handles
 	/// `will_fail_htlc` and `will_fail_malformed_htlc`, the provider's side; stage F's 4/7 handles
 	/// `will_add_htlc`, the wallet's side, from its provider only (see [`Self::will_add`]).
-	/// `cancel_on_the_fly_funding` is dropped until F12.
+	/// `cancel_on_the_fly_funding` is dropped until F12. bLIP-34's `recommended_feerates` is the
+	/// buyer's (bLIP-34 4/4).
 	pub(crate) fn received(self: &Arc<Self>, peer: PublicKey, msg: OnTheFlyMessage) {
 		#[cfg(feature = "blip36-test-peer")]
 		self.test_received.lock().expect("lock").push((peer, msg.clone()));
@@ -1082,6 +1086,10 @@ impl OnTheFly {
 			},
 			OnTheFlyMessage::WillAddHtlc(msg) => self.will_add(peer, connection, msg),
 			OnTheFlyMessage::CancelOnTheFlyFunding(msg) => self.funding_cancelled(peer, msg),
+			// bLIP-34 1/4: read, not acted on yet (the buyer's side is 4/4).
+			OnTheFlyMessage::RecommendedFeerates(msg) => {
+				log_debug!(self.logger, "Feerates recommended by {}: {:?}", peer, msg);
+			},
 		}
 	}
 
