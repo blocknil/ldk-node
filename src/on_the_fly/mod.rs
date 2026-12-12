@@ -1155,12 +1155,10 @@ impl OnTheFly {
 	fn feerates_recommended(
 		&self, peer: PublicKey, connection: Connection, msg: msgs::RecommendedFeerates,
 	) {
-		let chain_hash = self.context.get().map(|c| c.chain_hash);
-		if chain_hash != Some(msg.chain_hash) {
-			log_debug!(self.logger, "Dropped recommended_feerates from {}: {:?}", peer, msg);
+		let our_chain = self.context.get().map(|c| c.chain_hash);
+		if !self.keep_recommendation(our_chain, peer, connection, msg) {
 			return;
 		}
-		self.peer_feerates.lock().expect("lock").insert(peer, (connection, msg));
 		let ours = self.fee_provider.get().and_then(|p| *p.read().expect("lock"));
 		if ours == Some(peer) {
 			log_info!(self.logger, "Our provider recommends feerates: {:?}", msg);
@@ -1168,6 +1166,21 @@ impl OnTheFly {
 		} else {
 			log_debug!(self.logger, "{} recommends feerates: {:?}", peer, msg);
 		}
+	}
+
+	/// bLIP-34 4/4: keeps `msg` as `peer`'s latest on `connection` if it is for `our_chain`
+	/// (bLIP-34 names the chain; a recommendation for another is no feerate of ours). Whether it
+	/// was kept.
+	fn keep_recommendation(
+		&self, our_chain: Option<ChainHash>, peer: PublicKey, connection: Connection,
+		msg: msgs::RecommendedFeerates,
+	) -> bool {
+		if our_chain != Some(msg.chain_hash) {
+			log_debug!(self.logger, "Dropped recommended_feerates from {}: {:?}", peer, msg);
+			return false;
+		}
+		self.peer_feerates.lock().expect("lock").insert(peer, (connection, msg));
+		true
 	}
 
 	/// Fix (#447, review B2): resolves once our provider's recommendation came, for the
@@ -4114,6 +4127,94 @@ mod tests {
 		assert!(!has_bit(&features, 560) && !has_bit(&features, 561));
 		OnTheFly::new(true, test_store(), logger()).add_init_feature(&mut features);
 		assert!(has_bit(&features, 561) && !has_bit(&features, 560));
+	}
+
+	fn recommendation(chain_hash: ChainHash, funding: u32) -> msgs::RecommendedFeerates {
+		recommended::recommendation(chain_hash, funding, (funding, funding * 3), 253, (253, 253))
+	}
+
+	/// Review of #447, N1: a recommendation for another chain is not kept, so never bid; one for
+	/// ours is. Red without the chain check in `keep_recommendation`.
+	#[test]
+	fn a_recommendation_for_another_chain_is_not_kept() {
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
+		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+		let connection = on_the_fly.connection(&peer(1)).unwrap();
+		let theirs = recommendation(ChainHash::BITCOIN, 1_500);
+		assert!(!on_the_fly.keep_recommendation(
+			Some(ChainHash::REGTEST),
+			peer(1),
+			connection,
+			theirs
+		));
+		assert_eq!(on_the_fly.provider_recommendation(&peer(1)), None);
+		let ours = recommendation(ChainHash::REGTEST, 1_500);
+		assert!(on_the_fly.keep_recommendation(
+			Some(ChainHash::REGTEST),
+			peer(1),
+			connection,
+			ours
+		));
+		assert_eq!(on_the_fly.provider_recommendation(&peer(1)), Some(ours));
+	}
+
+	/// Review of #447, N1: a recommendation is dropped when its peer disconnects, and isn't bid
+	/// on the peer's next connection. Red without the removal in `peer_disconnected`.
+	#[test]
+	fn a_recommendation_is_dropped_at_a_disconnect() {
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
+		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+		let connection = on_the_fly.connection(&peer(1)).unwrap();
+		let ours = recommendation(ChainHash::REGTEST, 1_500);
+		assert!(on_the_fly.keep_recommendation(
+			Some(ChainHash::REGTEST),
+			peer(1),
+			connection,
+			ours
+		));
+		on_the_fly.peer_disconnected(&peer(1));
+		assert!(!on_the_fly.peer_feerates.lock().unwrap().contains_key(&peer(1)), "dropped");
+		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+		assert_eq!(on_the_fly.provider_recommendation(&peer(1)), None, "not on the next one");
+	}
+
+	/// Review of #447, N1: a connection LDK replaces without a disconnect leaves the old
+	/// connection's recommendation kept, but it isn't bid on the new one. Red without the
+	/// connection filter in `provider_recommendation`.
+	#[test]
+	fn a_recommendation_from_an_earlier_connection_is_not_bid() {
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
+		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+		let connection = on_the_fly.connection(&peer(1)).unwrap();
+		let ours = recommendation(ChainHash::REGTEST, 1_500);
+		assert!(on_the_fly.keep_recommendation(
+			Some(ChainHash::REGTEST),
+			peer(1),
+			connection,
+			ours
+		));
+		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+		assert_ne!(on_the_fly.connection(&peer(1)), Some(connection));
+		assert_eq!(on_the_fly.provider_recommendation(&peer(1)), None);
+	}
+
+	/// Review of #447, N1: a seller sends its recommendation on connect to a peer that set
+	/// bLIP-36's bit, and to none that didn't. Red without the bit's check at connect (and in
+	/// `connection`, which a message is queued under).
+	#[test]
+	fn a_peer_without_the_bit_is_sent_no_recommendation() {
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
+		let ours = recommendation(ChainHash::REGTEST, 1_500);
+		on_the_fly.recommended.lock().unwrap().update(ours, Instant::now());
+		on_the_fly.peer_connected(peer(1), &with_bit(None));
+		assert!(on_the_fly.take_pending().is_empty(), "none without the bit");
+		on_the_fly.peer_connected(peer(2), &with_bit(Some(561)));
+		let sent = on_the_fly.take_pending();
+		assert_eq!(sent.len(), 1);
+		assert!(matches!(
+			&sent[0],
+			(to, OnTheFlyMessage::RecommendedFeerates(r)) if *to == peer(2) && *r == ours
+		));
 	}
 
 	#[test]
