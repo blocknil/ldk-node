@@ -533,6 +533,12 @@ pub(crate) fn decide(s: &Snapshot) -> Decision {
 		return reject(Reason::TheirContribution);
 	}
 	// 2. One hash (§10 S; eclair: "we only support funding a single payment_hash").
+	// Not met in R1, for both types (Esra, 2026-12-10: "not met in R1, for both types"; earlier,
+	// 2026-12-08, stage G design §14 item 7 decided several hashes for type 130, step G7b, not
+	// built): bLIP-36's `payment_hashes` is a list, and a request naming more than one hash is
+	// refused here, whatever its type. Type 128 stays at one hash after that too (the wallet's
+	// claim check would have to share the fee out across hashes), as eclair does. Recorded in
+	// bitcoin-wallet docs/specs.md, "Several payment hashes in one request".
 	let payment_hash = match hashes.as_slice() {
 		[payment_hash] => *payment_hash,
 		_ => return reject(Reason::NotOneHash),
