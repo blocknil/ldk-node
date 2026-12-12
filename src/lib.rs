@@ -2776,6 +2776,14 @@ impl Node {
 		self.on_the_fly.needs_claim_only_feerate()
 	}
 
+	/// Blocknil patch (Fix #447, option E): the bLIP-36 funding requests this node refused as a
+	/// seller since it started, by reason (`feerate`, `busy`, `no_coins`, `cant_pay_fee`, ...: the
+	/// `cancel_on_the_fly_funding` it sent, one per request). The seller policy's own "no" is not
+	/// counted here: the application, whose policy it is, counts it. Cheap, for polling.
+	pub fn on_the_fly_rejections(&self) -> std::collections::BTreeMap<String, u64> {
+		self.on_the_fly.rejections()
+	}
+
 	/// Blocknil patch (bLIP-34 4/4): how many payments offered to this wallet (bLIP-36) were
 	/// refused since it started because its provider recommended no feerate in time (or an
 	/// unusable one), so the application can say why. Cheap: an atomic read, for polling.
