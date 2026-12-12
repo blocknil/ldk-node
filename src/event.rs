@@ -2740,8 +2740,9 @@ where
 						&temporary_channel_id,
 						&counterparty_node_id,
 						// Blocknil patch (LDK API, rust-lightning #5742): this event's own counter,
-						// verbatim, so a request the peer withdrew and replaced under the same
-						// `temporary_channel_id` while this event waited is never the one accepted.
+						// verbatim. If the peer withdrew this request while the event waited and sent
+						// another under the same `temporary_channel_id`, that other request is never
+						// accepted on this (stale) event.
 						inbound_channel_request_counter,
 						user_channel_id,
 						trusted_features,
