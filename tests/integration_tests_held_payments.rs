@@ -808,7 +808,8 @@ async fn provider_fee_above_the_allowance_or_from_another_peer_is_refused() {
 
 /// rust-lightning doesn't persist a channel's `accept_underpaying_htlcs`. A client sets it again
 /// at start on its channels with its LSP, and on a channel with its fee provider as soon as it is
-/// ready.
+/// ready. Since upstream #1263 the accept sets it too, on a channel from any configured LSP, so the
+/// `ChannelReady` path is shown with a fee provider that isn't a configured LSP.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn accept_underpaying_is_set_again_at_start_and_on_channel_ready() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
@@ -824,6 +825,16 @@ async fn accept_underpaying_is_set_again_at_start_and_on_channel_ready() {
 		common::configure_chain_source(&chain_source, &mut builder, &customer_config);
 		builder.set_filesystem_logger(None, None);
 		builder.add_liquidity_source(provider.node_id(), provider_address.clone(), None, true);
+		let node =
+			builder.build_with_store(customer_config.node_entropy, customer_store.clone()).unwrap();
+		node.start().unwrap();
+		node
+	};
+	// The same customer, with no LSP configured.
+	let customer_without_lsp = || {
+		let mut builder = ldk_node::Builder::from_config(customer_config.node_config.clone());
+		common::configure_chain_source(&chain_source, &mut builder, &customer_config);
+		builder.set_filesystem_logger(None, None);
 		let node =
 			builder.build_with_store(customer_config.node_entropy, customer_store.clone()).unwrap();
 		node.start().unwrap();
@@ -846,7 +857,8 @@ async fn accept_underpaying_is_set_again_at_start_and_on_channel_ready() {
 	open_channel(&provider, &customer, 200_000, false, &electrsd).await;
 	wait_for(&customer, "the channel", is_ready_with(provider.node_id())).await;
 	wait_for(&provider, "the channel", is_ready_with(customer.node_id())).await;
-	assert_eq!(underpaying(&customer), vec![false]);
+	// Upstream #1263: the accept sets it on a channel from a configured LSP.
+	assert_eq!(underpaying(&customer), vec![true]);
 	customer.set_fee_provider(Some(provider.node_id()));
 	assert_eq!(underpaying(&customer), vec![true]);
 
@@ -856,8 +868,15 @@ async fn accept_underpaying_is_set_again_at_start_and_on_channel_ready() {
 	let customer = customer_with_lsp();
 	assert_eq!(underpaying(&customer), vec![true]);
 
-	// A new channel with the fee provider gets it once ready.
+	// A new channel with the fee provider gets it once ready. With the provider no longer a
+	// configured LSP, the accept doesn't set it (#1263 doesn't apply): only `ChannelReady` does.
+	// Setting the fee provider sets it on the channel there already.
+	customer.stop().unwrap();
+	drop(customer);
+	let customer = customer_without_lsp();
+	assert_eq!(underpaying(&customer), vec![false]);
 	customer.set_fee_provider(Some(provider.node_id()));
+	assert_eq!(underpaying(&customer), vec![true]);
 	let _ = customer.connect(provider.node_id(), provider_address.clone(), true);
 	open_channel(&provider, &customer, 200_000, false, &electrsd).await;
 	wait_for(&customer, "the new channel", is_ready_with(provider.node_id())).await;
