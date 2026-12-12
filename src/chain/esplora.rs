@@ -25,10 +25,11 @@ use crate::config::{
 };
 use crate::fee_estimator::{
 	apply_post_estimation_adjustments, get_all_conf_targets, get_num_block_defaults_for_target,
-	OnchainFeeEstimator,
+	ConfirmationTarget, OnchainFeeEstimator,
 };
 use crate::io::utils::update_and_persist_node_metrics;
 use crate::logger::{log_bytes, log_debug, log_error, log_trace, log_warn, LdkLogger, Logger};
+use crate::mempool_fee::capped_by_mempool;
 use crate::payment::NodeOffersMessageHandler;
 use crate::tx_broadcaster::SortedTransactions;
 use crate::types::{ChainMonitor, ChannelManager, DynStore, Sweeper, Wallet};
@@ -386,32 +387,53 @@ impl EsploraChainSource {
 			return Err(Error::FeerateEstimationUpdateFailed);
 		}
 
-		let confirmation_targets = get_all_conf_targets();
+		// Blocknil patch (bitcoin-wallet#446, option c): the mempool's fee histogram, so that what
+		// can wait pays what the mempool asks, if that's less, as the Electrum and bitcoind chain
+		// sources do. Esplora's estimates read the recent past and stay high (or jump: 2.0 to 1.0
+		// sat/vB within 20 s on Mutinynet, #447) while the mempool is nearly empty. Without it,
+		// the estimates stay uncapped, as before.
+		let histogram = match tokio::time::timeout(
+			Duration::from_secs(
+				self.sync_config.timeouts_config.fee_rate_cache_update_timeout_secs,
+			),
+			self.esplora_client.get_mempool_stats(),
+		)
+		.await
+		{
+			Ok(Ok(stats)) => {
+				log_trace!(self.logger, "Mempool histogram for fee estimates: {} vB", stats.vsize);
+				Some(
+					stats
+						.fee_histogram
+						.into_iter()
+						.map(|(rate, vsize)| (rate, vsize as u64))
+						.collect::<Vec<_>>(),
+				)
+			},
+			Ok(Err(e)) => {
+				log_debug!(
+					self.logger,
+					"No mempool fee histogram ({}): fee estimates are not capped",
+					e
+				);
+				None
+			},
+			Err(_) => {
+				log_debug!(
+					self.logger,
+					"The mempool fee histogram timed out: fee estimates are not capped"
+				);
+				None
+			},
+		};
 
-		let mut new_fee_rate_cache = HashMap::with_capacity(10);
-		for target in confirmation_targets {
-			let num_blocks = get_num_block_defaults_for_target(target);
-
-			// Convert the retrieved fee rate and fall back to 1 sat/vb if we fail or it
-			// yields less than that. This is mostly necessary to continue on
-			// `signet`/`regtest` where we might not get estimates (or bogus values).
-			let converted_estimate_sat_vb =
-				esplora_client::convert_fee_rate(num_blocks, estimates.clone())
-					.map_or(1.0, |converted| converted.max(1.0));
-
-			let fee_rate = FeeRate::from_sat_per_kwu((converted_estimate_sat_vb * 250.0) as u64);
-
-			// LDK 0.0.118 introduced changes to the `ConfirmationTarget` semantics that
-			// require some post-estimation adjustments to the fee rates, which we do here.
-			let adjusted_fee_rate = apply_post_estimation_adjustments(target, fee_rate);
-
-			new_fee_rate_cache.insert(target, adjusted_fee_rate);
-
+		let new_fee_rate_cache = esplora_fee_rate_cache(&estimates, histogram.as_deref());
+		for (target, fee_rate) in &new_fee_rate_cache {
 			log_trace!(
 				self.logger,
 				"Fee rate estimation updated for {:?}: {} sats/kwu",
 				target,
-				adjusted_fee_rate.to_sat_per_kwu(),
+				fee_rate.to_sat_per_kwu(),
 			);
 		}
 
@@ -547,5 +569,62 @@ impl Filter for EsploraChainSource {
 	}
 	fn register_output(&self, output: WatchedOutput) {
 		self.tx_sync.register_output(output);
+	}
+}
+
+/// The fee rate cache from Esplora's `estimates` (sat/vB by number of blocks), each target's
+/// lowered to what the mempool's `histogram` asks, if that's less (Blocknil patch,
+/// bitcoin-wallet#446: [`capped_by_mempool`], for the targets that can wait).
+fn esplora_fee_rate_cache(
+	estimates: &HashMap<u16, f64>, histogram: Option<&[(f64, u64)]>,
+) -> HashMap<ConfirmationTarget, FeeRate> {
+	let mut new_fee_rate_cache = HashMap::with_capacity(10);
+	for target in get_all_conf_targets() {
+		let num_blocks = get_num_block_defaults_for_target(target);
+
+		// Convert the retrieved fee rate and fall back to 1 sat/vb if we fail or it
+		// yields less than that. This is mostly necessary to continue on
+		// `signet`/`regtest` where we might not get estimates (or bogus values).
+		let converted_estimate_sat_vb =
+			esplora_client::convert_fee_rate(num_blocks, estimates.clone())
+				.map_or(1.0, |converted| converted.max(1.0));
+
+		let fee_rate = FeeRate::from_sat_per_kwu((converted_estimate_sat_vb * 250.0) as u64);
+
+		// Blocknil patch: what can wait pays what the mempool asks, if that's less.
+		let fee_rate = capped_by_mempool(target, fee_rate, histogram);
+
+		// LDK 0.0.118 introduced changes to the `ConfirmationTarget` semantics that
+		// require some post-estimation adjustments to the fee rates, which we do here.
+		let adjusted_fee_rate = apply_post_estimation_adjustments(target, fee_rate);
+
+		new_fee_rate_cache.insert(target, adjusted_fee_rate);
+	}
+	new_fee_rate_cache
+}
+
+#[cfg(test)]
+mod fee_tests {
+	use super::*;
+
+	/// Blocknil patch (bitcoin-wallet#446): Esplora's 12-block estimate of 2 sat/vB (500 sat/kwu)
+	/// with a mempool that fits in a block pays the floor for channel funding; a commitment's
+	/// target keeps the estimate; and with no histogram nothing is capped. Red without the cap:
+	/// channel funding stays at 500.
+	#[test]
+	fn esplora_estimates_are_capped_by_the_mempool_for_what_can_wait() {
+		let estimates: HashMap<u16, f64> =
+			[(1, 2.0), (3, 2.0), (6, 2.0), (12, 2.0), (144, 2.0), (1008, 2.0)].into();
+		let quiet: [(f64, u64); 2] = [(2.0, 50_000), (1.0, 100_000)];
+		let funding = ConfirmationTarget::ChannelFunding;
+		let commitment = ConfirmationTarget::Lightning(
+			lightning::chain::chaininterface::ConfirmationTarget::AnchorChannelFee,
+		);
+
+		let capped = esplora_fee_rate_cache(&estimates, Some(&quiet));
+		assert_eq!(capped[&funding].to_sat_per_kwu(), 253);
+		let uncapped = esplora_fee_rate_cache(&estimates, None);
+		assert_eq!(uncapped[&funding].to_sat_per_kwu(), 500);
+		assert_eq!(capped[&commitment], uncapped[&commitment], "a commitment's isn't capped");
 	}
 }
