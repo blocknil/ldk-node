@@ -242,6 +242,10 @@ no_failure() { # fails if any process of the run wrote `steps/failed`
 
 wait_role() { # <pid> <what>: fails on a non-zero exit, or on `steps/failed`
 	local status=0
+	# `steps/failed` while the role still runs fails the run at once; `fail` returns, the caller
+	# returns, and `end_run` kills the role and the chain. A role that failed but hangs can't hold
+	# the run (and the slot).
+	watch "$2" "$1" || return 1
 	wait "$1" || status=$?
 	[ "$status" -eq 0 ] || fail "$2 exited with $status" || return 1
 	no_failure

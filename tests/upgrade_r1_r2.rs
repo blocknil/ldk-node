@@ -217,6 +217,10 @@ fn install_failure_hook(role: String) {
 			}
 		}
 		default(info);
+		// Any panic ends the role's process at once. Unwinding alone can leave it alive: the
+		// runtime's drop waits on the nodes' tasks, which a panic mid-step never stops, and the
+		// driver then waits on a process that never exits (T7's first funded run, 2026-12-13).
+		std::process::exit(101);
 	}));
 }
 
@@ -1814,8 +1818,13 @@ async fn t7_r1() {
 	}
 
 	// [R2] Setup: every pair's channels funded and confirmed, all mining for all pairs done before
-	// any pair enters its state.
-	for p in &mut pairs {
+	// any pair enters its state. One block after each pair's sends: the miner's wallet spends its
+	// change unconfirmed, and every pair's sends in one chain pass the mempool's limit of 25
+	// unconfirmed ancestors (bitcoind -6, "a chain of transactions that will be rejected").
+	for (index, p) in pairs.iter_mut().enumerate() {
+		if index > 0 {
+			chain.mine(1).await;
+		}
 		for _ in 0..3 {
 			chain.send(&p.provider.node.onchain_payment().new_address().unwrap(), 2_000_000);
 		}
