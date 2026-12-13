@@ -36,7 +36,7 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
@@ -558,6 +558,34 @@ struct KillableStore {
 	killed: Arc<AtomicBool>,
 	dies_at_manager_write: Arc<AtomicBool>,
 	dead: Arc<AtomicBool>,
+	/// Writes and removals asked of the inner store and not yet answered (N1 1).
+	in_flight: Arc<AtomicUsize>,
+	/// `ChannelManager` writes asked of the inner store, numbered from 1 as they start.
+	manager_started: Arc<AtomicU64>,
+	/// The highest number of a `ChannelManager` write the inner store completed.
+	manager_done: Arc<AtomicU64>,
+}
+
+/// One write or removal in flight on the inner store, until it is answered (or dropped).
+struct InFlight(Arc<AtomicUsize>);
+
+impl InFlight {
+	fn new(count: &Arc<AtomicUsize>) -> Self {
+		count.fetch_add(1, Ordering::AcqRel);
+		Self(count.clone())
+	}
+}
+
+impl Drop for InFlight {
+	fn drop(&mut self) {
+		self.0.fetch_sub(1, Ordering::AcqRel);
+	}
+}
+
+fn is_manager_key(primary_namespace: &str, secondary_namespace: &str, key: &str) -> bool {
+	primary_namespace == CHANNEL_MANAGER_PERSISTENCE_PRIMARY_NAMESPACE
+		&& secondary_namespace == CHANNEL_MANAGER_PERSISTENCE_SECONDARY_NAMESPACE
+		&& key == CHANNEL_MANAGER_PERSISTENCE_KEY
 }
 
 impl KillableStore {
@@ -573,6 +601,9 @@ impl KillableStore {
 			killed: Arc::new(AtomicBool::new(false)),
 			dies_at_manager_write: Arc::new(AtomicBool::new(false)),
 			dead: Arc::new(AtomicBool::new(false)),
+			in_flight: Arc::new(AtomicUsize::new(0)),
+			manager_started: Arc::new(AtomicU64::new(0)),
+			manager_done: Arc::new(AtomicU64::new(0)),
 		}
 	}
 
@@ -594,10 +625,9 @@ impl KillableStore {
 		if self.dead.load(Ordering::Acquire) {
 			return true;
 		}
-		let is_manager = primary_namespace == CHANNEL_MANAGER_PERSISTENCE_PRIMARY_NAMESPACE
-			&& secondary_namespace == CHANNEL_MANAGER_PERSISTENCE_SECONDARY_NAMESPACE
-			&& key == CHANNEL_MANAGER_PERSISTENCE_KEY;
-		if is_manager && self.dies_at_manager_write.load(Ordering::Acquire) {
+		if is_manager_key(primary_namespace, secondary_namespace, key)
+			&& self.dies_at_manager_write.load(Ordering::Acquire)
+		{
 			self.dead.store(true, Ordering::Release);
 			return true;
 		}
@@ -619,15 +649,28 @@ impl KVStore for KillableStore {
 		// The inner store starts its write when asked, so a dropped or hung write is never asked
 		// for.
 		let hangs = self.hangs(primary_namespace, secondary_namespace, key);
+		let manager = is_manager_key(primary_namespace, secondary_namespace, key);
 		let write = (!hangs && !self.killed.load(Ordering::Acquire)).then(|| {
-			KVStore::write(&*self.inner, primary_namespace, secondary_namespace, key, buf)
+			// Counted from the moment the inner store is asked (N1 1's settled point).
+			let in_flight = InFlight::new(&self.in_flight);
+			let number = manager.then(|| self.manager_started.fetch_add(1, Ordering::AcqRel) + 1);
+			let write =
+				KVStore::write(&*self.inner, primary_namespace, secondary_namespace, key, buf);
+			(write, in_flight, number, self.manager_done.clone())
 		});
 		async move {
 			if hangs {
 				return std::future::pending().await;
 			}
 			match write {
-				Some(write) => write.await,
+				Some((write, in_flight, number, done)) => {
+					let res = write.await;
+					if let (Ok(()), Some(number)) = (&res, number) {
+						done.fetch_max(number, Ordering::AcqRel);
+					}
+					drop(in_flight);
+					res
+				},
 				None => Ok(()),
 			}
 		}
@@ -638,14 +681,18 @@ impl KVStore for KillableStore {
 	) -> impl Future<Output = Result<(), ldk_node::lightning::io::Error>> + 'static + Send {
 		let hangs = self.dead.load(Ordering::Acquire);
 		let remove = (!hangs && !self.killed.load(Ordering::Acquire)).then(|| {
-			KVStore::remove(&*self.inner, primary_namespace, secondary_namespace, key, lazy)
+			let in_flight = InFlight::new(&self.in_flight);
+			(
+				KVStore::remove(&*self.inner, primary_namespace, secondary_namespace, key, lazy),
+				in_flight,
+			)
 		});
 		async move {
 			if hangs {
 				return std::future::pending().await;
 			}
 			match remove {
-				Some(remove) => remove.await,
+				Some((remove, _in_flight)) => remove.await,
 				None => Ok(()),
 			}
 		}
@@ -1365,21 +1412,7 @@ const R9_QUIESCENT: u32 = 1 << 16;
 /// big-endian u32 (`channel.rs` 18899-18925), with `QUIESCENT` kept only for a splice awaiting
 /// signatures. `None` if the channel isn't in the manager.
 async fn written_state(dir: &Path, channel: &str, label: &str) -> Option<u32> {
-	let copy = run_dir().join("written-state").join(label);
-	fs::create_dir_all(&copy).unwrap();
-	for entry in fs::read_dir(dir).unwrap() {
-		let entry = entry.unwrap();
-		let name = entry.file_name().to_string_lossy().into_owned();
-		if name.starts_with(SQLITE_DB_FILE_NAME) {
-			fs::copy(entry.path(), copy.join(&name)).unwrap();
-		}
-	}
-	let store = SqliteStore::new(
-		copy,
-		Some(SQLITE_DB_FILE_NAME.to_string()),
-		Some(KV_TABLE_NAME.to_string()),
-	)
-	.unwrap();
+	let store = store_copy(dir, label);
 	let manager = KVStore::read(
 		&store,
 		CHANNEL_MANAGER_PERSISTENCE_PRIMARY_NAMESPACE,
@@ -1397,6 +1430,80 @@ async fn written_state(dir: &Path, channel: &str, label: &str) -> Option<u32> {
 		[i] => Some(u32::from_be_bytes(manager[i + 40..i + 44].try_into().unwrap())),
 		_ => panic!("{label}: the channel {channel} is {} times in the manager", at.len()),
 	}
+}
+
+/// A stopped node's store, read from a copy (in `run_dir/written-state/<label>`), so the node's
+/// own directory is never opened by the harness.
+fn store_copy(dir: &Path, label: &str) -> SqliteStore {
+	let copy = run_dir().join("written-state").join(label);
+	fs::create_dir_all(&copy).unwrap();
+	for entry in fs::read_dir(dir).unwrap() {
+		let entry = entry.unwrap();
+		let name = entry.file_name().to_string_lossy().into_owned();
+		if name.starts_with(SQLITE_DB_FILE_NAME) {
+			fs::copy(entry.path(), copy.join(&name)).unwrap();
+		}
+	}
+	SqliteStore::new(copy, Some(SQLITE_DB_FILE_NAME.to_string()), Some(KV_TABLE_NAME.to_string()))
+		.unwrap()
+}
+
+/// One F13 record as R1 wrote it (`blocknil_blip36/owed`): payment hash, funding txid, state
+/// byte (0 `Provisional`, 1 `Signed`, 2 `Locked`, 3 `Paid`), fee in msat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WrittenOwed {
+	payment_hash: PaymentHash,
+	funding_txid: Txid,
+	state: u8,
+	fee_msat: u64,
+}
+
+/// A BOLT 1 BigSize, as LDK's TLV streams write it.
+fn read_bigsize<'a>(b: &mut &'a [u8]) -> u64 {
+	let s: &'a [u8] = *b;
+	let (first, rest) = s.split_first().expect("a BigSize");
+	let n = match first {
+		0xfd => 2,
+		0xfe => 4,
+		0xff => 8,
+		x => {
+			*b = rest;
+			return *x as u64;
+		},
+	};
+	let v = rest[..n].iter().fold(0u64, |a, x| a << 8 | *x as u64);
+	*b = &rest[n..];
+	v
+}
+
+/// Every F13 record in a stopped node's store, decoded from R1's `SavedOwed`
+/// (`impl_writeable_tlv_based!`: the stream's length, then type 0 payment hash, 2 funding txid,
+/// 8 fee_msat, 14 state; the other fields skipped). Read from a copy (`store_copy`).
+async fn written_owed(dir: &Path, label: &str) -> Vec<WrittenOwed> {
+	let store = store_copy(dir, label);
+	let keys = KVStore::list(&store, "blocknil_blip36", "owed").await.unwrap_or_default();
+	let mut out = Vec::new();
+	for key in keys {
+		let bytes = KVStore::read(&store, "blocknil_blip36", "owed", &key).await.unwrap();
+		let mut b = &bytes[..];
+		let total = read_bigsize(&mut b) as usize;
+		assert_eq!(total, b.len(), "{label}: the owed record {key}'s length");
+		let mut fields = BTreeMap::new();
+		while !b.is_empty() {
+			let t = read_bigsize(&mut b);
+			let l = read_bigsize(&mut b) as usize;
+			fields.insert(t, b[..l].to_vec());
+			b = &b[l..];
+		}
+		let int = |v: &Vec<u8>| v.iter().fold(0u64, |a, x| a << 8 | *x as u64);
+		out.push(WrittenOwed {
+			payment_hash: PaymentHash(fields[&0].clone().try_into().unwrap()),
+			funding_txid: Txid::from_byte_array(fields[&2].clone().try_into().unwrap()),
+			state: int(&fields[&14]) as u8,
+			fee_msat: int(&fields[&8]),
+		});
+	}
+	out
 }
 
 /// Whether a written state is a ready channel with r9's `QUIESCENT`.
@@ -2556,6 +2663,27 @@ async fn t7_upgrade() {
 			);
 		}
 		recs[i].written = vec![format!("provider {p:x?}"), format!("customer {c:x?}")];
+		if *s == "s4" {
+			// S4's F13 record, as the killed customer wrote it before it signed (F13: saved
+			// before the wallet signs): present for the purchase's round, with the agreed fee.
+			let owed = written_owed(&node_dir(s, Kind::Customer), "s4-customer-owed").await;
+			let hash = hash_of(recs[i].payment.as_ref().expect("S4's payment"));
+			let txid = Txid::from_str(&recs[i].pending_txids[0]).unwrap();
+			let mine: Vec<_> =
+				owed.iter().filter(|o| o.payment_hash == hash && o.funding_txid == txid).collect();
+			println!("T7 S4: the customer's written F13 records {owed:?}");
+			assert_eq!(
+				mine.len(),
+				1,
+				"S4: the customer's F13 record for the round, once: {owed:?}"
+			);
+			assert_eq!(
+				Some(mine[0].fee_msat),
+				recs[i].agreed_fee_msat,
+				"S4: the customer's F13 record has the agreed fee"
+			);
+			recs[i].written.push(format!("customer owed {:?}", mine[0]));
+		}
 	}
 
 	if red() == "delete_purchase_key" {
@@ -3145,16 +3273,50 @@ fn t7b_money(
 	conserved(label, chain, wealth_of(before), wealth_of(after), &logs);
 }
 
+/// No HTLC and no splice pending on any of the node's channels.
+fn is_at_rest(h: &Handle) -> bool {
+	h.node.list_channels().iter().all(|c| {
+		c.pending_inbound_htlcs.is_empty()
+			&& c.pending_outbound_htlcs.is_empty()
+			&& c.pending_splice_txids.is_empty()
+	})
+}
+
 /// A node at rest: no HTLC and no splice pending on any of its channels.
 async fn at_rest(h: &Handle, what: &str) {
-	until(&format!("{what}: {} at rest", h.spec.name), Duration::from_secs(180), || {
-		h.node.list_channels().iter().all(|c| {
-			c.pending_inbound_htlcs.is_empty()
-				&& c.pending_outbound_htlcs.is_empty()
-				&& c.pending_splice_txids.is_empty()
-		})
-	})
+	until(&format!("{what}: {} at rest", h.spec.name), Duration::from_secs(180), || is_at_rest(h))
+		.await;
+}
+
+/// N1 1: the customer at rest, and that state on disk: no write in flight on its store, and a
+/// `ChannelManager` write that started after the rest was seen has completed, the node still at
+/// rest. Nothing obliges the background processor to write the manager again once it is at rest,
+/// so the harness asks for one: the channel's own config set again, unchanged
+/// (`update_partial_channel_config` persists on every call and, with no forwarding field
+/// changed, sends nothing: r9 `channelmanager.rs`, `update_config` returns false). Fails loudly
+/// if the write doesn't come within 60 s.
+async fn settled(h: &Handle, peer: PublicKey, what: &str) {
+	at_rest(h, what).await;
+	let mark = h.store.manager_started.load(Ordering::Acquire);
+	let ch = h.channel_with(peer).expect("the channel");
+	h.node
+		.update_channel_config(&ch.user_channel_id, peer, ch.config)
+		.expect("the channel's config set again");
+	until(
+		&format!("{what}: {} at rest and written (a manager write after the rest)", h.spec.name),
+		Duration::from_secs(60),
+		|| {
+			h.store.manager_done.load(Ordering::Acquire) > mark
+				&& h.store.in_flight.load(Ordering::Acquire) == 0
+				&& is_at_rest(h)
+		},
+	)
 	.await;
+	assert_eq!(
+		h.channel_with(peer).expect("the channel").config,
+		ch.config,
+		"{what}: the channel's config unchanged by the harness"
+	);
 }
 
 /// Red (item 5's decode): the provider broadcasts a replacement bitcoind rejects (BIP 125: a fee
@@ -3643,12 +3805,15 @@ async fn trials_provider(
 		)
 		.unwrap();
 		let hash = inv.payment_hash();
+		// The disconnect mode's hook, while it hasn't fired.
+		let mut disconnect_armed = None;
 		if mode == "disconnect" {
 			// R2 disconnects after its splice's `commitment_signed` to this customer (peer_handler's
 			// line: no add, fulfill or fail, exactly 1 commit, for this channel); the round may
 			// simply resume.
 			let node = Arc::downgrade(&provider.node);
 			let armed = Arc::new(AtomicBool::new(true));
+			disconnect_armed = Some(armed.clone());
 			let sent =
 				format!(" 0 adds, 0 fulfills, 0 fails, 1 commits for channel {}", rec.channel_id);
 			provider.log.add_hook(Box::new(move |line| {
@@ -3694,6 +3859,30 @@ async fn trials_provider(
 			payer.saw(succeeded(hash))
 		})
 		.await;
+		// The disconnect mode did what it is for: its hook fired, and the customer was
+		// disconnected within the trial (ldk-node's `disconnect` and peer_handler's
+		// `do_disconnect`, r10 `peer_handler.rs` 3746-3750, whose context carries the peer's first
+		// six hex characters). A trial whose mode never fired fails here, never passes.
+		if let Some(armed) = &disconnect_armed {
+			assert!(
+				!armed.load(Ordering::Acquire),
+				"trial {n}: the disconnect mode never fired (no splice commitment_signed seen)"
+			);
+			let lines = log_lines_from(&provider.log_path(), provider_offset);
+			let asked = format!("Disconnecting peer {customer_id}..");
+			let short = format!("p:{}", &customer_id.to_string()[..6]);
+			assert!(
+				lines.iter().any(|l| line_args(l).starts_with(&asked)),
+				"trial {n}: the disconnect mode: the provider never disconnected the customer"
+			);
+			assert!(
+				lines.iter().any(|l| {
+					line_args(l).starts_with("Disconnecting peer due to client request")
+						&& l.contains(&short)
+				}),
+				"trial {n}: the disconnect mode: no disconnection of the customer in the provider's log"
+			);
+		}
 		let final_purchase = provider
 			.node
 			.on_the_fly_purchases(None)
@@ -3713,23 +3902,6 @@ async fn trials_provider(
 		let report: Value = serde_json::from_str(&report).unwrap();
 		let customer_offset = report["restart_offset"].as_u64().unwrap_or(0);
 		let aborted_txid = report["aborted_txid"].as_str().unwrap_or("").to_string();
-		// The trial's exact money, as T7 item 3, from the customer's arming to the payment's end.
-		let after_customer: MoneySide = serde_json::from_value(report["money"].clone()).unwrap();
-		at_rest(provider, &format!("trial {n}'s end")).await;
-		at_rest(payer, &format!("trial {n}'s end")).await;
-		let after_provider = money_side(&[provider, payer], None);
-		t7b_money(
-			&format!("trial {n} (item 3)"),
-			chain,
-			provider,
-			payer,
-			&hash,
-			&payment_id.0.to_lower_hex_string(),
-			amount,
-			None,
-			[&before_provider, &before_customer],
-			[&after_provider, &after_customer],
-		);
 		// Rounds: `splice_init`s per payment hash, from the provider's log ([N2]).
 		let n_rounds = splice_inits(&provider.log_path(), provider_offset, &hash);
 		let provider_lines = log_lines_from(&provider.log_path(), provider_offset);
@@ -3750,6 +3922,23 @@ async fn trials_provider(
 				"trial {n}: the aborted txid {aborted} is no unsigned round of the provider's for this payment"
 			);
 		}
+		// The trial's exact money, as T7 item 3, from the customer's arming to the payment's end.
+		let after_customer: MoneySide = serde_json::from_value(report["money"].clone()).unwrap();
+		at_rest(provider, &format!("trial {n}'s end")).await;
+		at_rest(payer, &format!("trial {n}'s end")).await;
+		let after_provider = money_side(&[provider, payer], None);
+		t7b_money(
+			&format!("trial {n} (item 3)"),
+			chain,
+			provider,
+			payer,
+			&hash,
+			&payment_id.0.to_lower_hex_string(),
+			amount,
+			None,
+			[&before_provider, &before_customer],
+			[&after_provider, &after_customer],
+		);
 		// The abort happened: a `tx_abort` in the provider's log.
 		let abort_seen = provider_lines.iter().any(|l| {
 			line_args(l).starts_with("Received message TxAbort(")
@@ -4105,14 +4294,11 @@ async fn trial_customer(
 		Some(1) => "resume",
 		_ => "disconnect",
 	};
-	// N1 1: everything of the trial before settled, on both sides, before anything is armed: no
-	// HTLC and no splice pending here (the provider waits for the same before it marks the trial
-	// done), then 3 s, so the background processor's next `ChannelManager` write (it persists
-	// whenever the manager needs it, within a fraction of a second) and the deferred monitor
-	// writes of the last claim and `splice_locked` are on disk. Otherwise the kill could lose
-	// state the harness, not the round, put in flight.
-	at_rest(c, &format!("trial {next}'s start")).await;
-	tokio::time::sleep(Duration::from_secs(3)).await;
+	// N1 1: everything of the trial before settled before anything is armed: no HTLC and no
+	// splice pending here (the provider waits for the same before it marks the trial done), no
+	// write in flight, and a `ChannelManager` write since (`settled`). Otherwise the kill could
+	// lose state the harness, not the round, put in flight.
+	settled(c, provider_id, &format!("trial {next}'s start")).await;
 	let money = money_side(&[c], Some(provider_id));
 	let ch = c.channel_with(provider_id).unwrap();
 	let channel = ch.channel_id.to_string();
