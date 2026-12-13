@@ -368,7 +368,12 @@ struct Round {
 	/// The provider cancelled the ask in flight for our balance ([`Refusal::Cancelled`]).
 	cancelled_for_balance: bool,
 	/// bLIP-36 1/2, since bLIP-34 4/4: when the round was first ready to ask, the time its wait for
-	/// a recommendation from its provider counts from ([`RECOMMENDATION_WAIT`]).
+	/// a recommendation from its provider counts from ([`RECOMMENDATION_WAIT`]). Set when its
+	/// offers complete ([`Rounds::handed`]), not at its first ask: a round queued behind another of
+	/// its provider's has waited too. Counted from its first ask, a round asked at once when the
+	/// one before it was refused for want of a recommendation (`ask_each`, ldk-node#174) waited a
+	/// whole `RECOMMENDATION_WAIT` of its own, so until a later tick (10 s, not at once), and a
+	/// closed-app run stopped before it was answered (ldk-node#175's test).
 	feerate_wait_since: Option<Instant>,
 	/// bLIP-36 2/2: the bid of the ask in flight, sat/kw. Read only by the end of a counted ask
 	/// ([`Self::end`]), so a hand-in refused before it counted leaves it to the next ask.
@@ -417,7 +422,7 @@ impl Rounds {
 			before: None,
 			asked_type: None,
 			cancelled_for_balance: false,
-			feerate_wait_since: None,
+			feerate_wait_since: Some(Instant::now()),
 			asked_bid: None,
 			cancelled_for_feerate: false,
 			feerate_cancels: None,
@@ -448,8 +453,8 @@ impl Rounds {
 	}
 
 	/// bLIP-36 1/2: when the round for `payment_hash` was first ready to ask (since bLIP-34 4/4,
-	/// what its wait for a recommendation counts from); `now` if this is its first ask. `None` if
-	/// there is no such round.
+	/// what its wait for a recommendation counts from): when its offers completed
+	/// ([`Self::handed`]); `now` for a round without that time. `None` if there is no such round.
 	pub(crate) fn feerate_wait_since(
 		&self, payment_hash: &PaymentHash, now: Instant,
 	) -> Option<Instant> {
@@ -859,15 +864,24 @@ mod tests {
 		));
 	}
 
+	/// A round's wait for a recommendation counts from when its offers completed, not from its
+	/// first ask: a round asked later, behind another of its provider's, has waited since. Red
+	/// before: the first ask's time, here 10 s after the hand-in.
 	#[test]
-	fn a_rounds_feerate_wait_counts_from_its_first_wait() {
+	fn a_rounds_feerate_wait_counts_from_its_hand_in() {
 		let rounds = Rounds::new();
 		let hash = PaymentHash([1; 32]);
-		let t0 = Instant::now();
-		assert_eq!(rounds.feerate_wait_since(&hash, t0), None, "no round");
+		let before = Instant::now();
+		assert_eq!(rounds.feerate_wait_since(&hash, before), None, "no round");
 		rounds.handed(hash, node(1));
-		assert_eq!(rounds.feerate_wait_since(&hash, t0), Some(t0));
-		assert_eq!(rounds.feerate_wait_since(&hash, t0 + Duration::from_secs(3)), Some(t0));
+		let after = Instant::now();
+		let first_ask = after + Duration::from_secs(10);
+		let since = rounds.feerate_wait_since(&hash, first_ask).expect("a round");
+		assert!(before <= since && since <= after, "from the hand-in, not the ask");
+		assert_eq!(
+			rounds.feerate_wait_since(&hash, first_ask + Duration::from_secs(3)),
+			Some(since)
+		);
 	}
 
 	#[test]
