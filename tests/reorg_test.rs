@@ -13,7 +13,7 @@ use crate::common::{
 	expect_event, exponential_backoff_poll, generate_blocks, generate_blocks_and_wait,
 	invalidate_blocks, open_channel, pause_electrs, premine_and_distribute_funds,
 	random_chain_source, random_config, setup_bitcoind_and_electrsd, setup_node, wait_for_block,
-	wait_for_outpoint_spend, wait_for_tx, NodePaymentExt, TestChainSource,
+	wait_for_outpoint_spend, NodePaymentExt, TestChainSource,
 };
 
 #[cfg(feature = "chain-bitcoind")]
@@ -260,10 +260,10 @@ proptest! {
 				}
 
 				// Mining for one node advances the shared chain for every node. Mature all
-				// claimable outputs together, wait for every sweep to reach the mempool, then
-				// confirm them and wait for `AwaitingThresholdConfirmations`.
+				// claimable outputs together, wait for every sweep to be broadcast, then mine
+				// until each is confirmed (`AwaitingThresholdConfirmations`).
 				for (node, _) in &claimable_nodes {
-					let pending_balance = wait_for_pending_sweep_balance(node, |balance| {
+					wait_for_pending_sweep_balance(node, |balance| {
 						matches!(
 							balance,
 							PendingSweepBalance::BroadcastAwaitingConfirmation { .. }
@@ -271,22 +271,28 @@ proptest! {
 						)
 					})
 					.await;
-					if let PendingSweepBalance::BroadcastAwaitingConfirmation {
-						latest_spending_txid,
-						..
-					} = pending_balance
-					{
-						wait_for_tx(electrs, latest_spending_txid).await;
-					}
 				}
 
-				generate_blocks_and_wait(bitcoind, electrs, 1).await;
-				sync_wallets!();
-				for (node, _) in &claimable_nodes {
-					wait_for_pending_sweep_balance(node, |balance| {
-						matches!(balance, PendingSweepBalance::AwaitingThresholdConfirmations { .. })
-					})
-					.await;
+				// Not a wait for `latest_spending_txid` in the mempool: the sweeper may rebuild
+				// its sweep with a new txid at the same feerate, which bitcoind refuses as a
+				// replacement, so that txid never arrives while the first sweep sits in the
+				// mempool (review of R2, a flake: "Reached max tries" at depth 4 with a force
+				// close). The sweeper counts any confirmed spend of its output, so mine a block at
+				// a time until every sweep has confirmed.
+				let mut mined = 0;
+				loop {
+					generate_blocks_and_wait(bitcoind, electrs, 1).await;
+					mined += 1;
+					sync_wallets!();
+					let confirmed = claimable_nodes.iter().all(|(node, _)| {
+						node.list_balances().pending_balances_from_channel_closures.iter().any(|balance| {
+							matches!(balance, PendingSweepBalance::AwaitingThresholdConfirmations { .. })
+						})
+					});
+					if confirmed {
+						break;
+					}
+					assert!(mined < 6, "a sweep not confirmed after {mined} blocks");
 				}
 			}
 
