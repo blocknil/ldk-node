@@ -4499,11 +4499,23 @@ async fn margin_before_the_lock_then_the_splice_resumes(from_balance: bool, end:
 	s.customer.start().unwrap();
 	reconnect(&s.provider, &[&s.customer]).await;
 	let (channel_id, _) = customer_channel(&s);
-	let ended = s.customer.blip36_test_end_request(&s.provider.node_id(), &channel_id);
-	assert!(
-		ended.as_ref().is_err_and(|e| e.contains("does not have a pending splice negotiation")),
-		"the splice resumed at the reconnect: {ended:?}"
-	);
+	// `reconnect` returns once both sides see the connection, before `channel_reestablish` has
+	// resumed the signed splice and the `tx_signatures` have crossed. Until then the request is
+	// refused as "already signed" (the negotiation still there, our signatures in it); once they
+	// have crossed, as having no negotiation. Neither gives the round up. Asked once, right after
+	// the reconnect, the test failed on the first refusal (review of R2, a flake), so it asks until
+	// the second, and accepts nothing else.
+	until("the splice resumed at the reconnect", || {
+		let ended = s.customer.blip36_test_end_request(&s.provider.node_id(), &channel_id);
+		let error = ended.expect_err("the wallet gave a signed round up");
+		let gone = error.contains("does not have a pending splice negotiation");
+		assert!(
+			gone || error.contains("has pending splice negotiation that was already signed"),
+			"{error}"
+		);
+		gone
+	})
+	.await;
 	common::wait_for_tx(&s.electrsd.client, txid).await;
 	assert_eq!(purchase_state(&s.provider, txid), "Signed");
 	lock_purchase(&s, &s.provider, txid).await;
