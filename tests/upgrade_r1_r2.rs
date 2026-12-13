@@ -4370,22 +4370,34 @@ async fn trial_customer(
 			// of ours: once it has ours, a `tx_abort` closes the channel (r9 `channel.rs`
 			// 2164-2178, r10 2216-2231, "Received tx_abort while awaiting tx_signatures exchange":
 			// T7b's run of 2026-12-13, trial 1). With every write answered at once, our
-			// `commitment_signed` left 20 ms before the provider's (F9-0 option B holds each
-			// side's until a `ChannelManager` write completes, and ours never waited). So from the
-			// round's `tx_complete` on, the store dies as in S2: the next manager write, and every
-			// write after it, never completes. Nothing more reaches the disk either way; our
-			// `commitment_signed` stays held as a crashed wallet's would, and the provider's
-			// arrives and triggers the abort. Logged before it is handled, so the manager write
-			// that would complete our barrier starts after this.
-			let (store, round_channel) = (c.store.clone(), channel.clone());
-			c.log.add_hook(Box::new(move |line| {
-				if line.starts_with("Received message TxComplete(") && line.contains(&round_channel)
-				{
-					store.die_at_next_manager_write();
-					return HookResult::Done;
-				}
-				HookResult::Keep
-			}));
+			// `commitment_signed` left 20 ms before the provider's (F9-0 option B sends each
+			// side's only after a `ChannelManager` write completes, and ours never waited).
+			//
+			// So the store dies at the first manager write after the round's `tx_complete`
+			// arrives (the line is logged before it is handled), and every write after it hangs.
+			// Unlike S2, which arms in the signer after the wallet signed, this arms before the
+			// `FundingTransactionReadyForSigning` event: in the 2026-12-13 log the background
+			// processor wrote the manager right after `tx_complete` and only then handled the
+			// event, so it hangs in that write and the wallet may never sign at all. Either way
+			// no manager write completes after `tx_complete`, so no barrier of ours is flushed and
+			// no `commitment_signed` of ours is sent; the provider signs on its own and its
+			// `commitment_signed` triggers the abort. Nothing more reaches the disk than with the
+			// dropped writes alone.
+			//
+			// Not under the red `step5_no_abort`: there the customer must go on, sign and send
+			// its `tx_signatures`, which a dead store forbids.
+			if red() != "step5_no_abort" {
+				let (store, round_channel) = (c.store.clone(), channel.clone());
+				c.log.add_hook(Box::new(move |line| {
+					if line.starts_with("Received message TxComplete(")
+						&& line.contains(&round_channel)
+					{
+						store.die_at_next_manager_write();
+						return HookResult::Done;
+					}
+					HookResult::Keep
+				}));
+			}
 			let (steps_dir, n) = (steps.dir.clone(), next);
 			c.log.add_hook(Box::new(move |line| {
 				let single = line.starts_with("Received message CommitmentSigned(");
