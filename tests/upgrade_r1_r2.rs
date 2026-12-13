@@ -2482,6 +2482,15 @@ async fn enter_s5(chain: &Chain, steps: &Steps, p: &mut Pair) {
 			.unwrap();
 	let customer_id = inv.recover_payee_pub_key();
 	p.rec.customer = customer_id.to_string();
+	// The provider's fee estimates as of now, the customer's mempool: the customer refuses an
+	// `open_channel` whose feerate is under its own floor ("Peer's feerate much too low. Actual:
+	// 253. Our expected lower limit: 4753", T7's runs of 2026-12-14). On regtest esplora has no
+	// fee estimates; the estimator's fallbacks are capped by the mempool's histogram only while
+	// the mempool is empty (`chain/esplora.rs`, bitcoin-wallet#446), so a node that read its
+	// estimates with S1-S4b's transactions in the mempool (the customer, just started) has a floor
+	// far above one that read them earlier with an empty mempool (the provider). `sync` updates
+	// the estimates; the mempool doesn't change between this and the open.
+	p.provider.sync();
 	let payment = pay_invoice(p, &inv);
 	let state = |p: &Pair| s5_state(p, customer_id);
 	until(
@@ -4379,10 +4388,10 @@ async fn trial_customer(
 			// `FundingTransactionReadyForSigning` event: in the 2026-12-13 log the background
 			// processor wrote the manager right after `tx_complete` and only then handled the
 			// event, so it hangs in that write and the wallet may never sign at all. Either way
-			// no manager write completes after `tx_complete`, so no barrier of ours is flushed and
-			// no `commitment_signed` of ours is sent; the provider signs on its own and its
-			// `commitment_signed` triggers the abort. Nothing more reaches the disk than with the
-			// dropped writes alone.
+			// no manager write started after `tx_complete` completes, so no barrier of ours is
+			// flushed and no `commitment_signed` of ours is sent; the provider signs on its own
+			// and its `commitment_signed` triggers the abort. Nothing more reaches the disk than
+			// with the dropped writes alone.
 			//
 			// Not under the red `step5_no_abort`: there the customer must go on, sign and send
 			// its `tx_signatures`, which a dead store forbids.

@@ -87,8 +87,11 @@ for l in open(sys.argv[1]):
     if m.get("reason") == "compiler-artifact" and m["target"]["name"] == "upgrade_r1_r2" and m.get("executable"):
         print(m["executable"])' "$SCRATCH/build-$name.json")
 	[ -x "$out" ] || die "no $name test binary"
-	# Copied, so a later build of the same tree can't swap the binary under a run.
-	cp "$out" "$SCRATCH/upgrade_r1_r2-$name" || die "copying the $name binary"
+	# Copied, so a later build of the same tree can't swap the binary under a run; copied beside it
+	# and renamed into place, so a run already started keeps its own (a copy over it in place
+	# would rewrite the file a running role has mapped).
+	cp "$out" "$SCRATCH/upgrade_r1_r2-$name.new" || die "copying the $name binary"
+	mv -f "$SCRATCH/upgrade_r1_r2-$name.new" "$SCRATCH/upgrade_r1_r2-$name" || die "placing the $name binary"
 	echo "$SCRATCH/upgrade_r1_r2-$name" >"$SCRATCH/bin-$name"
 	log "$name: $(bin_of "$name")"
 }
