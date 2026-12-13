@@ -415,11 +415,7 @@ cmd_red() {
 			wait_role "$ROLE_PID" "the R2 probe" || die "red sentinel: the R2 probe"
 			start_role r1 sentinel-probe probe-r1 T7_PROBE_DIR="$RUN/nodes/probe"
 			wait "$ROLE_PID" || status=$? ;;
-		t7)
-			local extra=()
-			# A replacement bitcoind refuses (BIP 125's increment over the relay fee).
-			[ "$name" != bad_broadcast ] || extra=(-incrementalrelayfee=0.01)
-			t7_run r2 ${extra[@]+"${extra[@]}"} || status=$? ;;
+		t7) t7_run r2 || status=$? ;;
 		t7b) t7b_run r2 || status=$? ;;
 		t7b-red5803)
 			[ -s "$SCRATCH/bin-r2red" ] || die "red reason_5803: run build-red5803 first"

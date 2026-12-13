@@ -882,7 +882,12 @@ fn lsps2_config() -> LSPS2ServiceConfig {
 		require_token: None,
 		advertise_service: false,
 		channel_opening_fee_ppm: 10_000,
-		channel_over_provisioning_ppm: 100_000,
+		// Production's over-provisioning: 100%, a first payment of X opens a channel of about 2X
+		// (the wallet's `docs/money-flows.md:236`, `docs/jit-pricing.md:18`). At 10% the channel
+		// left no room for the forward once the commitment fee (at the provider's synced
+		// estimate, with LDK's fee-spike buffer) and the reserve were taken out: S5 would fail on
+		// a size production never opens, not on the upgrade.
+		channel_over_provisioning_ppm: 1_000_000,
 		max_payment_size_msat: 1_000_000_000,
 		min_payment_size_msat: 0,
 		min_channel_lifetime: 100,
@@ -3380,21 +3385,56 @@ async fn settled(h: &Handle, peer: PublicKey, what: &str) {
 	);
 }
 
-/// Red (item 5's decode): the provider broadcasts a replacement bitcoind rejects (BIP 125: a fee
-/// raise under `-incrementalrelayfee`, which the driver sets high for this run): a double spend of
-/// an input already spent in the mempool. Its failure line must be found and decoded.
+/// Red (item 5's decode): the provider broadcasts a transaction bitcoind rejects. It sends a
+/// payment, a block confirms it, and the provider, not synced since, still holds it unconfirmed
+/// and fee-bumps it (BIP 125 RBF): the replacement spends inputs already spent in a block
+/// (`bad-txns-inputs-missingorspent`). Its failure line must be found and decoded.
+///
+/// The provider's sync is paused for the red by not calling it: in this test it has no
+/// background sync (`background_sync_config` is `None`, and the harness's `background_sync`
+/// isn't run for `t7_upgrade`'s nodes), and nothing between the block and the bump calls
+/// `Handle::sync`. The assert on the payment's status checks that.
 async fn red_bad_broadcast(chain: &Chain, provider: &Handle) {
 	let address = Address::from_str(chain.wallet("getnewaddress", json!([])).as_str().unwrap())
 		.unwrap()
 		.assume_checked();
+	let offset = TraceLog::size(&provider.log_path());
 	let txid = provider.node.onchain_payment().send_to_address(&address, 50_000, None).unwrap();
 	chain.wait_tx(txid).await;
+	chain.mine(1).await;
+	assert!(chain.confirmations(txid).is_some_and(|c| c > 0), "red: {txid} confirmed");
 	// ldk-node keys an on-chain payment by its txid (`wallet/mod.rs`).
 	let id = ldk_node::lightning::ln::channelmanager::PaymentId(txid.to_byte_array());
-	assert!(provider.node.payment(&id).unwrap().is_some(), "red: the on-chain payment {txid}");
-	let rate = FeeRate::from_sat_per_vb(5).unwrap();
-	let _ = provider.node.onchain_payment().bump_fee_rbf(id, Some(rate));
-	tokio::time::sleep(Duration::from_secs(5)).await;
+	let payment =
+		provider.node.payment(&id).unwrap().unwrap_or_else(|| panic!("red: the payment {txid}"));
+	assert!(
+		matches!(
+			payment.kind,
+			ldk_node::payment::PaymentKind::Onchain {
+				status: ldk_node::payment::ConfirmationStatus::Unconfirmed,
+				..
+			}
+		),
+		"red: the provider, not synced, still holds {txid} unconfirmed: {:?}",
+		payment.kind
+	);
+	// No fee rate given: ldk-node takes the BIP 125 minimum over the original's.
+	let replacement = provider
+		.node
+		.onchain_payment()
+		.bump_fee_rbf(id, None)
+		.unwrap_or_else(|e| panic!("red: the replacement of {txid} built: {e:?}"));
+	until(
+		&format!("red bad_broadcast: the failed broadcast of {replacement} logged"),
+		Duration::from_secs(60),
+		|| {
+			broadcasts(&provider.log_path(), offset)
+				.failed
+				.iter()
+				.any(|(_, tx)| tx.compute_txid() == replacement)
+		},
+	)
+	.await;
 }
 
 /// Item 4: the upgrade's outcomes against the R1 → R1 control's, on the figures set by design.
