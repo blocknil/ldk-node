@@ -927,17 +927,25 @@ fn start_node(node: TestNode) -> TestNode {
 pub(crate) async fn generate_blocks_and_wait<E: ElectrumApi>(
 	bitcoind: &BitcoindClient, electrs: &E, num: usize,
 ) {
+	print!("Generating {} blocks...", num);
+	let target_height = generate_blocks(bitcoind, num);
+	wait_for_block(bitcoind, electrs, target_height).await;
+	print!(" Done!");
+	println!("\n");
+}
+
+/// Mines `num` blocks without waiting for electrs to index them, and returns the height to
+/// wait for. Split out of [`generate_blocks_and_wait`] so a test can mine while electrs is
+/// paused (see [`pause_electrs`]) and wait after resuming it.
+pub(crate) fn generate_blocks(bitcoind: &BitcoindClient, num: usize) -> usize {
 	let _ = bitcoind.create_wallet("ldk_node_test");
 	let _ = bitcoind.load_wallet("ldk_node_test");
-	print!("Generating {} blocks...", num);
 	let blockchain_info = bitcoind.get_blockchain_info().expect("failed to get blockchain info");
 	let cur_height = blockchain_info.blocks;
 	let address = bitcoind.new_address().expect("failed to get new address");
 	// TODO: expect this Result once the WouldBlock issue is resolved upstream.
 	let _block_hashes_res = bitcoind.generate_to_address(num, &address);
-	wait_for_block(bitcoind, electrs, cur_height as usize + num).await;
-	print!(" Done!");
-	println!("\n");
+	cur_height as usize + num
 }
 
 pub(crate) fn invalidate_blocks(bitcoind: &BitcoindClient, num_blocks: usize) {
@@ -953,6 +961,93 @@ pub(crate) fn invalidate_blocks(bitcoind: &BitcoindClient, num_blocks: usize) {
 	let blockchain_info = bitcoind.get_blockchain_info().expect("failed to get blockchain info");
 	let new_cur_height = blockchain_info.blocks as usize;
 	assert!(new_cur_height + num_blocks == cur_height);
+}
+
+/// Keeps the test `electrs` stopped (`SIGSTOP`) until the returned guard is dropped
+/// (`SIGCONT`), so it cannot observe the chain while a test replaces blocks.
+///
+/// Why: the esplora `electrs` the tests run (Blockstream `a33e97e1`) panics in
+/// `Indexer::update` (`assert_eq!(tip, *headers.tip())`) when its poll lands on a tip that
+/// is an ancestor of the tip it already indexed, i.e. between `invalidateblock` and the
+/// first replacement block. The panic ends the process, so every later Electrum/Esplora
+/// call fails and `wait_for_block` runs out of tries: the `reorg_test` flake. Upstream fixed
+/// this in Blockstream/electrs a6eb0869 ("Fix handling of reorgs that shorten the chain").
+/// Remove this pause once the test `electrs` carries that commit.
+///
+/// The process is found by the `--db-dir` electrsd gives it (its unique work dir). Not
+/// finding exactly one, or the signal not taking effect, panics: a pause that silently
+/// does not happen would bring the flake back unseen. Resuming in `Drop` means a panic
+/// while paused cannot leave `electrs` stopped.
+pub(crate) fn pause_electrs(electrsd: &ElectrsD) -> ElectrsPause {
+	let db_dir_arg = format!("--db-dir {}", electrsd.workdir().display());
+	let ps = std::process::Command::new("ps")
+		.args(["-A", "-ww", "-o", "pid=,args="])
+		.output()
+		.expect("failed to run ps to find electrs");
+	// Not the whole `Output`: its stdout is the process table, electrs's `--cookie` included.
+	assert!(
+		ps.status.success(),
+		"ps failed: {}: {}",
+		ps.status,
+		String::from_utf8_lossy(&ps.stderr)
+	);
+	let ps_out = String::from_utf8_lossy(&ps.stdout);
+	let pids = ps_out
+		.lines()
+		.filter(|line| {
+			line.split_once(&db_dir_arg)
+				.map_or(false, |(_, rest)| rest.is_empty() || rest.starts_with(' '))
+		})
+		.map(|line| line.trim_start().split(' ').next().unwrap().parse::<u32>().unwrap())
+		.collect::<Vec<_>>();
+	assert_eq!(
+		pids.len(),
+		1,
+		"expected exactly one electrs with `{}`, found {:?}",
+		db_dir_arg,
+		pids
+	);
+	let pid = pids[0];
+
+	send_signal("-STOP", pid);
+	// `kill` returns once the signal is sent; wait until the process is actually stopped.
+	for _ in 0..100 {
+		let stat = std::process::Command::new("ps")
+			.args(["-o", "stat=", "-p", &pid.to_string()])
+			.output()
+			.expect("failed to run ps to check electrs state");
+		if String::from_utf8_lossy(&stat.stdout).trim_start().starts_with('T') {
+			return ElectrsPause { pid };
+		}
+		std::thread::sleep(Duration::from_millis(10));
+	}
+	send_signal("-CONT", pid);
+	panic!("electrs (pid {}) did not stop after SIGSTOP", pid);
+}
+
+fn send_signal(signal: &str, pid: u32) {
+	let status = std::process::Command::new("kill")
+		.args([signal, &pid.to_string()])
+		.status()
+		.expect("failed to run kill");
+	assert!(status.success(), "kill {} {} failed: {}", signal, pid, status);
+}
+
+/// Guard returned by [`pause_electrs`]; resumes `electrs` when dropped.
+pub(crate) struct ElectrsPause {
+	pid: u32,
+}
+
+impl Drop for ElectrsPause {
+	fn drop(&mut self) {
+		if std::thread::panicking() {
+			// Best effort: a second panic here would abort and hide the first.
+			let _ =
+				std::process::Command::new("kill").args(["-CONT", &self.pid.to_string()]).status();
+		} else {
+			send_signal("-CONT", self.pid);
+		}
+	}
 }
 
 pub(crate) async fn wait_for_block<E: ElectrumApi>(
