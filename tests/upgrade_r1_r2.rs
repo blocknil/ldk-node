@@ -3288,30 +3288,44 @@ async fn at_rest(h: &Handle, what: &str) {
 		.await;
 }
 
-/// N1 1: the customer at rest, and that state on disk: no write in flight on its store, and a
-/// `ChannelManager` write that started after the rest was seen has completed, the node still at
-/// rest. Nothing obliges the background processor to write the manager again once it is at rest,
-/// so the harness asks for one: the channel's own config set again, unchanged
+/// N1 1: the customer at rest, and that state on disk: no write in flight on its store, and two
+/// `ChannelManager` writes, started one after the other after the rest was seen, have completed,
+/// the node still at rest (why two: below). Nothing obliges the background processor to write
+/// the manager again once it is at rest, so the harness asks for each: the channel's own config set again, unchanged
 /// (`update_partial_channel_config` persists on every call and, with no forwarding field
 /// changed, sends nothing: r9 `channelmanager.rs`, `update_config` returns false). Fails loudly
 /// if the write doesn't come within 60 s.
 async fn settled(h: &Handle, peer: PublicKey, what: &str) {
 	at_rest(h, what).await;
-	let mark = h.store.manager_started.load(Ordering::Acquire);
 	let ch = h.channel_with(peer).expect("the channel");
-	h.node
-		.update_channel_config(&ch.user_channel_id, peer, ch.config)
-		.expect("the channel's config set again");
-	until(
-		&format!("{what}: {} at rest and written (a manager write after the rest)", h.spec.name),
-		Duration::from_secs(60),
-		|| {
-			h.store.manager_done.load(Ordering::Acquire) > mark
-				&& h.store.in_flight.load(Ordering::Acquire) == 0
-				&& is_at_rest(h)
-		},
-	)
-	.await;
+	// Two forced manager writes, the second waited for after the first. In deferred mode the
+	// background processor writes the manager and then, in the same future with no yield between,
+	// calls `chain_monitor.flush(pending)`, which asks for the monitor writes queued before it
+	// (r9 lightning-background-processor `lib.rs` 1133-1149). Right after the first write
+	// completes, before that flush, nothing is in flight and the node is at rest: a kill there
+	// would drop the queued monitor writes. The processor starts its next manager write only once
+	// that future, flush included, has finished, and the flush asks for its writes (counted in
+	// flight) before it returns; so when the second write has completed with nothing in flight,
+	// every write of the first flush has completed too.
+	for round in ["first", "second"] {
+		let mark = h.store.manager_started.load(Ordering::Acquire);
+		h.node
+			.update_channel_config(&ch.user_channel_id, peer, ch.config)
+			.expect("the channel's config set again");
+		until(
+			&format!(
+				"{what}: {} at rest and written (the {round} manager write after the rest)",
+				h.spec.name
+			),
+			Duration::from_secs(60),
+			|| {
+				h.store.manager_done.load(Ordering::Acquire) > mark
+					&& h.store.in_flight.load(Ordering::Acquire) == 0
+					&& is_at_rest(h)
+			},
+		)
+		.await;
+	}
 	assert_eq!(
 		h.channel_with(peer).expect("the channel").config,
 		ch.config,
@@ -3870,7 +3884,9 @@ async fn trials_provider(
 			);
 			let lines = log_lines_from(&provider.log_path(), provider_offset);
 			let asked = format!("Disconnecting peer {customer_id}..");
-			let short = format!("p:{}", &customer_id.to_string()[..6]);
+			// The record's context is the peer alone: ` (p:` and six hex characters, closed
+			// (ldk-node `src/logger.rs` 76-105), at the line's end.
+			let short = format!(" (p:{})", &customer_id.to_string()[..6]);
 			assert!(
 				lines.iter().any(|l| line_args(l).starts_with(&asked)),
 				"trial {n}: the disconnect mode: the provider never disconnected the customer"
@@ -3878,7 +3894,7 @@ async fn trials_provider(
 			assert!(
 				lines.iter().any(|l| {
 					line_args(l).starts_with("Disconnecting peer due to client request")
-						&& l.contains(&short)
+						&& l.ends_with(&short)
 				}),
 				"trial {n}: the disconnect mode: no disconnection of the customer in the provider's log"
 			);
