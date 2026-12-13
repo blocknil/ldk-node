@@ -151,6 +151,14 @@ PY
 # The chain: fresh daemons per run.
 # ---------------------------------------------------------------------------------------------
 
+# A JSON-RPC call to this run's bitcoind; the cookie goes to curl on stdin, not its argv.
+rpc() { # <method> <params as JSON>
+	printf 'user = "%s"\n' "$(cat "$RUN/chain/bitcoind/regtest/.cookie")" |
+		curl -s -K - -H 'content-type: text/plain' \
+			--data "{\"jsonrpc\":\"1.0\",\"id\":\"t7\",\"method\":\"$1\",\"params\":$2}" \
+			"http://127.0.0.1:$RPC_PORT/"
+}
+
 port_free() { ! lsof -nP -iTCP:"$1" -sTCP:LISTEN >/dev/null 2>&1; }
 
 check_ports() {
@@ -170,6 +178,14 @@ chain_start() { # [extra bitcoind args...]
 	local cookie=$RUN/chain/bitcoind/regtest/.cookie i
 	for i in $(seq 1 60); do [ -s "$cookie" ] && break; sleep 1; done
 	[ -s "$cookie" ] || fail "bitcoind didn't start" || return 1
+	# One block before electrs: a fresh regtest chain (genesis only) reports
+	# `initialblockdownload: true` until a block is mined, and electrs-esplora a33e97e1 serves HTTP
+	# only after its initial sync, which waits for bitcoind to leave IBD (seen 2026-12-13: no HTTP
+	# in 30 s at height 0, HTTP 6 s after one block). It pays `raw(51)` (OP_TRUE), no wallet's; the
+	# harness's premine counts from the height it finds (`Chain::premine`).
+	for i in $(seq 1 60); do rpc getblockcount '[]' | grep -q '"result":[0-9]' && break; sleep 1; done
+	rpc generatetodescriptor '[1,"raw(51)#8lvh9jxk"]' | grep -q '"result":\["*[0-9a-f]\{64\}' \
+		|| fail "mining the first block" || return 1
 	# The cookie goes to electrs's argv: a regtest scratch chain's, for this run only.
 	"$ELECTRS" --network regtest --db-dir "$RUN/chain/electrs" --cookie "$(cat "$cookie")" \
 		--daemon-dir "$RUN/chain/bitcoind" --daemon-rpc-addr "127.0.0.1:$RPC_PORT" --jsonrpc-import \

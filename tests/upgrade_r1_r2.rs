@@ -326,10 +326,14 @@ impl Chain {
 		println!("T7 mined {blocks} blocks, at {height}");
 	}
 
+	/// The miner's wallet with one mature coinbase: 101 blocks to it, from the height the driver
+	/// leaves (1: its first block pays `raw(51)`, no wallet's, so electrs serves; see
+	/// `scripts/t7-upgrade.sh`, `chain_start`). The wallet's first coinbase, at height 2, is
+	/// spendable at depth 101 (bitcoind's wallet: COINBASE_MATURITY + 1), height 102.
 	async fn premine(&self) {
 		self.ensure_wallet();
-		if self.height() < 101 {
-			self.mine(101 - self.height()).await;
+		if self.height() < 102 {
+			self.mine(102 - self.height()).await;
 		}
 	}
 
