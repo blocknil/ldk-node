@@ -1972,9 +1972,19 @@ async fn t7_r1() {
 			})
 		})
 		.await;
+		// The customer's side settles a little later than the provider's (its last
+		// `revoke_and_ack`); the baseline below reads its balance.
+		at_rest(c, &format!("{}: the drain settled", p.state)).await;
 	}
 
 	// The baseline of item 3's window: the pair's wealth, the customer's balance, the logs' sizes.
+	// Read at rest on every node: a balance read with an HTLC pending fails (`balance_msat_with`),
+	// and the drain's last `revoke_and_ack` may still be on its way (the red run of 2026-12-14).
+	for p in &pairs {
+		for h in [&p.provider, &p.payer].into_iter().chain(p.customer.as_ref()) {
+			at_rest(h, &format!("{}: the baseline", p.state)).await;
+		}
+	}
 	for p in &mut pairs {
 		let taproot =
 			p.rec.taproot_address.as_ref().map(|a| Address::from_str(a).unwrap().assume_checked());
@@ -2263,8 +2273,23 @@ async fn enter_s4(chain: &Chain, steps: &Steps, p: &mut Pair) {
 		Bolt11Invoice::from_str(steps.wait("s4-invoice", Duration::from_secs(60)).await.trim())
 			.unwrap();
 	let log_offset = TraceLog::size(&p.provider.log_path());
-	// The provider holds its phase D save before the payer pays.
-	p.provider.node.blip36_test_hold_saves(true);
+	// The provider holds its phase D save, and only that one. Held before the payer pays, the hold
+	// also caught the phase B save of the offer, which comes before `will_add_htlc` is queued
+	// (`OnTheFly::offer`: "saved before the message is queued"), so nothing was ever offered (T7's
+	// run of 2026-12-13). Held as the offer is queued instead: B is saved by then, phase C is never
+	// saved, and the customer can't ask before it has the offer, so the next save is D's. Set from
+	// the provider's own log line (`peer_handler`'s "Enqueueing message", logged before the
+	// message is queued); the hold is an atomic store, safe from inside the log call.
+	let node = Arc::downgrade(&p.provider.node);
+	p.provider.log.add_hook(Box::new(move |line| {
+		if line.starts_with("Enqueueing message Custom(OnTheFly(WillAddHtlc(") {
+			if let Some(node) = node.upgrade() {
+				node.blip36_test_hold_saves(true);
+			}
+			return HookResult::Done;
+		}
+		HookResult::Keep
+	}));
 	let payment = pay_invoice(p, &inv);
 	let hash = hash_of(&payment);
 	until("S4: the phase D save held", Duration::from_secs(120), || {
@@ -4341,6 +4366,26 @@ async fn trial_customer(
 			// commitment for the current funding alone (an `update_fee`, an HTLC) isn't the
 			// round's: the trigger is the one `funding_txid` that isn't the current funding.
 			c.store.kill();
+			// N1 3 needs the provider to have signed the round and to hold no `commitment_signed`
+			// of ours: once it has ours, a `tx_abort` closes the channel (r9 `channel.rs`
+			// 2164-2178, r10 2216-2231, "Received tx_abort while awaiting tx_signatures exchange":
+			// T7b's run of 2026-12-13, trial 1). With every write answered at once, our
+			// `commitment_signed` left 20 ms before the provider's (F9-0 option B holds each
+			// side's until a `ChannelManager` write completes, and ours never waited). So from the
+			// round's `tx_complete` on, the store dies as in S2: the next manager write, and every
+			// write after it, never completes. Nothing more reaches the disk either way; our
+			// `commitment_signed` stays held as a crashed wallet's would, and the provider's
+			// arrives and triggers the abort. Logged before it is handled, so the manager write
+			// that would complete our barrier starts after this.
+			let (store, round_channel) = (c.store.clone(), channel.clone());
+			c.log.add_hook(Box::new(move |line| {
+				if line.starts_with("Received message TxComplete(") && line.contains(&round_channel)
+				{
+					store.die_at_next_manager_write();
+					return HookResult::Done;
+				}
+				HookResult::Keep
+			}));
 			let (steps_dir, n) = (steps.dir.clone(), next);
 			c.log.add_hook(Box::new(move |line| {
 				let single = line.starts_with("Received message CommitmentSigned(");
