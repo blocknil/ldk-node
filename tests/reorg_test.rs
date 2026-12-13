@@ -10,10 +10,10 @@ use proptest::proptest;
 use serde_json::json;
 
 use crate::common::{
-	expect_event, exponential_backoff_poll, generate_blocks_and_wait, invalidate_blocks,
-	open_channel, premine_and_distribute_funds, random_chain_source, random_config,
-	setup_bitcoind_and_electrsd, setup_node, wait_for_outpoint_spend, wait_for_tx, NodePaymentExt,
-	TestChainSource,
+	expect_event, exponential_backoff_poll, generate_blocks, generate_blocks_and_wait,
+	invalidate_blocks, open_channel, pause_electrs, premine_and_distribute_funds,
+	random_chain_source, random_config, setup_bitcoind_and_electrsd, setup_node, wait_for_block,
+	wait_for_outpoint_spend, wait_for_tx, NodePaymentExt, TestChainSource,
 };
 
 #[cfg(feature = "chain-bitcoind")]
@@ -34,8 +34,13 @@ fn bitcoind_rest_follows_valid_reorg() {
 			.block_hash()
 			.expect("fork block hash should be present");
 
+		// Replace the blocks while electrs is stopped: it panics if it sees the shortened chain
+		// in between (see `pause_electrs`). It resumes before the wait, which needs it.
+		let electrs_pause = pause_electrs(&electrsd);
 		invalidate_blocks(bitcoind, 2);
-		generate_blocks_and_wait(bitcoind, electrs, 3).await;
+		let target_height = generate_blocks(bitcoind, 3);
+		drop(electrs_pause);
+		wait_for_block(bitcoind, electrs, target_height).await;
 		let replacement_tip_hash =
 			bitcoind.best_block_hash().expect("failed to get replacement tip");
 		let replacement_tip_height =
@@ -119,8 +124,16 @@ proptest! {
 			let (bitcoind, electrs) = (&bitcoind.client, &electrsd.client);
 			macro_rules! reorg {
 				($reorg_depth: expr) => {{
+					// Replace the blocks while electrs is stopped, so it never sees the shortened
+					// chain in between (it panics on one; see `pause_electrs`). It resumes before
+					// the wait, which needs it.
+					let electrs_pause = pause_electrs(&electrsd);
 					invalidate_blocks(bitcoind, $reorg_depth);
-					generate_blocks_and_wait(bitcoind, electrs, $reorg_depth).await;
+					let target_height = generate_blocks(bitcoind, $reorg_depth);
+					drop(electrs_pause);
+					print!("Replaced {} blocks...", $reorg_depth);
+					wait_for_block(bitcoind, electrs, target_height).await;
+					println!(" Done!\n");
 				}};
 			}
 

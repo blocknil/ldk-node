@@ -30,7 +30,7 @@ use common::{
 	expect_channel_ready_events, expect_event, expect_payment_claimable_event,
 	expect_payment_received_event, expect_payment_successful_event, expect_splice_negotiated_event,
 	generate_blocks_and_wait, generate_listening_addresses, invalidate_blocks, open_channel,
-	open_channel_no_wait, open_channel_push_amt, open_channel_with_all,
+	open_channel_no_wait, open_channel_push_amt, open_channel_with_all, pause_electrs,
 	premine_and_distribute_funds, premine_blocks, prepare_rbf, random_chain_source, random_config,
 	setup_bitcoind_and_electrsd, setup_bitcoind_and_electrsd_for_splice_rbf, setup_builder,
 	setup_node, setup_node_with_store, setup_two_nodes, splice_in_with_all, wait_for_block,
@@ -2944,6 +2944,9 @@ async fn reorged_onchain_payment_returns_to_unconfirmed() {
 
 	let original_height =
 		bitcoind.client.get_blockchain_info().expect("failed to get blockchain info").blocks;
+	// Replace the block while electrs is stopped: it panics if it sees the shortened chain in
+	// between (see `pause_electrs`). It resumes before the wait, which needs it.
+	let electrs_pause = pause_electrs(&electrsd);
 	invalidate_blocks(&bitcoind.client, 1);
 	let replacement_address = bitcoind.client.new_address().expect("failed to get new address");
 	for _ in 0..2 {
@@ -2952,6 +2955,7 @@ async fn reorged_onchain_payment_returns_to_unconfirmed() {
 			.call("generateblock", &[json!(replacement_address.to_string()), json!([])])
 			.expect("failed to generate empty block");
 	}
+	drop(electrs_pause);
 	wait_for_block(&bitcoind.client, &electrsd.client, original_height as usize + 1).await;
 
 	node_a.sync_wallets().unwrap();
@@ -5629,6 +5633,9 @@ async fn splice_payment_reorged_to_unconfirmed() {
 	// Reorg the splice transaction out by replacing its block with a longer, transaction-free chain.
 	let original_height =
 		bitcoind.client.get_blockchain_info().expect("failed to get blockchain info").blocks;
+	// Replace the block while electrs is stopped: it panics if it sees the shortened chain in
+	// between (see `pause_electrs`). It resumes before the wait, which needs it.
+	let electrs_pause = pause_electrs(&electrsd);
 	invalidate_blocks(&bitcoind.client, 1);
 	let replacement_address = bitcoind.client.new_address().expect("failed to get new address");
 	for _ in 0..2 {
@@ -5637,6 +5644,7 @@ async fn splice_payment_reorged_to_unconfirmed() {
 			.call("generateblock", &[json!(replacement_address.to_string()), json!([])])
 			.expect("failed to generate empty block");
 	}
+	drop(electrs_pause);
 	wait_for_block(&bitcoind.client, &electrsd.client, original_height as usize + 1).await;
 	node_b.sync_wallets().unwrap();
 
