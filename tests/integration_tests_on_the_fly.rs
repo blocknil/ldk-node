@@ -495,6 +495,19 @@ async fn setup_stores(
 	)
 	.await;
 	wait_for(&s.payer, "its success", |e| matches!(e, Event::PaymentSuccessful { .. })).await;
+	// The payer's success comes before the customer's last `revoke_and_ack` reaches the
+	// provider. A test that stopped the customer then left the HTLC on the provider's unrevoked
+	// commitment, and mining to a later expiry force-closed the channel ("Force-closing channel
+	// due to outbound HTLC timeout"; `a_part_arriving_40_blocks_from_its_expiry_is_never_offered`,
+	// 1 run in 6). Wait until the provider holds no HTLC on the customer's channel.
+	until("the payment that fits settled on the provider's channel", || {
+		s.provider
+			.list_channels()
+			.iter()
+			.filter(|c| c.counterparty.node_id == s.customer.node_id())
+			.all(|c| c.pending_inbound_htlcs.is_empty() && c.pending_outbound_htlcs.is_empty())
+	})
+	.await;
 	s
 }
 
