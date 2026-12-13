@@ -959,7 +959,12 @@ impl Node {
 							on_the_fly.expire_offers();
 							// bLIP-36 F10: relay what is locked and may go now, and the backstop.
 							on_the_fly.relay_tick();
+							// bLIP-34 2/4: a changed recommendation goes to our customers.
+							on_the_fly.recommend_tick();
 						},
+						// Fix (#447, review B2): our provider's recommendation came; the rounds
+						// waiting for one ask here, not inside the `PeerManager`.
+						_ = on_the_fly.recommendation_woken() => on_the_fly.ask_after_recommendation(),
 					}
 				}
 			});
@@ -2738,14 +2743,12 @@ impl Node {
 	}
 
 	/// Blocknil patch (bLIP-36 1/2): gives a claim-only node ([`Config::claim_only`]) its funding
-	/// estimate, which it has no chain source to read: `Some` is the channel-funding estimate the
-	/// wallet bids its bLIP-36 purchases from (×1.25; nothing else changes), `None` says there is
-	/// none, and such a purchase is refused (`temporary_node_failure`). Until either is given, a
-	/// purchase waits for it ([`Node::needs_channel_funding_fee_rate`] says when) and is then
-	/// refused as with `None`: at the first check 5 s or more after it was ready to ask, checks
-	/// coming on the 5 s tick, so 5 to 10 s. A value set is used at once, not at the next tick.
-	/// Without this, the bid would be LDK's fallback, which a seller bounding the feerate by its
-	/// own estimate cancels.
+	/// estimate, which it has no chain source to read (`Some`), or says there is none (`None`).
+	///
+	/// Since bLIP-34 4/4 (bitcoin-wallet#447) a bLIP-36 purchase bids its provider's
+	/// `recommended_feerates`, never this estimate, and no purchase waits for it
+	/// ([`Node::needs_channel_funding_fee_rate`] stays `false`). Kept until the wallet's code that
+	/// calls it is removed (a follow-up); `Some` still sets the node's funding estimate.
 	///
 	/// Errors with [`Error::NotClaimOnly`] on a node that isn't claim-only: its chain source
 	/// keeps its estimates, and one set here would be overwritten at its next update.
@@ -2769,11 +2772,34 @@ impl Node {
 	}
 
 	/// Blocknil patch (bLIP-36 1/2): whether a claim-only node has a bLIP-36 purchase waiting for
-	/// its funding estimate ([`Node::set_channel_funding_fee_rate`]): the moment to fetch one,
-	/// so the application fetches only when a purchase needs it. Cheap: an atomic read, for
-	/// polling. Always `false` on a node that isn't claim-only.
+	/// its funding estimate ([`Node::set_channel_funding_fee_rate`]). Since bLIP-34 4/4 none does
+	/// (a purchase waits for its provider's recommendation instead), so this is `false`; kept
+	/// until the wallet's code that polls it is removed (a follow-up).
 	pub fn needs_channel_funding_fee_rate(&self) -> bool {
 		self.on_the_fly.needs_claim_only_feerate()
+	}
+
+	/// Blocknil patch (Fix #447, option E): the bLIP-36 funding requests this node refused as a
+	/// seller since it started, by reason (`feerate`, `busy`, `no_coins`, `cant_pay_fee`, ...: the
+	/// `cancel_on_the_fly_funding` it sent, one per request). The seller policy's own "no" is not
+	/// counted here: the application, whose policy it is, counts it. Cheap, for polling.
+	pub fn on_the_fly_rejections(&self) -> std::collections::BTreeMap<String, u64> {
+		self.on_the_fly.rejections()
+	}
+
+	/// Blocknil patch (bLIP-34 4/4): how many payments offered to this wallet (bLIP-36) were
+	/// refused since it started because its provider recommended no feerate in time (or an
+	/// unusable one), so the application can say why. Cheap: an atomic read, for polling.
+	pub fn on_the_fly_refused_without_feerates(&self) -> u64 {
+		self.on_the_fly.refused_without_feerates()
+	}
+
+	/// Blocknil patch (bLIP-34, #447 B3): the funding feerate range, (min, max) in sat/kw, our
+	/// provider (`set_fee_provider`) recommends now in `recommended_feerates`, if it sent a usable
+	/// one on its current connection. bLIP-34's receiver "SHOULD NOT" fund outside it, so the
+	/// application keeps its own channel opens and splices with the provider inside it.
+	pub fn provider_funding_feerate_range(&self) -> Option<(u32, u32)> {
+		self.on_the_fly.provider_funding_range()
 	}
 
 	/// The fee rate ldk-node would pay for a channel funding transaction right now. A caller
@@ -4308,10 +4334,41 @@ impl Node {
 		self.on_the_fly.test_relay_state(customer, payment_hash)
 	}
 
+	/// bLIP-34: as a seller, pins its funding estimate at `sat_per_kwu` (`None`: the chain's again)
+	/// for its bounds and its recommendation, and sends a changed recommendation at once.
+	pub fn blip36_test_set_funding_estimate(&self, sat_per_kwu: Option<u32>) {
+		self.on_the_fly.test_set_funding_estimate(sat_per_kwu);
+	}
+
+	/// bLIP-34: as a seller, recommends nothing while `stop` (a customer then has no feerate to
+	/// bid).
+	pub fn blip36_test_stop_recommending(&self, stop: bool) {
+		self.on_the_fly.test_stop_recommending(stop);
+	}
+
+	/// bLIP-34: as a seller, while `quiet`, a changed recommendation is ours (the ranges we take
+	/// bids in) but isn't sent: as if it were still on its way when a customer bids.
+	pub fn blip36_test_quiet_recommendations(&self, quiet: bool) {
+		self.on_the_fly.test_quiet_recommendations(quiet);
+	}
+
 	/// Stage F 5/7: holds the wallet's asks for room (`true`), so the offers it gathers stay
 	/// open until its deadline, or lets them go.
 	pub fn blip36_test_hold_asks(&self, hold: bool) {
 		self.on_the_fly.test_hold_asks(hold);
+	}
+
+	/// bLIP-34 (#447, review N4): as a wallet, bids `sat_per_kw` in place of its provider's
+	/// recommendation (`None`: the recommendation again), so a test can bid outside a seller's
+	/// range when the seller has no test hooks.
+	pub fn blip36_test_bid_at(&self, sat_per_kw: Option<u32>) {
+		self.on_the_fly.test_bid_at(sat_per_kw);
+	}
+
+	/// bLIP-34 (#447, review B2): while `nothing`, the wallet's 5 s tick asks for no round, so
+	/// only a recommendation's wake can ask.
+	pub fn blip36_test_tick_asks_nothing(&self, nothing: bool) {
+		self.on_the_fly.test_tick_asks_nothing(nothing);
 	}
 
 	/// Every bLIP-36 message this node received, in order (4/8).

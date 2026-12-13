@@ -36,6 +36,7 @@ pub(crate) mod owed;
 pub(crate) mod payment_type;
 pub mod purchase;
 pub(crate) mod purchases;
+pub(crate) mod recommended;
 pub(crate) mod relay;
 pub(crate) mod seller;
 pub(crate) mod send_only;
@@ -205,6 +206,9 @@ pub(crate) struct Context {
 	/// bLIP-36 1/2: `Config::claim_only`. A claim-only node has no chain source, so its funding
 	/// estimate comes from the application ([`OnTheFly::set_claim_only_feerate`]).
 	pub(crate) claim_only: bool,
+	/// bLIP-34 3/4 (review of #447, N2): how often our chain source updates its fee estimates,
+	/// so how long a previous recommendation's range still takes a bid after it changed.
+	pub(crate) fee_update_interval: Duration,
 }
 
 /// bLIP-36 5/7 (F12, design §10 J): the dust limit a wallet's balance must keep after it pays its
@@ -329,7 +333,7 @@ pub(crate) struct OnTheFly {
 	/// a round refused meanwhile is never signed (`begin_signing` names only a round asked).
 	feerate_wanted: std::sync::atomic::AtomicBool,
 	/// Test only (`blip36-test-peer`): milliseconds added to (or, negative, taken from) the time
-	/// a claim-only round has waited, so a test crosses [`purchase::CLAIM_ONLY_FEERATE_WAIT`] without
+	/// a round has waited for its provider's recommendation, so a test crosses [`purchase::RECOMMENDATION_WAIT`] without
 	/// waiting it out, or keeps a round waiting past it.
 	#[cfg(feature = "blip36-test-peer")]
 	test_feerate_clock_ms: Mutex<i64>,
@@ -338,10 +342,50 @@ pub(crate) struct OnTheFly {
 	test_complete: Mutex<Vec<PaymentHash>>,
 	/// bLIP-36 F8: the provider's policy for a sale. None: nothing is sold.
 	seller_policy: RwLock<Option<SellerPolicy>>,
+	/// bLIP-34 2/4: what a seller recommends to its customers now, and before.
+	recommended: Mutex<recommended::Recommendations>,
+	/// bLIP-34 4/4: the wallet's side: the last `recommended_feerates` from each connected peer,
+	/// with the connection it came on; gone with that connection. Our provider's is what the
+	/// wallet bids. Kept from every peer, not only the provider set when it came (#447 fix): a
+	/// seller sends it on connect, which can come before the application sets its provider, and
+	/// again only when it changes.
+	peer_feerates: Mutex<HashMap<PublicKey, (Connection, msgs::RecommendedFeerates)>>,
+	/// Fix (#447, option E): our own refusals as a seller since we started, by
+	/// [`seller::Reason::name`]; the policy's "no" is not one (the application counts it).
+	rejections: Mutex<std::collections::BTreeMap<&'static str, u64>>,
+	/// bLIP-34 4/4: how many payments were refused for want of a recommendation
+	/// (`Node::on_the_fly_refused_without_feerates`), so the application can say why.
+	refused_without_feerates: std::sync::atomic::AtomicU64,
+	/// Fix (#447, review B2): our provider's recommendation came. The on-the-fly tick's task
+	/// waits on it and asks for the rounds that were waiting, outside the `PeerManager`
+	/// ([`Self::feerates_recommended`]). A `Notify` keeps one wake when nothing waits yet, so
+	/// none is lost between two of the task's turns.
+	recommendation_came: tokio::sync::Notify,
+	/// Test only (`blip36-test-peer`, bLIP-34): our funding estimate pinned (sat/kwu), in place of
+	/// the chain's, for the bounds and the recommendation: on regtest every node's estimate is
+	/// 253, so a test can't otherwise make a seller's differ from its customer's (#447).
+	#[cfg(feature = "blip36-test-peer")]
+	test_funding_estimate: Mutex<Option<u32>>,
+	/// Test only (`blip36-test-peer`, bLIP-34): while set, a seller recommends nothing.
+	#[cfg(feature = "blip36-test-peer")]
+	test_no_recommendations: std::sync::atomic::AtomicBool,
+	/// Test only (`blip36-test-peer`, bLIP-34): while set, a changed recommendation is ours but
+	/// isn't sent.
+	#[cfg(feature = "blip36-test-peer")]
+	test_quiet_recommendations: std::sync::atomic::AtomicBool,
 	/// Test only (`blip36-test-peer`): F12 doesn't ask while set, so F11's tests see the offers
 	/// as gathered, and the wallet's deadline alone ends them.
 	#[cfg(feature = "blip36-test-peer")]
 	test_hold_asks: std::sync::atomic::AtomicBool,
+	/// Test only (`blip36-test-peer`, review of #447 N4): a bid (sat/kw) the wallet makes in
+	/// place of its provider's recommendation, so a test can bid outside the seller's range
+	/// against a seller with no test hooks (the provider binary).
+	#[cfg(feature = "blip36-test-peer")]
+	test_bid: Mutex<Option<u32>>,
+	/// Test only (`blip36-test-peer`, review B2): while set, the 5 s tick asks for no round, so
+	/// only the wake a recommendation brings can ask.
+	#[cfg(feature = "blip36-test-peer")]
+	test_tick_asks_nothing: std::sync::atomic::AtomicBool,
 	/// Test only (`blip36-test-peer`): the age a policy's yes holds for, in place of
 	/// [`purchase::APPROVAL_MAX_AGE`], so a test of F12's M3 guard isn't crossed by it (review
 	/// of ldk-node#147, N1).
@@ -522,8 +566,23 @@ impl OnTheFly {
 			#[cfg(feature = "blip36-test-peer")]
 			test_complete: Mutex::new(Vec::new()),
 			seller_policy: RwLock::new(None),
+			recommended: Mutex::new(recommended::Recommendations::default()),
+			peer_feerates: Mutex::new(HashMap::new()),
+			rejections: Mutex::new(std::collections::BTreeMap::new()),
+			refused_without_feerates: std::sync::atomic::AtomicU64::new(0),
+			recommendation_came: tokio::sync::Notify::new(),
+			#[cfg(feature = "blip36-test-peer")]
+			test_funding_estimate: Mutex::new(None),
+			#[cfg(feature = "blip36-test-peer")]
+			test_no_recommendations: std::sync::atomic::AtomicBool::new(false),
+			#[cfg(feature = "blip36-test-peer")]
+			test_quiet_recommendations: std::sync::atomic::AtomicBool::new(false),
 			#[cfg(feature = "blip36-test-peer")]
 			test_hold_asks: std::sync::atomic::AtomicBool::new(false),
+			#[cfg(feature = "blip36-test-peer")]
+			test_bid: Mutex::new(None),
+			#[cfg(feature = "blip36-test-peer")]
+			test_tick_asks_nothing: std::sync::atomic::AtomicBool::new(false),
 			#[cfg(feature = "blip36-test-peer")]
 			test_approval_age: Mutex::new(purchase::APPROVAL_MAX_AGE),
 			#[cfg(feature = "blip36-test-peer")]
@@ -1024,14 +1083,17 @@ impl OnTheFly {
 		}
 	}
 
-	/// Whether `message_type` is one of the four messages and we read them (the config is on).
+	/// Whether `message_type` is one of the four messages, or bLIP-34's `recommended_feerates`,
+	/// and we read them (the config is on).
 	/// With the config off LDK sees no reader for them, as before this patch: it ignores 41041 and
 	/// 41043 and, as BOLT 1 says for an unknown even type, closes the connection on 41042 or 41044.
 	/// Only a peer that saw our bit has a reason to send them.
 	pub(crate) fn reads(&self, message_type: u16) -> bool {
 		self.enabled
-			&& (msgs::WILL_ADD_HTLC_TYPE..=msgs::CANCEL_ON_THE_FLY_FUNDING_TYPE)
+			&& ((msgs::WILL_ADD_HTLC_TYPE..=msgs::CANCEL_ON_THE_FLY_FUNDING_TYPE)
 				.contains(&message_type)
+				// bLIP-34 1/4: odd, so with the config off LDK ignores it, as before.
+				|| message_type == msgs::RECOMMENDED_FEERATES_TYPE)
 	}
 
 	/// `CustomMessageReader::read` for the four messages. `Ok(None)` for any other type, or with
@@ -1048,7 +1110,8 @@ impl OnTheFly {
 	/// A message from `peer`. Dropped from a peer that didn't set the bit. bLIP-36 6/8 handles
 	/// `will_fail_htlc` and `will_fail_malformed_htlc`, the provider's side; stage F's 4/7 handles
 	/// `will_add_htlc`, the wallet's side, from its provider only (see [`Self::will_add`]).
-	/// `cancel_on_the_fly_funding` is dropped until F12.
+	/// `cancel_on_the_fly_funding` is dropped until F12. bLIP-34's `recommended_feerates` is the
+	/// buyer's ([`Self::feerates_recommended`]).
 	pub(crate) fn received(self: &Arc<Self>, peer: PublicKey, msg: OnTheFlyMessage) {
 		#[cfg(feature = "blip36-test-peer")]
 		self.test_received.lock().expect("lock").push((peer, msg.clone()));
@@ -1082,7 +1145,91 @@ impl OnTheFly {
 			},
 			OnTheFlyMessage::WillAddHtlc(msg) => self.will_add(peer, connection, msg),
 			OnTheFlyMessage::CancelOnTheFlyFunding(msg) => self.funding_cancelled(peer, msg),
+			OnTheFlyMessage::RecommendedFeerates(msg) => {
+				self.feerates_recommended(peer, connection, msg)
+			},
 		}
+	}
+
+	/// bLIP-34 4/4: a `recommended_feerates` for our chain, kept as the peer's latest (another
+	/// chain's is dropped). Only our provider's is ever bid ([`Self::provider_recommendation`]),
+	/// whoever is our provider when a round asks: the one a seller sends on connect may come
+	/// before the application sets its provider (#447 fix). If it is our provider's, the rounds
+	/// waiting for one ask soon: not here, as the `PeerManager` runs this, and an ask calls the
+	/// application's policy and LDK's splice API (Stage D; as [`Self::offers_complete`]). The
+	/// tick's task is woken instead ([`Self::recommendation_woken`]) and asks at once (review
+	/// B2).
+	fn feerates_recommended(
+		&self, peer: PublicKey, connection: Connection, msg: msgs::RecommendedFeerates,
+	) {
+		let our_chain = self.context.get().map(|c| c.chain_hash);
+		if !self.keep_recommendation(our_chain, peer, connection, msg) {
+			return;
+		}
+		let ours = self.fee_provider.get().and_then(|p| *p.read().expect("lock"));
+		if ours == Some(peer) {
+			log_info!(self.logger, "Our provider recommends feerates: {:?}", msg);
+			self.recommendation_came.notify_one();
+		} else {
+			log_debug!(self.logger, "{} recommends feerates: {:?}", peer, msg);
+		}
+	}
+
+	/// bLIP-34 4/4: keeps `msg` as `peer`'s latest on `connection` if it is for `our_chain`
+	/// (bLIP-34 names the chain; a recommendation for another is no feerate of ours). Whether it
+	/// was kept.
+	fn keep_recommendation(
+		&self, our_chain: Option<ChainHash>, peer: PublicKey, connection: Connection,
+		msg: msgs::RecommendedFeerates,
+	) -> bool {
+		if our_chain != Some(msg.chain_hash) {
+			log_debug!(self.logger, "Dropped recommended_feerates from {}: {:?}", peer, msg);
+			return false;
+		}
+		self.peer_feerates.lock().expect("lock").insert(peer, (connection, msg));
+		true
+	}
+
+	/// Fix (#447, review B2): resolves once our provider's recommendation came, for the
+	/// on-the-fly tick's task, which then runs [`Self::ask_after_recommendation`].
+	pub(crate) async fn recommendation_woken(&self) {
+		self.recommendation_came.notified().await;
+	}
+
+	/// Fix (#447, review B2): the rounds waiting for a recommendation ask, on the tick's task,
+	/// and their messages leave now rather than at the `PeerManager`'s next events.
+	pub(crate) fn ask_after_recommendation(&self) {
+		if self.ask_ready() {
+			self.process_events();
+		}
+	}
+
+	/// bLIP-34 4/4: our provider's latest recommendation, if it came on its current connection.
+	fn provider_recommendation(&self, provider: &PublicKey) -> Option<msgs::RecommendedFeerates> {
+		let connection = self.connection(provider)?;
+		let kept = self.peer_feerates.lock().expect("lock").get(provider).copied();
+		kept.filter(|(on, _)| *on == connection).map(|(_, r)| r)
+	}
+
+	/// Fix (#447, option E): our own refusals as a seller since we started, by reason name.
+	pub(crate) fn rejections(&self) -> std::collections::BTreeMap<String, u64> {
+		let rejections = self.rejections.lock().expect("lock");
+		rejections.iter().map(|(name, count)| (name.to_string(), *count)).collect()
+	}
+
+	/// bLIP-34 (#447, B3): the funding feerate range (min, max, sat/kw) our provider recommends
+	/// now, if it sent one on its current connection and the range is usable (floor at least
+	/// 253, min not above max): what the wallet's own opens and splices keep to.
+	pub(crate) fn provider_funding_range(&self) -> Option<(u32, u32)> {
+		let provider = self.fee_provider.get().and_then(|p| *p.read().expect("lock"))?;
+		let (min, max) = self.provider_recommendation(&provider)?.funding_feerate_range?;
+		let floor = lightning::chain::chaininterface::FEERATE_FLOOR_SATS_PER_KW;
+		(min >= floor && min <= max).then_some((min, max))
+	}
+
+	/// bLIP-34 4/4: payments refused because our provider recommended no feerate in time.
+	pub(crate) fn refused_without_feerates(&self) -> u64 {
+		self.refused_without_feerates.load(std::sync::atomic::Ordering::Acquire)
 	}
 
 	/// bLIP-36 4/7 (stage F, F11; design §7): the wallet is offered a payment. Taken only from the
@@ -1191,7 +1338,7 @@ impl OnTheFly {
 		self.feerate_wanted.load(std::sync::atomic::Ordering::Acquire)
 	}
 
-	/// How long a claim-only round waiting since `since` has waited: the real time, moved by the
+	/// How long a round waiting since `since` has waited: the real time, moved by the
 	/// test's offset in tests. The offset moves the time waited, not an `Instant`, which can't go
 	/// back past the machine's boot (review of d7dea420, F9: on a VM up less than an hour, an
 	/// hour back was silently ignored).
@@ -1237,7 +1384,6 @@ impl OnTheFly {
 	/// bLIP-36 5/7 (F12; design §7 F12 steps 1-8): asks `provider` for room for `payment_hash`,
 	/// or refuses its offers. Returns whether a message was queued.
 	fn ask(&self, payment_hash: PaymentHash, provider: PublicKey) -> bool {
-		use crate::fee_estimator::{ConfirmationTarget, FeeEstimator as _};
 		use lightning::ln::liquidity_ads::{PaymentDetails, PaymentType, RequestFunds};
 		let context = match self.context.get() {
 			Some(context) => context,
@@ -1281,49 +1427,32 @@ impl OnTheFly {
 		// none on a channel where it is zero today (`splice_reserve_sat`).
 		let their_reserve_ppm =
 			if channel.counterparty.unspendable_punishment_reserve == 0 { 0 } else { 10_000 };
-		// bLIP-36 1/2: a claim-only node has no chain source; its estimate is the application's,
-		// or the round waits for it (at most `CLAIM_ONLY_FEERATE_WAIT`), or is refused. Never
-		// LDK's fallback, which a seller bounding the feerate by its own estimate cancels.
-		if context.claim_only {
-			let now = Instant::now();
-			let since = self.rounds.feerate_wait_since(&payment_hash, now).unwrap_or(now);
-			let state = *self.claim_only_feerate.lock().expect("lock");
-			match purchase::claim_only_feerate_step(
-				state,
-				self.feerate_waited(since),
-				purchase::CLAIM_ONLY_FEERATE_WAIT,
-			) {
-				purchase::FeerateStep::Bid => {},
-				purchase::FeerateStep::Wait => {
-					if !self.feerate_wanted.swap(true, std::sync::atomic::Ordering::AcqRel) {
-						log_info!(
-							self.logger,
-							"Waiting for a funding estimate to ask for {}",
-							hash
-						);
-					}
-					return false;
-				},
-				purchase::FeerateStep::Refuse => {
-					// The application isn't asked again for an estimate this round can't use.
-					self.feerate_wanted.store(false, std::sync::atomic::Ordering::Release);
-					log_info!(
-						self.logger,
-						"Not asking our provider for room for {}: no funding estimate ({:?})",
-						hash,
-						state
-					);
-					// bLIP-36 lines 213-217, and design §10 N: `temporary_node_failure`.
-					return self.refuse_payment(&payment_hash, |o| o.busy_failure());
-				},
-			}
-		}
-		let estimate = context.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding);
-		let feerate = purchase::bid_feerate(estimate);
-		let feerate_per_kw = feerate.to_sat_per_kwu().min(u32::MAX as u64) as u32;
+		// bLIP-34 4/4 (#447): we bid our provider's recommended feerate, on a claim-only node
+		// and a node with a chain source alike; the round waits for one (at most
+		// `RECOMMENDATION_WAIT`), or is refused. Never our own estimate: a seller bounding the
+		// feerate by its own estimate cancelled it whenever the two differed.
+		let now = Instant::now();
+		let since = self.rounds.feerate_wait_since(&payment_hash, now).unwrap_or(now);
+		let feerate_per_kw = match purchase::recommended_bid(
+			self.provider_recommendation(&provider),
+			self.feerate_waited(since),
+			purchase::RECOMMENDATION_WAIT,
+		) {
+			purchase::RecommendedBid::Bid(bid) => bid,
+			purchase::RecommendedBid::Wait => return false,
+			purchase::RecommendedBid::Refuse(why) => {
+				log_info!(self.logger, "Not asking our provider for room for {}: {}", hash, why);
+				self.refused_without_feerates.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+				// bLIP-36 lines 213-217, and design §10 N: `temporary_node_failure`.
+				return self.refuse_payment(&payment_hash, |o| o.busy_failure());
+			},
+		};
+		#[cfg(feature = "blip36-test-peer")]
+		let feerate_per_kw = self.test_bid.lock().expect("lock").unwrap_or(feerate_per_kw);
+		let feerate = bitcoin::FeeRate::from_sat_per_kwu(feerate_per_kw as u64);
 		// bLIP-36 2/2: after a cancel for our feerate, never the same bid again (the seller's
-		// estimate moves only at its next fee update), and on a claim-only node one new
-		// estimate only (`may_ask_after_feerate_cancel`).
+		// recommendation moves only at its next fee update), and on a claim-only node one new
+		// one only (`may_ask_after_feerate_cancel`).
 		if let Some((cancelled_bid, cancels, asks)) = self.rounds.feerate_cancelled(&payment_hash) {
 			if !purchase::may_ask_after_feerate_cancel(
 				cancelled_bid,
@@ -1888,20 +2017,6 @@ impl OnTheFly {
 		{
 			let payment_hash = cancel.payment_hash;
 			if for_feerate {
-				// A claim-only node asks the application for a new estimate after the round's
-				// first such cancel, with an ask left (`refetch_after_feerate_cancel`): back to
-				// `Unset`, so `needs_channel_funding_fee_rate` says so, and every round's wait
-				// counts again, the estimate being the node's (review of d7dea420, F4).
-				let claim_only = self.context.get().map_or(false, |c| c.claim_only);
-				if purchase::refetch_after_feerate_cancel(
-					claim_only,
-					cancel.feerate_cancels_before,
-					cancel.asks,
-				) {
-					*self.claim_only_feerate.lock().expect("lock") =
-						crate::fee_estimator::ClaimOnlyFeerate::Unset;
-					self.rounds.restart_feerate_waits();
-				}
 				log_info!(
 					self.logger,
 					"Our provider cancelled the funding for {} for its feerate ({} time(s) for this payment)",
@@ -1994,7 +2109,13 @@ impl OnTheFly {
 		}
 		// bLIP-36 2/2: the tick lets rounds paced after a cancel ask again.
 		self.rounds.tick();
-		sent |= self.ask_ready();
+		#[cfg(feature = "blip36-test-peer")]
+		let ask = !self.test_tick_asks_nothing.load(std::sync::atomic::Ordering::Acquire);
+		#[cfg(not(feature = "blip36-test-peer"))]
+		let ask = true;
+		if ask {
+			sent |= self.ask_ready();
+		}
 		if sent {
 			self.process_events();
 		}
@@ -2104,6 +2225,16 @@ impl OnTheFly {
 			state.warnings.retain(|(to, _, _)| *to != peer);
 			state.peers.insert(peer, Peer { connection, supports });
 		});
+		// bLIP-34 2/4: a seller's recommendation, first on the new connection, before any offer
+		// on it. Queued here, inside the `PeerManager`, which sends it once it processes its
+		// events after this `init`.
+		if supports {
+			if let (Some(next), Some(connection)) =
+				(self.current_recommendation(), self.connection(&peer))
+			{
+				let _ = self.send(peer, connection, OnTheFlyMessage::RecommendedFeerates(next));
+			}
+		}
 		// bLIP-36 F10: a purchase locked while the customer was away is relayed by the tick
 		// once their channel is reestablished (after this), not here (review F10, finding 3).
 	}
@@ -2115,6 +2246,8 @@ impl OnTheFly {
 		self.buyer.peer_gone(peer);
 		// bLIP-36 5/7 (F12): as at a new connection.
 		let _ = self.rounds.provider_gone(peer);
+		// bLIP-34 4/4: its recommendation was for that connection.
+		self.peer_feerates.lock().expect("lock").remove(peer);
 		self.end_offers(peer, || {
 			let mut state = self.state.lock().expect("lock");
 			state.counter += 1;
@@ -2373,17 +2506,108 @@ impl OnTheFly {
 	/// our funding estimate times the min percent, never below 253 (the relay minimum); the
 	/// ceiling is the estimate times the max percent.
 	pub(crate) fn feerate_bounds(&self) -> Option<(u32, u32)> {
-		use crate::fee_estimator::FeeEstimator as _;
 		use lightning::chain::chaininterface::FEERATE_FLOOR_SATS_PER_KW;
 		let context = self.context.get()?;
-		let estimate = crate::fee_estimator::ConfirmationTarget::ChannelFunding;
-		let estimate = context.fee_estimator.estimate_fee_rate(estimate).to_sat_per_kwu();
+		let estimate = self.funding_estimate(context) as u64;
 		let (min_percent, max_percent) = context.feerate_percents;
 		let scale = |percent: u16| {
 			u32::try_from(estimate.saturating_mul(percent as u64) / 100).unwrap_or(u32::MAX)
 		};
 		let floor = scale(min_percent).max(FEERATE_FLOOR_SATS_PER_KW);
 		Some((floor, scale(max_percent).max(floor)))
+	}
+
+	/// bLIP-34 3/4: the bounds item 10 checks a bid of `bid` against: those of the recommendation
+	/// that takes it, current or previous ([`recommended::Recommendations::bounds_for`]); before
+	/// any recommendation, our bounds now ([`Self::feerate_bounds`]), as before bLIP-34.
+	pub(crate) fn sale_bounds(&self, bid: u32) -> Option<(u32, u32)> {
+		let previous_for = self.context.get().map_or(Duration::ZERO, |c| c.fee_update_interval);
+		let recommended =
+			self.recommended.lock().expect("lock").bounds_for(bid, Instant::now(), previous_for);
+		recommended.or_else(|| self.feerate_bounds())
+	}
+
+	/// Our 12-block funding estimate, per 1000 weight units (in tests, the pinned one if any).
+	fn funding_estimate(&self, context: &Context) -> u32 {
+		use crate::fee_estimator::FeeEstimator as _;
+		#[cfg(feature = "blip36-test-peer")]
+		if let Some(pinned) = *self.test_funding_estimate.lock().expect("lock") {
+			return pinned;
+		}
+		let target = crate::fee_estimator::ConfirmationTarget::ChannelFunding;
+		let estimate = context.fee_estimator.estimate_fee_rate(target).to_sat_per_kwu();
+		u32::try_from(estimate).unwrap_or(u32::MAX)
+	}
+
+	/// bLIP-34 2/4: what we would recommend now ([`recommended::recommendation`]): only as a
+	/// seller (a node with a rate to sell at), once built.
+	fn our_recommendation(&self) -> Option<msgs::RecommendedFeerates> {
+		use crate::fee_estimator::FeeEstimator as _;
+		use lightning::chain::chaininterface::ConfirmationTarget as Ldk;
+		let context = self.context.get()?;
+		if context.our_rates.is_empty() {
+			return None;
+		}
+		#[cfg(feature = "blip36-test-peer")]
+		if self.test_no_recommendations.load(std::sync::atomic::Ordering::Acquire) {
+			return None;
+		}
+		let bounds = self.feerate_bounds()?;
+		let rate = |target: Ldk| {
+			let kwu = context.fee_estimator.estimate_fee_rate(target.into()).to_sat_per_kwu();
+			u32::try_from(kwu).unwrap_or(u32::MAX)
+		};
+		Some(recommended::recommendation(
+			context.chain_hash,
+			self.funding_estimate(context),
+			bounds,
+			rate(Ldk::AnchorChannelFee),
+			(rate(Ldk::MinAllowedAnchorChannelRemoteFee), rate(Ldk::MaximumFeeEstimate)),
+		))
+	}
+
+	/// bLIP-34 2/4: the recommendation a customer connecting now is sent: the current one, or a
+	/// first one made now.
+	fn current_recommendation(&self) -> Option<msgs::RecommendedFeerates> {
+		let mut recommended = self.recommended.lock().expect("lock");
+		if recommended.current().is_none() {
+			recommended.update(self.our_recommendation()?, Instant::now());
+		}
+		recommended.current()
+	}
+
+	/// bLIP-34 2/4, on the 5 s on-the-fly tick: when what we would recommend differs from what we
+	/// last did (our estimate moves at a fee-cache update), the new one goes to every customer
+	/// connected that set bLIP-36's bit (bLIP-34: the sender "SHOULD frequently send"; to whom it
+	/// doesn't say, and only bLIP-36 customers bid from it).
+	pub(crate) fn recommend_tick(&self) {
+		let Some(next) = self.our_recommendation() else { return };
+		if !self.recommended.lock().expect("lock").update(next, Instant::now()) {
+			return;
+		}
+		#[cfg(feature = "blip36-test-peer")]
+		if self.test_quiet_recommendations.load(std::sync::atomic::Ordering::Acquire) {
+			log_info!(self.logger, "Recommending feerates, quietly (a test): {:?}", next);
+			return;
+		}
+		log_info!(self.logger, "Recommending feerates to our customers: {:?}", next);
+		let customers: Vec<(PublicKey, Connection)> = {
+			let state = self.state.lock().expect("lock");
+			state
+				.peers
+				.iter()
+				.filter(|(_, p)| p.supports)
+				.map(|(k, p)| (*k, p.connection))
+				.collect()
+		};
+		let mut sent = false;
+		for (customer, connection) in customers {
+			let msg = OnTheFlyMessage::RecommendedFeerates(next);
+			sent |= self.send(customer, connection, msg).is_ok();
+		}
+		if sent {
+			self.process_events();
+		}
 	}
 
 	/// Decides on a request rust-lightning raised (`SpliceFundingRequested`), with every
@@ -2398,7 +2622,7 @@ impl OnTheFly {
 			reason,
 		};
 		let (context, (min_feerate, max_feerate)) =
-			match (self.context.get(), self.feerate_bounds()) {
+			match (self.context.get(), self.sale_bounds(funding_feerate_per_kw)) {
 				(Some(context), Some(bounds)) => (context, bounds),
 				_ => return reject_all(Reason::Policy),
 			};
@@ -2506,7 +2730,13 @@ impl OnTheFly {
 		let decision = match (decision, *self.test_fault.lock().expect("lock")) {
 			(
 				Decision::Accept {
-					payment_hash, parts, added_sats, payment_type, fee_msat, ..
+					payment_hash,
+					parts,
+					added_sats,
+					payment_type,
+					fee_msat,
+					feerate_bounds,
+					..
 				},
 				Some(Blip36TestFault::SellerAddsLess(less)),
 			) => {
@@ -2520,6 +2750,7 @@ impl OnTheFly {
 					least_sats: less,
 					payment_type,
 					fee_msat,
+					feerate_bounds,
 				}
 			},
 			(decision, _) => decision,
@@ -2736,6 +2967,13 @@ impl OnTheFly {
 		self: &Arc<Self>, customer: PublicKey, channel_id: ChannelId, request_id: [u8; 32],
 		payment_hashes: Vec<PaymentHash>, reason: Reason,
 	) {
+		// Fix (#447, option E): every refusal of ours passes here (`reject`, `abandon`,
+		// `reject_ended`), one per request. The policy's "no" (and, with it, no bounds or no
+		// context, which mean nothing to sell) is the application's to count: its own policy
+		// said it (H8 saw an empty `refused` while ldk-node cancelled two bids for their feerate).
+		if reason != Reason::Policy {
+			*self.rejections.lock().expect("lock").entry(reason.name()).or_insert(0) += 1;
+		}
 		let context = match self.context.get() {
 			Some(context) => context,
 			None => return,
@@ -3479,8 +3717,36 @@ impl OnTheFly {
 	}
 
 	/// bLIP-36 5/7: holds F12's asks (`true`) or lets them go.
+	/// bLIP-34: pins our funding estimate (`None`: the chain's again), and recommends at once.
+	pub(crate) fn test_set_funding_estimate(&self, sat_per_kwu: Option<u32>) {
+		*self.test_funding_estimate.lock().expect("lock") = sat_per_kwu;
+		self.recommend_tick();
+	}
+
+	/// bLIP-34: while `stop`, a seller recommends nothing, and forgets what it recommended, so a
+	/// customer connecting meanwhile is sent none.
+	pub(crate) fn test_stop_recommending(&self, stop: bool) {
+		self.test_no_recommendations.store(stop, std::sync::atomic::Ordering::Release);
+		if stop {
+			*self.recommended.lock().expect("lock") = recommended::Recommendations::default();
+		}
+	}
+
+	/// bLIP-34: while `quiet`, a changed recommendation is ours but isn't sent.
+	pub(crate) fn test_quiet_recommendations(&self, quiet: bool) {
+		self.test_quiet_recommendations.store(quiet, std::sync::atomic::Ordering::Release);
+	}
+
 	pub(crate) fn test_hold_asks(&self, hold: bool) {
 		self.test_hold_asks.store(hold, std::sync::atomic::Ordering::Release);
+	}
+
+	pub(crate) fn test_bid_at(&self, sat_per_kw: Option<u32>) {
+		*self.test_bid.lock().expect("lock") = sat_per_kw;
+	}
+
+	pub(crate) fn test_tick_asks_nothing(&self, nothing: bool) {
+		self.test_tick_asks_nothing.store(nothing, std::sync::atomic::Ordering::Release);
 	}
 
 	pub(crate) fn test_hook_request(&self, payment_hash: PaymentHash) {
@@ -3768,6 +4034,23 @@ mod tests {
 		assert!(got[0].starts_with("blip36 outcome=refused_provider type=- "), "{}", got[0]);
 	}
 
+	/// Fix (#447, option E): our own refusals are counted by reason, one per request; the
+	/// policy's "no" is not (the application counts it). Red without the count: nothing is.
+	#[test]
+	fn our_refusals_are_counted_by_reason_but_the_policys_no_is_not() {
+		let (logger, _) = super::store::tests::outcome_logger();
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger));
+		let customer = super::store::tests::customer(1);
+		let (channel_id, hash) = (ChannelId([5; 32]), PaymentHash([1; 32]));
+		on_the_fly.reject(customer, channel_id, [6; 32], vec![hash], Reason::Policy);
+		assert!(on_the_fly.rejections().is_empty(), "the policy's no isn't ours");
+		on_the_fly.reject(customer, channel_id, [7; 32], vec![hash], Reason::Feerate);
+		on_the_fly.abandon(customer, channel_id, [8; 32], hash, Reason::NoCoins);
+		on_the_fly.reject(customer, channel_id, [9; 32], vec![hash, hash], Reason::Feerate);
+		let counted: Vec<(String, u64)> = on_the_fly.rejections().into_iter().collect();
+		assert_eq!(counted, vec![("feerate".to_string(), 2), ("no_coins".to_string(), 1)]);
+	}
+
 	/// ldk-node#168: a request whose round ended while our coins were chosen (here the timer,
 	/// in C) is stale. A part arriving since starts a new round, and rejecting the stale request,
 	/// from `accept` (the record left C: nothing sent) or from `abandon` (our coins couldn't
@@ -3867,6 +4150,119 @@ mod tests {
 		assert!(!has_bit(&features, 560) && !has_bit(&features, 561));
 		OnTheFly::new(true, test_store(), logger()).add_init_feature(&mut features);
 		assert!(has_bit(&features, 561) && !has_bit(&features, 560));
+	}
+
+	fn recommendation(chain_hash: ChainHash, funding: u32) -> msgs::RecommendedFeerates {
+		recommended::recommendation(chain_hash, funding, (funding, funding * 3), 253, (253, 253))
+	}
+
+	/// Review of #447, N1: a recommendation for another chain is not kept, so never bid; one for
+	/// ours is. Red without the chain check in `keep_recommendation`.
+	#[test]
+	fn a_recommendation_for_another_chain_is_not_kept() {
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
+		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+		let connection = on_the_fly.connection(&peer(1)).unwrap();
+		let theirs = recommendation(ChainHash::BITCOIN, 1_500);
+		assert!(!on_the_fly.keep_recommendation(
+			Some(ChainHash::REGTEST),
+			peer(1),
+			connection,
+			theirs
+		));
+		assert_eq!(on_the_fly.provider_recommendation(&peer(1)), None);
+		let ours = recommendation(ChainHash::REGTEST, 1_500);
+		assert!(on_the_fly.keep_recommendation(
+			Some(ChainHash::REGTEST),
+			peer(1),
+			connection,
+			ours
+		));
+		assert_eq!(on_the_fly.provider_recommendation(&peer(1)), Some(ours));
+	}
+
+	/// Review of #447, N1: a recommendation is dropped when its peer disconnects, and isn't bid
+	/// on the peer's next connection. Red without the removal in `peer_disconnected`.
+	#[test]
+	fn a_recommendation_is_dropped_at_a_disconnect() {
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
+		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+		let connection = on_the_fly.connection(&peer(1)).unwrap();
+		let ours = recommendation(ChainHash::REGTEST, 1_500);
+		assert!(on_the_fly.keep_recommendation(
+			Some(ChainHash::REGTEST),
+			peer(1),
+			connection,
+			ours
+		));
+		on_the_fly.peer_disconnected(&peer(1));
+		assert!(!on_the_fly.peer_feerates.lock().unwrap().contains_key(&peer(1)), "dropped");
+		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+		assert_eq!(on_the_fly.provider_recommendation(&peer(1)), None, "not on the next one");
+	}
+
+	/// Review of #447, N1: a connection LDK replaces without a disconnect leaves the old
+	/// connection's recommendation kept, but it isn't bid on the new one. Red without the
+	/// connection filter in `provider_recommendation`.
+	#[test]
+	fn a_recommendation_from_an_earlier_connection_is_not_bid() {
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
+		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+		let connection = on_the_fly.connection(&peer(1)).unwrap();
+		let ours = recommendation(ChainHash::REGTEST, 1_500);
+		assert!(on_the_fly.keep_recommendation(
+			Some(ChainHash::REGTEST),
+			peer(1),
+			connection,
+			ours
+		));
+		on_the_fly.peer_connected(peer(1), &with_bit(Some(561)));
+		assert_ne!(on_the_fly.connection(&peer(1)), Some(connection));
+		assert_eq!(on_the_fly.provider_recommendation(&peer(1)), None);
+	}
+
+	/// #447, B3: the funding range the wallet's own opens and splices keep to is our provider's,
+	/// from its current connection; another peer's isn't ours, and a range under the relay floor
+	/// isn't usable.
+	#[test]
+	fn the_providers_funding_range_is_its_current_recommendations() {
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
+		let provider = Arc::new(RwLock::new(None));
+		on_the_fly.set_fee_provider(Arc::clone(&provider));
+		for p in [peer(1), peer(2)] {
+			on_the_fly.peer_connected(p, &with_bit(Some(561)));
+		}
+		let keep = |p: PublicKey, msg| {
+			let connection = on_the_fly.connection(&p).unwrap();
+			assert!(on_the_fly.keep_recommendation(Some(ChainHash::REGTEST), p, connection, msg));
+		};
+		keep(peer(2), recommendation(ChainHash::REGTEST, 2_000));
+		assert_eq!(on_the_fly.provider_funding_range(), None, "no provider yet");
+		*provider.write().unwrap() = Some(peer(1));
+		assert_eq!(on_the_fly.provider_funding_range(), None, "another peer's isn't ours");
+		keep(peer(1), recommendation(ChainHash::REGTEST, 1_000));
+		assert_eq!(on_the_fly.provider_funding_range(), Some((1_000, 3_000)));
+		keep(peer(1), recommendation(ChainHash::REGTEST, 200));
+		assert_eq!(on_the_fly.provider_funding_range(), None, "under the floor");
+	}
+
+	/// Review of #447, N1: a seller sends its recommendation on connect to a peer that set
+	/// bLIP-36's bit, and to none that didn't. Red without the bit's check at connect (and in
+	/// `connection`, which a message is queued under).
+	#[test]
+	fn a_peer_without_the_bit_is_sent_no_recommendation() {
+		let on_the_fly = Arc::new(OnTheFly::new(true, test_store(), logger()));
+		let ours = recommendation(ChainHash::REGTEST, 1_500);
+		on_the_fly.recommended.lock().unwrap().update(ours, Instant::now());
+		on_the_fly.peer_connected(peer(1), &with_bit(None));
+		assert!(on_the_fly.take_pending().is_empty(), "none without the bit");
+		on_the_fly.peer_connected(peer(2), &with_bit(Some(561)));
+		let sent = on_the_fly.take_pending();
+		assert_eq!(sent.len(), 1);
+		assert!(matches!(
+			&sent[0],
+			(to, OnTheFlyMessage::RecommendedFeerates(r)) if *to == peer(2) && *r == ours
+		));
 	}
 
 	#[test]

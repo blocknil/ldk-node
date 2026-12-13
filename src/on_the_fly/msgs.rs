@@ -18,6 +18,12 @@
 //! (`LightningMessageCodecs.scala:499-508` at eclair `398402540d4a`).
 //!
 //! The 2-byte message type is not part of these codecs: LDK's `PeerManager` writes and reads it.
+//!
+//! Blocknil patch (bLIP-34 1/4, #447): bLIP-34's `recommended_feerates` (39409) beside them
+//! (lightning/blips#34, `t-bast/blips` `4cabcbfc`, `blip-0034.md`, "The `recommended_feerates`
+//! message"). Odd, so a peer that doesn't know it ignores it. The seller tells its customers the
+//! funding feerate it wants and the range it takes, so the buyer bids the seller's figure instead
+//! of its own estimate (bitcoin-wallet#447; infra `docs/notes/blip36-447-feerate-floor-design.md`).
 
 use bitcoin::constants::ChainHash;
 use bitcoin::secp256k1::PublicKey;
@@ -37,6 +43,8 @@ pub(crate) const WILL_FAIL_HTLC_TYPE: u16 = 41042;
 pub(crate) const WILL_FAIL_MALFORMED_HTLC_TYPE: u16 = 41043;
 /// bLIP-36's `cancel_on_the_fly_funding`.
 pub(crate) const CANCEL_ON_THE_FLY_FUNDING_TYPE: u16 = 41044;
+/// bLIP-34's `recommended_feerates`.
+pub(crate) const RECOMMENDED_FEERATES_TYPE: u16 = 39409;
 
 /// `will_add_htlc` (41041): a payment the sender holds for us because the channel can't take it
 /// yet, offered so that we can buy the room for it.
@@ -86,13 +94,30 @@ pub(crate) struct CancelOnTheFlyFunding {
 	pub(crate) reason: Vec<u8>,
 }
 
-/// One of the four messages.
+/// bLIP-34's `recommended_feerates` (39409): the feerates the sender takes for funding
+/// operations and commitments, per 1000 weight units.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RecommendedFeerates {
+	pub(crate) chain_hash: ChainHash,
+	/// The feerate the sender funds channels at, and wants a funding initiator to use.
+	pub(crate) funding_feerate_per_kw: u32,
+	/// The feerate the sender uses for commitment transactions.
+	pub(crate) commitment_feerate_per_kw: u32,
+	/// TLV 1, `funding_feerate_range`: the funding feerates the sender takes, (min, max).
+	pub(crate) funding_feerate_range: Option<(u32, u32)>,
+	/// TLV 3, `commitment_feerate_range`: the commitment feerates the sender takes, (min, max).
+	pub(crate) commitment_feerate_range: Option<(u32, u32)>,
+}
+
+/// One of the four bLIP-36 messages, or bLIP-34's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum OnTheFlyMessage {
 	WillAddHtlc(WillAddHtlc),
 	WillFailHtlc(WillFailHtlc),
 	WillFailMalformedHtlc(WillFailMalformedHtlc),
 	CancelOnTheFlyFunding(CancelOnTheFlyFunding),
+	/// bLIP-34 1/4.
+	RecommendedFeerates(RecommendedFeerates),
 }
 
 impl Type for OnTheFlyMessage {
@@ -102,6 +127,7 @@ impl Type for OnTheFlyMessage {
 			Self::WillFailHtlc(_) => WILL_FAIL_HTLC_TYPE,
 			Self::WillFailMalformedHtlc(_) => WILL_FAIL_MALFORMED_HTLC_TYPE,
 			Self::CancelOnTheFlyFunding(_) => CANCEL_ON_THE_FLY_FUNDING_TYPE,
+			Self::RecommendedFeerates(_) => RECOMMENDED_FEERATES_TYPE,
 		}
 	}
 }
@@ -141,12 +167,21 @@ impl Writeable for OnTheFlyMessage {
 				}
 				m.reason.write(w)?;
 			},
+			Self::RecommendedFeerates(m) => {
+				m.chain_hash.write(w)?;
+				m.funding_feerate_per_kw.write(w)?;
+				m.commitment_feerate_per_kw.write(w)?;
+				encode_tlv_stream!(w, {
+					(1, m.funding_feerate_range, option),
+					(3, m.commitment_feerate_range, option),
+				});
+			},
 		}
 		Ok(())
 	}
 }
 
-/// Reads one of the four messages from what follows its type. `Ok(None)` for any other type.
+/// Reads one of the four messages, or bLIP-34's, from what follows its type. `Ok(None)` for any other type.
 /// Anything that doesn't decode (too short, a bad blinding point, a known record of the wrong
 /// length, an unknown even record) is `DecodeError::InvalidValue` or `ShortRead`, as for a
 /// message LDK knows.
@@ -213,6 +248,24 @@ pub(crate) fn read<R: LengthLimitedRead>(
 				channel_id,
 				payment_hashes,
 				reason,
+			})
+		},
+		RECOMMENDED_FEERATES_TYPE => {
+			let chain_hash = Readable::read(r)?;
+			let funding_feerate_per_kw = Readable::read(r)?;
+			let commitment_feerate_per_kw = Readable::read(r)?;
+			let mut funding_feerate_range: Option<(u32, u32)> = None;
+			let mut commitment_feerate_range: Option<(u32, u32)> = None;
+			decode_tlv_stream!(r, {
+				(1, funding_feerate_range, option),
+				(3, commitment_feerate_range, option),
+			});
+			OnTheFlyMessage::RecommendedFeerates(RecommendedFeerates {
+				chain_hash,
+				funding_feerate_per_kw,
+				commitment_feerate_per_kw,
+				funding_feerate_range,
+				commitment_feerate_range,
 			})
 		},
 		_ => return Ok(None),
@@ -411,6 +464,63 @@ mod tests {
 		// Fewer hashes than `cancel_on_the_fly_funding` says.
 		let bad_count = from_hex(&format!("a054 {CHANNEL_ID} 0002 {HASH_1} 0004 deadbeef"));
 		assert!(read_wire(&bad_count).is_err());
+	}
+
+	/// bLIP-34's three test vectors ("Test vectors", `blip-0034.md` at `4cabcbfc`), on testnet3.
+	fn blip34_vectors() -> Vec<(OnTheFlyMessage, Vec<u8>)> {
+		let testnet3 = "43497fd7f826957108f4a30fd9cec3aeba79972084e90ead01ea330900000000";
+		let message = |funding, commitment, funding_range, commitment_range| {
+			OnTheFlyMessage::RecommendedFeerates(RecommendedFeerates {
+				chain_hash: ChainHash::using_genesis_block(bitcoin::Network::Testnet),
+				funding_feerate_per_kw: funding,
+				commitment_feerate_per_kw: commitment,
+				funding_feerate_range: funding_range,
+				commitment_feerate_range: commitment_range,
+			})
+		};
+		vec![
+			(
+				message(2500, 2500, None, None),
+				from_hex(&format!("99f1 {testnet3} 000009c4 000009c4")),
+			),
+			(
+				message(5000, 253, None, None),
+				from_hex(&format!("99f1 {testnet3} 00001388 000000fd")),
+			),
+			(
+				message(10000, 1000, Some((5000, 15000)), Some((253, 2000))),
+				from_hex(&format!(
+					"99f1 {testnet3} 00002710 000003e8 01080000138800003a98 0308000000fd000007d0"
+				)),
+			),
+		]
+	}
+
+	#[test]
+	fn blip34_vectors_decode_to_their_fields_and_encode_back_byte_for_byte() {
+		assert_eq!(RECOMMENDED_FEERATES_TYPE, 39409, "bLIP-34's type");
+		for (message, bytes) in blip34_vectors() {
+			assert_eq!(read_wire(&bytes).unwrap().as_ref(), Some(&message), "{message:?}");
+			assert_eq!(write_wire(&message), bytes, "{message:?}");
+		}
+	}
+
+	#[test]
+	fn recommended_feerates_skips_an_unknown_odd_record_and_refuses_a_bad_one() {
+		for (message, bytes) in blip34_vectors() {
+			let mut odd = bytes.clone();
+			odd.extend(from_hex("05 02 abcd"));
+			assert_eq!(read_wire(&odd).unwrap().as_ref(), Some(&message), "{message:?}");
+			let mut even = bytes.clone();
+			even.extend(from_hex("06 02 abcd"));
+			assert!(read_wire(&even).is_err(), "{message:?}");
+			assert!(read_wire(&bytes[..bytes.len() - 1]).is_err(), "cut short: {message:?}");
+		}
+		// A range of the wrong length (4 bytes, not 8).
+		let (_, bytes) = &blip34_vectors()[1];
+		let mut short_range = bytes.clone();
+		short_range.extend(from_hex("01 04 00001388"));
+		assert!(read_wire(&short_range).is_err());
 	}
 
 	#[test]

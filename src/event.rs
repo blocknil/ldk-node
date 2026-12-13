@@ -1051,15 +1051,16 @@ where
 	/// Blocknil patch (bLIP-36 F8): answers a funding request (stage F design §F8). The checks
 	/// are `OnTheFly::decide`'s; the coins are ours, chosen here as `splice_in_with_change`
 	/// chooses them (confirmed coins, a change output kept, the anchor reserve left), at our
-	/// feerate floor with our ceiling as the maximum: rust-lightning takes the contribution's
-	/// feerate as the lowest it accepts from the customer.
+	/// feerate floor with our ceiling as the maximum (since bLIP-34 3/4, those of the range that
+	/// took the bid): rust-lightning takes the contribution's feerate as the lowest it accepts
+	/// from the customer.
 	async fn answer_funding_request(
 		&self, customer: PublicKey, channel_id: ChannelId, request_id: [u8; 32],
 		request: &lightning::ln::liquidity_ads::RequestFunds, funding_feerate_per_kw: u32,
 		their_contribution_sats: i64,
 	) {
 		use crate::on_the_fly::seller::{Decision, Reason};
-		let (payment_hash, added_sats, least_sats) = match self.on_the_fly.decide(
+		let (payment_hash, added_sats, least_sats, (floor, ceiling)) = match self.on_the_fly.decide(
 			customer,
 			channel_id,
 			request,
@@ -1070,7 +1071,9 @@ where
 				self.on_the_fly.reject(customer, channel_id, request_id, payment_hashes, reason);
 				return;
 			},
-			Decision::Accept { payment_hash, parts, added_sats, least_sats, .. } => {
+			Decision::Accept {
+				payment_hash, parts, added_sats, least_sats, feerate_bounds, ..
+			} => {
 				if !self.on_the_fly.begin_sale(
 					customer,
 					channel_id,
@@ -1083,16 +1086,15 @@ where
 				// F9's gate: a test holds the sale here, in phase C before our accept.
 				#[cfg(feature = "blip36-test-peer")]
 				self.on_the_fly.test_hold_accept.pass().await;
-				(payment_hash, added_sats, least_sats)
+				(payment_hash, added_sats, least_sats, feerate_bounds)
 			},
 		};
 		let abandon = |reason| {
 			self.on_the_fly.abandon(customer, channel_id, request_id, payment_hash, reason)
 		};
-		let (floor, ceiling) = match self.on_the_fly.feerate_bounds() {
-			Some(bounds) => bounds,
-			None => return abandon(Reason::Policy),
-		};
+		// bLIP-34 3/4: the bounds that took the bid (the current recommendation's, or the
+		// previous one's for a bid made from it), not our bounds now: a contribution whose floor
+		// is over the bid would have rust-lightning refuse it.
 		let template = match self.channel_manager.splice_channel(&channel_id, &customer) {
 			Ok(template) => template,
 			Err(e) => {

@@ -11377,6 +11377,129 @@ async fn lsps2_short_offer_lifetime_serves_wallet_invoices_without_filling_slots
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn lsps2_short_offer_lifetime_refill_asks_once_and_jit_invoice_is_paid() {
+	// Blocknil (#448): with the service's offers on `SHORT_OPENING_FEE_PARAMS_LIFETIME_SECS`
+	// (2 h 15 min), the client's lease cache, which wants offers valid for a day, can never be
+	// filled. A refill asks for offers once and stops quietly, rather than asking three times
+	// and logging a failure, and a no-amount JIT invoice (the same lease target) is still made
+	// and paid.
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let esplora_url = format!("http://{}", electrsd.esplora_url.as_ref().unwrap());
+
+	let mut sync_config = EsploraSyncConfig::default();
+	sync_config.background_sync_config = None;
+
+	let lsps2_service_config = LSPS2ServiceConfig {
+		require_token: None,
+		advertise_service: false,
+		channel_opening_fee_ppm: 10_000,
+		channel_over_provisioning_ppm: 100_000,
+		max_payment_size_msat: 1_000_000_000,
+		min_payment_size_msat: 0,
+		min_channel_lifetime: 100,
+		min_channel_opening_fee_msat: 0,
+		max_client_to_self_delay: 1024,
+		client_trusts_lsp: false,
+		disable_client_reserve: false,
+		opening_fee_params_lifetime_secs:
+			ldk_node::liquidity::SHORT_OPENING_FEE_PARAMS_LIFETIME_SECS,
+		opening_cost: None,
+	};
+
+	let service_config = random_config();
+	setup_builder!(service_builder, service_config.node_config);
+	service_builder.set_chain_source_esplora(esplora_url.clone(), Some(sync_config));
+	service_builder.enable_liquidity_provider(lsps2_service_config);
+	let service_node = service_builder.build(service_config.node_entropy.into()).unwrap();
+	service_node.start().unwrap();
+	let service_addr = service_node.listening_addresses().unwrap().first().unwrap().clone();
+
+	let client_log = Arc::new(CollectingLogWriter::new());
+	let client_config = random_config();
+	setup_builder!(client_builder, client_config.node_config);
+	client_builder
+		.set_custom_logger(Arc::clone(&client_log) as Arc<dyn ldk_node::logger::LogWriter>);
+	client_builder.set_chain_source_esplora(esplora_url.clone(), Some(sync_config));
+	client_builder.add_liquidity_source(service_node.node_id(), service_addr, None, true);
+	let client_node = client_builder.build(client_config.node_entropy.into()).unwrap();
+	client_node.start().unwrap();
+
+	let payer_config = random_config();
+	setup_builder!(payer_builder, payer_config.node_config);
+	payer_builder.set_chain_source_esplora(esplora_url.clone(), Some(sync_config));
+	let payer_node = payer_builder.build(payer_config.node_entropy.into()).unwrap();
+	payer_node.start().unwrap();
+
+	let addrs = vec![
+		service_node.onchain_payment().new_address().unwrap(),
+		payer_node.onchain_payment().new_address().unwrap(),
+	];
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		addrs,
+		Amount::from_sat(10_000_000),
+	)
+	.await;
+	service_node.sync_wallets().unwrap();
+	payer_node.sync_wallets().unwrap();
+	open_channel(&payer_node, &service_node, 5_000_000, true, &electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	service_node.sync_wallets().unwrap();
+	payer_node.sync_wallets().unwrap();
+	expect_channel_ready_event!(payer_node, service_node.node_id());
+	expect_channel_ready_event!(service_node, payer_node.node_id());
+
+	// A no-amount offer with no room to receive (a wallet's reusable code before its first
+	// channel): it registers the Variable cache target and refills it.
+	client_node.bolt12_payment().receive_variable_amount("reusable", None).unwrap();
+	const NOT_CACHED: &str = "Not caching an LSPS2 payment lease";
+	const ASKED: &str = "Every LSP's JIT offer expires before the requested invoice";
+	assert!(client_log.wait_for(NOT_CACHED).await, "the refill stops on offers too short to cache");
+	// Each refill logs ASKED once, then NOT_CACHED once it has given up; a second refill may
+	// follow when LSP discovery completes. Wait until every ask has finished as "not cached"
+	// rather than for a fixed time, so the counts aren't read between the two lines.
+	let mut asks_settled = false;
+	for _ in 0..100 {
+		if client_log.count(ASKED) == client_log.count(NOT_CACHED) {
+			asks_settled = true;
+			break;
+		}
+		tokio::time::sleep(Duration::from_millis(100)).await;
+	}
+	assert!(asks_settled, "each refill asks for offers once");
+	let assert_no_retry_or_failure = || {
+		assert_eq!(client_log.count("LSPS2 lease negotiation attempt"), 0, "no retry");
+		assert_eq!(client_log.count("Failed refilling LSPS2 payment lease"), 0);
+		assert_eq!(client_log.count("Failed to handle response from liquidity service"), 0);
+		assert_eq!(client_log.count("Can't get an LSPS2 lease for this invoice"), 0);
+	};
+	assert_no_retry_or_failure();
+
+	// The same target on demand: a no-amount JIT invoice with the wallet's one-hour expiry is
+	// made on the 2 h 15 min offer and paid over a new JIT channel.
+	let description =
+		Bolt11InvoiceDescription::Direct(Description::new(String::from("wallet")).unwrap());
+	let jit_invoice = client_node
+		.bolt11_payment()
+		.receive_variable_amount_via_jit_channel(&description.into(), 3600)
+		.expect("a no-amount JIT invoice with the wallet's one-hour expiry");
+	let jit_amount_msat = 10_000_000;
+	let payment_id =
+		payer_node.bolt11_payment().send_using_amount(&jit_invoice, jit_amount_msat, None).unwrap();
+	expect_channel_pending_event!(service_node, client_node.node_id());
+	expect_channel_ready_event!(service_node, client_node.node_id());
+	expect_event!(service_node, PaymentForwarded);
+	expect_channel_pending_event!(client_node, service_node.node_id());
+	expect_channel_ready_event!(client_node, service_node.node_id());
+	expect_payment_successful_event!(payer_node, payment_id, None);
+	expect_payment_received_event!(client_node, jit_amount_msat * 99 / 100);
+	// A refill that started after the check above (when LSP discovery completed) didn't fail
+	// or retry either, and the on-demand lease wasn't refused for short offers.
+	assert_no_retry_or_failure();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn payment_persistence_after_restart() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -12996,5 +13119,26 @@ async fn an_invoice_for_another_network_is_refused() {
 		node.list_payments(None).unwrap().payments.is_empty(),
 		"nothing is recorded for a refused invoice"
 	);
+	node.stop().unwrap();
+}
+
+/// Blocknil patch (bitcoin-wallet#446, review of #447 N3): an Esplora node reads the mempool's
+/// fee histogram from a real electrs at its fee update, and its channel-funding estimate on an
+/// empty regtest mempool is at most the relay floor (253 sat/kwu). Regtest's electrs has no fee
+/// estimates, so the estimate is Esplora's 1 sat/vB fallback (250) with or without the cap: this
+/// checks the wiring (the histogram read, no "not capped" fallback), and the unit test
+/// `esplora_estimates_are_capped_by_the_mempool_for_what_can_wait` the cap itself.
+#[test]
+fn an_esplora_fee_update_reads_the_mempool_and_funds_at_the_floor_on_an_empty_mempool() {
+	let (_bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let logs = Arc::new(CollectingLogWriter::new());
+	let mut config = random_config();
+	config.log_writer = TestLogWriter::Custom(logs.clone());
+	let node = setup_node(&TestChainSource::Esplora(&electrsd), config);
+	let funding = node.channel_funding_fee_rate().to_sat_per_kwu();
+	assert!(funding <= 253, "{}", funding);
+	assert!(logs.contains("Mempool histogram for fee estimates"), "{:#?}", logs.lines());
+	assert!(!logs.contains("fee estimates are not capped"), "{:#?}", logs.lines());
+	println!("channel funding on an empty regtest mempool: {} sat/kwu", funding);
 	node.stop().unwrap();
 }
