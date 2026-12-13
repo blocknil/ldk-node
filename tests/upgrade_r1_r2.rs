@@ -3143,6 +3143,9 @@ async fn trials_provider(
 ) {
 	let total: usize = env_opt("T7B_TRIALS").and_then(|t| t.parse().ok()).unwrap_or(20);
 	let customer_log = run_dir().join("nodes").join("t7b").join("customer").join("ldk_node.log");
+	// The customer forces its different rounds at the seller's floor, which only this side reads.
+	let (floor, _) = provider.node.blip36_test_seller_feerate_bounds().unwrap();
+	steps.mark("seller-floor", &floor.to_string());
 	let mut counted = 0;
 	let mut refused = 0;
 	let mut rounds = Vec::new();
@@ -3194,6 +3197,13 @@ async fn trials_provider(
 		// The trial ends with the payment through (the aborted round given up, then a round
 		// completed), mined and locked by this side.
 		until(&format!("trial {n}: a purchase signed and out"), Duration::from_secs(600), || {
+			// Each purchase's fee owed, for the customer's F13 record of a forced round.
+			for x in provider.node.on_the_fly_purchases(None) {
+				let step = format!("trial-{n}-fee-{}", x.funding_txid);
+				if x.payment_hash == hash && !steps.has(&step) {
+					steps.mark(&step, &x.fee_owed_msat.to_string());
+				}
+			}
 			provider.node.on_the_fly_purchases(None).iter().any(|x| {
 				x.payment_hash == hash
 					&& x.their_tx_signatures
@@ -3473,11 +3483,20 @@ async fn trial_customer(
 			if refused.swap(false, Ordering::AcqRel) {
 				forced_tries += 1;
 				let channel_id = c.channel_with(provider_id).unwrap().channel_id;
-				let (floor, _) = (253u32, 0u32);
+				// The seller's floor, as the provider published it (the customer can't read it).
+				let floor: u32 = steps
+					.wait("seller-floor", Duration::from_secs(10))
+					.await
+					.trim()
+					.parse()
+					.unwrap();
 				// Red (forced_same): the forced round at the same amount.
 				let requested =
 					if red() == "forced_same" { amount / 1000 } else { amount / 1000 + 1_000 };
 				let before = aborts_received(&c.log.path, restart_offset).len();
+				let negotiated =
+					|c: &Handle| c.count(|e| matches!(e, Event::SpliceNegotiated { .. }));
+				let negotiated_before = negotiated(c);
 				until(
 					&format!("trial {n}: the refused round ended"),
 					Duration::from_secs(60),
@@ -3499,7 +3518,7 @@ async fn trial_customer(
 					&format!("trial {n}: the forced round's end"),
 					Duration::from_secs(120),
 					|| {
-						c.saw(|e| matches!(e, Event::SpliceNegotiated { .. }))
+						negotiated(c) > negotiated_before
 							|| aborts_received(&c.log.path, restart_offset).len() > before
 					},
 				)
@@ -3522,10 +3541,13 @@ async fn trial_customer(
 				});
 				if let Some(txid) = txid {
 					let height = c.node.status().current_best_block.height;
-					let fee = steps
-						.get(&format!("trial-{n}-fee"))
-						.and_then(|f| f.trim().parse().ok())
-						.unwrap_or(0);
+					// The provider publishes each purchase's fee owed as it sees it signed.
+					let fee: u64 = steps
+						.wait(&format!("trial-{n}-fee-{txid}"), Duration::from_secs(60))
+						.await
+						.trim()
+						.parse()
+						.unwrap();
 					c.node.blip36_test_save_owed(
 						hash,
 						txid,
