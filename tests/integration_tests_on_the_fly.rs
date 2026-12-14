@@ -5228,6 +5228,27 @@ async fn a_round_waiting_for_a_recommendation_asks_when_one_comes() {
 	s.stop();
 }
 
+/// bLIP-36 Fix (bitcoin-wallet #452, F1): offers that reach the payment's total ask for room at
+/// once, woken on the tick's task, not on the wallet's next 5 s tick. The recommendation is in
+/// before the payment, and the tick is kept from asking, so only the hand-in's wake can ask: red
+/// without it (never asked). A carried background run has about 8 s to start its purchase, and
+/// the tick alone took 5 s, sometimes 10.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offers_reaching_the_total_ask_at_once_not_on_the_tick() {
+	let logs = Arc::new(CollectingLogWriter::new());
+	let (s, invoices, sold, _asked) =
+		claim_only_wallet_and_seller(true, Arc::clone(&logs), 1, true).await;
+	until("the recommendation", || !recommendations_received(&s.customer).is_empty()).await;
+	s.customer.blip36_test_tick_asks_nothing(true);
+	// No wait for the offers to be held: with the fix they are asked for at once, sometimes
+	// before a poll would see them open.
+	s.payer.bolt11_payment().send(&invoices[0], None).unwrap();
+	until_within("the seller asked", Duration::from_secs(10), || !sold.lock().unwrap().is_empty())
+		.await;
+	assert!(logs.contains("reached its total"), "{:#?}", logs.lines());
+	s.stop();
+}
+
 /// bLIP-34 4/4: a round waiting for a recommendation still ends at the wallet's deadline: its
 /// part answered (`mpp_timeout`), none held past it, and nothing asked after it, even when a
 /// recommendation comes later.

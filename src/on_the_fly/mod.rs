@@ -356,11 +356,12 @@ pub(crate) struct OnTheFly {
 	/// bLIP-34 4/4: how many payments were refused for want of a recommendation
 	/// (`Node::on_the_fly_refused_without_feerates`), so the application can say why.
 	refused_without_feerates: std::sync::atomic::AtomicU64,
-	/// Fix (#447, review B2): our provider's recommendation came. The on-the-fly tick's task
-	/// waits on it and asks for the rounds that were waiting, outside the `PeerManager`
-	/// ([`Self::feerates_recommended`]). A `Notify` keeps one wake when nothing waits yet, so
-	/// none is lost between two of the task's turns.
-	recommendation_came: tokio::sync::Notify,
+	/// Fix (#447, review B2), and bLIP-36 Fix (bitcoin-wallet #452, F1): a round may ask now: our
+	/// provider's recommendation came ([`Self::feerates_recommended`]), or a payment's offers
+	/// reached its total ([`Self::offers_complete`]). The on-the-fly tick's task waits on it and
+	/// asks for the rounds that are ready, outside the `PeerManager`. A `Notify` keeps one wake
+	/// when nothing waits yet, so none is lost between two of the task's turns.
+	may_ask: tokio::sync::Notify,
 	/// Test only (`blip36-test-peer`, bLIP-34): our funding estimate pinned (sat/kwu), in place of
 	/// the chain's, for the bounds and the recommendation: on regtest every node's estimate is
 	/// 253, so a test can't otherwise make a seller's differ from its customer's (#447).
@@ -570,7 +571,7 @@ impl OnTheFly {
 			peer_feerates: Mutex::new(HashMap::new()),
 			rejections: Mutex::new(std::collections::BTreeMap::new()),
 			refused_without_feerates: std::sync::atomic::AtomicU64::new(0),
-			recommendation_came: tokio::sync::Notify::new(),
+			may_ask: tokio::sync::Notify::new(),
 			#[cfg(feature = "blip36-test-peer")]
 			test_funding_estimate: Mutex::new(None),
 			#[cfg(feature = "blip36-test-peer")]
@@ -1157,7 +1158,7 @@ impl OnTheFly {
 	/// before the application sets its provider (#447 fix). If it is our provider's, the rounds
 	/// waiting for one ask soon: not here, as the `PeerManager` runs this, and an ask calls the
 	/// application's policy and LDK's splice API (Stage D; as [`Self::offers_complete`]). The
-	/// tick's task is woken instead ([`Self::recommendation_woken`]) and asks at once (review
+	/// tick's task is woken instead ([`Self::ask_woken`]) and asks at once (review
 	/// B2).
 	fn feerates_recommended(
 		&self, peer: PublicKey, connection: Connection, msg: msgs::RecommendedFeerates,
@@ -1169,7 +1170,7 @@ impl OnTheFly {
 		let ours = self.fee_provider.get().and_then(|p| *p.read().expect("lock"));
 		if ours == Some(peer) {
 			log_info!(self.logger, "Our provider recommends feerates: {:?}", msg);
-			self.recommendation_came.notify_one();
+			self.may_ask.notify_one();
 		} else {
 			log_debug!(self.logger, "{} recommends feerates: {:?}", peer, msg);
 		}
@@ -1190,15 +1191,15 @@ impl OnTheFly {
 		true
 	}
 
-	/// Fix (#447, review B2): resolves once our provider's recommendation came, for the
-	/// on-the-fly tick's task, which then runs [`Self::ask_after_recommendation`].
-	pub(crate) async fn recommendation_woken(&self) {
-		self.recommendation_came.notified().await;
+	/// Fix (#447, review B2; bLIP-36 Fix, #452 F1): resolves once a round may ask (`may_ask`),
+	/// for the on-the-fly tick's task, which then runs [`Self::ask_when_woken`].
+	pub(crate) async fn ask_woken(&self) {
+		self.may_ask.notified().await;
 	}
 
-	/// Fix (#447, review B2): the rounds waiting for a recommendation ask, on the tick's task,
-	/// and their messages leave now rather than at the `PeerManager`'s next events.
-	pub(crate) fn ask_after_recommendation(&self) {
+	/// Fix (#447, review B2; bLIP-36 Fix, #452 F1): the rounds that are ready ask, on the tick's
+	/// task, and their messages leave now rather than at the `PeerManager`'s next events.
+	pub(crate) fn ask_when_woken(&self) {
 		if self.ask_ready() {
 			self.process_events();
 		}
@@ -1306,12 +1307,20 @@ impl OnTheFly {
 	}
 
 	/// bLIP-36 4/7: the offers of `payment_hash` and what LDK holds of it reached its total, once
-	/// per payment. F12 asks for the room on the next tick (within 5 s): not here, inside the
-	/// `PeerManager`, as the application's policy is called on the way.
+	/// per payment. F12 asks for the room on the tick's task: not here, inside the `PeerManager`
+	/// (or the tick's own recheck), as the application's policy and LDK's splice API are called on
+	/// the way.
+	///
+	/// bLIP-36 Fix (bitcoin-wallet #452, F1): that task is woken now (`may_ask`), as for a
+	/// recommendation, so the round asks at once. It used to wait for the next 5 s tick, which
+	/// took a carried background run's ask 5 s, sometimes 10, past what its 20 s leave to buy room.
+	/// bLIP-36 sets no time for this `request_funding`; nothing changes on the wire. A round that
+	/// can't ask yet (no usable channel, a feerate awaited) waits as before.
 	fn offers_complete(&self, provider: PublicKey, payment_hash: PaymentHash) {
 		#[cfg(feature = "blip36-test-peer")]
 		self.test_complete.lock().expect("lock").push(payment_hash);
 		self.rounds.handed(payment_hash, provider);
+		self.may_ask.notify_one();
 	}
 
 	/// bLIP-36 5/7 (F12): sets the application's policy, which answers yes or no before the
