@@ -1380,13 +1380,14 @@ impl OnTheFly {
 	/// message was queued.
 	///
 	/// An ask can itself free its provider: a round the policy says no to is refused and
-	/// forgotten at once (or ended `Done`). The next round for that provider is then asked in
-	/// this same call, not on the next tick (`FALLBACK_TICK`, 5 s): a wallet's closed-app run
+	/// forgotten at once (as is one its ask leaves with no asks left, bitcoin-wallet#486). The
+	/// next round for that provider is then asked in this same call, not on the next tick
+	/// (`FALLBACK_TICK`, 5 s): a wallet's closed-app run
 	/// stops soon after a refusal with nothing else asked, and it stopped before the payment it
 	/// wanted was asked about (bitcoin-wallet I8, regtest
 	/// `blip36_a_background_run_refusing_one_payment_still_receives_the_one_it_bought`).
 	///
-	/// Only a provider whose round is gone or `Done` after its ask is asked again: a round put
+	/// Only a provider whose round is gone after its ask is asked again: a round put
 	/// back to waiting (no usable channel, a pending contribution, a claim-only node waiting for
 	/// its estimate) holds its provider until the next call (the tick, or the wake for a round
 	/// never asked), so a passing fault doesn't spend every waiting round's asks (`MAX_ASKS`) in
@@ -1432,8 +1433,7 @@ impl OnTheFly {
 					"No usable channel with our provider to ask on for {}",
 					hash
 				);
-				self.rounds.refused(&payment_hash, purchase::Ended::Over);
-				return false;
+				return self.ask_refused(&payment_hash, purchase::Ended::Over);
 			},
 		};
 		let offers_msat: u64 = offers.iter().map(|(amount, _)| *amount).sum();
@@ -1519,8 +1519,7 @@ impl OnTheFly {
 			Ok(template) => template,
 			Err(e) => {
 				log_info!(self.logger, "Can't splice with our provider for {}: {:?}", hash, e);
-				self.rounds.refused(&payment_hash, purchase::Ended::Over);
-				return false;
+				return self.ask_refused(&payment_hash, purchase::Ended::Over);
 			},
 		};
 		// Design §10 J: a fee-only contribution when the balance pays our share of the splice's
@@ -1536,8 +1535,7 @@ impl OnTheFly {
 			Ok(contribution) => contribution,
 			Err(e) => {
 				log_error!(self.logger, "No contribution to ask with for {}: {:?}", hash, e);
-				self.rounds.refused(&payment_hash, purchase::Ended::Over);
-				return false;
+				return self.ask_refused(&payment_hash, purchase::Ended::Over);
 			},
 		};
 		let onchain_share_sat = contribution.estimated_fee().to_sat();
@@ -1575,11 +1573,9 @@ impl OnTheFly {
 			Ok(payment_type) => payment_type,
 			Err(no) => {
 				log_info!(self.logger, "Not asking our provider for room for {}: {:?}", hash, no);
-				if no == purchase::NoAsk::Stop {
-					// The offers wait for the deadline; nothing more is asked.
-					self.rounds.done(&payment_hash);
-					return false;
-				}
+				// `NoAsk::Stop` too: nothing more is asked, so the offers are refused at once
+				// (bitcoin-wallet#486; `Rounds::end` already ends such a round, this is the
+				// fallback).
 				return self.refuse_payment(&payment_hash, |o| o.busy_failure());
 			},
 		};
@@ -1638,8 +1634,7 @@ impl OnTheFly {
 			Ok(contribution) => contribution,
 			Err(e) => {
 				log_error!(self.logger, "The request for {} was refused: {:?}", hash, e);
-				self.rounds.refused(&payment_hash, purchase::Ended::Over);
-				return false;
+				return self.ask_refused(&payment_hash, purchase::Ended::Over);
 			},
 		};
 		self.rounds.bidding(&payment_hash, feerate_per_kw);
@@ -1658,7 +1653,7 @@ impl OnTheFly {
 			},
 			Err(e) => {
 				log_info!(self.logger, "Asking for room for {} was refused: {:?}", hash, e);
-				self.rounds.refused(&payment_hash, contribution_ended(&e));
+				return self.ask_refused(&payment_hash, contribution_ended(&e));
 			},
 		}
 		false
@@ -1933,6 +1928,32 @@ impl OnTheFly {
 		Signing::Sign
 	}
 
+	/// `ask`'s hand-in for `payment_hash` was refused (or stopped before it) as `ended`: a round
+	/// left with no asks has its offers refused at once ([`Self::no_asks_left`]). Returns whether
+	/// a message was queued.
+	fn ask_refused(&self, payment_hash: &PaymentHash, ended: purchase::Ended) -> bool {
+		match self.rounds.refused(payment_hash, ended) {
+			purchase::After::NoAsksLeft => self.no_asks_left(payment_hash),
+			_ => false,
+		}
+	}
+
+	/// bLIP-36 Fix (bitcoin-wallet#486; bLIP-36 lines 213-215): `payment_hash`'s round ended
+	/// with no asks left ([`purchase::After::NoAsksLeft`]): the wallet won't buy, so it would have
+	/// failed the payment, and fails its offers now (`will_fail_htlc`, `temporary_node_failure`
+	/// as for every other refusal to buy, design §10 N). Before, the round stayed `Done` and the
+	/// offers waited for the wallet's deadline, the provider's timer or a disconnect, holding the
+	/// payer's HTLC for nothing; after its seller's own refusals the provider then logged the
+	/// disconnect, not `refused_provider`. Returns whether a message was queued.
+	fn no_asks_left(&self, payment_hash: &PaymentHash) -> bool {
+		log_info!(
+			self.logger,
+			"No asks left for {}: refusing its offers",
+			crate::hex_utils::to_string(&payment_hash.0)
+		);
+		self.refuse_payment(payment_hash, |o| o.busy_failure())
+	}
+
 	/// Refuses every open offer of `payment_hash` with `failure`, forgets its round, and sends
 	/// the answers. Only before the wallet signed (F12 keeps to it: a signed round is never
 	/// asked for again). Returns whether a message was queued.
@@ -1992,7 +2013,7 @@ impl OnTheFly {
 				funding.into_iter().chain(candidates).collect()
 			})
 			.unwrap_or_default();
-		if let Some(payment_hash) = self.rounds.negotiation_failed(
+		if let Some((payment_hash, after)) = self.rounds.negotiation_failed(
 			channel_id,
 			reason_ended(reason),
 			reason_refusal(reason),
@@ -2004,7 +2025,10 @@ impl OnTheFly {
 				crate::hex_utils::to_string(&payment_hash.0),
 				reason
 			);
-			if self.ask_ready() {
+			// bitcoin-wallet#486: a round with no asks left fails its offers at once. Never a
+			// signed one (`After::SignedGone`): no `will_fail_htlc` after signing (line 226).
+			let refused = after == purchase::After::NoAsksLeft && self.no_asks_left(&payment_hash);
+			if self.ask_ready() | refused {
 				self.process_events();
 			}
 		}
@@ -2019,8 +2043,9 @@ impl OnTheFly {
 	}
 
 	/// bLIP-36 5/7 (F12, design §7 F12 step 10; bLIP-36 lines 233-234): our provider cancelled
-	/// the attempt. Our round there, asked and not signed, is taken back; its offers stay until
-	/// the deadline, and the wallet may ask once more.
+	/// the attempt. Our round there, asked and not signed, is taken back; the wallet may ask once
+	/// more inside the deadline, and with no asks left its offers are refused when the
+	/// negotiation's end comes (`splice_failed`, bitcoin-wallet#486).
 	fn funding_cancelled(&self, peer: PublicKey, msg: msgs::CancelOnTheFlyFunding) {
 		let ours = self.fee_provider.get().and_then(|p| *p.read().expect("lock"));
 		if ours != Some(peer) {

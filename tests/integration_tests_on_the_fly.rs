@@ -2645,9 +2645,11 @@ async fn a_fee_owed_whose_lock_cant_be_written_holds_the_claim_until_it_can() {
 	// its replays would hold the claim behind it. The channel lists the funding before that, so
 	// the listing alone left a race, lost when the save landed within milliseconds of the
 	// promotion (H2's regtest runs).
-	wait_for(&s.customer, "its ChannelReady for the splice", |e| {
-		matches!(e, Event::ChannelReady { funding_txo: Some(o), .. } if o.txid == txid)
-	})
+	wait_for(
+		&s.customer,
+		"its ChannelReady for the splice",
+		|e| matches!(e, Event::ChannelReady { funding_txo: Some(o), .. } if o.txid == txid),
+	)
 	.await;
 	// Saved provisional; the 5 s check would lock it before the relay, so it is paused first.
 	s.customer.blip36_test_pause_owed_check(true);
@@ -3588,9 +3590,14 @@ async fn a_130_whose_payment_doesnt_come_is_paid_not_received_at_its_deadline() 
 /// F12 with F8's seller, design §7 F12 steps 9 and 10 (bLIP-36 lines 233-234): a provider that
 /// won't sell answers with `cancel_on_the_fly_funding` and keeps the hash offered. The wallet
 /// takes its request back, asks once more inside its deadline, and after the second cancel
-/// asks no more: the wallet's deadline ends the offer (`mpp_timeout`).
+/// asks no more.
+///
+/// bLIP-36 Fix (bitcoin-wallet#486; bLIP-36 lines 213-215): with no asks left the wallet refuses
+/// the offers at once (`will_fail_htlc`, `temporary_node_failure`), and the payer's payment
+/// fails well inside the wallet's deadline. Red before #486: the offers waited for the deadline
+/// (`mpp_timeout`, here 40 s), holding the payer's HTLC.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_cancelled_request_is_taken_back_and_asked_once_more_then_the_deadline_ends_it() {
+async fn a_cancelled_request_is_taken_back_and_asked_once_more_then_refused_at_once() {
 	let logs = Arc::new(CollectingLogWriter::new());
 	let (s, sold, asked) = wallet_and_seller(false, Arc::clone(&logs)).await;
 	s.customer.blip36_test_set_offer_deadline(Duration::from_secs(40));
@@ -3599,8 +3606,17 @@ async fn a_cancelled_request_is_taken_back_and_asked_once_more_then_the_deadline
 	s.customer.blip36_test_set_approval_age(Duration::from_secs(600));
 	let payment_hash = s.pay(150_000_000);
 	until("two cancels", || cancels_received(&s) == 2).await;
-	wait_for(&s.payer, "the payment to fail at the wallet's deadline", is_failed(payment_hash))
-		.await;
+	// The wallet's deadline is 40 s from the offer; the second ask waits for a tick (5 s), so
+	// it is well over 15 s off here.
+	wait_for_within(
+		&s.payer,
+		"the payment to fail at once after the second cancel",
+		Duration::from_secs(15),
+		is_failed(payment_hash),
+	)
+	.await;
+	assert!(logs.contains("No asks left for"), "{:#?}", logs.lines());
+	assert!(!logs.contains("The wallet's deadline ran out"), "refused, not left to the deadline");
 	assert_eq!(asked.lock().unwrap().len(), 1, "the policy is shown the same cost once");
 	assert_eq!(sold.lock().unwrap().len(), 2, "the provider saw both: {:?}", cancel_reasons(&s));
 	// G7, option (ii): a 130 refused by policy while the wallet can pay is asked once more
@@ -3610,7 +3626,7 @@ async fn a_cancelled_request_is_taken_back_and_asked_once_more_then_the_deadline
 	assert!(!logs.contains("disagree on can_buy"), "a policy refusal is no disagreement");
 	assert_eq!(cancels_received(&s), 2, "no third request");
 	assert_eq!(logs.count("taking our request back"), 2, "{:#?}", logs.lines());
-	assert_eq!(refusals_received(&s).len(), 1, "the deadline's answer");
+	assert_eq!(refusals_received(&s).len(), 1, "the answer with no asks left");
 	assert!(s.customer.blip36_test_open_offers(payment_hash).is_empty());
 	s.stop();
 }
@@ -3636,8 +3652,7 @@ async fn a_yes_older_than_its_age_is_asked_again_on_the_next_attempt() {
 	s.customer.blip36_test_set_offer_deadline(Duration::from_secs(40));
 	let payment_hash = s.pay(150_000_000);
 	until("two cancels", || cancels_received(&s) == 2).await;
-	wait_for(&s.payer, "the payment to fail at the wallet's deadline", is_failed(payment_hash))
-		.await;
+	wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
 	let asked = asked.lock().unwrap().clone();
 	assert_eq!(asked.len(), 2, "the stale yes is asked again: {asked:?}");
 	assert_eq!(asked[0], asked[1], "the same ask both times");
@@ -4070,8 +4085,7 @@ async fn a_130_refused_for_the_balance_while_the_wallet_can_pay_is_asked_again_w
 	s.customer.blip36_test_set_offer_deadline(Duration::from_secs(40));
 	let payment_hash = s.pay(150_000_000);
 	until("two cancels", || cancels_received(&s) == 2).await;
-	wait_for(&s.payer, "the payment to fail at the wallet's deadline", is_failed(payment_hash))
-		.await;
+	wait_for(&s.payer, "the payment to fail", is_failed(payment_hash)).await;
 	assert_eq!(cancels_received(&s), 2, "no third request");
 	assert!(cancelled_for(&s, "channel balance cannot pay the liquidity fees"));
 	assert_eq!(logs.count("with type 130"), 2, "{:#?}", logs.lines());
@@ -4167,6 +4181,9 @@ async fn with_the_figure_absent_a_130_refused_for_the_balance_is_followed_by_one
 /// `splice_ack` on a bad answer (the seller adds less than we need: its reason
 /// `FundingRequestNotMet`) changes no type: the wallet asks once more with 130, and after the
 /// second abort, no more. Never a 128 (line 219).
+///
+/// bLIP-36 Fix (bitcoin-wallet#486): after the second abort the offers are refused at once,
+/// not left to the wallet's deadline (40 s here). Red before #486.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_bad_answer_to_a_130_is_asked_once_more_with_130_never_128() {
 	let logs = Arc::new(CollectingLogWriter::new());
@@ -4176,8 +4193,27 @@ async fn a_bad_answer_to_a_130_is_asked_once_more_with_130_never_128() {
 	s.provider.blip36_test_fault(Some(Blip36TestFault::SellerAddsLess(u64::MAX)));
 	s.customer.blip36_test_set_offer_deadline(Duration::from_secs(40));
 	let payment_hash = s.pay(150_000_000);
-	wait_for(&s.payer, "the payment to fail at the wallet's deadline", is_failed(payment_hash))
-		.await;
+	until("two bad answers", || {
+		logs.lines()
+			.iter()
+			.filter(|l| {
+				l.contains("Our request for room for") && l.contains("FundingRequestNotMet")
+			})
+			.count()
+			>= 2
+	})
+	.await;
+	// The wallet's deadline is 40 s from the offer, well off here (no tick between the asks).
+	wait_for_within(
+		&s.payer,
+		"the payment to fail at once after the second abort",
+		Duration::from_secs(15),
+		is_failed(payment_hash),
+	)
+	.await;
+	assert!(logs.contains("No asks left for"), "{:#?}", logs.lines());
+	assert!(!logs.contains("The wallet's deadline ran out"), "refused, not left to the deadline");
+	assert_eq!(refusals_received(&s).len(), 1, "{:#?}", logs.lines());
 	assert_eq!(logs.count("with type 130"), 2, "{:#?}", logs.lines());
 	assert_eq!(logs.count("with type 128"), 0, "never a 128");
 	let bad_answers = logs

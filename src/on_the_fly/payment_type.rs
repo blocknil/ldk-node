@@ -151,7 +151,8 @@ pub(crate) enum Retry {
 	/// sides on rust-lightning's `can_buy_from_balance` that is a bug, an update in flight, or
 	/// a provider that counts differently.
 	Disagree,
-	/// No more requests: the offer waits for its deadline and the payment fails.
+	/// No more requests: the payment fails, its offers refused at once (bitcoin-wallet#486;
+	/// `Rounds::end` stops such a round itself; they waited for the deadline before).
 	Stop,
 }
 

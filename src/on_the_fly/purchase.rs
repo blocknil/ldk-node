@@ -86,7 +86,8 @@ pub(crate) enum NoAsk {
 	/// MUST fail.
 	FeeTooHigh { fee_msat: u64, limit_msat: u64 },
 	/// No more asks after a round whose end isn't recognised (Esra, 2026-12-09, option (a);
-	/// [`super::payment_type::Retry::Stop`]): the offers wait for the deadline.
+	/// [`super::payment_type::Retry::Stop`]): the offers are refused at once (bitcoin-wallet#486;
+	/// they waited for the deadline before).
 	Stop,
 }
 
@@ -311,7 +312,8 @@ pub(crate) fn fee_fits(
 
 /// How many times the wallet asks for one payment's room: once, and once more inside the
 /// deadline after a round fails (design §7 F12 step 9; the provider keeps the hash offered after
-/// some rejections, F8).
+/// some rejections, F8). A round with no asks left fails its offers at once
+/// ([`After::NoAsksLeft`], bitcoin-wallet#486).
 pub(crate) const MAX_ASKS: u8 = 2;
 
 /// Where the wallet's purchase for one payment stands.
@@ -333,8 +335,25 @@ pub(crate) enum Phase {
 	/// longer a candidate, or the chain reached `max_cltv_expiry`, when the offers' HTLCs can no
 	/// longer come (review of F12, B2).
 	Signed { channel_id: ChannelId, txid: Txid, max_cltv_expiry: u32 },
-	/// Asked [`MAX_ASKS`] times: nothing more to do; the offers wait for the deadline.
-	Done,
+}
+
+/// bLIP-36 Fix (bitcoin-wallet#486): where a round stands after its ask ended
+/// ([`Rounds::refused`], [`Rounds::negotiation_failed`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum After {
+	/// Kept, waiting to ask again (or left as it was).
+	Kept,
+	/// Forgotten: the provider is gone and has failed the offers itself.
+	Forgotten,
+	/// Forgotten with no asks left: asked [`MAX_ASKS`] times, or its end isn't recognised
+	/// ([`Refusal::Unrecognised`], which [`super::payment_type::retry_type`] stops on). The
+	/// caller fails its offers at once (bLIP-36 lines 213-215: a receiver that would have failed
+	/// the HTLC MUST send `will_fail_htlc`). Before #486 the round stayed `Done` and the offers
+	/// waited for the deadline, holding the payer's HTLC for nothing.
+	NoAsksLeft,
+	/// A signed round whose splice is gone (review of F12, B2), forgotten: never failed by the
+	/// caller (no `will_fail_htlc` after signing, bLIP-36 line 226).
+	SignedGone,
 }
 
 /// How a hand-in (`funding_contributed`) or a round ended, for the next step.
@@ -481,11 +500,8 @@ impl Rounds {
 		&self, skip: &[PaymentHash], first_only: bool,
 	) -> Vec<(PaymentHash, PublicKey)> {
 		let rounds = self.rounds.lock().expect("lock");
-		let busy: Vec<PublicKey> = rounds
-			.values()
-			.filter(|r| !matches!(r.phase, Phase::Waiting | Phase::Done))
-			.map(|r| r.provider)
-			.collect();
+		let busy: Vec<PublicKey> =
+			rounds.values().filter(|r| r.phase != Phase::Waiting).map(|r| r.provider).collect();
 		let mut ask: Vec<(PaymentHash, PublicKey)> = Vec::new();
 		for (hash, r) in rounds.iter() {
 			if r.phase == Phase::Waiting
@@ -502,7 +518,7 @@ impl Rounds {
 	}
 
 	/// `ask_ready`'s loop: calls `ask` for every round [`Self::to_ask`] gives, then again for
-	/// the providers an ask freed (its round gone or `Done`), each hash at most once. A round
+	/// the providers an ask freed (its round gone), each hash at most once. A round
 	/// `ask` puts back to waiting holds its provider until the next call. Returns whether any
 	/// `ask` queued a message.
 	pub(crate) fn ask_each(&self, ask: impl FnMut(PaymentHash, PublicKey) -> bool) -> bool {
@@ -541,7 +557,7 @@ impl Rounds {
 			for (payment_hash, provider) in ready {
 				asked.push(payment_hash);
 				sent |= ask(payment_hash, provider);
-				if matches!(self.phase(&payment_hash), None | Some(Phase::Done)) {
+				if self.phase(&payment_hash).is_none() {
 					now_freed.push(provider);
 				}
 			}
@@ -568,22 +584,16 @@ impl Rounds {
 		self.rounds.lock().expect("lock").get(payment_hash).and_then(|r| r.before)
 	}
 
-	/// No more asks for `payment_hash`: its offers wait for the deadline.
-	pub(crate) fn done(&self, payment_hash: &PaymentHash) {
-		if let Some(r) = self.rounds.lock().expect("lock").get_mut(payment_hash) {
-			r.phase = Phase::Done;
-		}
-	}
-
 	/// The hand-in for `payment_hash` was refused, or its round ended as `ended`, `refusal` as
 	/// far as the type goes. `counted`: whether it was counted as an ask (a round that was
-	/// handed in), so that `Busy` takes it back.
-	fn end(r: &mut Round, ended: Ended, refusal: Refusal, counted: bool) -> bool {
+	/// handed in), so that `Busy` takes it back. Returns [`After::Kept`], or what the caller
+	/// forgets the round as ([`After::Forgotten`] or [`After::NoAsksLeft`]).
+	fn end(r: &mut Round, ended: Ended, refusal: Refusal, counted: bool) -> After {
 		let asked_type = r.asked_type.take();
 		// bLIP-36 2/2: after the provider's cancel the next ask waits for the tick; one
 		// cancelled for its feerate is remembered with its bid, and the round stays to be
-		// refused by `ask` (`may_ask_after_feerate_cancel`) rather than left waiting for the
-		// deadline as `Done`.
+		// refused by `ask` (`may_ask_after_feerate_cancel`) rather than at once as one with no
+		// asks left.
 		// The bid is the counted ask's: a hand-in refused before it counted leaves it be (review of
 		// d7dea420, F6). A cancel comes only for a round asked (`cancelled`), so it has one.
 		let bid = if counted { r.asked_bid.take() } else { None };
@@ -599,7 +609,7 @@ impl Rounds {
 		}
 		let feerate_cancel = feerate_cancel && matches!(refusal, Refusal::Cancelled { .. });
 		match ended {
-			Ended::Gone => return false,
+			Ended::Gone => return After::Forgotten,
 			Ended::Busy => {
 				if counted {
 					r.asks = r.asks.saturating_sub(1);
@@ -610,12 +620,18 @@ impl Rounds {
 				if !counted {
 					r.asks = r.asks.saturating_add(1);
 				}
+				// bitcoin-wallet#486: a counted ask whose end isn't recognised is the last
+				// (`retry_type` stops on it whatever else it is given), as is the `MAX_ASKS`th
+				// unless the provider cancelled it for its feerate (above).
+				let unrecognised = asked_type.is_some() && refusal == Refusal::Unrecognised;
 				r.before = Some((asked_type, refusal));
-				r.phase =
-					if r.asks < MAX_ASKS || feerate_cancel { Phase::Waiting } else { Phase::Done };
+				if unrecognised || (r.asks >= MAX_ASKS && !feerate_cancel) {
+					return After::NoAsksLeft;
+				}
+				r.phase = Phase::Waiting;
 			},
 		}
-		true
+		After::Kept
 	}
 
 	/// The signing step begins for `payment_hash` on `channel_id` with `provider`: whether it is
@@ -691,24 +707,33 @@ impl Rounds {
 		}
 	}
 
-	/// `funding_contributed` refused the request for `payment_hash`.
-	pub(crate) fn refused(&self, payment_hash: &PaymentHash, ended: Ended) {
+	/// `funding_contributed` refused the request for `payment_hash` (or the ask stopped before
+	/// it): where its round stands now. A round forgotten with [`After::NoAsksLeft`] is the
+	/// caller's to fail (bitcoin-wallet#486).
+	pub(crate) fn refused(&self, payment_hash: &PaymentHash, ended: Ended) -> After {
 		let mut rounds = self.rounds.lock().expect("lock");
-		if let Some(r) = rounds.get_mut(payment_hash) {
-			if r.phase == Phase::Waiting && !Self::end(r, ended, Refusal::Interrupted, false) {
-				rounds.remove(payment_hash);
-			}
+		let after = match rounds.get_mut(payment_hash) {
+			Some(r) if r.phase == Phase::Waiting => {
+				Self::end(r, ended, Refusal::Interrupted, false)
+			},
+			_ => return After::Kept,
+		};
+		if after != After::Kept {
+			rounds.remove(payment_hash);
 		}
+		after
 	}
 
 	/// A splice negotiation on `channel_id` failed: our round there, if one was asked and not
 	/// signed, ends as `ended`, and as `refusal` unless the provider had cancelled it
 	/// ([`Refusal::Cancelled`], as [`Self::cancelled`] recorded it). A round signed there whose txid is not among `live_txids` (the
 	/// channel's candidates that can still confirm) is forgotten: its splice is gone, and the
-	/// provider may be asked for the next payment (review of F12, B2). Returns its hash.
+	/// provider may be asked for the next payment (review of F12, B2). Returns its hash, and
+	/// where it stands: one forgotten with [`After::NoAsksLeft`] is the caller's to fail
+	/// (bitcoin-wallet#486); one [`After::SignedGone`] never is.
 	pub(crate) fn negotiation_failed(
 		&self, channel_id: &ChannelId, ended: Ended, refusal: Refusal, live_txids: &[Txid],
-	) -> Option<PaymentHash> {
+	) -> Option<(PaymentHash, After)> {
 		let mut rounds = self.rounds.lock().expect("lock");
 		let signed_gone = rounds.iter().find_map(|(hash, r)| match r.phase {
 			Phase::Signed { channel_id: on, txid, .. }
@@ -720,7 +745,7 @@ impl Rounds {
 		});
 		if let Some(hash) = signed_gone {
 			rounds.remove(&hash);
-			return Some(hash);
+			return Some((hash, After::SignedGone));
 		}
 		let hash = *rounds
 			.iter()
@@ -736,10 +761,11 @@ impl Rounds {
 		} else {
 			refusal
 		};
-		if !Self::end(r, ended, refusal, true) {
+		let after = Self::end(r, ended, refusal, true);
+		if after != After::Kept {
 			rounds.remove(&hash);
 		}
-		Some(hash)
+		Some((hash, after))
 	}
 
 	/// The provider sent `cancel_on_the_fly_funding` for `payment_hashes` on `channel_id`
@@ -1061,7 +1087,7 @@ mod tests {
 	/// ldk-node#174 (review of 503ad5b6, N2): a round its ask puts back to waiting (no usable
 	/// channel) holds its provider until the next call, so the provider's other rounds don't
 	/// spend their asks on the same passing fault; another provider is asked as usual. A round
-	/// ended `Done` frees its provider as a forgotten one does.
+	/// its ask leaves with no asks left is forgotten, which frees its provider.
 	#[test]
 	fn a_round_put_back_to_waiting_holds_its_provider_until_the_next_call() {
 		let rounds = Rounds::new();
@@ -1079,14 +1105,17 @@ mod tests {
 		assert!(asked.contains(&h(3)), "node 2's asked as usual: {asked:?}");
 		assert_eq!(rounds.phase(mine[0]), Some(Phase::Waiting), "back to waiting");
 
-		// A round its ask ends `Done` (no asks left) frees its provider as a forgotten one does.
+		// A round its ask leaves with no asks left (its second hand-in refused) is forgotten,
+		// which frees its provider.
 		let rounds = Rounds::new();
 		rounds.handed(h(1), node(1));
 		rounds.handed(h(2), node(1));
+		rounds.refused(&h(1), Ended::Over);
+		rounds.refused(&h(2), Ended::Over);
 		let mut asked = Vec::new();
 		rounds.ask_each(|hash, _| {
 			asked.push(hash);
-			rounds.done(&hash);
+			assert_eq!(rounds.refused(&hash, Ended::Over), After::NoAsksLeft);
 			false
 		});
 		asked.sort_by_key(|hash| hash.0);
@@ -1125,16 +1154,24 @@ mod tests {
 		// The provider started its own splice first.
 		assert_eq!(
 			rounds.negotiation_failed(&CH, Ended::Busy, Refusal::Interrupted, &[]),
-			Some(h(1))
+			Some((h(1), After::Kept))
 		);
 		assert_eq!(rounds.phase(&h(1)), Some(Phase::Waiting));
 		// Two real failures still allowed.
 		rounds.asked(&h(1), CH, PaymentType::FromFutureHtlc);
-		rounds.negotiation_failed(&CH, Ended::Over, Refusal::Interrupted, &[]);
+		assert_eq!(
+			rounds.negotiation_failed(&CH, Ended::Over, Refusal::Interrupted, &[]),
+			Some((h(1), After::Kept))
+		);
 		assert_eq!(rounds.phase(&h(1)), Some(Phase::Waiting), "asked once more");
 		rounds.asked(&h(1), CH, PaymentType::FromFutureHtlc);
-		rounds.negotiation_failed(&CH, Ended::Over, Refusal::Interrupted, &[]);
-		assert_eq!(rounds.phase(&h(1)), Some(Phase::Done), "asked twice");
+		// bitcoin-wallet#486: asked twice, the round is gone and its offers the caller's to fail.
+		assert_eq!(
+			rounds.negotiation_failed(&CH, Ended::Over, Refusal::Interrupted, &[]),
+			Some((h(1), After::NoAsksLeft)),
+			"asked twice"
+		);
+		assert_eq!(rounds.phase(&h(1)), None);
 		assert!(rounds.to_ask().is_empty());
 	}
 
@@ -1142,17 +1179,19 @@ mod tests {
 	fn a_refusal_at_hand_in_counts_and_a_gone_provider_forgets() {
 		let rounds = Rounds::new();
 		rounds.handed(h(1), node(1));
-		rounds.refused(&h(1), Ended::Over);
-		rounds.refused(&h(1), Ended::Over);
-		assert_eq!(rounds.phase(&h(1)), Some(Phase::Done));
+		assert_eq!(rounds.refused(&h(1), Ended::Over), After::Kept);
+		// bitcoin-wallet#486: the second refusal leaves no asks: gone, the caller's to fail.
+		assert_eq!(rounds.refused(&h(1), Ended::Over), After::NoAsksLeft);
+		assert_eq!(rounds.phase(&h(1)), None);
+		assert_eq!(rounds.refused(&h(1), Ended::Over), After::Kept, "no round: nothing to do");
 		rounds.handed(h(2), node(1));
-		rounds.refused(&h(2), Ended::Gone);
+		assert_eq!(rounds.refused(&h(2), Ended::Gone), After::Forgotten);
 		assert_eq!(rounds.phase(&h(2)), None);
 		rounds.handed(h(3), node(1));
 		rounds.asked(&h(3), CH, PaymentType::FromFutureHtlc);
 		assert_eq!(
 			rounds.negotiation_failed(&CH, Ended::Gone, Refusal::Interrupted, &[]),
-			Some(h(3))
+			Some((h(3), After::Forgotten))
 		);
 		assert_eq!(rounds.phase(&h(3)), None);
 		rounds.handed(h(4), node(2));
@@ -1207,9 +1246,11 @@ mod tests {
 			assert!(rounds.signed(&h(b), tx(), 900));
 		}
 		// The splice failed after we signed: tx() is no longer a candidate.
+		// Forgotten, never the caller's to fail (bitcoin-wallet#486: no `will_fail_htlc` after
+		// signing).
 		assert_eq!(
 			rounds.negotiation_failed(&ChannelId([1; 32]), Ended::Over, Refusal::Interrupted, &[]),
-			Some(h(1))
+			Some((h(1), After::SignedGone))
 		);
 		assert_eq!(rounds.phase(&h(1)), None);
 		rounds.handed(h(3), node(1));
@@ -1240,7 +1281,7 @@ mod tests {
 		assert!(!rounds.signed(&h(1), tx(), 900), "so the step cancels");
 		assert_eq!(
 			rounds.negotiation_failed(&CH, Ended::Over, Refusal::Interrupted, &[]),
-			Some(h(1))
+			Some((h(1), After::Kept))
 		);
 		assert_eq!(rounds.phase(&h(1)), Some(Phase::Waiting));
 		// A cancel from the step itself (its fee, its save): the failure ends the round while
@@ -1249,10 +1290,12 @@ mod tests {
 		assert!(rounds.begin_signing(&h(1), &CH, &node(1)));
 		assert_eq!(
 			rounds.negotiation_failed(&CH, Ended::Over, Refusal::Interrupted, &[]),
-			Some(h(1))
+			Some((h(1), After::NoAsksLeft)),
+			"its second ask"
 		);
-		assert_eq!(rounds.phase(&h(1)), Some(Phase::Done), "its second ask");
+		assert_eq!(rounds.phase(&h(1)), None);
 		// Forgotten while saving (the deadline, a change of provider): not signed either.
+		rounds.handed(h(1), node(1));
 		rounds.asked(&h(1), CH, PaymentType::FromFutureHtlc);
 		assert!(rounds.begin_signing(&h(1), &CH, &node(1)));
 		assert_eq!(rounds.keep_provider(None), vec![(node(1), CH)]);
@@ -1352,18 +1395,79 @@ mod tests {
 			Some((Some(t130), Refusal::Cancelled { for_balance: false }))
 		);
 		assert_eq!(rounds.phase(&h(1)), Some(Phase::Waiting));
-		// The second ask, ended by our own abort: recorded as given, and no third.
+		// The second ask, ended by our own abort: no third (bitcoin-wallet#486: gone, the
+		// caller's to fail).
 		rounds.asked(&h(1), CH, t128);
-		rounds.negotiation_failed(&CH, Ended::Over, Refusal::CantPayAtRealAmounts, &[]);
-		assert_eq!(rounds.before(&h(1)), Some((Some(t128), Refusal::CantPayAtRealAmounts)));
-		assert_eq!(rounds.phase(&h(1)), Some(Phase::Done));
+		assert_eq!(
+			rounds.negotiation_failed(&CH, Ended::Over, Refusal::CantPayAtRealAmounts, &[]),
+			Some((h(1), After::NoAsksLeft))
+		);
+		assert_eq!(rounds.phase(&h(1)), None);
 		// Refused at hand-in: counted, with no type.
 		rounds.handed(h(2), node(1));
 		rounds.refused(&h(2), Ended::Over);
 		assert_eq!(rounds.before(&h(2)), Some((None, Refusal::Interrupted)));
-		// Done: no more asks.
-		rounds.done(&h(2));
-		assert_eq!(rounds.phase(&h(2)), Some(Phase::Done));
+	}
+
+	/// bLIP-36 Fix (bitcoin-wallet#486; bLIP-36 lines 213-215): every way a round runs out of
+	/// asks forgets it and reports [`After::NoAsksLeft`], for the caller to fail its offers at
+	/// once: a second counted ask ended by any refusal, a second hand-in refused, and a counted
+	/// ask whose end isn't recognised (`retry_type` stops on it: no second ask). Red before #486:
+	/// each left the round `Done`, waiting for the deadline.
+	#[test]
+	fn a_round_with_no_asks_left_is_forgotten_for_its_offers_to_be_failed() {
+		let t128 = PaymentType::FromFutureHtlc;
+		let refusals = [
+			Refusal::Interrupted,
+			Refusal::BadWillFund,
+			Refusal::CantPayAtRealAmounts,
+			Refusal::Cancelled { for_balance: false },
+		];
+		for (n, refusal) in refusals.into_iter().enumerate() {
+			let rounds = Rounds::new();
+			rounds.handed(h(1), node(1));
+			for ask in 1..=MAX_ASKS {
+				rounds.asked(&h(1), CH, t128);
+				if let Refusal::Cancelled { for_balance } = refusal {
+					assert!(rounds.cancelled(&CH, &[h(1)], for_balance, false).is_some());
+				}
+				let want = if ask < MAX_ASKS { After::Kept } else { After::NoAsksLeft };
+				assert_eq!(
+					rounds.negotiation_failed(&CH, Ended::Over, refusal, &[]),
+					Some((h(1), want)),
+					"{n}: ask {ask}"
+				);
+				rounds.tick();
+			}
+			assert_eq!(rounds.phase(&h(1)), None, "{n}");
+			assert!(rounds.to_ask().is_empty(), "{n}");
+		}
+		// Hand-ins refused (no usable channel, say): the second leaves none.
+		let rounds = Rounds::new();
+		rounds.handed(h(1), node(1));
+		assert_eq!(rounds.refused(&h(1), Ended::Over), After::Kept);
+		assert_eq!(rounds.refused(&h(1), Ended::Over), After::NoAsksLeft);
+		assert_eq!(rounds.phase(&h(1)), None);
+		// A counted ask whose end isn't recognised: no second ask.
+		let rounds = Rounds::new();
+		rounds.handed(h(1), node(1));
+		rounds.asked(&h(1), CH, t128);
+		assert_eq!(
+			rounds.negotiation_failed(&CH, Ended::Over, Refusal::Unrecognised, &[]),
+			Some((h(1), After::NoAsksLeft))
+		);
+		assert_eq!(rounds.phase(&h(1)), None);
+		// Busy and Gone are no asks: unchanged.
+		let rounds = Rounds::new();
+		rounds.handed(h(1), node(1));
+		for _ in 0..3 {
+			rounds.asked(&h(1), CH, t128);
+			assert_eq!(
+				rounds.negotiation_failed(&CH, Ended::Busy, Refusal::Unrecognised, &[]),
+				Some((h(1), After::Kept))
+			);
+		}
+		assert_eq!(rounds.refused(&h(1), Ended::Gone), After::Forgotten);
 	}
 
 	#[test]
@@ -1403,7 +1507,7 @@ mod tests {
 		assert_eq!(rounds.cancelled(&CH, &[h(1)], false, true), Some(second));
 		rounds.negotiation_failed(&CH, Ended::Over, Refusal::Interrupted, &[]);
 		assert_eq!(rounds.feerate_cancelled(&h(1)), Some((1125, 2, 2)));
-		assert_eq!(rounds.phase(&h(1)), Some(Phase::Waiting), "to be refused, not Done");
+		assert_eq!(rounds.phase(&h(1)), Some(Phase::Waiting), "to be refused by `ask`");
 		// A cancel for another reason: paced, nothing remembered of its feerate.
 		rounds.handed(h(2), node(2));
 		rounds.bidding(&h(2), 317);
@@ -1485,7 +1589,7 @@ mod tests {
 		assert!(rounds.to_ask().is_empty(), "the provider is busy while it is taken back");
 		assert_eq!(
 			rounds.negotiation_failed(&CH, Ended::Over, Refusal::Interrupted, &[]),
-			Some(h(1))
+			Some((h(1), After::Kept))
 		);
 		assert_eq!(rounds.phase(&h(1)), Some(Phase::Waiting), "may ask once more");
 	}
