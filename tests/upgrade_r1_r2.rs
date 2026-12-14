@@ -8,7 +8,7 @@
 //! Blocknil (R2, T7 part 1 and T7b): the ldk-node layer of the R1 → R2 upgrade tests (infra
 //! `docs/notes/upstream-sync-r2-t7-design.md`, v3). Nodes built and stopped on R1 (ldk-node
 //! `50c03307`, rust-lightning r9) are started on R2 (ldk-node `4d9da283`, rust-lightning r10),
-//! and checked against an R1 → R1 control.
+//! and checked against an R1 → R1 control (T7 part 1). T7b is B1 alone (Esra, 2026-12-14).
 //!
 //! One binary can't link both builds (both patch the same rust-lightning URL), so this one file
 //! is compiled in both worktrees and run as separate processes over shared node directories and
@@ -36,8 +36,8 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use bitcoin::consensus::encode::deserialize;
@@ -75,15 +75,6 @@ use serde_json::{json, Value};
 /// The build this binary is, set by the driver at compile time (`T7_BUILD=r1` or `r2`), so a
 /// binary can never be mistaken for the other build at run time. [R10]
 const COMPILED_BUILD: Option<&str> = option_env!("T7_BUILD");
-
-/// #5803's `tx_abort` reason (r10 `interactivetxs.rs`, `AbortReason::PreviouslySignedTransaction`).
-const REASON_5803: &str =
-	"Negotiated transaction was already signed for in an abandoned negotiation";
-
-/// The line LDK logs (r9 and r10 `channel.rs`, `tx_abort`) when the peer's `tx_abort` arrives,
-/// followed by its reason; `Acknowledged tx_abort` is the echo (BOLT 2 interactive-tx).
-const COUNTERPARTY_ABORTED: &str = "Counterparty failed interactive transaction negotiation: ";
-const ACK_REASON: &str = "Acknowledged tx_abort";
 
 /// The quiescence warning BOLT 2 lets a node send for an `stfu` it can't take (r9 and r10
 /// `channel.rs` `stfu`): the answer R1 gives R2's one-time `stfu`.
@@ -492,7 +483,7 @@ fn claim_dir(dir: &Path) -> OwnerLock {
 
 // ---------------------------------------------------------------------------------------------
 // [R6] The log: every node at Trace, through a test `LogWriter` that writes the usual file in the
-// usual format, flushed per line, and can act on a line (T7b N1's abort trigger).
+// usual format, flushed per line, and can act on a line (S2's kill).
 // ---------------------------------------------------------------------------------------------
 
 /// What a hook does after seeing a line: keep watching, or be done.
@@ -588,40 +579,18 @@ fn line_args(line: &str) -> &str {
 // ---------------------------------------------------------------------------------------------
 // The killable store, over the on-disk store the nodes use (SQLite at `ldk_node_data.sqlite`,
 // table `ldk_node_data`, as `Builder::build` opens it), with the semantics of R1's
-// `KillableStore` (`tests/integration_tests_external_funding.rs`): killed, every write and removal
-// is dropped and answered `Ok`; dead at a `ChannelManager` write, that write and every one after
-// it never completes. It implements the two store traits `build_with_store` takes (`KVStore` and
+// `KillableStore` (`tests/integration_tests_external_funding.rs`) that S2 uses: dead at a
+// `ChannelManager` write, that write and every one after it never completes. (R1's other mode,
+// killed, every write dropped and answered `Ok`, served only T7b's crash trials, dropped with
+// them.) It implements the two store traits `build_with_store` takes (`KVStore` and
 // `PaginatedKVStore`), as R1's does.
 // ---------------------------------------------------------------------------------------------
 
 #[derive(Clone)]
 struct KillableStore {
 	inner: Arc<SqliteStore>,
-	killed: Arc<AtomicBool>,
 	dies_at_manager_write: Arc<AtomicBool>,
 	dead: Arc<AtomicBool>,
-	/// Writes and removals asked of the inner store and not yet answered (N1 1).
-	in_flight: Arc<AtomicUsize>,
-	/// `ChannelManager` writes asked of the inner store, numbered from 1 as they start.
-	manager_started: Arc<AtomicU64>,
-	/// The highest number of a `ChannelManager` write the inner store completed.
-	manager_done: Arc<AtomicU64>,
-}
-
-/// One write or removal in flight on the inner store, until it is answered (or dropped).
-struct InFlight(Arc<AtomicUsize>);
-
-impl InFlight {
-	fn new(count: &Arc<AtomicUsize>) -> Self {
-		count.fetch_add(1, Ordering::AcqRel);
-		Self(count.clone())
-	}
-}
-
-impl Drop for InFlight {
-	fn drop(&mut self) {
-		self.0.fetch_sub(1, Ordering::AcqRel);
-	}
 }
 
 fn is_manager_key(primary_namespace: &str, secondary_namespace: &str, key: &str) -> bool {
@@ -640,18 +609,9 @@ impl KillableStore {
 		.unwrap();
 		Self {
 			inner: Arc::new(inner),
-			killed: Arc::new(AtomicBool::new(false)),
 			dies_at_manager_write: Arc::new(AtomicBool::new(false)),
 			dead: Arc::new(AtomicBool::new(false)),
-			in_flight: Arc::new(AtomicUsize::new(0)),
-			manager_started: Arc::new(AtomicU64::new(0)),
-			manager_done: Arc::new(AtomicU64::new(0)),
 		}
-	}
-
-	/// From now on, every write and removal is dropped, and answered `Ok` (N1 step 2).
-	fn kill(&self) {
-		self.killed.store(true, Ordering::Release);
 	}
 
 	/// The process dies at the node's next `ChannelManager` write (S2, F9-0's kill).
@@ -688,32 +648,15 @@ impl KVStore for KillableStore {
 	fn write(
 		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, buf: Vec<u8>,
 	) -> impl Future<Output = Result<(), ldk_node::lightning::io::Error>> + 'static + Send {
-		// The inner store starts its write when asked, so a dropped or hung write is never asked
-		// for.
+		// The inner store starts its write when asked, so a hung write is never asked for.
 		let hangs = self.hangs(primary_namespace, secondary_namespace, key);
-		let manager = is_manager_key(primary_namespace, secondary_namespace, key);
-		let write = (!hangs && !self.killed.load(Ordering::Acquire)).then(|| {
-			// Counted from the moment the inner store is asked (N1 1's settled point).
-			let in_flight = InFlight::new(&self.in_flight);
-			let number = manager.then(|| self.manager_started.fetch_add(1, Ordering::AcqRel) + 1);
-			let write =
-				KVStore::write(&*self.inner, primary_namespace, secondary_namespace, key, buf);
-			(write, in_flight, number, self.manager_done.clone())
+		let write = (!hangs).then(|| {
+			KVStore::write(&*self.inner, primary_namespace, secondary_namespace, key, buf)
 		});
 		async move {
-			if hangs {
-				return std::future::pending().await;
-			}
 			match write {
-				Some((write, in_flight, number, done)) => {
-					let res = write.await;
-					if let (Ok(()), Some(number)) = (&res, number) {
-						done.fetch_max(number, Ordering::AcqRel);
-					}
-					drop(in_flight);
-					res
-				},
-				None => Ok(()),
+				Some(write) => write.await,
+				None => std::future::pending().await,
 			}
 		}
 	}
@@ -722,20 +665,13 @@ impl KVStore for KillableStore {
 		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, lazy: bool,
 	) -> impl Future<Output = Result<(), ldk_node::lightning::io::Error>> + 'static + Send {
 		let hangs = self.dead.load(Ordering::Acquire);
-		let remove = (!hangs && !self.killed.load(Ordering::Acquire)).then(|| {
-			let in_flight = InFlight::new(&self.in_flight);
-			(
-				KVStore::remove(&*self.inner, primary_namespace, secondary_namespace, key, lazy),
-				in_flight,
-			)
+		let remove = (!hangs).then(|| {
+			KVStore::remove(&*self.inner, primary_namespace, secondary_namespace, key, lazy)
 		});
 		async move {
-			if hangs {
-				return std::future::pending().await;
-			}
 			match remove {
-				Some((remove, _in_flight)) => remove.await,
-				None => Ok(()),
+				Some(remove) => remove.await,
+				None => std::future::pending().await,
 			}
 		}
 	}
@@ -1696,23 +1632,6 @@ fn stfu_count(path: &Path, offset: u64, channel: &str) -> StfuCount {
 		}
 	}
 	c
-}
-
-/// [N2] Rounds: the `splice_init`s a provider received for `hash`.
-fn splice_inits(path: &Path, offset: u64, hash: &PaymentHash) -> usize {
-	let hash = hash.to_string();
-	log_lines_from(path, offset)
-		.iter()
-		.filter(|l| line_args(l).starts_with("Received message SpliceInit(") && l.contains(&hash))
-		.count()
-}
-
-/// The reasons of the `tx_abort`s a node received from its peer, from `offset` on.
-fn aborts_received(path: &Path, offset: u64) -> Vec<String> {
-	log_lines_from(path, offset)
-		.iter()
-		.filter_map(|l| line_args(l).strip_prefix(COUNTERPARTY_ABORTED).map(str::to_string))
-		.collect()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3491,9 +3410,9 @@ fn wealth_of(sides: [&MoneySide; 2]) -> u64 {
 	sides.iter().map(|s| s.onchain_sat).sum::<u64>() + channels.values().sum::<u64>()
 }
 
-/// T7b's exact money for one window (B1, or one #5803 trial), as T7 item 3: the payer sent `X`;
-/// one purchase collected its fee, its fee owed; the customer moved by `X` less what it paid;
-/// totals conserved, less bitcoind's fees for what the three nodes broadcast in the window.
+/// T7b's exact money for B1's window, as T7 item 3: the payer sent `X`; one purchase collected its
+/// fee, its fee owed; the customer moved by `X` less what it paid; totals conserved, less
+/// bitcoind's fees for what the three nodes broadcast in the window.
 #[allow(clippy::too_many_arguments)]
 fn t7b_money(
 	label: &str, chain: &Chain, provider: &Handle, payer: &Handle, hash: &PaymentHash,
@@ -3521,51 +3440,6 @@ fn is_at_rest(h: &Handle) -> bool {
 async fn at_rest(h: &Handle, what: &str) {
 	until(&format!("{what}: {} at rest", h.spec.name), Duration::from_secs(180), || is_at_rest(h))
 		.await;
-}
-
-/// N1 1: the customer at rest, and that state on disk: no write in flight on its store, and two
-/// `ChannelManager` writes, started one after the other after the rest was seen, have completed,
-/// the node still at rest (why two: below). Nothing obliges the background processor to write
-/// the manager again once it is at rest, so the harness asks for each: the channel's own config set again, unchanged
-/// (`update_partial_channel_config` persists on every call and, with no forwarding field
-/// changed, sends nothing: r9 `channelmanager.rs`, `update_config` returns false). Fails loudly
-/// if the write doesn't come within 60 s.
-async fn settled(h: &Handle, peer: PublicKey, what: &str) {
-	at_rest(h, what).await;
-	let ch = h.channel_with(peer).expect("the channel");
-	// Two forced manager writes, the second waited for after the first. In deferred mode the
-	// background processor writes the manager and then, in the same future with no yield between,
-	// calls `chain_monitor.flush(pending)`, which asks for the monitor writes queued before it
-	// (r9 lightning-background-processor `lib.rs` 1133-1149). Right after the first write
-	// completes, before that flush, nothing is in flight and the node is at rest: a kill there
-	// would drop the queued monitor writes. The processor starts its next manager write only once
-	// that future, flush included, has finished, and the flush asks for its writes (counted in
-	// flight) before it returns; so when the second write has completed with nothing in flight,
-	// every write of the first flush has completed too.
-	for round in ["first", "second"] {
-		let mark = h.store.manager_started.load(Ordering::Acquire);
-		h.node
-			.update_channel_config(&ch.user_channel_id, peer, ch.config)
-			.expect("the channel's config set again");
-		until(
-			&format!(
-				"{what}: {} at rest and written (the {round} manager write after the rest)",
-				h.spec.name
-			),
-			Duration::from_secs(60),
-			|| {
-				h.store.manager_done.load(Ordering::Acquire) > mark
-					&& h.store.in_flight.load(Ordering::Acquire) == 0
-					&& is_at_rest(h)
-			},
-		)
-		.await;
-	}
-	assert_eq!(
-		h.channel_with(peer).expect("the channel").config,
-		ch.config,
-		"{what}: the channel's config unchanged by the harness"
-	);
 }
 
 /// Red (item 5's decode): the provider broadcasts a transaction bitcoind rejects. It sends a
@@ -3648,7 +3522,16 @@ fn t7_compare() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// T7b: the rollout, an R2 provider with an R1 customer, in two processes ([R1], N1-N2, [R7]).
+// T7b: the rollout, an R2 provider with an R1 customer, in two processes ([R1]): B1 alone.
+//
+// Esra scoped T7b to B1 on 2026-12-14: the provider upgraded with the app closed, then the app
+// started again on R1. She is the only user and closes the app before upgrading. The #5803 crash
+// trials (abort, resume and disconnect modes, their 15-of-20 floor, and the reds forced_same,
+// step5_no_abort and reason_5803) modelled the app open across an upgrade, a state she never
+// enters; #5803 is left to upstream's test and T1's red. B1' (the provider restarted with the app
+// running) and B2 (the app restarted once more, before the trials) went with them. B1's R1 → R1
+// control went too: it was no baseline for the R2 run, whose asserts are exact on their own, and
+// nothing read its outcome.
 // ---------------------------------------------------------------------------------------------
 
 fn t7b_specs(provider_id: Option<PublicKey>) -> (Spec, Spec, Spec) {
@@ -3699,7 +3582,6 @@ struct T7bRec {
 	b1_fee_msat: u64,
 	b1_quiescent: bool,
 	b1_payment_id: String,
-	trials: Vec<Value>,
 }
 
 fn t7b_money_path(window: &str) -> PathBuf {
@@ -3884,8 +3766,9 @@ async fn t7b_provider() {
 			rec.b1_payment_id = payment_id.0.to_lower_hex_string();
 			write_json(&t7b_rec_path(), &rec);
 		},
-		// B1 4-5: R2 (or R1, the control) on the provider's directory; the R1 customer comes back.
+		// B1 4-5: R2 on the provider's directory; the R1 customer comes back.
 		"b1" => {
+			assert_eq!(build(), "r2", "B1's provider is R2");
 			let rec: T7bRec = read_json(&t7b_rec_path());
 			let customer_id =
 				PublicKey::from_str(steps.wait("customer-id", Duration::from_secs(5)).await.trim())
@@ -3937,7 +3820,7 @@ async fn t7b_provider() {
 			);
 			steps.mark("b1-locked", "");
 			// [N6] What is tested is R1's answer to R2's one-time `stfu`: exactly 1 from R2, 0 from
-			// R1; R1 answers with the warning, checked exactly. The control: 0 either way.
+			// R1; R1 answers with the warning, checked exactly.
 			let customer_offset: u64 = steps
 				.wait("customer-offset-b1", Duration::from_secs(10))
 				.await
@@ -3949,65 +3832,20 @@ async fn t7b_provider() {
 			let pc = stfu_count(&provider.log_path(), start_offset, &rec.channel_id);
 			let cc = stfu_count(&customer_log, customer_offset, &rec.channel_id);
 			println!("T7b B1: provider {pc:?}, customer {cc:?}");
-			let one = usize::from(build() == "r2");
 			assert_eq!(
 				pc.counts(),
-				StfuCount::of(one, 0, 0, one).counts(),
+				StfuCount::of(1, 0, 0, 1).counts(),
 				"B1: the provider's stfu count: {pc:?}"
 			);
 			assert_eq!(
 				cc.counts(),
-				StfuCount::of(0, one, one, 0).counts(),
+				StfuCount::of(0, 1, 1, 0).counts(),
 				"B1: the R1 customer's stfu count: {cc:?}"
 			);
 			provider.assert_no_close();
 			payer.assert_no_close();
 			assert!(!steps.has("customer-closed"), "B1: the customer closed");
 			steps.mark("b1-done", build());
-		},
-		// B1': the R2 provider restarting, with the R1 customer running.
-		"b1p" => {
-			let rec: T7bRec = read_json(&t7b_rec_path());
-			let customer_id =
-				PublicKey::from_str(steps.get("customer-id").unwrap().trim()).unwrap();
-			let customer_log =
-				run_dir().join("nodes").join("t7b").join("customer").join("ldk_node.log");
-			let customer_offset = TraceLog::size(&customer_log);
-			wait_connected_by_id(&provider, customer_id).await;
-			payment_each_way(&steps, &provider, &payer, customer_id, "b1p").await;
-			assert_eq!(
-				stfu_count(&provider.log_path(), start_offset, &rec.channel_id).counts(),
-				[0; 4],
-				"B1': no stfu"
-			);
-			assert_eq!(
-				stfu_count(&customer_log, customer_offset, &rec.channel_id).counts(),
-				[0; 4],
-				"B1': no stfu from R1"
-			);
-			provider.assert_no_close();
-			steps.mark("b1p-done", "");
-			// B2: the R1 customer restarting, with this R2 provider running.
-			steps.wait("b2-customer-up", Duration::from_secs(300)).await;
-			let customer_offset = TraceLog::size(&customer_log);
-			let provider_offset = TraceLog::size(&provider.log_path());
-			wait_connected_by_id(&provider, customer_id).await;
-			payment_each_way(&steps, &provider, &payer, customer_id, "b2").await;
-			assert_eq!(
-				stfu_count(&provider.log_path(), provider_offset, &rec.channel_id).counts(),
-				[0; 4],
-				"B2: no stfu"
-			);
-			assert_eq!(
-				stfu_count(&customer_log, customer_offset, &rec.channel_id).counts(),
-				[0; 4],
-				"B2: no stfu from R1"
-			);
-			provider.assert_no_close();
-			steps.mark("b2-done", "");
-			if env_opt("T7B_TRIALS").as_deref() != Some("0") {
-				trials_provider(&chain, &steps, &provider, &payer, customer_id, &rec).await;
-			}
 		},
 		other => panic!("unknown T7B_PHASE {other} for the provider"),
 	}
@@ -4023,260 +3861,8 @@ impl Steps {
 	}
 }
 
-/// A payment each way on the T7b pair: the payer pays the customer, the customer pays the payer.
-async fn payment_each_way(
-	steps: &Steps, provider: &Handle, payer: &Handle, customer_id: PublicKey, tag: &str,
-) {
-	let inv = Bolt11Invoice::from_str(
-		steps
-			.wait_mark_pair(&format!("{tag}-want-invoice"), "10000000", &format!("{tag}-invoice"))
-			.await
-			.trim(),
-	)
-	.unwrap();
-	payer.node.bolt11_payment().send(&inv, None).unwrap();
-	until(&format!("{tag}: the payment to the customer"), Duration::from_secs(90), || {
-		payer.saw(succeeded(inv.payment_hash()))
-	})
-	.await;
-	let back = invoice(payer, 5_000_000, tag);
-	steps.mark(&format!("{tag}-pay"), &back.to_string());
-	until(&format!("{tag}: the payment from the customer"), Duration::from_secs(90), || {
-		payer.saw(received(back.payment_hash()))
-	})
-	.await;
-	let _ = (provider, customer_id);
-}
-
-/// [R7] #5803 meeting R1: 20 trials, then the two labelled modes. The provider's side: per trial,
-/// the payer pays an amount that needs room once the customer is armed; the provider's log gives
-/// the rounds, the aborts and the `tx_signatures`.
-async fn trials_provider(
-	chain: &Chain, steps: &Steps, provider: &Handle, payer: &Handle, customer_id: PublicKey,
-	rec: &T7bRec,
-) {
-	let total: usize = env_opt("T7B_TRIALS").and_then(|t| t.parse().ok()).unwrap_or(20);
-	let customer_log = run_dir().join("nodes").join("t7b").join("customer").join("ldk_node.log");
-	// The customer forces its different rounds at the seller's floor, which only this side reads.
-	let (floor, _) = provider.node.blip36_test_seller_feerate_bounds().unwrap();
-	steps.mark("seller-floor", &floor.to_string());
-	let mut counted = 0;
-	let mut refused = 0;
-	let mut rounds = Vec::new();
-	for n in 1..=total + 2 {
-		let mode = match n.checked_sub(total) {
-			None | Some(0) => "abort",
-			Some(1) => "resume",
-			_ => "disconnect",
-		};
-		let armed = steps.wait(&format!("trial-{n}-armed"), Duration::from_secs(300)).await;
-		let armed: Value = serde_json::from_str(&armed).unwrap();
-		let before_customer: MoneySide = serde_json::from_value(armed["money"].clone()).unwrap();
-		at_rest(provider, &format!("trial {n}'s start")).await;
-		at_rest(payer, &format!("trial {n}'s start")).await;
-		let before_provider = money_side(&[provider, payer], None);
-		let provider_offset = TraceLog::size(&provider.log_path());
-		wait_connected_by_id(provider, customer_id).await;
-		// A different amount each trial, so no trial meets another's transaction.
-		let amount = amount_needing_room(provider, customer_id) + n as u64 * 1_000_000;
-		let inv = Bolt11Invoice::from_str(
-			steps
-				.wait_mark_pair(
-					&format!("trial-{n}-amount"),
-					&amount.to_string(),
-					&format!("trial-{n}-invoice"),
-				)
-				.await
-				.trim(),
-		)
-		.unwrap();
-		let hash = inv.payment_hash();
-		// The disconnect mode's hook, while it hasn't fired.
-		let mut disconnect_armed = None;
-		if mode == "disconnect" {
-			// R2 disconnects after its splice's `commitment_signed` to this customer (peer_handler's
-			// line: no add, fulfill or fail, exactly 1 commit, for this channel); the round may
-			// simply resume.
-			let node = Arc::downgrade(&provider.node);
-			let armed = Arc::new(AtomicBool::new(true));
-			disconnect_armed = Some(armed.clone());
-			let sent =
-				format!(" 0 adds, 0 fulfills, 0 fails, 1 commits for channel {}", rec.channel_id);
-			provider.log.add_hook(Box::new(move |line| {
-				if armed.load(Ordering::Acquire)
-					&& line.starts_with("Handling UpdateHTLCs event")
-					&& line.ends_with(&sent)
-				{
-					armed.store(false, Ordering::Release);
-					let node = node.clone();
-					// Not from inside the log call: `disconnect` logs too.
-					std::thread::spawn(move || {
-						std::thread::sleep(Duration::from_millis(1));
-						if let Some(node) = node.upgrade() {
-							let _ = node.disconnect(customer_id);
-						}
-					});
-					return HookResult::Done;
-				}
-				HookResult::Keep
-			}));
-		}
-		let payment_id = payer.node.bolt11_payment().send(&inv, None).unwrap();
-		// The trial ends with the payment through (the aborted round given up, then a round
-		// completed), mined and locked by this side.
-		until(&format!("trial {n}: a purchase signed and out"), Duration::from_secs(600), || {
-			// Each purchase's fee owed, for the customer's F13 record of a forced round.
-			for x in provider.node.on_the_fly_purchases(None) {
-				let step = format!("trial-{n}-fee-{}", x.funding_txid);
-				if x.payment_hash == hash && !steps.has(&step) {
-					steps.mark(&step, &x.fee_owed_msat.to_string());
-				}
-			}
-			provider.node.on_the_fly_purchases(None).iter().any(|x| {
-				x.payment_hash == hash
-					&& x.their_tx_signatures
-					&& chain.mempool().contains(&x.funding_txid)
-			})
-		})
-		.await;
-		chain.mine(6).await;
-		provider.sync();
-		until(&format!("trial {n}: the payment succeeded"), Duration::from_secs(300), || {
-			payer.saw(succeeded(hash))
-		})
-		.await;
-		// The disconnect mode did what it is for: its hook fired, and the customer was
-		// disconnected within the trial (ldk-node's `disconnect` and peer_handler's
-		// `do_disconnect`, r10 `peer_handler.rs` 3746-3750, whose context carries the peer's first
-		// six hex characters). A trial whose mode never fired fails here, never passes.
-		if let Some(armed) = &disconnect_armed {
-			assert!(
-				!armed.load(Ordering::Acquire),
-				"trial {n}: the disconnect mode never fired (no splice commitment_signed seen)"
-			);
-			let lines = log_lines_from(&provider.log_path(), provider_offset);
-			let asked = format!("Disconnecting peer {customer_id}..");
-			// The record's context is the peer alone: ` (p:` and six hex characters, closed
-			// (ldk-node `src/logger.rs` 76-105), at the line's end.
-			let short = format!(" (p:{})", &customer_id.to_string()[..6]);
-			assert!(
-				lines.iter().any(|l| line_args(l).starts_with(&asked)),
-				"trial {n}: the disconnect mode: the provider never disconnected the customer"
-			);
-			assert!(
-				lines.iter().any(|l| {
-					line_args(l).starts_with("Disconnecting peer due to client request")
-						&& l.ends_with(&short)
-				}),
-				"trial {n}: the disconnect mode: no disconnection of the customer in the provider's log"
-			);
-		}
-		let final_purchase = provider
-			.node
-			.on_the_fly_purchases(None)
-			.into_iter()
-			.find(|x| x.payment_hash == hash && x.state.is_final())
-			.is_some();
-		until(&format!("trial {n}: the purchase final"), Duration::from_secs(120), || {
-			final_purchase
-				|| provider
-					.node
-					.on_the_fly_purchases(None)
-					.iter()
-					.any(|x| x.payment_hash == hash && x.state.is_final())
-		})
-		.await;
-		let report = steps.wait(&format!("trial-{n}-customer"), Duration::from_secs(120)).await;
-		let report: Value = serde_json::from_str(&report).unwrap();
-		let customer_offset = report["restart_offset"].as_u64().unwrap_or(0);
-		let aborted_txid = report["aborted_txid"].as_str().unwrap_or("").to_string();
-		// Rounds: `splice_init`s per payment hash, from the provider's log ([N2]).
-		let n_rounds = splice_inits(&provider.log_path(), provider_offset, &hash);
-		let provider_lines = log_lines_from(&provider.log_path(), provider_offset);
-		// N1 step 5: no `tx_signatures` from the customer for the aborted round: a harness fault,
-		// failing the run.
-		if mode == "abort" && !aborted_txid.is_empty() {
-			let aborted = Txid::from_str(&aborted_txid).expect("the aborted txid");
-			assert!(
-				!provider_lines.iter().any(|l| line_args(l).starts_with("Received message TxSignatures(") && l.contains(&aborted_txid)),
-				"trial {n}: the provider got the customer's tx_signatures for the aborted round {aborted_txid}: a harness fault"
-			);
-			// The txid the customer aborted on is the provider's round for this payment: the one
-			// it signed and never got `tx_signatures` for.
-			assert!(
-				provider.node.on_the_fly_purchases(None).iter().any(|x| {
-					x.payment_hash == hash && x.funding_txid == aborted && !x.their_tx_signatures
-				}),
-				"trial {n}: the aborted txid {aborted} is no unsigned round of the provider's for this payment"
-			);
-		}
-		// The trial's exact money, as T7 item 3, from the customer's arming to the payment's end.
-		let after_customer: MoneySide = serde_json::from_value(report["money"].clone()).unwrap();
-		at_rest(provider, &format!("trial {n}'s end")).await;
-		at_rest(payer, &format!("trial {n}'s end")).await;
-		let after_provider = money_side(&[provider, payer], None);
-		t7b_money(
-			&format!("trial {n} (item 3)"),
-			chain,
-			provider,
-			payer,
-			&hash,
-			&payment_id.0.to_lower_hex_string(),
-			amount,
-			None,
-			[&before_provider, &before_customer],
-			[&after_provider, &after_customer],
-		);
-		// The abort happened: a `tx_abort` in the provider's log.
-		let abort_seen = provider_lines.iter().any(|l| {
-			line_args(l).starts_with("Received message TxAbort(")
-				|| line_args(l).starts_with("Handling SendTxAbort event")
-		});
-		// Refusals: rounds answered with #5803's reason; any other reason the provider gave fails.
-		let reasons = aborts_received(&customer_log, customer_offset);
-		let mut trial_refusals = 0;
-		for r in &reasons {
-			if r.contains(REASON_5803) {
-				trial_refusals += 1;
-			} else {
-				assert!(
-					r.contains(ACK_REASON),
-					"trial {n}: the provider aborted a round with another reason: {r}"
-				);
-			}
-		}
-		if trial_refusals > 0 {
-			// After each refused round, the forced different round completes at once.
-			assert!(
-				report["forced_completed"].as_bool() == Some(true),
-				"trial {n}: the forced different round didn't complete at once: {report}"
-			);
-		}
-		println!("T7b trial {n} ({mode}): rounds {n_rounds}, refusals {trial_refusals}, abort seen {abort_seen}, {report}");
-		if mode == "abort" {
-			if abort_seen && !aborted_txid.is_empty() {
-				counted += 1;
-				refused += trial_refusals;
-				rounds.push(n_rounds);
-			} else {
-				println!("T7b trial {n}: not counted (no abort seen)");
-			}
-		}
-		provider.assert_no_close();
-		payer.assert_no_close();
-		steps.mark(&format!("trial-{n}-done"), "");
-	}
-	println!("T7b #5803: {refused} of {counted} counted trials' rounds refused; rounds per payment {rounds:?}");
-	write_json(
-		&run_dir().join("results").join("t7b-trials.json"),
-		&json!({"counted": counted, "refused": refused, "rounds": rounds}),
-	);
-	assert!(counted >= 15, "T7b: {counted} counted trials out of {total}: under the floor of 15");
-	steps.mark("trials-finished", "");
-}
-
-/// The customer's side of T7b, always R1, in its own process. Restarted by the driver after each
-/// abort; where it is comes from the step files.
+/// The customer's side of T7b, always R1, in its own process: B1's setup, then B1 after the
+/// provider's upgrade.
 async fn t7b_customer() {
 	assert_eq!(build(), "r1", "T7b's customer is R1");
 	let phase = env_var("T7B_PHASE");
@@ -4288,24 +3874,7 @@ async fn t7b_customer() {
 	let (_, cspec, _) = t7b_specs(Some(provider_id));
 	let (node, log, store, owner) = build_node(&cspec, &chain);
 	let restart_offset = TraceLog::size(&log.path);
-	// The refusal hook ([N2]): on #5803's reason, the wallet's asks are held at once, inside the
-	// log call (an atomic store), so the next round is the test's forced different one.
-	let refused = Arc::new(AtomicBool::new(false));
-	let node_slot: Arc<OnceLock<Weak<Node>>> = Arc::new(OnceLock::new());
-	{
-		let (refused, slot) = (Arc::clone(&refused), Arc::clone(&node_slot));
-		log.add_hook(Box::new(move |line| {
-			if line.starts_with(COUNTERPARTY_ABORTED) && line.contains(REASON_5803) {
-				if let Some(node) = slot.get().and_then(Weak::upgrade) {
-					node.blip36_test_hold_asks(true);
-				}
-				refused.store(true, Ordering::Release);
-			}
-			HookResult::Keep
-		}));
-	}
 	let c = start_node(cspec.clone(), node, log, store, owner);
-	let _ = node_slot.set(Arc::downgrade(&c.node));
 	steps.mark("customer-id", &c.id().to_string());
 	background_sync(vec![Arc::downgrade(&c.node)]);
 	let provider_addr = SocketAddress::TcpIpV4 { addr: [127, 0, 0, 1], port: port_base() };
@@ -4400,18 +3969,7 @@ async fn t7b_customer() {
 				&serde_json::to_string(&money_side(&[&c], Some(provider_id))).unwrap(),
 			);
 			steps.wait("b1-done", Duration::from_secs(600)).await;
-			// B1': this customer keeps running while the provider restarts.
-			answer_payments(&steps, &c, "b1p").await;
-			steps.wait("b1p-done", Duration::from_secs(600)).await;
-			// Then this process stops: B2 restarts it.
 		},
-		"b2" => {
-			steps.mark("b2-customer-up", "");
-			answer_payments(&steps, &c, "b2").await;
-			steps.wait("b2-done", Duration::from_secs(600)).await;
-			trial_customer(&steps, &c, provider_id, restart_offset, &refused).await;
-		},
-		"trials" => trial_customer(&steps, &c, provider_id, restart_offset, &refused).await,
 		other => panic!("unknown T7B_PHASE {other} for the customer"),
 	}
 	c.assert_no_close();
@@ -4419,298 +3977,4 @@ async fn t7b_customer() {
 		steps.mark("customer-closed", "");
 	}
 	c.stop().await;
-}
-
-/// The customer's side of [`payment_each_way`].
-async fn answer_payments(steps: &Steps, c: &Handle, tag: &str) {
-	let amount: u64 = steps
-		.wait(&format!("{tag}-want-invoice"), Duration::from_secs(300))
-		.await
-		.trim()
-		.parse()
-		.unwrap();
-	let inv = invoice(c, amount, tag);
-	steps.mark(&format!("{tag}-invoice"), &inv.to_string());
-	until(&format!("{tag}: received"), Duration::from_secs(90), || {
-		c.saw(received(inv.payment_hash()))
-	})
-	.await;
-	let back = Bolt11Invoice::from_str(
-		steps.wait(&format!("{tag}-pay"), Duration::from_secs(90)).await.trim(),
-	)
-	.unwrap();
-	c.node.bolt11_payment().send(&back, None).unwrap();
-	until(&format!("{tag}: sent"), Duration::from_secs(90), || {
-		c.saw(succeeded(back.payment_hash()))
-	})
-	.await;
-}
-
-/// The customer's trials ([R7], N1): finishes the trial its last process was killed in (its
-/// rounds, and after a refusal the forced different round), then arms the next and waits to be
-/// killed.
-async fn trial_customer(
-	steps: &Steps, c: &Handle, provider_id: PublicKey, restart_offset: u64,
-	refused: &Arc<AtomicBool>,
-) {
-	let total: usize = env_opt("T7B_TRIALS").and_then(|t| t.parse().ok()).unwrap_or(20);
-	if total == 0 {
-		// B1's control runs no trials.
-		return;
-	}
-	// The trial this process finishes: the last armed one not done.
-	let last_armed = (1..=total + 2).take_while(|n| steps.has(&format!("trial-{n}-armed"))).last();
-	if let Some(n) = last_armed.filter(|n| !steps.has(&format!("trial-{n}-done"))) {
-		let amount: u64 = steps.get(&format!("trial-{n}-amount")).unwrap().trim().parse().unwrap();
-		let inv = Bolt11Invoice::from_str(steps.get(&format!("trial-{n}-invoice")).unwrap().trim())
-			.unwrap();
-		let hash = inv.payment_hash();
-		let aborted_txid = steps.get(&format!("trial-{n}-aborted-txid")).unwrap_or_default();
-		let mut forced_completed = None;
-		// The wallet retries by itself; on a refusal its asks are held (the hook) and the test
-		// forces the next round to a different transaction, with a different amount ([N2]).
-		let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
-		let mut forced_tries = 0;
-		loop {
-			if c.saw(received(hash)) {
-				break;
-			}
-			// The reason rule, as each abort arrives: #5803's reason or the echo, nothing else.
-			for r in aborts_received(&c.log.path, restart_offset) {
-				assert!(
-					r.contains(REASON_5803) || r.contains(ACK_REASON),
-					"trial {n}: the provider aborted a round with another reason: {r}"
-				);
-			}
-			if refused.swap(false, Ordering::AcqRel) {
-				forced_tries += 1;
-				let channel_id = c.channel_with(provider_id).unwrap().channel_id;
-				// The seller's floor, as the provider published it (the customer can't read it).
-				let floor: u32 = steps
-					.wait("seller-floor", Duration::from_secs(10))
-					.await
-					.trim()
-					.parse()
-					.unwrap();
-				// Red (forced_same): the forced round at the same amount.
-				let requested =
-					if red() == "forced_same" { amount / 1000 } else { amount / 1000 + 1_000 };
-				let before = aborts_received(&c.log.path, restart_offset).len();
-				let negotiated =
-					|c: &Handle| c.count(|e| matches!(e, Event::SpliceNegotiated { .. }));
-				let negotiated_before = negotiated(c);
-				until(
-					&format!("trial {n}: the refused round ended"),
-					Duration::from_secs(60),
-					|| {
-						c.node
-							.blip36_test_request_funding(
-								&provider_id,
-								&channel_id,
-								hash,
-								requested,
-								floor,
-							)
-							.is_ok()
-					},
-				)
-				.await;
-				// At once: signed, or refused again (a deterministic failure).
-				until(
-					&format!("trial {n}: the forced round's end"),
-					Duration::from_secs(120),
-					|| {
-						negotiated(c) > negotiated_before
-							|| aborts_received(&c.log.path, restart_offset).len() > before
-					},
-				)
-				.await;
-				let again = aborts_received(&c.log.path, restart_offset)[before..]
-					.iter()
-					.any(|r| r.contains(REASON_5803));
-				assert!(
-					!again,
-					"trial {n}: the forced different round was refused (#5803, rule N2)"
-				);
-				forced_completed = Some(true);
-				if red() == "forced_same" && forced_tries >= 20 {
-					panic!("red forced_same: no refusal in 20 tries: the red run itself fails");
-				}
-				// The fee the provider takes from the parts, as F13 would have saved it.
-				let txid = c.events.lock().unwrap().iter().rev().find_map(|e| match e {
-					Event::SpliceNegotiated { new_funding_txo, .. } => Some(new_funding_txo.txid),
-					_ => None,
-				});
-				if let Some(txid) = txid {
-					let height = c.node.status().current_best_block.height;
-					// The provider publishes each purchase's fee owed as it sees it signed.
-					let fee: u64 = steps
-						.wait(&format!("trial-{n}-fee-{txid}"), Duration::from_secs(60))
-						.await
-						.trim()
-						.parse()
-						.unwrap();
-					c.node.blip36_test_save_owed(
-						hash,
-						txid,
-						channel_id,
-						provider_id,
-						fee,
-						height + 1_000,
-					);
-				}
-				c.node.blip36_test_hold_asks(false);
-			}
-			assert!(tokio::time::Instant::now() < deadline, "trial {n}: the payment never came");
-			tokio::time::sleep(Duration::from_millis(100)).await;
-		}
-		at_rest(c, &format!("trial {n}'s end")).await;
-		let money = money_side(&[c], Some(provider_id));
-		steps.mark(
-			&format!("trial-{n}-customer"),
-			&json!({"restart_offset": restart_offset, "aborted_txid": aborted_txid, "forced_completed": forced_completed, "money": money}).to_string(),
-		);
-		steps.wait(&format!("trial-{n}-done"), Duration::from_secs(600)).await;
-	}
-	let next = last_armed.map_or(1, |n| n + 1);
-	if next > total + 2 {
-		steps.wait("trials-finished", Duration::from_secs(600)).await;
-		return;
-	}
-	let mode = match next.checked_sub(total) {
-		None | Some(0) => "abort",
-		Some(1) => "resume",
-		_ => "disconnect",
-	};
-	// N1 1: everything of the trial before settled before anything is armed: no HTLC and no
-	// splice pending here (the provider waits for the same before it marks the trial done), no
-	// write in flight, and a `ChannelManager` write since (`settled`). Otherwise the kill could
-	// lose state the harness, not the round, put in flight.
-	settled(c, provider_id, &format!("trial {next}'s start")).await;
-	let money = money_side(&[c], Some(provider_id));
-	let ch = c.channel_with(provider_id).unwrap();
-	let channel = ch.channel_id.to_string();
-	let current = ch.funding_txo.expect("a funded channel").txid;
-	match mode {
-		"abort" => {
-			// N1 2: before the purchase starts every write is dropped; N1 3: the abort from inside
-			// this process, on the line logging the provider's `commitment_signed` for this
-			// channel and the round's new funding, before it is handled (r9 `peer_handler.rs`
-			// 2580-2582 and 2268-2277). A batch line names the current funding too, and a
-			// commitment for the current funding alone (an `update_fee`, an HTLC) isn't the
-			// round's: the trigger is the one `funding_txid` that isn't the current funding.
-			c.store.kill();
-			// N1 3 needs the provider to have signed the round and to hold no `commitment_signed`
-			// of ours: once it has ours, a `tx_abort` closes the channel (r9 `channel.rs`
-			// 2164-2178, r10 2216-2231, "Received tx_abort while awaiting tx_signatures exchange":
-			// T7b's run of 2026-12-13, trial 1). With every write answered at once, our
-			// `commitment_signed` left 20 ms before the provider's (F9-0 option B sends each
-			// side's only after a `ChannelManager` write completes, and ours never waited).
-			//
-			// So the store dies at the first manager write after the round's `tx_complete`
-			// arrives (the line is logged before it is handled), and every write after it hangs.
-			// Unlike S2, which arms in the signer after the wallet signed, this arms before the
-			// `FundingTransactionReadyForSigning` event: in the 2026-12-13 log the background
-			// processor wrote the manager right after `tx_complete` and only then handled the
-			// event, so it hangs in that write and the wallet may never sign at all. Either way
-			// no manager write started after `tx_complete` completes, so no barrier of ours is
-			// flushed and no `commitment_signed` of ours is sent; the provider signs on its own
-			// and its `commitment_signed` triggers the abort. Nothing more reaches the disk than
-			// with the dropped writes alone.
-			//
-			// Not under the red `step5_no_abort`: there the customer must go on, sign and send
-			// its `tx_signatures`, which a dead store forbids.
-			if red() != "step5_no_abort" {
-				let (store, round_channel) = (c.store.clone(), channel.clone());
-				c.log.add_hook(Box::new(move |line| {
-					if line.starts_with("Received message TxComplete(")
-						&& line.contains(&round_channel)
-					{
-						store.die_at_next_manager_write();
-						return HookResult::Done;
-					}
-					HookResult::Keep
-				}));
-			}
-			let (steps_dir, n) = (steps.dir.clone(), next);
-			c.log.add_hook(Box::new(move |line| {
-				let single = line.starts_with("Received message CommitmentSigned(");
-				let batch = line.starts_with("Received commitment_signed batch");
-				if !(single || batch) || !line.contains(&channel) {
-					return HookResult::Keep;
-				}
-				let new: Vec<Txid> = line
-					.split("funding_txid: Some(")
-					.skip(1)
-					.filter_map(|r| r.get(..64))
-					.filter_map(|t| Txid::from_str(t).ok())
-					.filter(|t| *t != current)
-					.collect();
-				if new.len() != 1 {
-					return HookResult::Keep;
-				}
-				let _ = fs::write(
-					steps_dir.join(format!("trial-{n}-aborted-txid")),
-					new[0].to_string(),
-				);
-				// Red (N1 step 5): the trigger recorded, the abort left out: the customer goes on
-				// and signs, and the provider's check must call it a harness fault.
-				if red() == "step5_no_abort" {
-					return HookResult::Done;
-				}
-				std::process::abort();
-			}));
-		},
-		"resume" => {
-			// Labelled, not counted: the store dies at the manager write after the round's
-			// `tx_complete` (S2's kill), so the round resumes after the restart.
-			let store = c.store.clone();
-			c.log.add_hook(Box::new(move |line| {
-				if line.starts_with("Received message TxComplete(") && line.contains(&channel) {
-					store.die_at_next_manager_write();
-					return HookResult::Done;
-				}
-				HookResult::Keep
-			}));
-			let store = c.store.clone();
-			tokio::spawn(async move {
-				while !store.is_dead() {
-					tokio::time::sleep(Duration::from_millis(20)).await;
-				}
-				tokio::time::sleep(Duration::from_secs(2)).await;
-				std::process::abort();
-			});
-		},
-		_ => {},
-	}
-	steps.mark(&format!("trial-{next}-armed"), &json!({"mode": mode, "money": money}).to_string());
-	let amount: u64 = steps
-		.wait(&format!("trial-{next}-amount"), Duration::from_secs(120))
-		.await
-		.trim()
-		.parse()
-		.unwrap();
-	let inv = invoice_needing_room(c, amount, &format!("trial {next}"));
-	steps.mark(&format!("trial-{next}-invoice"), &inv.to_string());
-	if mode == "disconnect" || red() == "step5_no_abort" {
-		// Nothing kills this process: it finishes the trial itself.
-		let hash = inv.payment_hash();
-		until(&format!("trial {next}: received"), Duration::from_secs(600), || {
-			c.saw(received(hash))
-		})
-		.await;
-		let aborted_txid = steps.get(&format!("trial-{next}-aborted-txid")).unwrap_or_default();
-		at_rest(c, &format!("trial {next}'s end")).await;
-		let money = money_side(&[c], Some(provider_id));
-		steps.mark(
-			&format!("trial-{next}-customer"),
-			&json!({"restart_offset": restart_offset, "aborted_txid": aborted_txid, "forced_completed": null, "money": money}).to_string(),
-		);
-		steps.wait(&format!("trial-{next}-done"), Duration::from_secs(600)).await;
-		steps.wait("trials-finished", Duration::from_secs(600)).await;
-		return;
-	}
-	// Killed by the abort; never reached in a counted trial.
-	steps.wait(&format!("trial-{next}-done"), Duration::from_secs(900)).await;
-	panic!("trial {next}: the customer was never killed");
 }

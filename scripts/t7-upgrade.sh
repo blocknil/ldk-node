@@ -3,12 +3,11 @@
 # ldk-node, as infra `docs/notes/upstream-sync-r2-t7-design.md` (v3) sets out.
 #
 #   scripts/t7-upgrade.sh build          copy the harness into the R1 worktree, compile both [R11]
-#   scripts/t7-upgrade.sh build-red5803  make and compile the #5803 reason-rule red's scratch R2
 #   scripts/t7-upgrade.sh t7             T7 part 1: the R1 → R2 run, its R1 → R1 control, item 4
-#   scripts/t7-upgrade.sh t7b            T7b: B1, B1', B2 and the #5803 trials; then B1's control
+#   scripts/t7-upgrade.sh t7b            T7b: B1 alone (Esra, 2026-12-14; the harness says why)
 #   scripts/t7-upgrade.sh red <name>     one red run (design, "How each check is proven red")
 #   scripts/t7-upgrade.sh reds           every red run
-#   scripts/t7-upgrade.sh all            build, build-red5803, t7, t7b, reds
+#   scripts/t7-upgrade.sh all            build, t7, t7b, reds
 #
 # Each run gets fresh daemons (bitcoind 31.1 and electrs-esplora a33e97e1 from ~/fork-gates/bin) on
 # a fresh datadir with fixed ports, checked free first [S-e], and a fresh run directory: a
@@ -21,10 +20,7 @@
 #   T7_R1_TREE      the R1 worktree, detached at ldk-node 50c03307 [worktrees/ldk-r1-t7]
 #   T7_R1_TARGET    its CARGO_TARGET_DIR [$T7_SCRATCH/r1-50c0-target]
 #   T7_R2_TARGET    this worktree's [$T7_SCRATCH/r2-t7-ldk-target]
-#   T7_RED_TARGET   the #5803 red's [$T7_SCRATCH/r2-red5803-target]
-#   T7_RL_REPO      a rust-lightning fork checkout holding f04be5e28 [worktrees/rl-r10]
 #   T7_PORT_BASE    the first of the fixed ports [38400]
-#   T7B_TRIALS      the #5803 trials [20]
 set -uo pipefail
 
 SCRATCH=${T7_SCRATCH:?set T7_SCRATCH to a scratch directory}
@@ -32,14 +28,8 @@ R2_TREE=$(cd "$(dirname "$0")/.." && pwd)
 WORKTREES=/Users/esraa/satoshi/blocknil/worktrees
 R1_TREE=${T7_R1_TREE:-$WORKTREES/ldk-r1-t7}
 R1_REV=50c033079d218c595fa0a8306a7fdb0d0ff70196
-R2_REV=4d9da283e05862422f45ad6c330189a5ff1035fc
-RL_REV=f04be5e288bee46ebdd3cb9228f708f9197d6e38
-RL_REPO=${T7_RL_REPO:-$WORKTREES/rl-r10}
 R1_TARGET=${T7_R1_TARGET:-$SCRATCH/r1-50c0-target}
 R2_TARGET=${T7_R2_TARGET:-$SCRATCH/r2-t7-ldk-target}
-RED_TARGET=${T7_RED_TARGET:-$SCRATCH/r2-red5803-target}
-RED_RL=$SCRATCH/rl-r10-red5803
-RED_LDK=$SCRATCH/ldk-r2-red5803
 RUNS=$SCRATCH/t7-runs
 PORT_BASE=${T7_PORT_BASE:-38400}
 BITCOIND=$HOME/fork-gates/bin/bitcoind-31.1
@@ -106,48 +96,6 @@ cmd_build() {
 	cp "$R2_TREE/tests/upgrade_r1_r2.rs" "$R1_TREE/tests/upgrade_r1_r2.rs" || die "copying to R1"
 	compile r2 r2 "$R2_TREE" "$R2_TARGET"
 	compile r1 r1 "$R1_TREE" "$R1_TARGET"
-}
-
-# The #5803 reason rule's red (design, red table): R2 with AbortReason::PreviouslySignedTransaction's
-# text changed, so its refusals carry another reason. A scratch copy of ldk-node 4d9da283 (git
-# archive) whose rust-lightning patch points, by path, at a scratch detached worktree of the fork at
-# f04be5e28 with that one line changed. Neither the fork's checkout nor this worktree is edited.
-cmd_build_red5803() {
-	mkdir -p "$SCRATCH"
-	if [ ! -d "$RED_RL" ]; then
-		git -C "$RL_REPO" worktree add --detach "$RED_RL" "$RL_REV" || die "the scratch rust-lightning worktree"
-	fi
-	[ "$(git -C "$RED_RL" rev-parse HEAD)" = "$RL_REV" ] || die "$RED_RL is not at $RL_REV"
-	local file=$RED_RL/lightning/src/ln/interactivetxs.rs
-	python3 - "$file" <<'PY' || die "changing the #5803 reason"
-import sys
-p = sys.argv[1]
-s = open(p).read()
-old = '"Negotiated transaction was already signed for in an abandoned negotiation"'
-new = '"T7 red: the #5803 reason, changed"'
-if new not in s:
-    assert s.count(old) == 1, "the #5803 reason, not once"
-    s = s.replace(old, new)
-    open(p, "w").write(s)
-PY
-	# The only change in the scratch fork.
-	[ "$(git -C "$RED_RL" diff --numstat | wc -l | tr -d ' ')" = 1 ] || die "$RED_RL has other changes"
-	if [ ! -d "$RED_LDK" ]; then
-		mkdir -p "$RED_LDK"
-		git -C "$R2_TREE" archive "$R2_REV" | tar -x -C "$RED_LDK" || die "archiving ldk-node $R2_REV"
-	fi
-	python3 - "$RED_LDK/Cargo.toml" "$RED_RL" "$RL_REV" <<'PY' || die "pointing the patch at $RED_RL"
-import re, sys
-p, rl, rev = sys.argv[1:]
-s = open(p).read()
-pat = re.compile(r'^(lightning[a-z-]*) = \{ git = "https://github.com/blocknil/rust-lightning", rev = "' + rev + r'" \}$', re.M)
-s, n = pat.subn(lambda m: f'{m.group(1)} = {{ path = "{rl}/{m.group(1)}" }}', s)
-assert n in (0, 12), f"{n} patch lines"
-assert s.count(f'path = "{rl}/') == 12, "the 12 crates by path"
-open(p, "w").write(s)
-PY
-	cp "$R2_TREE/tests/upgrade_r1_r2.rs" "$RED_LDK/tests/upgrade_r1_r2.rs" || die "copying the harness"
-	compile r2red r2 "$RED_LDK" "$RED_TARGET"
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -312,10 +260,9 @@ watch() { # <what> <pids...>: while the first runs, fails at once on `steps/fail
 	done
 }
 
-t7b_run() { # <provider build after setup: r2, r1 (B1's control) or r2red>
-	local pb=$1 provider customer status trials=${T7B_TRIALS:-20}
-	[ "$pb" != r1 ] || trials=0
-	new_run "t7b-$pb"
+t7b_run() { # B1 alone: the provider set up on R1 and upgraded to R2 with the app closed
+	local provider customer
+	new_run t7b-r2
 	chain_start || return 1
 	# B1 1-3, both on R1.
 	start_role r1 t7b-provider setup-provider T7B_PHASE=setup
@@ -326,45 +273,25 @@ t7b_run() { # <provider build after setup: r2, r1 (B1's control) or r2red>
 	wait_role "$customer" "T7b's setup customer" || return 1
 	wait_role "$provider" "T7b's setup provider" || return 1
 	confirm_exited r1 || return 1
-	# B1 4-5: the provider on its new build; the R1 customer starts again.
-	start_role "$pb" t7b-provider b1-provider T7B_PHASE=b1
+	# B1 4-5: the provider on R2; then the R1 customer (the app) starts again.
+	start_role r2 t7b-provider b1-provider T7B_PHASE=b1
 	provider=$ROLE_PID
 	while [ ! -e "$RUN/steps/b1-provider-up" ]; do
 		no_failure || return 1
 		alive "$provider" || fail "B1's provider exited" || return 1
 		sleep 0.2
 	done
-	start_role r1 t7b-customer b1-customer T7B_PHASE=b1 T7B_TRIALS="$trials"
+	start_role r1 t7b-customer b1-customer T7B_PHASE=b1
 	customer=$ROLE_PID
 	watch "B1" "$provider" || return 1
 	wait_role "$provider" "B1's provider" || return 1
-	# B1': the provider restarts, the R1 customer running; then B2 and the trials.
-	start_role "$pb" t7b-provider b1p-provider T7B_PHASE=b1p T7B_TRIALS="$trials"
-	provider=$ROLE_PID
-	watch "B1'" "$customer" || return 1
 	wait_role "$customer" "B1's customer" || return 1
-	# B2: the R1 customer restarts. Each trial kills it by abort; it is started again until the
-	# provider is done.
-	local phase=b2 n=0
-	while alive "$provider"; do
-		start_role r1 t7b-customer "customer-$phase-$n" T7B_PHASE=$phase T7B_TRIALS="$trials"
-		customer=$ROLE_PID
-		watch "T7b" "$customer" || return 1
-		status=0; wait "$customer" || status=$?
-		no_failure || return 1
-		# 134 is SIGABRT: a trial's kill. Anything else but 0 fails.
-		[ "$status" -eq 0 ] || [ "$status" -eq 134 ] || fail "T7b's customer exited with $status" || return 1
-		[ "$status" -eq 0 ] && break
-		phase=trials; n=$((n + 1))
-	done
-	wait_role "$provider" "T7b's provider" || return 1
 	confirm_exited r1 || return 1
 	end_run
 }
 
 cmd_t7b() {
-	t7b_run r2 || die "T7b in $RUN"
-	t7b_run r1 || die "B1's control in $RUN"
+	t7b_run || die "T7b in $RUN"
 	log "T7b green"
 }
 
@@ -377,8 +304,6 @@ red_flow() {
 	case $1 in
 		force_close | bad_broadcast | money_skip_fee | money_double_fee | old_state | \
 			delete_purchase_key | s3_confirm | s4_release | stfu_match | stfu_offset0) echo t7 ;;
-		forced_same | step5_no_abort) echo t7b ;;
-		reason_5803) echo t7b-red5803 ;;
 		sentinel) echo probe ;;
 		*) die "unknown red run $1" ;;
 	esac
@@ -397,9 +322,6 @@ red_pattern() { # an extended regex, matched against `steps/failed` only
 		s3_confirm) echo 'S3: the splice in the mempool|S3: in no block|S3: no block mined' ;;
 		s4_release) echo 'S4 \(N4\): held parts|S4 \(N4\): a part Held' ;;
 		stfu_match | stfu_offset0) echo 'item 6 s[0-9a-z]+: the (provider|customer).s stfu count' ;;
-		forced_same) echo 'the forced different round was refused \(#5803, rule N2\)' ;;
-		step5_no_abort) echo 'trial [0-9]+: the provider got the customer.s tx_signatures for the aborted round [0-9a-f]{64}: a harness fault' ;;
-		reason_5803) echo 'trial [0-9]+: the provider aborted a round with another reason: .*T7 red: the #5803 reason, changed' ;;
 		sentinel) echo 'T7 sentinel: an R1 role refuses .*: R2 has run on it' ;;
 	esac
 }
@@ -417,10 +339,6 @@ cmd_red() {
 			start_role r1 sentinel-probe probe-r1 T7_PROBE_DIR="$RUN/nodes/probe"
 			wait "$ROLE_PID" || status=$? ;;
 		t7) t7_run r2 || status=$? ;;
-		t7b) t7b_run r2 || status=$? ;;
-		t7b-red5803)
-			[ -s "$SCRATCH/bin-r2red" ] || die "red reason_5803: run build-red5803 first"
-			t7b_run r2red || status=$? ;;
 	esac
 	end_run
 	unset T7_RED
@@ -443,7 +361,7 @@ cmd_red() {
 cmd_reds() {
 	local r
 	for r in force_close bad_broadcast money_skip_fee money_double_fee old_state delete_purchase_key \
-		s3_confirm s4_release stfu_match stfu_offset0 forced_same step5_no_abort reason_5803 sentinel; do
+		s3_confirm s4_release stfu_match stfu_offset0 sentinel; do
 		cmd_red "$r"
 	done
 	log "every red run failed on its check"
@@ -451,11 +369,10 @@ cmd_reds() {
 
 case ${1:-} in
 	build) cmd_build ;;
-	build-red5803) cmd_build_red5803 ;;
 	t7) cmd_t7 ;;
 	t7b) cmd_t7b ;;
 	red) cmd_red "${2:?red <name>}" ;;
 	reds) cmd_reds ;;
-	all) cmd_build; cmd_build_red5803; cmd_t7; cmd_t7b; cmd_reds ;;
-	*) sed -n '2,28p' "$0"; exit 2 ;;
+	all) cmd_build; cmd_t7; cmd_t7b; cmd_reds ;;
+	*) sed -n '2,23p' "$0"; exit 2 ;;
 esac
