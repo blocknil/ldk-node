@@ -2645,11 +2645,9 @@ async fn a_fee_owed_whose_lock_cant_be_written_holds_the_claim_until_it_can() {
 	// its replays would hold the claim behind it. The channel lists the funding before that, so
 	// the listing alone left a race, lost when the save landed within milliseconds of the
 	// promotion (H2's regtest runs).
-	wait_for(
-		&s.customer,
-		"its ChannelReady for the splice",
-		|e| matches!(e, Event::ChannelReady { funding_txo: Some(o), .. } if o.txid == txid),
-	)
+	wait_for(&s.customer, "its ChannelReady for the splice", |e| {
+		matches!(e, Event::ChannelReady { funding_txo: Some(o), .. } if o.txid == txid)
+	})
 	.await;
 	// Saved provisional; the 5 s check would lock it before the relay, so it is paused first.
 	s.customer.blip36_test_pause_owed_check(true);
@@ -4223,6 +4221,36 @@ async fn a_bad_answer_to_a_130_is_asked_once_more_with_130_never_128() {
 		.count();
 	assert_eq!(bad_answers, 2, "two bad answers: {:#?}", logs.lines());
 	assert_eq!(cancels_received(&s), 0, "aborted by the wallet, not cancelled");
+	s.stop();
+}
+
+/// bLIP-36 Fix (bitcoin-wallet#486; bLIP-36 lines 213-215): a round whose hand-in is refused
+/// twice (here by the test hook; in life no usable channel, or `funding_contributed` refusing)
+/// has no asks left, and the wallet refuses its offers at once, well inside its deadline. The
+/// provider is never asked. Red with `ask_refused` not refusing (the round forgotten and its
+/// offers left to the deadline, 40 s here).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_round_whose_hand_ins_are_refused_twice_is_refused_at_once() {
+	let logs = Arc::new(CollectingLogWriter::new());
+	let (s, sold, _asked) = wallet_and_seller(true, Arc::clone(&logs)).await;
+	s.customer.blip36_test_refuse_hand_ins(true);
+	s.customer.blip36_test_set_offer_deadline(Duration::from_secs(40));
+	let payment_hash = s.pay(150_000_000);
+	// The second hand-in comes on the next tick (5 s): a round put back to waiting holds its
+	// provider until the next call. The deadline is 40 s from the offer.
+	wait_for_within(
+		&s.payer,
+		"the payment to fail at once after the second refused hand-in",
+		Duration::from_secs(20),
+		is_failed(payment_hash),
+	)
+	.await;
+	assert_eq!(logs.count("refused by the test hook"), 2, "{:#?}", logs.lines());
+	assert!(logs.contains("No asks left for"), "{:#?}", logs.lines());
+	assert!(!logs.contains("The wallet's deadline ran out"), "refused, not left to the deadline");
+	assert_eq!(refusals_received(&s).len(), 1, "{:#?}", logs.lines());
+	assert!(sold.lock().unwrap().is_empty(), "the provider was never asked");
+	assert!(s.customer.blip36_test_open_offers(payment_hash).is_empty());
 	s.stop();
 }
 

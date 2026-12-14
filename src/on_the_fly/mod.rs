@@ -389,6 +389,11 @@ pub(crate) struct OnTheFly {
 	/// payment its recheck finds complete.
 	#[cfg(feature = "blip36-test-peer")]
 	test_tick_asks_nothing: std::sync::atomic::AtomicBool,
+	/// Test only (`blip36-test-peer`, bitcoin-wallet#486): while set, `ask` refuses its own hand-in
+	/// just before `funding_contributed`, as a refused one ends (`Ended::Over`), so a test reaches
+	/// the hand-in path to no asks left.
+	#[cfg(feature = "blip36-test-peer")]
+	test_refuse_hand_ins: std::sync::atomic::AtomicBool,
 	/// Test only (`blip36-test-peer`): the age a policy's yes holds for, in place of
 	/// [`purchase::APPROVAL_MAX_AGE`], so a test of F12's M3 guard isn't crossed by it (review
 	/// of ldk-node#147, N1).
@@ -586,6 +591,8 @@ impl OnTheFly {
 			test_bid: Mutex::new(None),
 			#[cfg(feature = "blip36-test-peer")]
 			test_tick_asks_nothing: std::sync::atomic::AtomicBool::new(false),
+			#[cfg(feature = "blip36-test-peer")]
+			test_refuse_hand_ins: std::sync::atomic::AtomicBool::new(false),
 			#[cfg(feature = "blip36-test-peer")]
 			test_approval_age: Mutex::new(purchase::APPROVAL_MAX_AGE),
 			#[cfg(feature = "blip36-test-peer")]
@@ -1638,6 +1645,11 @@ impl OnTheFly {
 			},
 		};
 		self.rounds.bidding(&payment_hash, feerate_per_kw);
+		#[cfg(feature = "blip36-test-peer")]
+		if self.test_refuse_hand_ins.load(std::sync::atomic::Ordering::Acquire) {
+			log_info!(self.logger, "Asking for room for {} was refused by the test hook", hash);
+			return self.ask_refused(&payment_hash, purchase::Ended::Over);
+		}
 		// Locktime 0 (design §7 F12 step 7).
 		match cm.funding_contributed(&channel.channel_id, &provider, contribution, Some(0)) {
 			Ok(()) => {
@@ -3791,6 +3803,10 @@ impl OnTheFly {
 
 	pub(crate) fn test_tick_asks_nothing(&self, nothing: bool) {
 		self.test_tick_asks_nothing.store(nothing, std::sync::atomic::Ordering::Release);
+	}
+
+	pub(crate) fn test_refuse_hand_ins(&self, refuse: bool) {
+		self.test_refuse_hand_ins.store(refuse, std::sync::atomic::Ordering::Release);
 	}
 
 	pub(crate) fn test_hook_request(&self, payment_hash: PaymentHash) {

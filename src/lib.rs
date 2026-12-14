@@ -4372,6 +4372,12 @@ impl Node {
 		self.on_the_fly.test_tick_asks_nothing(nothing);
 	}
 
+	/// bitcoin-wallet#486: while `refuse`, the wallet refuses its own hand-in of every ask, just
+	/// before `funding_contributed`, as a refused hand-in ends.
+	pub fn blip36_test_refuse_hand_ins(&self, refuse: bool) {
+		self.on_the_fly.test_refuse_hand_ins(refuse);
+	}
+
 	/// Every bLIP-36 message this node received, in order (4/8).
 	pub fn blip36_test_peer_received(&self) -> Vec<on_the_fly::Blip36TestMessage> {
 		self.on_the_fly.test_received()
