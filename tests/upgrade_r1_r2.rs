@@ -1788,32 +1788,74 @@ fn current_funding_outpoint(chain: &Chain, ch: &ldk_node::ChannelDetails) -> Out
 	txo
 }
 
-/// An earlier funding's outpoint: the output of `txid` that the later funding `spender` spends,
-/// proven a funding by the spend itself: its witness script is a 2-of-2 whose P2WSH is the spent
-/// output's script. Not from the channel's current funding script: a splice derives each funding
-/// key from its parent funding's txid (rust-lightning `sign/mod.rs`, `new_funding_pubkey`, the
-/// same in R1 and R2), so an earlier funding pays another script (t7l9: S1's R1 splice).
-fn spent_funding_outpoint(chain: &Chain, txid: Txid, spender: Txid) -> OutPoint {
+/// Whether `input` spends `spent` by a BOLT 3 2-of-2: its witness script is a funding 2-of-2
+/// whose P2WSH is `spent`'s script.
+fn spends_by_2of2(input: &bitcoin::TxIn, spent: &TxOut) -> bool {
+	input.witness.last().map(bitcoin::Script::from_bytes).is_some_and(|script| {
+		is_funding_2of2(script)
+			&& spent.script_pubkey == ScriptBuf::new_p2wsh(&script.wscript_hash())
+	})
+}
+
+/// Whether `input` spends `spent` as an ordinary wallet coin: P2WPKH (a signature and the key
+/// the output pays) or P2TR key path (one Schnorr signature).
+fn spends_as_wallet_coin(input: &bitcoin::TxIn, spent: &TxOut) -> bool {
+	let w: Vec<&[u8]> = input.witness.iter().collect();
+	match w.as_slice() {
+		[_sig, key] => bitcoin::PublicKey::from_slice(key).is_ok_and(|k| {
+			k.wpubkey_hash().is_ok_and(|h| spent.script_pubkey == ScriptBuf::new_p2wpkh(&h))
+		}),
+		[sig] => spent.script_pubkey.is_p2tr() && (sig.len() == 64 || sig.len() == 65),
+		_ => false,
+	}
+}
+
+/// The funding output `txid` paid, proven from the chain, not from the channel's current
+/// funding script: a splice derives each funding key from its parent funding's txid
+/// (rust-lightning `sign/mod.rs`, `new_funding_pubkey`, the same in R1 and R2), so an earlier
+/// funding pays another script (t7l9: S1's R1 splice). Its proof is twofold:
+/// - the later funding `spender` (the channel's current funding, LDK's `funding_txo`) spends
+///   exactly one output of `txid` by a 2-of-2 whose P2WSH is that output's script; any other
+///   output of `txid` it spends is a wallet coin, P2WPKH or P2TR key path (t7l10: item 7's splice
+///   reused the provider's change from S1's R1 splice);
+/// - and that output is one of the channel's recorded fundings (`recorded`, LDK's `funding_txo`
+///   in R1), or `txid` itself spends one of them by a 2-of-2: the 2-of-2 is this channel's, on
+///   both sides of it. LDK exposes no earlier funding's keys to check against.
+fn spent_funding_outpoint(
+	chain: &Chain, txid: Txid, spender: Txid, recorded: &BTreeSet<OutPoint>,
+) -> OutPoint {
 	let tx = chain.tx(txid).unwrap_or_else(|| panic!("{txid} unknown to bitcoind"));
 	let next = chain.tx(spender).unwrap_or_else(|| panic!("{spender} unknown to bitcoind"));
-	let inputs: Vec<_> = next.input.iter().filter(|i| i.previous_output.txid == txid).collect();
-	let [input] = inputs.as_slice() else {
-		panic!("{spender} spends {} outputs of {txid}, not the one funding", inputs.len())
+	let mut fundings = Vec::new();
+	for input in next.input.iter().filter(|i| i.previous_output.txid == txid) {
+		let outpoint = input.previous_output;
+		let spent = tx.output.get(outpoint.vout as usize).unwrap_or_else(|| panic!("{outpoint}"));
+		if spends_by_2of2(input, spent) {
+			fundings.push(outpoint);
+		} else {
+			assert!(
+				spends_as_wallet_coin(input, spent),
+				"{spender} spends {outpoint} neither by a 2-of-2 nor as a wallet coin"
+			);
+			println!("T7 item 5: {spender} also spends {outpoint}, a wallet coin");
+		}
+	}
+	let [outpoint] = fundings.as_slice() else {
+		panic!("{spender} spends {} outputs of {txid} by a 2-of-2, not one", fundings.len())
 	};
-	let outpoint = input.previous_output;
-	let spent = tx.output.get(outpoint.vout as usize).unwrap_or_else(|| panic!("{outpoint}"));
-	let script = input
-		.witness
-		.last()
-		.map(bitcoin::Script::from_bytes)
-		.unwrap_or_else(|| panic!("{spender} spends {outpoint} with no witness"));
-	assert!(is_funding_2of2(script), "{spender} spends {outpoint} by no 2-of-2");
-	assert_eq!(
-		spent.script_pubkey,
-		ScriptBuf::new_p2wsh(&script.wscript_hash()),
-		"{outpoint} isn't the P2WSH of the 2-of-2 {spender} spends it with"
+	let parent_of_channel = recorded.contains(outpoint)
+		|| tx.input.iter().any(|input| {
+			recorded.contains(&input.previous_output)
+				&& chain
+					.tx(input.previous_output.txid)
+					.and_then(|p| p.output.get(input.previous_output.vout as usize).cloned())
+					.is_some_and(|spent| spends_by_2of2(input, &spent))
+		});
+	assert!(
+		parent_of_channel,
+		"{outpoint}: neither a recorded funding of the channel nor paid by a splice of one"
 	);
-	outpoint
+	*outpoint
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3169,7 +3211,12 @@ async fn t7_upgrade() {
 		let ch = u.provider.channel_with(u.customer.id()).unwrap();
 		fundings.insert(current_funding_outpoint(&chain, &ch));
 		if let Some(t) = rec.pending_txids.first().map(|t| Txid::from_str(t).unwrap()) {
-			fundings.insert(spent_funding_outpoint(&chain, t, new_txids[i]));
+			fundings.insert(spent_funding_outpoint(
+				&chain,
+				t,
+				new_txids[i],
+				&funding_outpoints(rec),
+			));
 		}
 		for h in [&u.provider, &u.customer, &u.payer] {
 			logs.push(h.log_path());
