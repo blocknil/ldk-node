@@ -1761,16 +1761,59 @@ fn check_no_old_state(
 	);
 }
 
-/// The funding outpoint of `txid` for `channel`: the output paying the channel's funding script.
-fn funding_outpoint_of(chain: &Chain, txid: Txid, script: &ScriptBuf) -> OutPoint {
+/// Whether `script` is a BOLT 3 funding witness script: `2 <pubkey1> <pubkey2> 2
+/// OP_CHECKMULTISIG`, two 33-byte keys.
+fn is_funding_2of2(script: &bitcoin::Script) -> bool {
+	let b = script.as_bytes();
+	b.len() == 71 && b[0] == 0x52 && b[1] == 0x21 && b[35] == 0x21 && b[69] == 0x52 && b[70] == 0xae
+}
+
+/// The channel's current funding outpoint, from LDK's own record (`ChannelDetails::funding_txo`),
+/// proven to pay the channel's funding script: `funding_redeem_script`, a 2-of-2, as P2WSH.
+fn current_funding_outpoint(chain: &Chain, ch: &ldk_node::ChannelDetails) -> OutPoint {
+	let txo = ch.funding_txo.unwrap_or_else(|| panic!("{}: no funding_txo", ch.channel_id));
+	let script = ch
+		.funding_redeem_script
+		.clone()
+		.unwrap_or_else(|| panic!("{}: no funding_redeem_script", ch.channel_id));
+	assert!(is_funding_2of2(&script), "{}: the funding script isn't a 2-of-2", ch.channel_id);
+	let tx = chain.tx(txo.txid).unwrap_or_else(|| panic!("{} unknown to bitcoind", txo.txid));
+	let output = tx.output.get(txo.vout as usize).unwrap_or_else(|| panic!("{txo}: no output"));
+	assert_eq!(
+		output.script_pubkey,
+		ScriptBuf::new_p2wsh(&script.wscript_hash()),
+		"{txo} pays no P2WSH of {}'s funding script",
+		ch.channel_id
+	);
+	txo
+}
+
+/// An earlier funding's outpoint: the output of `txid` that the later funding `spender` spends,
+/// proven a funding by the spend itself: its witness script is a 2-of-2 whose P2WSH is the spent
+/// output's script. Not from the channel's current funding script: a splice derives each funding
+/// key from its parent funding's txid (rust-lightning `sign/mod.rs`, `new_funding_pubkey`, the
+/// same in R1 and R2), so an earlier funding pays another script (t7l9: S1's R1 splice).
+fn spent_funding_outpoint(chain: &Chain, txid: Txid, spender: Txid) -> OutPoint {
 	let tx = chain.tx(txid).unwrap_or_else(|| panic!("{txid} unknown to bitcoind"));
-	let p2wsh = ScriptBuf::new_p2wsh(&script.wscript_hash());
-	let vout = tx
-		.output
-		.iter()
-		.position(|o| o.script_pubkey == p2wsh || o.script_pubkey == *script)
-		.unwrap_or_else(|| panic!("{txid} pays no channel funding script"));
-	OutPoint { txid, vout: vout as u32 }
+	let next = chain.tx(spender).unwrap_or_else(|| panic!("{spender} unknown to bitcoind"));
+	let inputs: Vec<_> = next.input.iter().filter(|i| i.previous_output.txid == txid).collect();
+	let [input] = inputs.as_slice() else {
+		panic!("{spender} spends {} outputs of {txid}, not the one funding", inputs.len())
+	};
+	let outpoint = input.previous_output;
+	let spent = tx.output.get(outpoint.vout as usize).unwrap_or_else(|| panic!("{outpoint}"));
+	let script = input
+		.witness
+		.last()
+		.map(bitcoin::Script::from_bytes)
+		.unwrap_or_else(|| panic!("{spender} spends {outpoint} with no witness"));
+	assert!(is_funding_2of2(script), "{spender} spends {outpoint} by no 2-of-2");
+	assert_eq!(
+		spent.script_pubkey,
+		ScriptBuf::new_p2wsh(&script.wscript_hash()),
+		"{outpoint} isn't the P2WSH of the 2-of-2 {spender} spends it with"
+	);
+	outpoint
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3108,19 +3151,25 @@ async fn t7_upgrade() {
 		{
 			expected.insert(t);
 		}
-		// The splices' funding outputs are fundings too, spent only by a later splice.
-		for t in [
-			Txid::from_str(&rec.pending_txids.first().cloned().unwrap_or_default()).ok(),
-			Some(new_txids[i]),
-		]
-		.into_iter()
-		.flatten()
-		{
-			if let Some(script) =
-				u.provider.channel_with(u.customer.id()).and_then(|c| c.funding_redeem_script)
-			{
-				fundings.insert(funding_outpoint_of(&chain, t, &script));
-			}
+		// The splices' funding outputs are fundings too, spent only by a later splice: item 7's
+		// is the channel's funding once locked; the pending one from R1 is the funding item 7's
+		// splice spends.
+		let s = STATES[i];
+		until(
+			&format!("item 5 {s}: item 7's splice the channel's funding"),
+			Duration::from_secs(120),
+			|| {
+				u.provider
+					.channel_with(u.customer.id())
+					.and_then(|c| c.funding_txo)
+					.is_some_and(|o| o.txid == new_txids[i])
+			},
+		)
+		.await;
+		let ch = u.provider.channel_with(u.customer.id()).unwrap();
+		fundings.insert(current_funding_outpoint(&chain, &ch));
+		if let Some(t) = rec.pending_txids.first().map(|t| Txid::from_str(t).unwrap()) {
+			fundings.insert(spent_funding_outpoint(&chain, t, new_txids[i]));
 		}
 		for h in [&u.provider, &u.customer, &u.payer] {
 			logs.push(h.log_path());
