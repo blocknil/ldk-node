@@ -2623,14 +2623,15 @@ async fn enter_s5(chain: &Chain, steps: &Steps, p: &mut Pair) {
 			.unwrap();
 	let customer_id = inv.recover_payee_pub_key();
 	p.rec.customer = customer_id.to_string();
-	// The provider's fee estimates as of now, the customer's mempool: the customer refuses an
-	// `open_channel` whose feerate is under its own floor ("Peer's feerate much too low. Actual:
-	// 253. Our expected lower limit: 4753", T7's runs of 2026-12-14). On regtest esplora has no
-	// fee estimates; the estimator's fallbacks are capped by the mempool's histogram only while
-	// the mempool is empty (`chain/esplora.rs`, bitcoin-wallet#446), so a node that read its
-	// estimates with S1-S4b's transactions in the mempool (the customer, just started) has a floor
-	// far above one that read them earlier with an empty mempool (the provider). `sync` updates
-	// the estimates; the mempool doesn't change between this and the open.
+	// The provider's fee estimates as of now: the customer refuses an `open_channel` whose
+	// feerate is under its own floor ("Peer's feerate much too low. Actual: 253. Our expected
+	// lower limit: 4753", T7's runs of 2026-12-14). Regtest esplora serves bitcoind's
+	// `estimatesmartfee`: with no data yet it has none, and the estimator falls back to 1 sat/vB
+	// (250 sat/kwu); once blocks carry the miner wallet's transactions, the estimates follow its
+	// `-fallbackfee` (the driver's 0.0002 BTC/kvB, 20 sat/vB: 5003 sat/kwu). The mempool cap
+	// (`chain/esplora.rs`, bitcoin-wallet#446) plays no part for `AnchorChannelFee`. The provider
+	// read its estimates early, the customer (just started) reads them now, so its floor is far
+	// above the provider's rate. `sync` brings the provider's estimates to now.
 	p.provider.sync();
 	let payment = pay_invoice(p, &inv);
 	let state = |p: &Pair| s5_state(p, customer_id);
@@ -3235,11 +3236,14 @@ async fn t7_upgrade() {
 		// Red (item 5): S0 force-closed in the R2 phase.
 		let u = &ups[0];
 		let ucid = UserChannelId(recs[0].provider_ucid.as_ref().unwrap().parse().unwrap());
+		// S0's funding now: item 7's splice, which already spent the recorded ones. Read before
+		// the close, which takes the channel off `list_channels`.
+		let funding =
+			current_funding_outpoint(&chain, &u.provider.channel_with(u.customer.id()).unwrap());
 		u.provider.node.force_close_channel(&ucid, u.customer.id(), None).unwrap();
 		// The commitment in the mempool before item 5 looks.
-		let s0 = funding_outpoints(&recs[0]);
 		until("red force_close: S0's commitment broadcast", Duration::from_secs(60), || {
-			s0.iter().any(|o| chain.spender(*o).is_some())
+			chain.spender(funding).is_some()
 		})
 		.await;
 	}
@@ -3571,6 +3575,8 @@ async fn red_bad_broadcast(chain: &Chain, provider: &Handle) {
 		.onchain_payment()
 		.bump_fee_rbf(id, None)
 		.unwrap_or_else(|e| panic!("red: the replacement of {txid} built: {e:?}"));
+	// The driver matches item 5's failure on this txid, not on any failed broadcast.
+	Steps::new().mark("red-bad-broadcast-txid", &replacement.to_string());
 	until(
 		&format!("red bad_broadcast: the failed broadcast of {replacement} logged"),
 		Duration::from_secs(60),

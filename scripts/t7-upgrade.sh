@@ -389,6 +389,7 @@ red_pattern() { # an extended regex, matched against `steps/failed` only
 		# Item 5's broadcast and spend checks, not item 1's "a channel closed".
 		force_close | old_state)
 			echo 'item 5: [0-9a-f]{64} spends the funding [0-9a-f]{64}:[0-9]+ and isn.t an expected splice|item 5: the funding [0-9a-f]{64}:[0-9]+ is spent by [0-9a-f]{64}, not an expected splice' ;;
+		# Narrowed to the red's own replacement by `cmd_red`, from the txid the red writes.
 		bad_broadcast) echo 'item 5: a failed broadcast, decoded: [0-9a-f]{64}' ;;
 		money_skip_fee) echo 'item 3 s[0-9a-z]+: the customer moved by X less the fee' ;;
 		money_double_fee) echo 'item 3 s[0-9a-z]+: totals conserved to the sat, less bitcoind.s fees' ;;
@@ -424,6 +425,14 @@ cmd_red() {
 	end_run
 	unset T7_RED
 	[ "$status" -ne 0 ] || die "red $name: the run passed with the fault in ($RUN)"
+	if [ "$name" = bad_broadcast ]; then
+		# Item 5 must fail on the replacement the red broadcast, not on any failed broadcast.
+		local txid
+		txid=$(cat "$RUN/steps/red-bad-broadcast-txid" 2>/dev/null) || true
+		printf '%s' "$txid" | grep -Eqx '[0-9a-f]{64}' \
+			|| die "red $name: no replacement txid in steps/red-bad-broadcast-txid ($RUN)"
+		pattern="item 5: a failed broadcast, decoded: $txid "
+	fi
 	if grep -Eq "$pattern" "$RUN/steps/failed" 2>/dev/null; then
 		log "red $name: failed on its check, in $RUN"
 	else
