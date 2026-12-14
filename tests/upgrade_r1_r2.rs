@@ -2570,19 +2570,16 @@ async fn enter_s5(chain: &Chain, steps: &Steps, p: &mut Pair) {
 			.unwrap();
 	let customer_id = inv.recover_payee_pub_key();
 	p.rec.customer = customer_id.to_string();
-	// The provider's fee estimates as of now: the customer refuses an `open_channel` whose
-	// feerate is under its own floor ("Peer's feerate much too low. Actual: 253. Our expected
-	// lower limit: 4753", T7's runs of 2026-12-14: the legacy retry of an anchor open the
-	// customer had refused, so the non-anchor floor; on anchors the floor is the customer's
-	// `MinAllowedAnchorChannelRemoteFee`, rust-lightning `check_remote_fee`). Kept on anchors
-	// too: the JIT channel's commitment feerate is the provider's estimate, which should be
-	// as of now and not a start-up fallback. Regtest esplora serves bitcoind's
-	// `estimatesmartfee`: with no data yet it has none, and the estimator falls back to 1 sat/vB
-	// (250 sat/kwu); once blocks carry the miner wallet's transactions, the estimates follow its
-	// `-fallbackfee` (the driver's 0.0002 BTC/kvB, 20 sat/vB: 5003 sat/kwu). The mempool cap
-	// (`chain/esplora.rs`, bitcoin-wallet#446) plays no part for `AnchorChannelFee`. The provider
-	// read its estimates early, the customer (just started) reads them now, so its floor is far
-	// above the provider's rate. `sync` brings the provider's estimates to now.
+	// The provider's fee estimates as of now, before the JIT channel's `open_channel`: the
+	// customer refuses one whose feerate is under its floor (`MinAllowedAnchorChannelRemoteFee`,
+	// rust-lightning `check_remote_fee`; "Peer's feerate much too low", T7's runs of 2026-12-14),
+	// and the JIT channel's commitment feerate is the provider's estimate, which should be as of
+	// now and not a start-up read. Regtest esplora serves bitcoind's `estimatesmartfee` (cached
+	// 60 s by electrs); with no data the estimator falls back to 1 sat/vB (250 sat/kwu), and the
+	// driver's `-fallbackfee` makes the miner's wallet pay 1 sat/vB too, so every read is
+	// 250-254 sat/kwu and every floor 253 (`scripts/t7-upgrade.sh`, `chain_start`, says why: at
+	// 20 sat/vB the estimates swung between 250 and 5003 and peers read different sides). The
+	// mempool cap (`chain/esplora.rs`, bitcoin-wallet#446) plays no part for `AnchorChannelFee`.
 	p.provider.sync();
 	let payment = pay_invoice(p, &inv);
 	let state = |p: &Pair| s5_state(p, customer_id);

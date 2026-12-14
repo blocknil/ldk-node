@@ -122,8 +122,17 @@ check_ports() {
 chain_start() { # [extra bitcoind args...]
 	check_ports || return 1
 	mkdir -p "$RUN/chain/bitcoind" "$RUN/chain/electrs"
+	# -fallbackfee=0.00001 (1 sat/vB, bitcoind 31.1's -mintxfee; relay's floor is 0.1 sat/vB): the
+	# miner's wallet pays what the nodes pay (ldk-node's regtest fallback, 250 sat/kwu), so
+	# `estimatesmartfee` never swings. At 0.0002 (20 sat/vB) it read nothing, then 5003 sat/kwu
+	# from the miner's sends, then 254 once blocks of the nodes' 1 sat/vB splices confirmed.
+	# electrs serves it cached for 60 s, and the nodes sync one after another, so peers read
+	# different sides of a swing; on regtest a fundee's floor (`MinAllowed*ChannelRemoteFee`, the
+	# estimate less 250) then sits above its funder's rate, and the BOLT 2 floor refuses the
+	# `open_channel` or the `update_fee` and closes the channel (t7l14, 2026-12-14: S4b's open in
+	# money_double_fee's R1 phase; S0's and S4's channels at height 127 in force_close's R2 phase).
 	"$BITCOIND" -regtest -datadir="$RUN/chain/bitcoind" -server=1 -listen=0 -rpcport="$RPC_PORT" \
-		-rpcbind=127.0.0.1 -rpcallowip=127.0.0.1 -txindex=1 -rest -fallbackfee=0.0002 \
+		-rpcbind=127.0.0.1 -rpcallowip=127.0.0.1 -txindex=1 -rest -fallbackfee=0.00001 \
 		-printtoconsole=0 "$@" &
 	CHAIN_PIDS+=($!)
 	local cookie=$RUN/chain/bitcoind/regtest/.cookie i
