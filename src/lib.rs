@@ -962,9 +962,10 @@ impl Node {
 							// bLIP-34 2/4: a changed recommendation goes to our customers.
 							on_the_fly.recommend_tick();
 						},
-						// Fix (#447, review B2): our provider's recommendation came; the rounds
-						// waiting for one ask here, not inside the `PeerManager`.
-						_ = on_the_fly.recommendation_woken() => on_the_fly.ask_after_recommendation(),
+						// Fix (#447, review B2; bLIP-36 Fix, #452 F1): a recommendation came or a
+						// payment's offers reached its total; the rounds ready ask here, not inside
+						// the `PeerManager` and not a tick later.
+						_ = on_the_fly.ask_woken() => on_the_fly.ask_when_woken(),
 					}
 				}
 			});
