@@ -95,8 +95,8 @@ pub(crate) enum NoAsk {
 /// each connection, before its offers, so a round normally finds it there; this is the backstop
 /// for a provider that sent none. Past it the round is refused (`temporary_node_failure`), never
 /// bid from an estimate of our own. 5 s, as the wait for the application's estimate before
-/// bLIP-34. Checked on the asks (the 5 s tick and the events that ask, a recommendation
-/// arriving among them).
+/// bLIP-34. Checked on the asks (the 5 s tick and the events that ask, among them the wake a
+/// recommendation or a payment's hand-in brings, `OnTheFly::ask_when_woken`).
 pub(crate) const RECOMMENDATION_WAIT: Duration = Duration::from_secs(5);
 
 /// What an ask bids, from its provider's latest recommendation ([`recommended_bid`]).
@@ -471,12 +471,15 @@ impl Rounds {
 	/// provider takes no second purchase before the first is paid (design §7 F12, F8 item 11).
 	#[cfg(test)]
 	pub(crate) fn to_ask(&self) -> Vec<(PaymentHash, PublicKey)> {
-		self.to_ask_except(&[])
+		self.to_ask_except(&[], false)
 	}
 
 	/// [`Self::to_ask`], leaving out the rounds of `skip` (those [`Self::ask_each`] asked), so
-	/// the choice doesn't depend on the map's order.
-	fn to_ask_except(&self, skip: &[PaymentHash]) -> Vec<(PaymentHash, PublicKey)> {
+	/// the choice doesn't depend on the map's order. `first_only`: only rounds never asked (see
+	/// [`Self::ask_each_first`]).
+	fn to_ask_except(
+		&self, skip: &[PaymentHash], first_only: bool,
+	) -> Vec<(PaymentHash, PublicKey)> {
 		let rounds = self.rounds.lock().expect("lock");
 		let busy: Vec<PublicKey> = rounds
 			.values()
@@ -487,6 +490,7 @@ impl Rounds {
 		for (hash, r) in rounds.iter() {
 			if r.phase == Phase::Waiting
 				&& !skip.contains(hash)
+				&& (!first_only || (r.asks == 0 && r.before.is_none()))
 				&& !r.paced
 				&& !busy.contains(&r.provider)
 				&& !ask.iter().any(|(_, p)| *p == r.provider)
@@ -501,14 +505,30 @@ impl Rounds {
 	/// the providers an ask freed (its round gone or `Done`), each hash at most once. A round
 	/// `ask` puts back to waiting holds its provider until the next call. Returns whether any
 	/// `ask` queued a message.
-	pub(crate) fn ask_each(&self, mut ask: impl FnMut(PaymentHash, PublicKey) -> bool) -> bool {
+	pub(crate) fn ask_each(&self, ask: impl FnMut(PaymentHash, PublicKey) -> bool) -> bool {
+		self.ask_each_of(false, ask)
+	}
+
+	/// bLIP-36 Fix (bitcoin-wallet #452, F1; review of 49d6b6f2, F1): [`Self::ask_each`] for the
+	/// rounds never asked (no counted ask, none ended), for the wake a hand-in or a
+	/// recommendation brings. A round asked before waits for the tick to ask again, as it did
+	/// before the wake: the wake's permit can come just after a tick whose ask ended `Over` (a
+	/// passing fault), and asking again at once would spend the round's second and last ask
+	/// within milliseconds (`MAX_ASKS`; review of 503ad5b6, N1 and N2).
+	pub(crate) fn ask_each_first(&self, ask: impl FnMut(PaymentHash, PublicKey) -> bool) -> bool {
+		self.ask_each_of(true, ask)
+	}
+
+	fn ask_each_of(
+		&self, first_only: bool, mut ask: impl FnMut(PaymentHash, PublicKey) -> bool,
+	) -> bool {
 		let mut sent = false;
 		let mut asked: Vec<PaymentHash> = Vec::new();
 		// The providers to ask for: every one at first, then those an ask freed.
 		let mut freed: Option<Vec<PublicKey>> = None;
 		loop {
 			let ready: Vec<(PaymentHash, PublicKey)> = self
-				.to_ask_except(&asked)
+				.to_ask_except(&asked, first_only)
 				.into_iter()
 				.filter(|(_, provider)| {
 					freed.as_ref().map_or(true, |freed| freed.contains(provider))
@@ -994,6 +1014,48 @@ mod tests {
 		});
 		asked.sort_by_key(|hash| hash.0);
 		assert_eq!(asked, vec![h(1), h(2)], "both asked in one call");
+	}
+
+	/// bLIP-36 Fix (bitcoin-wallet #452, F1; review of 49d6b6f2, F1): the wake asks only rounds
+	/// never asked. A round handed in during a tick (the recheck) is asked by that tick; its ask
+	/// refused `Over` puts it back to waiting, and the wake's stored permit that comes next must
+	/// not ask it again: that would be its second and last ask, within milliseconds. Red with the
+	/// wake asking every waiting round (`first_only` ignored). The next tick asks it again.
+	#[test]
+	fn the_wake_asks_a_round_only_before_its_first_ask() {
+		let rounds = Rounds::new();
+		rounds.handed(h(1), node(1));
+		// The tick asks it, and the ask ends `Over` (no usable channel, say).
+		let mut asked = Vec::new();
+		rounds.ask_each(|hash, _| {
+			asked.push(hash);
+			rounds.refused(&hash, Ended::Over);
+			false
+		});
+		assert_eq!(asked, vec![h(1)]);
+		assert_eq!(rounds.phase(&h(1)), Some(Phase::Waiting), "back to waiting");
+		// The wake (the hand-in's stored permit) asks nothing.
+		let mut woken = Vec::new();
+		rounds.ask_each_first(|hash, _| {
+			woken.push(hash);
+			false
+		});
+		assert!(woken.is_empty(), "the wake asked a round asked before: {woken:?}");
+		// A round never asked is the wake's to ask: the fix of 49d6b6f2 itself.
+		rounds.handed(h(2), node(2));
+		let mut woken = Vec::new();
+		rounds.ask_each_first(|hash, _| {
+			woken.push(hash);
+			false
+		});
+		assert_eq!(woken, vec![h(2)]);
+		// The next tick asks the first round again.
+		let mut asked = Vec::new();
+		rounds.ask_each(|hash, _| {
+			asked.push(hash);
+			false
+		});
+		assert!(asked.contains(&h(1)), "{asked:?}");
 	}
 
 	/// ldk-node#174 (review of 503ad5b6, N2): a round its ask puts back to waiting (no usable

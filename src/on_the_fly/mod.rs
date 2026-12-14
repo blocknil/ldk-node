@@ -384,7 +384,9 @@ pub(crate) struct OnTheFly {
 	#[cfg(feature = "blip36-test-peer")]
 	test_bid: Mutex<Option<u32>>,
 	/// Test only (`blip36-test-peer`, review B2): while set, the 5 s tick asks for no round, so
-	/// only the wake a recommendation brings can ask.
+	/// only the wake a recommendation or a payment's hand-in brings can ask (rounds never asked
+	/// only, `ask_when_woken`). The tick still does the rest: it clears `paced` and hands in a
+	/// payment its recheck finds complete.
 	#[cfg(feature = "blip36-test-peer")]
 	test_tick_asks_nothing: std::sync::atomic::AtomicBool,
 	/// Test only (`blip36-test-peer`): the age a policy's yes holds for, in place of
@@ -1197,10 +1199,16 @@ impl OnTheFly {
 		self.may_ask.notified().await;
 	}
 
-	/// Fix (#447, review B2; bLIP-36 Fix, #452 F1): the rounds that are ready ask, on the tick's
-	/// task, and their messages leave now rather than at the `PeerManager`'s next events.
+	/// Fix (#447, review B2; bLIP-36 Fix, #452 F1): the rounds never asked ask, on the tick's
+	/// task, and their messages leave now rather than at the `PeerManager`'s next events. A round
+	/// asked before waits for the tick, as before the wake, so a passing fault doesn't spend its
+	/// asks (review of 49d6b6f2, F1; [`purchase::Rounds::ask_each_first`]).
 	pub(crate) fn ask_when_woken(&self) {
-		if self.ask_ready() {
+		#[cfg(feature = "blip36-test-peer")]
+		if self.test_hold_asks.load(std::sync::atomic::Ordering::Acquire) {
+			return;
+		}
+		if self.rounds.ask_each_first(|payment_hash, provider| self.ask(payment_hash, provider)) {
 			self.process_events();
 		}
 	}
@@ -1367,8 +1375,9 @@ impl OnTheFly {
 	}
 
 	/// bLIP-36 5/7 (F12): asks for every round that can ask now (one per provider at a time).
-	/// Runs on the tick and after the events that free a provider. Returns whether a message was
-	/// queued.
+	/// Runs on the tick and after the events that free a provider. The wake a recommendation or
+	/// a hand-in brings asks only rounds never asked ([`Self::ask_when_woken`]). Returns whether a
+	/// message was queued.
 	///
 	/// An ask can itself free its provider: a round the policy says no to is refused and
 	/// forgotten at once (or ended `Done`). The next round for that provider is then asked in
@@ -1379,9 +1388,10 @@ impl OnTheFly {
 	///
 	/// Only a provider whose round is gone or `Done` after its ask is asked again: a round put
 	/// back to waiting (no usable channel, a pending contribution, a claim-only node waiting for
-	/// its estimate) holds its provider until the tick, as before, so a passing fault doesn't
-	/// spend every waiting round's asks (`MAX_ASKS`) in one call (review of 503ad5b6, N1 and
-	/// N2). Each hash is asked at most once per call, so this can't loop ([`Rounds::ask_each`]).
+	/// its estimate) holds its provider until the next call (the tick, or the wake for a round
+	/// never asked), so a passing fault doesn't spend every waiting round's asks (`MAX_ASKS`) in
+	/// one call (review of 503ad5b6, N1 and N2). Each hash is asked at most once per call, so
+	/// this can't loop ([`Rounds::ask_each`]).
 	pub(crate) fn ask_ready(&self) -> bool {
 		#[cfg(feature = "blip36-test-peer")]
 		if self.test_hold_asks.load(std::sync::atomic::Ordering::Acquire) {
