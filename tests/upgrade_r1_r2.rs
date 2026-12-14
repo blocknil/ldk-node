@@ -389,22 +389,56 @@ impl Chain {
 		btc_to_sat(&info["fee"])
 	}
 
-	/// The transaction spending `outpoint`, from electrs.
+	/// The transaction spending `outpoint`, from electrs. A failed or unreadable answer panics
+	/// rather than reading as unspent: item 5 trusts `None` to mean no spender.
 	fn spender(&self, outpoint: OutPoint) -> Option<Txid> {
-		let body =
-			self.esplora_get(&format!("/tx/{}/outspend/{}", outpoint.txid, outpoint.vout))?;
-		let value: Value = serde_json::from_str(&body).ok()?;
-		if value["spent"].as_bool() != Some(true) {
-			return None;
+		let path = format!("/tx/{}/outspend/{}", outpoint.txid, outpoint.vout);
+		let body = self.esplora_get(&path).unwrap_or_else(|| panic!("electrs {path}: no answer"));
+		let value: Value =
+			serde_json::from_str(&body).unwrap_or_else(|e| panic!("electrs {path}: {e}: {body}"));
+		match value["spent"].as_bool() {
+			Some(false) => None,
+			Some(true) => Some(
+				value["txid"]
+					.as_str()
+					.and_then(|t| Txid::from_str(t).ok())
+					.unwrap_or_else(|| panic!("electrs {path}: spent, no txid: {body}")),
+			),
+			None => panic!("electrs {path}: no `spent`: {body}"),
 		}
-		Some(Txid::from_str(value["txid"].as_str()?).unwrap())
 	}
 
-	/// What `address` holds, mempool included, from electrs.
-	fn address_sats(&self, address: &Address) -> u64 {
-		let body = self.esplora_get(&format!("/address/{address}/utxo")).unwrap_or_default();
-		let utxos: Value = serde_json::from_str(&body).unwrap_or(json!([]));
-		utxos.as_array().unwrap().iter().map(|u| u["value"].as_u64().unwrap()).sum()
+	/// What `script` holds, from bitcoind's UTXO set (`scantxoutset`). Not from electrs: the
+	/// electrs-esplora a33e97e1 the driver runs is built with bech32 0.7.2, which parses no
+	/// bech32m address, so it can't be asked about a taproot address (asking it read S2's
+	/// taproot wallet as 0, the t7l7 run of 2026-12-14). The UTXO set has no mempool, so no
+	/// mempool transaction may pay or spend `script`, checked before and after the scan.
+	fn script_sats(&self, script: &ScriptBuf) -> u64 {
+		self.assert_untouched_in_mempool(script);
+		let descriptor = format!("raw({})", script.to_hex_string());
+		let scan = self.call("scantxoutset", json!(["start", [descriptor]]));
+		assert_eq!(scan["success"].as_bool(), Some(true), "scantxoutset {script}: {scan}");
+		let sats = (scan["total_amount"].as_f64().unwrap() * 100_000_000.0).round() as u64;
+		self.assert_untouched_in_mempool(script);
+		sats
+	}
+
+	fn assert_untouched_in_mempool(&self, script: &ScriptBuf) {
+		for txid in self.mempool() {
+			let tx = self.tx(txid).unwrap_or_else(|| panic!("the mempool's {txid} unknown"));
+			assert!(
+				tx.output.iter().all(|o| &o.script_pubkey != script),
+				"{txid}, in the mempool, pays {script}: the UTXO set can't count it"
+			);
+			for input in &tx.input {
+				let prev = input.previous_output;
+				let parent = self.tx(prev.txid).unwrap_or_else(|| panic!("{txid}'s input {prev}"));
+				assert!(
+					&parent.output[prev.vout as usize].script_pubkey != script,
+					"{txid}, in the mempool, spends {script}'s {prev}: the UTXO set can't count it"
+				);
+			}
+		}
 	}
 }
 
@@ -1408,7 +1442,9 @@ fn wealth(chain: &Chain, nodes: &[&Handle], taproot: Option<&Address>) -> u64 {
 			channels.insert(c.channel_id, c.channel_value_sats);
 		}
 	}
-	onchain + channels.values().sum::<u64>() + taproot.map(|a| chain.address_sats(a)).unwrap_or(0)
+	onchain
+		+ channels.values().sum::<u64>()
+		+ taproot.map(|a| chain.script_sats(&a.script_pubkey())).unwrap_or(0)
 }
 
 // ---------------------------------------------------------------------------------------------
