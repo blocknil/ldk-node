@@ -1716,25 +1716,34 @@ fn check_no_old_state(
 	chain: &Chain, logs: &[PathBuf], funding_outpoints: &BTreeSet<OutPoint>,
 	expected_spenders: &BTreeSet<Txid>,
 ) {
-	let mut attempted = BTreeSet::new();
+	// Every attempt, with what it carried: a failed one decoded from its logged hex (bitcoind
+	// may never have taken it), a successful one from bitcoind.
+	//
+	// The spend rules run before the failed-broadcast rule. In a force close both sides
+	// broadcast their own commitment, and the loser is refused as a replacement under BIP 125
+	// rule 4 (the same fee, no increment: the force_close red of 2026-12-14, the customer's
+	// commitment after the provider's). Checked first, that refusal would hide what matters: a
+	// commitment spent the funding. A green run with any failed broadcast still fails, at the
+	// last rule if not before.
+	let mut attempted: BTreeMap<Txid, Transaction> = BTreeMap::new();
+	let mut failed = Vec::new();
 	for path in logs {
 		let b = broadcasts(path, 0);
-		for (line, tx) in &b.failed {
+		for (line, tx) in b.failed {
 			let txid = tx.compute_txid();
-			assert!(
-				chain.confirmations(txid).is_some_and(|c| c > 0),
-				"item 5: a failed broadcast, decoded: {txid} spending {:?} ({line}; {})",
-				tx.input.iter().map(|i| i.previous_output).collect::<Vec<_>>(),
-				path.display()
-			);
-			attempted.insert(txid);
+			attempted.insert(txid, tx.clone());
+			failed.push((txid, tx, line, path.clone()));
 		}
-		attempted.extend(b.ok);
+		for txid in b.ok {
+			if !attempted.contains_key(&txid) {
+				let tx = chain
+					.tx(txid)
+					.unwrap_or_else(|| panic!("item 5: broadcast {txid} unknown to bitcoind"));
+				attempted.insert(txid, tx);
+			}
+		}
 	}
-	for txid in &attempted {
-		let tx = chain
-			.tx(*txid)
-			.unwrap_or_else(|| panic!("item 5: broadcast {txid} unknown to bitcoind"));
+	for (txid, tx) in &attempted {
 		for input in &tx.input {
 			if funding_outpoints.contains(&input.previous_output) {
 				assert!(
@@ -1753,6 +1762,14 @@ fn check_no_old_state(
 				"item 5: the funding {outpoint} is spent by {spender}, not an expected splice"
 			);
 		}
+	}
+	for (txid, tx, line, path) in &failed {
+		assert!(
+			chain.confirmations(*txid).is_some_and(|c| c > 0),
+			"item 5: a failed broadcast, decoded: {txid} spending {:?} ({line}; {})",
+			tx.input.iter().map(|i| i.previous_output).collect::<Vec<_>>(),
+			path.display()
+		);
 	}
 	println!(
 		"T7 item 5: {} broadcasts checked, {} fundings",
