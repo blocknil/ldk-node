@@ -1100,7 +1100,8 @@ impl Handle {
 	/// What this node holds in its channels with `peer`, in msat, at rest (no HTLC pending): what
 	/// it can send plus the reserve its peer makes it keep (LDK's `get_available_balances`; the
 	/// customer never funds the channel it is checked on, so no commitment fee is taken out).
-	/// In msat, as fees are: item 3 is exact.
+	/// In msat, as fees are: item 3 is exact. Under its reserve (S0's customer, never paid) it
+	/// reads the reserve, not what it holds: a delta from there is off by up to the reserve.
 	fn balance_msat_with(&self, peer: PublicKey) -> u64 {
 		self.node
 			.list_channels()
@@ -1147,6 +1148,25 @@ impl Handle {
 fn invoice(h: &Handle, amount_msat: u64, what: &str) -> Bolt11Invoice {
 	let description = Bolt11InvoiceDescription::Direct(Description::new(what.to_string()).unwrap());
 	h.node.bolt11_payment().receive(amount_msat, &description, 3600).unwrap()
+}
+
+/// The customer's invoice for a payment larger than its room (`amount_needing_room`), made as
+/// the wallet makes every invoice: `receive_via_provider` (the wallet's `core/src/lightning.rs`
+/// 1769). Its one route hint, through the provider, has no HTLC maximum (the fork's doc on
+/// `receive_via_provider`: LDK's own invoices cap the hint at what the channel can take today),
+/// so the payer sends the whole amount and the provider holds it for a purchase. `invoice`'s
+/// LDK hint is capped at the channel less both reserves, under such an amount whenever the
+/// customer's balance is under its reserve: S0's payer found no route at item 7 (t7l8).
+fn invoice_needing_room(customer: &Handle, amount_msat: u64, what: &str) -> Bolt11Invoice {
+	let (provider, _) = customer.spec.provider.expect("a customer's provider");
+	let description = Bolt11InvoiceDescription::Direct(Description::new(what.to_string()).unwrap());
+	customer
+		.node
+		.bolt11_payment()
+		.receive_via_provider(Some(amount_msat), &description, 3600, provider)
+		.unwrap_or_else(|e| {
+			panic!("{}: an invoice through the provider: {e:?}", customer.spec.name)
+		})
 }
 
 fn is_ready_with(peer: PublicKey) -> impl Fn(&Event) -> bool {
@@ -2109,11 +2129,6 @@ async fn enter_s0(chain: &Chain, p: &mut Pair) {
 }
 
 /// The payer pays the customer `amount_msat` with a fresh invoice of the customer's: the record.
-fn pay(p: &Pair, customer: &Handle, amount_msat: u64, what: &str) -> PaymentRec {
-	let inv = invoice(customer, amount_msat, what);
-	pay_invoice(p, &inv)
-}
-
 fn pay_invoice(p: &Pair, inv: &Bolt11Invoice) -> PaymentRec {
 	let id = p.payer.node.bolt11_payment().send(inv, None).unwrap();
 	PaymentRec {
@@ -2159,7 +2174,7 @@ fn is_quiescent(q: &str) -> bool {
 async fn enter_s1(chain: &Chain, p: &mut Pair) {
 	let c = p.customer.take().unwrap();
 	let amount = amount_needing_room(&p.provider, c.id());
-	let payment = pay(p, &c, amount, "s1");
+	let payment = pay_invoice(p, &invoice_needing_room(&c, amount, "s1"));
 	let hash = hash_of(&payment);
 	let customer_id = c.id();
 	until("S1: the part offered", Duration::from_secs(60), || {
@@ -2641,14 +2656,14 @@ async fn t7_child() {
 			steps.mark("s4-up", "");
 			let amount: u64 =
 				steps.wait("s4-amount", Duration::from_secs(60)).await.trim().parse().unwrap();
-			let inv = invoice(&c, amount, "s4");
+			let inv = invoice_needing_room(&c, amount, "s4");
 			steps.mark("s4-invoice", &inv.to_string());
 		},
 		"s4b" => {
 			steps.mark("s4b-up", "");
 			let amount: u64 =
 				steps.wait("s4b-amount", Duration::from_secs(60)).await.trim().parse().unwrap();
-			let inv = invoice(&c, amount, "s4b");
+			let inv = invoice_needing_room(&c, amount, "s4b");
 			steps.mark("s4b-invoice", &inv.to_string());
 			// Both signed: the customer's `SpliceNegotiated` (its splice fully signed).
 			until("S4b: the customer's splice negotiated", Duration::from_secs(120), || {
@@ -3044,7 +3059,7 @@ async fn t7_upgrade() {
 			panic!("item 7 {s}: no channel to buy on");
 		}
 		let amount = amount_needing_room(&u.provider, u.customer.id());
-		let inv = invoice(&u.customer, amount, "item 7");
+		let inv = invoice_needing_room(&u.customer, amount, "item 7");
 		u.payer.node.bolt11_payment().send(&inv, None).unwrap();
 		let hash = inv.payment_hash();
 		until(
@@ -4207,7 +4222,7 @@ async fn t7b_customer() {
 			let amount: u64 =
 				steps.wait("b1-amount", Duration::from_secs(120)).await.trim().parse().unwrap();
 			c.node.blip36_test_hold_asks(true);
-			let inv = invoice(&c, amount, "b1");
+			let inv = invoice_needing_room(&c, amount, "b1");
 			steps.mark("b1-invoice", &inv.to_string());
 			let offer = steps.wait("b1-offer", Duration::from_secs(120)).await;
 			let parts: Vec<&str> = offer.split_whitespace().collect();
@@ -4541,7 +4556,7 @@ async fn trial_customer(
 		.trim()
 		.parse()
 		.unwrap();
-	let inv = invoice(c, amount, &format!("trial {next}"));
+	let inv = invoice_needing_room(c, amount, &format!("trial {next}"));
 	steps.mark(&format!("trial-{next}-invoice"), &inv.to_string());
 	if mode == "disconnect" || red() == "step5_no_abort" {
 		// Nothing kills this process: it finishes the trial itself.
