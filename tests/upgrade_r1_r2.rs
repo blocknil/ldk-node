@@ -917,10 +917,11 @@ fn lsps2_config() -> LSPS2ServiceConfig {
 		advertise_service: false,
 		channel_opening_fee_ppm: 10_000,
 		// Production's over-provisioning: 100%, a first payment of X opens a channel of about 2X
-		// (the wallet's `docs/money-flows.md:236`, `docs/jit-pricing.md:18`). At 10% the channel
-		// left no room for the forward once the commitment fee (at the provider's synced
-		// estimate, with LDK's fee-spike buffer) and the reserve were taken out: S5 would fail on
-		// a size production never opens, not on the upgrade.
+		// (the wallet's `docs/money-flows.md:236`, `docs/jit-pricing.md:18`). Kept for that, not
+		// for room: at 10%, S5's 108,900-sat channel left 97,125 sat for its 99,000-sat forward
+		// (2026-12-14), but that channel was legacy (the customers refused anchor opens before
+		// they trusted the provider, `build_node`), whose commitment fee LDK doubles for the
+		// fee-spike buffer (`sign/tx_builder.rs`). On anchors it would have fit.
 		channel_over_provisioning_ppm: 1_000_000,
 		max_payment_size_msat: 1_000_000_000,
 		min_payment_size_msat: 0,
@@ -967,6 +968,15 @@ fn build_node(spec: &Spec, chain: &Chain) -> (Node, Arc<TraceLog>, KillableStore
 		},
 		Kind::Customer => {
 			config.on_the_fly_funding = true;
+			// As the wallet (`core/src/lightning.rs:1130`): the provider is trusted not to force
+			// close while the customer can't get its side confirmed, so the customer keeps no
+			// on-chain anchor reserve for it. Without this, a customer with no coins (every
+			// pair's but S2's) refuses the provider's anchor open ("insufficient available
+			// on-chain reserves", `event.rs`) and LDK retries without anchors: the run's channels
+			// were legacy, where production's are anchor channels.
+			if let Some((provider, _)) = spec.provider {
+				config.anchor_channels_config.trusted_peers_no_reserve.push(provider);
+			}
 			if let (Some((provider, _)), false) = (spec.provider, spec.lsps2_client) {
 				config.trusted_peers_0conf.push(provider);
 			}
@@ -1098,8 +1108,9 @@ impl Handle {
 	}
 
 	/// What this node holds in its channels with `peer`, in msat, at rest (no HTLC pending): what
-	/// it can send plus the reserve its peer makes it keep (LDK's `get_available_balances`; the
-	/// customer never funds the channel it is checked on, so no commitment fee is taken out).
+	/// it can send plus the reserve its peer makes it keep (LDK's `get_available_balances`). For
+	/// a funder (S2's customer) that is also less the commitment fee and, on anchors, the two
+	/// 330-sat anchors: a delta between two reads holds while neither changes.
 	/// In msat, as fees are: item 3 is exact. Under its reserve (S0's customer, never paid) it
 	/// reads the reserve, not what it holds: a delta from there is off by up to the reserve.
 	fn balance_msat_with(&self, peer: PublicKey) -> u64 {
@@ -2642,7 +2653,11 @@ async fn enter_s5(chain: &Chain, steps: &Steps, p: &mut Pair) {
 	p.rec.customer = customer_id.to_string();
 	// The provider's fee estimates as of now: the customer refuses an `open_channel` whose
 	// feerate is under its own floor ("Peer's feerate much too low. Actual: 253. Our expected
-	// lower limit: 4753", T7's runs of 2026-12-14). Regtest esplora serves bitcoind's
+	// lower limit: 4753", T7's runs of 2026-12-14: the legacy retry of an anchor open the
+	// customer had refused, so the non-anchor floor; on anchors the floor is the customer's
+	// `MinAllowedAnchorChannelRemoteFee`, rust-lightning `check_remote_fee`). Kept on anchors
+	// too: the JIT channel's commitment feerate is the provider's estimate, which should be
+	// as of now and not a start-up fallback. Regtest esplora serves bitcoind's
 	// `estimatesmartfee`: with no data yet it has none, and the estimator falls back to 1 sat/vB
 	// (250 sat/kwu); once blocks carry the miner wallet's transactions, the estimates follow its
 	// `-fallbackfee` (the driver's 0.0002 BTC/kvB, 20 sat/vB: 5003 sat/kwu). The mempool cap
