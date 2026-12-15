@@ -239,7 +239,11 @@ const SPLICE_FEE_RATE: FeeRate = FeeRate::from_sat_per_kwu(1_250);
 /// and its coins), the splice confirms, and the channel grows by exactly the amount asked, with the
 /// rest paid back to the wallet. The node's own wallet pays nothing, and records no payment of
 /// its own for the splice; its accounting doesn't cancel the splice either.
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn splice_in_from_a_taproot_wallet_outside_the_node() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -333,7 +337,11 @@ async fn splice_in_from_a_taproot_wallet_outside_the_node() {
 
 /// A signer that refuses ends the splice, as a failure the application is told of, and nothing is
 /// held: the node's wallet is as it was, and the same coins then go into a splice that completes.
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn refused_external_splice_is_abandoned_without_holding_coins() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -658,7 +666,11 @@ async fn setup_pushed_channel_and_coins(
 /// The app is killed while its wallet signs a splice, and the next start is the notification
 /// extension's, to receive a payment: a node with no signer. The round LDK asks it to sign again
 /// is cancelled, which frees the channel, and the payment is claimed.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 2,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn external_splice_regenerated_without_a_signer_is_cancelled_and_a_payment_is_claimed() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -700,7 +712,11 @@ async fn external_splice_regenerated_without_a_signer_is_cancelled_and_a_payment
 /// The app is killed while its wallet signs a splice, and starts again with its signer registered
 /// before `start`: LDK asks again for the round's signatures, the wallet signs, and the splice
 /// completes.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 2,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn external_splice_regenerated_with_a_signer_is_signed_on_start() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -749,7 +765,11 @@ impl FundingInputSigner for KilledOnceSigned {
 /// from what it had written, signs the round again, and the splice completes with no close on
 /// either side. Before the fix our `commitment_signed` left before any write, and node B
 /// processed it within a second.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 2,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn node_killed_right_after_its_wallet_signs_a_splice_completes_it_after_a_restart() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -866,7 +886,11 @@ async fn node_killed_right_after_its_wallet_signs_a_splice_completes_it_after_a_
 /// Fee-bumping an external splice keeps its coins and its amount: the higher fee comes out of the
 /// change, the signer is asked again for the replacement, and the replacement confirms with the
 /// channel grown by exactly the amount asked.
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn external_splice_fee_bump_is_paid_from_its_change() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -938,7 +962,11 @@ async fn external_splice_fee_bump_is_paid_from_its_change() {
 /// the caller asked for: the funding transaction pays exactly the channel's value at that rate,
 /// confirms, and the channel carries a payment. The node's own wallet, which only holds the anchor
 /// reserve, pays nothing.
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn channel_funded_by_a_wallet_outside_the_node_at_a_given_fee_rate() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);

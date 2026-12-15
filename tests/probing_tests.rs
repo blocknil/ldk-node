@@ -118,7 +118,7 @@ fn build_probe_path(
 
 /// Verifies that `locked_msat` increases when a probe is dispatched and returns
 /// to zero once the probe resolves (succeeds or fails).
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", crate = "crate::common::no_wait_runtime")]
 async fn probe_budget_increments_and_decrements() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -207,7 +207,7 @@ async fn probe_budget_increments_and_decrements() {
 /// The budget is sized to exactly one probe's worth, so at most one probe is in flight and
 /// the observed `locked_msat` is deterministic. The existing budget test only checks that it
 /// is non-zero; this asserts the precise value, which a fees-excluded accounting would miss.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", crate = "crate::common::no_wait_runtime")]
 async fn locked_msat_accounts_for_routing_fees() {
 	// First hop carries the delivered amount plus this per-hop fee (see `build_probe_path`).
 	const FIRST_HOP_FEE_MSAT: u64 = 1000;
@@ -301,7 +301,7 @@ async fn locked_msat_accounts_for_routing_fees() {
 /// 0 after the disconnect), we reconnect and let the next probe tick try again.
 /// The pending Probe entry persists in `node_a`'s channel manager and must be
 /// rebuilt by the prober's `locked_msat` on restart via `list_recent_payments()`.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", crate = "crate::common::no_wait_runtime")]
 async fn probing_budget_restored_after_node_restart() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -405,7 +405,7 @@ async fn probing_budget_restored_after_node_restart() {
 }
 
 /// Verifies that `locked_msat` never exceeds `max_locked_msat` across multiple probe cycles.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", crate = "crate::common::no_wait_runtime")]
 async fn exhausted_probe_budget_blocks_new_probes() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);

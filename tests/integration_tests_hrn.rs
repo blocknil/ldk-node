@@ -23,7 +23,11 @@ use ldk_node::{Event, NameResolutionError};
 use lightning::ln::channelmanager::PaymentId;
 use lightning::ln::msgs::SocketAddress;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn unified_send_to_hrn() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);

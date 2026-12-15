@@ -653,7 +653,11 @@ async fn channel_full_cycle() {
 	.await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn channel_details_pending_htlcs() {
 	use ldk_node::{InboundHTLCStateDetails, OutboundHTLCStateDetails};
 
@@ -802,7 +806,11 @@ async fn channel_details_pending_htlcs() {
 	.expect("resolved HTLCs should disappear from channel details");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn channel_full_cycle_force_close() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -820,7 +828,11 @@ async fn channel_full_cycle_force_close() {
 	.await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn channel_full_cycle_force_close_trusted_no_reserve() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -847,7 +859,11 @@ async fn channel_full_cycle_force_close_trusted_no_reserve() {
 /// event for a trusted peer, so this close broadcast nothing and the funding output stayed unspent.
 /// Node B's on-chain wallet is empty, as a Blocknil wallet's usually is: the commitment goes out at
 /// its own fee rate (rust-lightning 0.3 broadcasts it when coin selection for the anchor child fails).
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn trusted_peer_gone_force_close_broadcasts_our_commitment() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -916,7 +932,11 @@ async fn trusted_peer_gone_force_close_broadcasts_our_commitment() {
 	assert!(back > push_sat - 5_000 && back < push_sat, "{back}");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn peer_removed_when_counterparty_force_closes_last_channel() {
 	// When we open a channel outbound, we persist the counterparty so the background
 	// reconnection task can reach them. If the counterparty then force-closes what turns out
@@ -966,7 +986,11 @@ async fn peer_removed_when_counterparty_force_closes_last_channel() {
 	);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn a_close_is_classified_for_a_channel_whose_facts_were_never_recorded() {
 	// A node upgraded from a version that did not record channel facts, or one whose report of a
 	// funding failed, has a live channel without facts on record. On start the node records the
@@ -1035,7 +1059,11 @@ async fn a_close_is_classified_for_a_channel_whose_facts_were_never_recorded() {
 	node_b.stop().unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn close_channel_to_pays_our_side_straight_to_a_script() {
 	// Blocknil patch: `close_channel_to` closes cooperatively with our side paid straight to a
 	// script outside this wallet, which works because channels no longer commit to a close script
@@ -1325,7 +1353,11 @@ impl SpikingElectrumProxy {
 /// `OutputSpendingFee`. Core's estimate spikes and is slow to come down while the mempool is
 /// empty; the sweep must pay what the mempool asks (the relay floor here), not the spike.
 #[cfg(feature = "chain-electrum")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn a_sweep_on_electrum_pays_the_mempool_rate_when_cores_estimate_has_spiked() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	// 50 sat/vB for 12 blocks, `OutputSpendingFee`'s target (and `ChannelFunding`'s; the anchor
@@ -1427,7 +1459,11 @@ async fn a_sweep_on_electrum_pays_the_mempool_rate_when_cores_estimate_has_spike
 	node_b.stop().unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn channel_full_cycle_0conf() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -1445,7 +1481,11 @@ async fn channel_full_cycle_0conf() {
 	.await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn channel_full_cycle_0reserve() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -1463,7 +1503,11 @@ async fn channel_full_cycle_0reserve() {
 	.await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn channel_full_cycle_0conf_0reserve() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -1481,7 +1525,11 @@ async fn channel_full_cycle_0conf_0reserve() {
 	.await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn one_channel_per_peer_refuses_a_second_inbound_channel() {
 	// Blocknil patch: a node with `one_channel_per_peer` refuses a channel from a peer that
 	// already has one with it; that peer grows its channel by splicing instead.
@@ -1543,7 +1591,11 @@ async fn one_channel_per_peer_refuses_a_second_inbound_channel() {
 // generates is withheld from LDK until its facts are on record, since nothing may broadcast a
 // transaction this node could not classify: the event is replayed. Every other report accompanies
 // a transaction already released, so its failure is logged and the event proceeds.
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn a_funding_is_withheld_until_its_facts_are_recorded() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -1725,7 +1777,11 @@ async fn a_claim_is_classified_after_its_record_graduated() {
 	node_b.stop().unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn channel_open_fails_when_funds_insufficient() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -1906,7 +1962,11 @@ async fn multi_hop_sending() {
 	assert!(nodes[0].forwarding_analytics().list_channel_stats(None).unwrap().stats.is_empty());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn forwarding_to_unannounced_channels() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -1969,7 +2029,11 @@ async fn forwarding_to_unannounced_channels() {
 	}
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn forwarding_fees_apply_to_channels_peers_open_to_us() {
 	// Blocknil patch: B's `forwarding_fees` set the fee of the channels its peers open to it, so a
 	// payment from A to C, both of whom opened their channel to B, passes B for nothing.
@@ -2033,7 +2097,11 @@ async fn forwarding_fees_apply_to_channels_peers_open_to_us() {
 	}
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn detailed_forwarded_payment_tracking() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -2348,7 +2416,11 @@ async fn locks_are_kept_across_restart_while_a_pending_funding_has_no_recorded_i
 	node_b.stop().unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn split_underpaid_bolt11_payment() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -2455,7 +2527,11 @@ async fn startup_syncs_lightning_wallet_esplora() {
 }
 
 #[cfg(feature = "chain-electrum")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn startup_syncs_lightning_wallet_electrum() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	do_test_startup_syncs_lightning_wallet(
@@ -2647,7 +2723,11 @@ async fn failed_start_winds_down_background_tasks() {
 // on the next `start`, leaving the node blind to confirmations and spends of, e.g., its funding
 // outputs. So here we assert the chain source replays its registrations across a `stop`/`start`
 // cycle.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 2,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn electrum_registrations_survive_chain_source_restart() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = TestChainSource::Electrum(&electrsd);
@@ -2696,7 +2776,11 @@ async fn electrum_registrations_survive_chain_source_restart() {
 	node_b.stop().unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn onchain_send_receive() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -2901,7 +2985,11 @@ async fn onchain_send_receive() {
 	assert_eq!(node_b_payments.len(), 5);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn reorged_onchain_payment_returns_to_unconfirmed() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -2973,7 +3061,11 @@ async fn reorged_onchain_payment_returns_to_unconfirmed() {
 	}
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn onchain_send_all_retains_reserve() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -3057,7 +3149,11 @@ async fn onchain_send_all_retains_reserve() {
 		.contains(&node_a.list_balances().spendable_onchain_balance_sats));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn wallet_transactions_lists_the_onchain_wallets_transactions() {
 	// Blocknil patch: `wallet_transactions` gives every transaction the on-chain wallet knows,
 	// received and sent, unconfirmed ones included.
@@ -3088,7 +3184,11 @@ async fn wallet_transactions_lists_the_onchain_wallets_transactions() {
 	node.stop().unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn onchain_wallet_recovery() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 
@@ -3239,7 +3339,11 @@ async fn onchain_wallet_force_full_scan_rediscovers_esplora_funds() {
 	);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn onchain_wallet_full_scan_stop_gap_recovers_far_esplora_and_electrum_funds() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	premine_blocks(&bitcoind.client, &electrsd.client).await;
@@ -3568,13 +3672,21 @@ async fn build_aborts_on_first_startup_bitcoind_tip_fetch_failure() {
 }
 
 #[cfg(all(feature = "chain-esplora", feature = "chain-electrum", feature = "chain-bitcoind"))]
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn test_rbf_via_mempool() {
 	run_rbf_test(false).await;
 }
 
 #[cfg(all(feature = "chain-esplora", feature = "chain-electrum", feature = "chain-bitcoind"))]
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn test_rbf_via_direct_block_insertion() {
 	run_rbf_test(true).await;
 }
@@ -3705,7 +3817,11 @@ async fn run_rbf_test(is_insert_block: bool) {
 	validate_balances!(0, true);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn sign_verify_msg() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let config = random_config();
@@ -3719,7 +3835,11 @@ async fn sign_verify_msg() {
 	assert!(node.verify_signature(msg, sig.as_str(), &pkey));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn connection_multi_listen() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -3734,7 +3854,11 @@ async fn connection_multi_listen() {
 	}
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn connection_restart_behavior() {
 	do_connection_restart_behavior(true).await;
 	do_connection_restart_behavior(false).await;
@@ -3799,7 +3923,11 @@ async fn do_connection_restart_behavior(persist: bool) {
 	}
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn disconnect_reports_failure_to_remove_peer() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -3826,7 +3954,11 @@ async fn disconnect_reports_failure_to_remove_peer() {
 	assert!(node_a.list_peers().is_empty());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn concurrent_connections_succeed() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -3853,7 +3985,11 @@ async fn concurrent_connections_succeed() {
 	}
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn splice_channel() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -4108,23 +4244,39 @@ async fn zero_conf_queued_splice_is_recorded_as_its_own_payment() {
 	node_b.stop().unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn splice_out_max() {
 	do_splice_out_max(false, None, false).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn splice_out_max_funder_with_fee_rate() {
 	// Also exercise the original channel funder, which must retain commitment fees and anchors.
 	do_splice_out_max(true, Some(FeeRate::from_sat_per_kwu(2_500)), false).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn rbf_splice_out_max() {
 	do_splice_out_max(false, None, true).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn rbf_splice_out_max_funder_with_fee_rate() {
 	do_splice_out_max(true, Some(FeeRate::from_sat_per_kwu(2_500)), true).await;
 }
@@ -4355,7 +4507,11 @@ async fn do_splice_out_max(is_funder: bool, fee_rate: Option<FeeRate>, bump_fee:
 	);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn splice_channel_with_fee_rate() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -4485,12 +4641,20 @@ fn assert_splice_pays_fee_rate<E: ElectrumApi>(
 	);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn rbf_splice_channel() {
 	run_rbf_splice_channel_test(false).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn rbf_splice_channel_original_candidate_confirms() {
 	run_rbf_splice_channel_test(true).await;
 }
@@ -4765,7 +4929,11 @@ async fn splice_in_with_change_reports_a_fee_into_the_anchor_reserve_as_insuffic
 	node_b.stop().unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn splice_in_fee_does_not_spend_anchor_reserve() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -4860,7 +5028,11 @@ async fn splice_in_fee_does_not_spend_anchor_reserve() {
 	node_b.stop().unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn splice_in_bump_fee_does_not_spend_anchor_reserve() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd_for_splice_rbf();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -4978,7 +5150,11 @@ async fn splice_in_bump_fee_does_not_spend_anchor_reserve() {
 	node_b.stop().unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn splice_out_bump_fee_does_not_spend_anchor_reserve() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd_for_splice_rbf();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -5120,18 +5296,30 @@ async fn splice_out_bump_fee_does_not_spend_anchor_reserve() {
 	node_b.stop().unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn splice_in_with_all_bump_fee_retains_anchor_reserve() {
 	let default_reserve_sats = AnchorChannelsConfig::default().per_channel_reserve_sats;
 	run_splice_in_with_all_bump_fee_test(Some(default_reserve_sats)).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn splice_in_with_all_bump_fee_retains_dust_limit_anchor_reserve() {
 	run_splice_in_with_all_bump_fee_test(Some(546)).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn splice_in_with_all_bump_fee_without_anchor_reserve() {
 	run_splice_in_with_all_bump_fee_test(None).await;
 }
@@ -5252,7 +5440,11 @@ async fn run_splice_in_with_all_bump_fee_test(per_channel_reserve_sats: Option<u
 /// little more than dust to spare, and then fee-bumps the splice to twice its feerate, after a new
 /// coin confirmed in the meantime. The first round's inputs cannot pay that fee, so the bump has to
 /// be rebuilt from all confirmed funds: the first round's inputs and the new coin.
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn splice_in_with_all_bump_fee_above_max_feerate_adds_new_coins() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd_for_splice_rbf();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -5414,7 +5606,11 @@ async fn splice_in_with_all_bump_fee_above_max_feerate_adds_new_coins() {
 /// little more than dust to spare, then fee-bumps the splice to its maximum feerate. Paid from the
 /// same inputs, the bump would leave less than dust to add to the channel, which LDK does not
 /// check for: the bump fails instead, and the pending splice confirms as it is.
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn splice_in_with_all_bump_fee_leaving_dust_fails() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd_for_splice_rbf();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -5526,7 +5722,11 @@ async fn splice_in_with_all_bump_fee_leaving_dust_fails() {
 	node_b.stop().unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn funding_payment_graduates_without_channel_ready() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -5580,7 +5780,11 @@ async fn funding_payment_graduates_without_channel_ready() {
 	node_b.stop().unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn splice_payment_reorged_to_unconfirmed() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -5661,7 +5865,11 @@ async fn splice_payment_reorged_to_unconfirmed() {
 	node_b.stop().unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn splice_in_rbf_joins_counterparty_splice() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -6700,7 +6908,11 @@ async fn splice_rounds_discarded_while_the_channel_is_listed_fail_at_close() {
 /// and one `SpliceNegotiationFailed` — carrying the reason and the splice-in's amount — reports
 /// it. The splice is not retried automatically; the application initiates a
 /// new one, which completes.
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn splice_failure_surfaced_after_disconnect_mid_negotiation() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -6804,7 +7016,11 @@ async fn splice_failure_surfaced_after_disconnect_mid_negotiation() {
 /// locks, including after a restart, when nothing else in memory recalls it.
 ///
 /// Blocknil patch: `ChannelDetails::pending_splice_txids`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn pending_splice_is_listed_until_it_locks_also_after_a_restart() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -6863,7 +7079,11 @@ async fn pending_splice_is_listed_until_it_locks_also_after_a_restart() {
 /// takes without change, it takes the larger coin and keeps the change.
 ///
 /// Blocknil patch.
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn splice_in_with_change_keeps_a_change_output_or_is_refused() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -7047,7 +7267,11 @@ fn splice_fee_sats<E: ElectrumApi>(electrsd: &E, tx: &bitcoin::Transaction) -> u
 /// restarts — is reported once, through the failure LDK itself persisted at shutdown and replays
 /// at startup: `PeerDisconnected`, with the output the splice-out would have paid. A further
 /// restart stays silent, and a new splice initiated by the application completes.
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn splice_loss_surfaced_after_restart() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -7148,7 +7372,11 @@ async fn splice_loss_surfaced_after_restart() {
 /// A splice-in of all available funds keeps the anchor reserve back as an output to this node's
 /// own wallet. Its failure is still reported as a splice-in, of the amount the contribution adds,
 /// not as a splice-out paying that reserve output.
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn splice_in_with_all_failure_reports_the_amount_added() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -7213,7 +7441,11 @@ async fn splice_in_with_all_failure_reports_the_amount_added() {
 /// dropped bump is replayed at startup and describes the splice the bump meant to replace. A new
 /// bump initiated by the application replaces the funding transaction, and once the negotiated
 /// splice carries the bump, further restarts stay silent.
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn splice_rbf_loss_surfaced_after_restart() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd_for_splice_rbf();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -7408,7 +7640,11 @@ async fn queued_splice_failure_surfaced_after_restart() {
 /// A splice confirmed while its node was offline keeps exactly one payment record, under the id
 /// recorded when the round was signed, across the restart, whether or not wallet sync had
 /// observed the transaction before the node stopped.
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn splice_payment_tracked_across_restart_before_lock() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -7512,7 +7748,11 @@ async fn splice_payment_tracked_across_restart_before_lock() {
 	node_b.stop().unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn simple_bolt12_send_receive() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -7783,7 +8023,11 @@ async fn simple_bolt12_send_receive() {
 	assert_eq!(node_a_payments.first().unwrap().amount_msat, Some(overpaid_amount));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn bolt12_send_with_quantity_records_total_amount() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -7910,7 +8154,11 @@ async fn paid_bolt12_invoice(
 /// Blocknil patch (blocknil/bitcoin-wallet#290): `Bolt12Payment::send_from_hrn` sends the BIP 353
 /// name the offer came from in the invoice request (`invreq_bip_353_name`, BOLT 12), for a fixed
 /// and a variable-amount offer (with the payer note it is given), and the plain sends still send none.
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn bolt12_send_from_hrn_carries_the_name() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -8022,7 +8270,11 @@ async fn bolt12_send_from_hrn_carries_the_name() {
 	node_b.stop().unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn async_payment() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -8154,7 +8406,11 @@ async fn async_payment() {
 	expect_payment_successful_event!(node_sender, payment_id, None);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn test_node_announcement_propagation() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -8252,7 +8508,11 @@ async fn test_node_announcement_propagation() {
 	assert_eq!(node_b_announcement_info.addresses, node_b_listening_addresses);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn generate_bip21_uri() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -8307,7 +8567,11 @@ async fn generate_bip21_uri() {
 	assert!(uni_payment.contains("lno="));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn unified_receive_rejects_msat_overflow() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -8404,7 +8668,11 @@ fn setup_two_nodes_with_failing_store_a(
 	(node_a, node_b)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn unified_send_receive_bip21_uri() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -9191,7 +9459,11 @@ async fn bolt12_lsps2_client_service_integration() {
 	}
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn facade_logging() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -9209,7 +9481,11 @@ async fn facade_logging() {
 	}
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn spontaneous_send_with_custom_preimage() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -9276,7 +9552,11 @@ async fn spontaneous_send_with_custom_preimage() {
 	}
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn live_node_apis_return_not_running_after_stop() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -9385,7 +9665,11 @@ async fn live_node_apis_return_not_running_after_stop() {
 	node_b.stop().unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn drop_in_async_context() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -11581,7 +11865,11 @@ async fn lsps2_short_offer_lifetime_refill_asks_once_and_jit_invoice_is_paid() {
 	assert_no_retry_or_failure();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn payment_persistence_after_restart() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -11920,7 +12208,11 @@ async fn fs_store_persistence_backwards_compatibility() {
 	node_new.stop().unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn onchain_fee_bump_rbf_twice_before_sync() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -11957,7 +12249,11 @@ async fn onchain_fee_bump_rbf_twice_before_sync() {
 	assert_eq!(node_b.payment(&payment_id).unwrap().unwrap().status, PaymentStatus::Succeeded);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn onchain_fee_bump_rbf() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -12101,7 +12397,11 @@ async fn onchain_fee_bump_rbf() {
 	assert_eq!(node_a_received_payment[0].status, PaymentStatus::Succeeded);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn onchain_fee_bump_rbf_respects_anchor_reserve() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -12150,7 +12450,11 @@ async fn onchain_fee_bump_rbf_respects_anchor_reserve() {
 	);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn open_channel_with_all_with_anchors() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -12259,7 +12563,11 @@ fn open_channel_variant(
 	}
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn open_channel_variants_reserve_funds_for_anchor_peers() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -12365,7 +12673,11 @@ async fn open_channel_variants_reserve_funds_for_anchor_peers() {
 	}
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn splice_in_with_all_balance() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -12635,7 +12947,11 @@ fn tx_fee_rate_sat_per_vb<E: ElectrumApi>(electrs: &E, txid: Txid) -> f64 {
 	(input_sats - output_sats) as f64 / (tx.weight().to_wu() as f64 / 4.0)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn open_channel_with_fee_rate_override() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -12705,7 +13021,11 @@ async fn open_channel_with_fee_rate_override() {
 	node_d.stop().unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn open_channel_fee_does_not_spend_anchor_reserve() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -12950,7 +13270,11 @@ async fn wallet_birthday_survives_restart_before_first_sync() {
 }
 
 /// Blocknil patch (ldk3-quiescence-276): `propose_quiescence` and `channel_quiescence`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn channel_quiescence_proposed_and_answered() {
 	use ldk_node::{ChannelQuiescence, NodeError, UserChannelId};
 
@@ -13112,7 +13436,11 @@ impl PaginatedKVStore for ManagerFailingStore {
 // refuses new connections, but keeps syncing the chain. Before it, a failed background processor
 // stopped every background task, chain sync included.
 #[cfg(feature = "chain-esplora")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn failed_background_processing_keeps_chain_sync_and_refuses_peers() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 
@@ -13177,7 +13505,11 @@ async fn failed_background_processing_keeps_chain_sync_and_refuses_peers() {
 
 // rust-lightning 0.3 refuses an invoice for another network before sending anything; ldk-node maps
 // that to `InvalidNetwork`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn an_invoice_for_another_network_is_refused() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let node = setup_node(&random_chain_source(&bitcoind, &electrsd), random_config());

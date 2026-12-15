@@ -97,7 +97,10 @@ proptest! {
 	#![proptest_config(proptest::test_runner::Config::with_cases(5))]
 	#[test]
 	fn reorg_test(reorg_depth in 1..=6usize, force_close in prop::bool::ANY) {
-		let rt = tokio::runtime::Builder::new_multi_thread()
+		// Fix (tests, blocknil/bitcoin-wallet#309): its nodes may sync over Electrum
+		// (`random_chain_source`), so the runtime is one that doesn't wait forever on a thread
+		// left parked by electrum-client's lost wake-up when it is dropped (common/no_wait_runtime.rs).
+		let rt = common::no_wait_runtime::runtime::Builder::new_multi_thread()
 			.enable_all()
 			.build()
 			.unwrap();
