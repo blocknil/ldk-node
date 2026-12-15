@@ -63,7 +63,11 @@ async fn wait_for(node: &TestNode, what: &str, want: impl Fn(&Event) -> bool) ->
 /// locked through a stop and start and through a later splice that locks (review B4). A record
 /// whose events were missed is read from the channel at start: one for the channel's funding is
 /// locked, one for a round the channel never had is removed.
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn a_fee_owed_follows_its_splice_and_is_read_from_the_channel_when_events_were_missed() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);

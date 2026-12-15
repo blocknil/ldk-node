@@ -10,6 +10,7 @@
 
 pub(crate) mod external_node;
 pub(crate) mod logging;
+pub(crate) mod no_wait_runtime;
 
 #[cfg(cln_test)]
 pub(crate) mod cln;

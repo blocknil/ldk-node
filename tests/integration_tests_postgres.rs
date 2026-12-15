@@ -12,7 +12,11 @@ mod common;
 use common::{configure_chain_source, drop_table, random_chain_source, test_connection_string};
 use ldk_node::{BuildError, Builder};
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 2,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn channel_full_cycle_with_postgres_store() {
 	drop_table("channel_cycle_a").await;
 	drop_table("channel_cycle_b").await;
@@ -74,7 +78,11 @@ async fn channel_full_cycle_with_postgres_store() {
 	drop_table("channel_cycle_b").await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 2,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn postgres_node_restart() {
 	drop_table("restart_test").await;
 
