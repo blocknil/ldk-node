@@ -886,6 +886,13 @@ impl HeldPayments {
 			.collect()
 	}
 
+	/// Blocknil patch (bitcoin-wallet #527), tests only: whether `peer` counts as connected for
+	/// `take_lost_forward`.
+	#[cfg(feature = "blip36-test-peer")]
+	pub(crate) fn test_counts_connected(&self, peer: &PublicKey) -> bool {
+		self.ledger.connected_since.lock().expect("lock").contains_key(peer)
+	}
+
 	/// bLIP-36 8/8: the intercept ids held right now for `payment_hash`, for the tests to read
 	/// their expiry.
 	#[cfg(feature = "blip36-test-peer")]

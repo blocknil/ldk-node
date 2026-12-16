@@ -5755,3 +5755,86 @@ async fn a_bid_from_the_previous_recommendation_is_taken_after_a_fee_update() {
 	assert_eq!(purchases.len(), 1, "{purchases:?}");
 	s.stop();
 }
+
+/// Records the peers its node told it connected.
+#[derive(Default)]
+struct ConnectedPeers(Mutex<Vec<bitcoin::secp256k1::PublicKey>>);
+
+impl ldk_node::AppMessageHandler for ConnectedPeers {
+	fn received(&self, _: bitcoin::secp256k1::PublicKey, _: String) {}
+	fn connected(&self, peer: bitcoin::secp256k1::PublicKey, _: bool) {
+		self.0.lock().unwrap().push(peer);
+	}
+	fn disconnected(&self, _: bitcoin::secp256k1::PublicKey) {}
+}
+
+/// Whether `node` lists `peer` as connected.
+fn lists_connected(node: &Node, peer: &bitcoin::secp256k1::PublicKey) -> bool {
+	node.list_peers().iter().any(|p| &p.node_id == peer && p.is_connected)
+}
+
+/// bitcoin-wallet #527: a connection whose handshake completes after `stop` began is refused, so
+/// the stopped node leaves no live connection behind, and its peer accepts the next start's.
+///
+/// The customer's connect is parked (a test hook) after its start check, the customer is
+/// stopped, then the connect goes on: its TCP connect and handshake finish after `stop`'s
+/// `disconnect_all_peers`, as LSP discovery's did in the gate. Before the fix the stopped node
+/// completed it and kept it up, answering pings; the provider then refused the restarted node's
+/// connection as a duplicate and opened its channel to the dead one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_connection_completing_after_stop_began_is_refused() {
+	let (_bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let provider = node(&electrsd, false);
+
+	// The customer: no LSP; told who connects, as an app is.
+	let connected = Arc::new(ConnectedPeers::default());
+	let mut sync_config = EsploraSyncConfig::default();
+	sync_config.background_sync_config = None;
+	let esplora_url = format!("http://{}", electrsd.esplora_url.as_ref().unwrap());
+	let config = random_config();
+	setup_builder!(builder, config.node_config);
+	builder.set_chain_source_esplora(esplora_url, Some(sync_config));
+	builder.set_app_message_handler(Arc::clone(&connected) as Arc<dyn ldk_node::AppMessageHandler>);
+	let customer = Arc::new(builder.build(config.node_entropy.into()).unwrap());
+	customer.start().unwrap();
+
+	let provider_id = provider.node_id();
+	let customer_id = customer.node_id();
+	let address = provider.listening_addresses().unwrap().first().unwrap().clone();
+
+	let hold = customer.blip36_test_hold_next_connect();
+	let connecting = {
+		let customer = Arc::clone(&customer);
+		let address = address.clone();
+		tokio::task::spawn_blocking(move || customer.connect(provider_id, address, false))
+	};
+	let parked = tokio::task::block_in_place(|| hold.wait_until_parked(Duration::from_secs(30)));
+	assert!(parked, "the customer's connect never reached the hold");
+
+	customer.stop().unwrap();
+	drop(hold);
+
+	let res = connecting.await.unwrap();
+	assert!(res.is_err(), "a connect completing after stop began succeeded: {:?}", res);
+	until_within("the provider to drop the stopped customer", Duration::from_secs(10), || {
+		!lists_connected(&provider, &customer_id)
+	})
+	.await;
+	// Refused before the handler's side effects: nothing on the customer counted it connected.
+	assert!(!customer.blip36_test_held_payments_count_connected(&provider_id));
+	assert!(connected.0.lock().unwrap().is_empty(), "the app was told the provider connected");
+
+	// The next start connects, once.
+	customer.start().unwrap();
+	tokio::task::block_in_place(|| customer.connect(provider_id, address, false)).unwrap();
+	until("the provider to list the restarted customer", || {
+		lists_connected(&provider, &customer_id)
+	})
+	.await;
+	let entries = provider.list_peers().into_iter().filter(|p| p.node_id == customer_id).count();
+	assert_eq!(entries, 1);
+	assert_eq!(*connected.0.lock().unwrap(), vec![provider_id]);
+
+	customer.stop().unwrap();
+	provider.stop().unwrap();
+}

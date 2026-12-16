@@ -145,12 +145,15 @@ use config::{
 	ChannelConfig, Config, LNURL_AUTH_TIMEOUT_SECS, NODE_ANN_BCAST_INTERVAL,
 	PEER_RECONNECTION_INTERVAL, RGS_SYNC_INTERVAL,
 };
-use connection::ConnectionManager;
+use connection::{ConnectionGate, ConnectionManager};
 pub use error::Error as NodeError;
 use error::Error;
 pub use event::{Event, SpliceFailureReason, SpliceOutput, SpliceParameters};
 use event::{EventHandler, EventQueue};
 // Blocknil patch: see `FundingInputSigner`.
+/// Blocknil patch (bitcoin-wallet #527): test only (`blip36-test-peer`).
+#[cfg(feature = "blip36-test-peer")]
+pub use connection::TestConnectHoldGuard;
 use fee_estimator::{
 	max_funding_feerate, rbf_splice_feerates, ConfirmationTarget, FeeEstimator, OnchainFeeEstimator,
 };
@@ -301,6 +304,8 @@ pub struct Node {
 	onion_messenger: Arc<OnionMessenger>,
 	offers_message_handler: Arc<NodeOffersMessageHandler>,
 	connection_manager: Arc<ConnectionManager<Arc<Logger>>>,
+	/// Blocknil patch (bitcoin-wallet #527): see [`ConnectionGate`].
+	connection_gate: Arc<ConnectionGate>,
 	keys_manager: Arc<KeysManager>,
 	network_graph: Arc<Graph>,
 	gossip_source: Arc<GossipSource>,
@@ -582,6 +587,12 @@ impl Node {
 				self.stop_sender.subscribe(),
 			);
 		}
+
+		// Blocknil patch (bitcoin-wallet #527): connections complete from here on, not earlier: a
+		// `Node::connect` parked across a stop and this start must not complete during the chain
+		// sync above, before `apply_zero_conf_splice_depths` and `allow_underpaying` are in
+		// effect and the wallets are synced. Closed again first thing in `shutdown`.
+		self.connection_gate.open();
 
 		if let Some(listening_addresses) = &self.config.listening_addresses {
 			// Setup networking
@@ -1230,6 +1241,14 @@ impl Node {
 	/// some of the background tasks below were never spawned and the shutdown signals accordingly
 	/// find no receivers.
 	fn shutdown(&self) -> Result<(), Error> {
+		// Blocknil patch (bitcoin-wallet #527): refuse every handshake that completes from now on,
+		// before `disconnect_all_peers` below. LDK completes a handshake (`peer_connected`) under
+		// its peers' read lock, and `disconnect_all_peers` takes the write lock: a handshake that
+		// completed before this is in the peers it drains, one that completes after it sees the
+		// gate closed and is refused. In the other order a connection could complete between the
+		// two and stay up on the stopped node (see `ConnectionGate`).
+		self.connection_gate.close();
+
 		// Prevent blocking Electrum syncs from making any further callbacks before persistence
 		// tasks stop accepting work.
 		self.chain_source.begin_shutdown();
@@ -4134,6 +4153,18 @@ impl Node {
 /// `blip36-test-peer` feature, which no release build has.
 #[cfg(feature = "blip36-test-peer")]
 impl Node {
+	/// bitcoin-wallet #527: parks this node's next outbound connection attempt, after its start
+	/// check, until the returned guard is dropped. A test hook, one-shot.
+	pub fn blip36_test_hold_next_connect(&self) -> connection::TestConnectHoldGuard {
+		self.connection_manager.test_hold_next_connect()
+	}
+
+	/// bitcoin-wallet #527: whether `peer` counts as connected for held payments' lost-forward
+	/// match.
+	pub fn blip36_test_held_payments_count_connected(&self, peer: &PublicKey) -> bool {
+		self.held_payments.test_counts_connected(peer)
+	}
+
 	/// Whether `peer` is connected and its `init` set bLIP-36's bit (560 or 561).
 	pub fn blip36_test_peer_supports_on_the_fly(&self, peer: &PublicKey) -> bool {
 		self.on_the_fly.connection(peer).is_some()
