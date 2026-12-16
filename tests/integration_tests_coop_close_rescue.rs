@@ -9,7 +9,7 @@
 //! last resort's own guards (F3, F4). Run with
 //! `--features unsafe_coop_close_last_resort,blip36-test-peer`.
 //!
-//! CHECKPOINT (2026-12-16, after the security and deep reviews): the methods are
+//! CHECKPOINT (2026-12-16, after the checkpoint review): the methods are
 //! `unimplemented!`; every test fails on them.
 
 #![cfg(all(feature = "unsafe_coop_close_last_resort", feature = "blip36-test-peer"))]
@@ -367,4 +367,115 @@ async fn the_last_resort_fires_again_after_a_restart_before_the_monitor_persiste
 	);
 	common::wait_for_tx(&electrsd.client, facts.commitment_txid).await;
 	node_a.stop().unwrap();
+}
+
+/// The txid of a transaction in bitcoind's mempool spending an output of `parent`, if any.
+fn mempool_child(bitcoind: &electrsd::corepc_node::Node, parent: &Txid) -> Option<Txid> {
+	let mempool = bitcoind.client.call::<serde_json::Value>("getrawmempool", &[]).unwrap();
+	mempool.as_array().unwrap().iter().find_map(|txid| {
+		let txid: Txid = txid.as_str().unwrap().parse().unwrap();
+		let tx = bitcoind
+			.client
+			.call::<serde_json::Value>(
+				"getrawtransaction",
+				&[serde_json::json!(txid.to_string()), serde_json::json!(true)],
+			)
+			.unwrap();
+		tx["vin"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|input| input["txid"].as_str() == Some(&parent.to_string()))
+			.then_some(txid)
+	})
+}
+
+/// B5 (checkpoint review), the late cooperative close: the last resort fired (the commitment and
+/// its anchor child in the mempool), then the closing transaction, which the drop hook kept from
+/// the network, is mined over them. Six blocks later the monitor holds no claim, no further bump
+/// goes out, and the node wallet has its coins back: its side of the close, none spent on the
+/// evicted child, nothing left pending.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_closing_tx_mined_after_the_fire_ends_the_claim_and_restores_the_wallet() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+	let (config_a, node_a, config_b, node_b, channel_id, _funding) =
+		pair_with_channel(&chain_source, &bitcoind, &electrsd).await;
+	drop_closing_broadcasts(&[&config_a, &config_b]);
+	let user_channel_id = node_a.list_channels()[0].user_channel_id;
+	node_a.close_channel(&user_channel_id, node_b.node_id()).unwrap();
+	expect_event!(node_a, ChannelClosed);
+	expect_event!(node_b, ChannelClosed);
+	let closing = node_a.cooperative_closing_txs().unwrap()[0].tx.clone();
+	node_a.sync_wallets().unwrap();
+	let before = node_a.list_balances();
+
+	let facts = node_a.cooperative_close_commitment(&channel_id).unwrap();
+	assert_eq!(
+		node_a.unsafe_broadcast_holder_commitment_of_closed_channel(
+			&channel_id,
+			node_b.node_id(),
+			&facts
+		),
+		Ok(LastResortFired::Broadcast(facts.commitment_txid))
+	);
+	common::wait_for_tx(&electrsd.client, facts.commitment_txid).await;
+	let mut child = None;
+	for _ in 0..60 {
+		child = mempool_child(&bitcoind, &facts.commitment_txid);
+		if child.is_some() {
+			break;
+		}
+		tokio::time::sleep(Duration::from_millis(500)).await;
+	}
+	let child = child.expect("the anchor child went out with the commitment");
+
+	// The closing transaction in a block of its own, over the commitment and its child.
+	let address = bitcoind.client.new_address().unwrap();
+	bitcoind
+		.client
+		.call::<serde_json::Value>(
+			"generateblock",
+			&[
+				serde_json::json!(address.to_string()),
+				serde_json::json!([bitcoin::consensus::encode::serialize_hex(&closing)]),
+			],
+		)
+		.unwrap();
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 5).await;
+	node_a.sync_wallets().unwrap();
+	assert!(!in_mempool_or_chain(&electrsd, &facts.commitment_txid), "the commitment is gone");
+	assert!(!in_mempool_or_chain(&electrsd, &child), "the child is gone");
+
+	// No claim left, and no bump after it.
+	let after = node_a.list_balances();
+	assert!(after.lightning_balances.is_empty(), "{:?}", after.lightning_balances);
+	assert!(
+		after.pending_balances_from_channel_closures.is_empty(),
+		"{:?}",
+		after.pending_balances_from_channel_closures
+	);
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 3).await;
+	tokio::time::sleep(Duration::from_secs(3)).await;
+	assert_eq!(
+		bitcoind.client.call::<serde_json::Value>("getrawmempool", &[]).unwrap(),
+		serde_json::json!([]),
+		"something was broadcast after the close confirmed"
+	);
+
+	// The wallet: its side of a 200,000 sat channel with 50,000 pushed, less the close's fee, and
+	// nothing spent on the evicted child nor left pending.
+	node_a.sync_wallets().unwrap();
+	let after = node_a.list_balances();
+	assert!(
+		after.total_onchain_balance_sats >= before.total_onchain_balance_sats + 140_000,
+		"{before:?} -> {after:?}"
+	);
+	assert_eq!(
+		after.spendable_onchain_balance_sats + after.total_anchor_channels_reserve_sats,
+		after.total_onchain_balance_sats,
+		"a coin is still pending: {after:?}"
+	);
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
 }

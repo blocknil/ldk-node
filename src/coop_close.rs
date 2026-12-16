@@ -46,13 +46,24 @@
 //!   at the next block (`chainmonitor.rs:578-580`), so the caller marks its record first and calls
 //!   again at every tick while the funding output is unspent: an `AlreadyBroadcast` from the
 //!   monitor, after every other check passed, is [`LastResortFired::AlreadyBroadcast`].
+//! - **F3's package (checkpoint review, B3).** The commitment is signed at `AnchorChannelFee`
+//!   (1008 blocks), the close was agreed at `ChannelCloseMinimum` (144): in the fee spike the last
+//!   resort exists for, the commitment alone is under the mempool's floor, and it conflicts with
+//!   the closing transaction it replaces. F3 notes the fired commitment's txid
+//!   ([`FiredCommitments`], in memory, noted again at every re-fire), and the broadcaster sends
+//!   the batch the anchor bump hands it, that commitment and one child spending it, as a 1p1c
+//!   package through F2's direct path ([`batch_route`]): `submitpackage` or `POST /txs/package`,
+//!   which can package-RBF a closing transaction still in a mempool. Every other batch goes as
+//!   before. Electrum has no package call: there the two go one by one, and a commitment under
+//!   the floor is refused (an open point, bitcoin-wallet `docs/coop-close-rescue.md` §9).
 //!
 //! F3 and F4 are compiled only with the `unsafe_coop_close_last_resort` feature, and
 //! bitcoin-wallet's CI checks that `coop_close_rescue` is their only caller.
 //!
-//! CHECKPOINT (2026-12-16, after the security and deep reviews): the types and the tests are
-//! written; the methods are not.
+//! CHECKPOINT (2026-12-16, after the checkpoint review): the types and the tests are written;
+//! the methods are not.
 
+use std::collections::HashSet;
 use std::sync::Mutex;
 
 use bitcoin::secp256k1::PublicKey;
@@ -116,6 +127,47 @@ impl JournalWrites {
 		let _ = store;
 		unimplemented!("bitcoin-wallet #526: written after the checkpoint's review")
 	}
+}
+
+/// The commitments F3 fired this run (B3): their anchor bump's batch goes as a package.
+#[derive(Default)]
+pub(crate) struct FiredCommitments {
+	txids: Mutex<HashSet<Txid>>,
+}
+
+impl FiredCommitments {
+	/// Noted by F3 at each fire and re-fire, before the monitor is asked.
+	pub(crate) fn note(&self, commitment_txid: Txid) {
+		let _ = (commitment_txid, &self.txids);
+		unimplemented!("bitcoin-wallet #526: written after the checkpoint's review")
+	}
+}
+
+/// How the broadcaster sends a batch rust-lightning hands it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BatchRoute {
+	/// A fired commitment and its one child: a 1p1c package through F2's direct path.
+	LastResortPackage,
+	/// Anything else: as the broadcaster always has.
+	AsBefore,
+}
+
+/// B3: [`BatchRoute::LastResortPackage`] for exactly two transactions, in either order (the
+/// broadcaster re-sorts), one a commitment in `fired` and the other spending one of its outputs;
+/// [`BatchRoute::AsBefore`] for anything else, a fired commitment alone included.
+pub(crate) fn batch_route(batch: &[&Transaction], fired: &HashSet<Txid>) -> BatchRoute {
+	let _ = (batch, fired);
+	unimplemented!("bitcoin-wallet #526: written after the checkpoint's review")
+}
+
+/// Q1 (bitcoin-wallet design note §9.1): what the anchor bump of a fired commitment may spend, the
+/// spendable on-chain balance above the reserve live anchor channels keep
+/// (`total_anchor_channels_reserve_sats`). The wallet passes in what the bump of each fired
+/// commitment's batch may select ([`batch_route`]); a bump that would need more is not made, and
+/// the wallet's rescue raises `ReserveShort`.
+pub(crate) fn last_resort_bump_budget(spendable_sats: u64, live_channels_reserve_sats: u64) -> u64 {
+	let _ = (spendable_sats, live_channels_reserve_sats);
+	unimplemented!("bitcoin-wallet #526: written after the checkpoint's review")
 }
 
 /// What [`Node::unsafe_broadcast_holder_commitment_of_closed_channel`] did.
@@ -361,5 +413,67 @@ mod tests {
 		journal.flush(&*inner).await;
 		let stored = KVStore::read(&*inner, COOPERATIVE_CLOSING_TXS_NAMESPACE, "", &key);
 		assert_eq!(stored.await.unwrap(), vec![0xee]);
+	}
+
+	/// A transaction spending `(txid, vout)`, or nothing (`None`).
+	fn spending(previous: Option<(Txid, u32)>, n: u8) -> Transaction {
+		Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: bitcoin::absolute::LockTime::ZERO,
+			input: vec![bitcoin::TxIn {
+				previous_output: match previous {
+					Some((txid, vout)) => bitcoin::OutPoint { txid, vout },
+					None => bitcoin::OutPoint { txid: Txid::from_byte_array([n; 32]), vout: 0 },
+				},
+				..Default::default()
+			}],
+			output: vec![bitcoin::TxOut {
+				value: bitcoin::Amount::from_sat(330),
+				script_pubkey: bitcoin::ScriptBuf::new(),
+			}],
+		}
+	}
+
+	/// B3: only a fired commitment and its one child go as a package, in either order.
+	#[test]
+	fn only_a_fired_commitment_and_its_child_go_as_a_package() {
+		let commitment = spending(None, 1);
+		let child = spending(Some((commitment.compute_txid(), 0)), 2);
+		let stranger = spending(None, 3);
+		let fired: HashSet<Txid> = [commitment.compute_txid()].into();
+		let none = HashSet::new();
+		assert_eq!(batch_route(&[&commitment, &child], &fired), BatchRoute::LastResortPackage);
+		assert_eq!(batch_route(&[&child, &commitment], &fired), BatchRoute::LastResortPackage);
+		assert_eq!(batch_route(&[&commitment, &child], &none), BatchRoute::AsBefore, "not fired");
+		assert_eq!(batch_route(&[&commitment], &fired), BatchRoute::AsBefore, "no child yet");
+		assert_eq!(batch_route(&[&commitment, &stranger], &fired), BatchRoute::AsBefore);
+		assert_eq!(
+			batch_route(&[&commitment, &child, &stranger], &fired),
+			BatchRoute::AsBefore,
+			"not 1p1c"
+		);
+		let grandchild = spending(Some((child.compute_txid(), 0)), 4);
+		assert_eq!(batch_route(&[&child, &grandchild], &fired), BatchRoute::AsBefore);
+	}
+
+	/// N7 (§9.1): a fired commitment's bump never takes the reserve live channels keep.
+	#[test]
+	fn a_last_resort_bump_never_spends_the_live_channels_reserve() {
+		assert_eq!(last_resort_bump_budget(100_000, 30_000), 70_000);
+		assert_eq!(last_resort_bump_budget(30_000, 30_000), 0);
+		assert_eq!(last_resort_bump_budget(20_000, 30_000), 0, "short: nothing, not the reserve");
+		assert_eq!(last_resort_bump_budget(20_000, 0), 20_000, "no live channel: all of it");
+	}
+
+	#[test]
+	fn a_noted_commitment_is_routed_as_a_package() {
+		let commitment = spending(None, 5);
+		let child = spending(Some((commitment.compute_txid(), 1)), 6);
+		let fired = FiredCommitments::default();
+		fired.note(commitment.compute_txid());
+		fired.note(commitment.compute_txid());
+		let txids = fired.txids.lock().unwrap().clone();
+		assert_eq!(txids.len(), 1, "a re-fire notes it once");
+		assert_eq!(batch_route(&[&commitment, &child], &txids), BatchRoute::LastResortPackage);
 	}
 }
