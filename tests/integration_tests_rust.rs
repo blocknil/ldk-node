@@ -32,11 +32,11 @@ use common::{
 	generate_blocks_and_wait, generate_listening_addresses, invalidate_blocks, open_channel,
 	open_channel_no_wait, open_channel_push_amt, open_channel_with_all, pause_electrs,
 	premine_and_distribute_funds, premine_blocks, prepare_rbf, random_chain_source, random_config,
-	setup_bitcoind_and_electrsd, setup_bitcoind_and_electrsd_for_splice_rbf, setup_builder,
-	setup_node, setup_node_with_store, setup_two_nodes, splice_in_with_all, sync_wallets_from_now,
-	wait_for_block, wait_for_channel_ready_to_send, wait_for_outpoint_spend, wait_for_tx,
-	InMemoryStore, NodePaymentExt, TestChainSource, TestConfig, TestNode, TestStoreType,
-	TestSyncStore,
+	run_with_bounded_shutdown, setup_bitcoind_and_electrsd,
+	setup_bitcoind_and_electrsd_for_splice_rbf, setup_builder, setup_node, setup_node_with_store,
+	setup_two_nodes, splice_in_with_all, sync_wallets_from_now, wait_for_block,
+	wait_for_channel_ready_to_send, wait_for_outpoint_spend, wait_for_tx, InMemoryStore,
+	NodePaymentExt, TestChainSource, TestConfig, TestNode, TestStoreType, TestSyncStore,
 };
 use electrsd::corepc_node::Node as BitcoinD;
 use electrsd::electrum_client::ElectrumApi;
@@ -1325,9 +1325,21 @@ impl SpikingElectrumProxy {
 /// as the server relays them, and LDK's sweeper spends a force-closed channel's outputs at
 /// `OutputSpendingFee`. Core's estimate spikes and is slow to come down while the mempool is
 /// empty; the sweep must pay what the mempool asks (the relay floor here), not the spike.
+///
+/// Its runtime's shutdown is bounded: both nodes run on Electrum here, and an Electrum call stuck
+/// by electrum-client's lost wake-up (bitcoin-wallet #309) hung this test after its body had
+/// passed, in the fork gates of 2026-11-27, 2026-12-11 and 2026-12-14 (#528).
 #[cfg(feature = "chain-electrum")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn a_sweep_on_electrum_pays_the_mempool_rate_when_cores_estimate_has_spiked() {
+#[test]
+fn a_sweep_on_electrum_pays_the_mempool_rate_when_cores_estimate_has_spiked() {
+	run_with_bounded_shutdown(
+		1,
+		sweep_on_electrum_at_the_mempool_rate_when_cores_estimate_has_spiked(),
+	);
+}
+
+#[cfg(feature = "chain-electrum")]
+async fn sweep_on_electrum_at_the_mempool_rate_when_cores_estimate_has_spiked() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	// 50 sat/vB for 12 blocks, `OutputSpendingFee`'s target (and `ChannelFunding`'s; the anchor
 	// channel's own targets keep the server's answer, so the peers agree on its commitment fee).

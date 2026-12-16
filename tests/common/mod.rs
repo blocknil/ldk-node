@@ -1161,6 +1161,46 @@ pub(crate) async fn premine_and_distribute_funds<E: ElectrumApi>(
 	generate_blocks_and_wait(bitcoind, electrs, 1).await;
 }
 
+/// How long [`run_with_bounded_shutdown`] gives a test's runtime to shut down. Its blocking tasks
+/// are the nodes' chain calls, each bounded by its client: an Electrum request gives up after 10 s
+/// a try, with 3 retries, and a fee update makes at most three requests, so 120 s at worst.
+pub(crate) const RUNTIME_SHUTDOWN_BOUND: Duration = Duration::from_secs(180);
+
+/// Runs `test` as `#[tokio::test(flavor = "multi_thread", worker_threads = ...)]` would, but fails
+/// the test if its runtime can't shut down within [`RUNTIME_SHUTDOWN_BOUND`] instead of hanging
+/// (bitcoin-wallet #528).
+///
+/// Dropping a runtime waits for every blocking task, with no limit. electrum-client 0.25.2 can
+/// leave a call parked for good on its internal channel, with no reader left to wake it
+/// (bitcoin-wallet #309, its lost wake-up). The node's own timeout ends the future that awaited
+/// the call, not the call, so a test can pass its body and then hang in the runtime's drop at 0%
+/// CPU until the suite's limit. The runtime is dropped on another thread, so a stuck call fails
+/// the test, and its thread is left behind until the process exits. A panic in `test` is
+/// re-raised after the same bounded shutdown.
+pub(crate) fn run_with_bounded_shutdown<F: Future<Output = ()>>(worker_threads: usize, test: F) {
+	let runtime = tokio::runtime::Builder::new_multi_thread()
+		.worker_threads(worker_threads)
+		.enable_all()
+		.build()
+		.unwrap();
+	let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(test)));
+	let (shut_down_sender, shut_down) = std::sync::mpsc::channel();
+	std::thread::spawn(move || {
+		drop(runtime);
+		let _ = shut_down_sender.send(());
+	});
+	let shut_down = shut_down.recv_timeout(RUNTIME_SHUTDOWN_BOUND).is_ok();
+	if let Err(panic) = outcome {
+		std::panic::resume_unwind(panic);
+	}
+	assert!(
+		shut_down,
+		"the test's runtime didn't shut down within {:?}: a blocking task is stuck, most likely an \
+		 electrum-client call parked by its lost wake-up (bitcoin-wallet #309)",
+		RUNTIME_SHUTDOWN_BOUND,
+	);
+}
+
 /// Syncs `node`'s wallets with at least everything the chain had when this is called: every block
 /// mined and every transaction sent before it (bitcoin-wallet #529).
 ///
