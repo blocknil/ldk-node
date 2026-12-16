@@ -317,6 +317,8 @@ pub struct Node {
 	forwarded_payment_aggregation_retention_secs: u64,
 	lnurl_auth: Arc<LnurlAuth>,
 	is_running: Arc<RwLock<bool>>,
+	/// Blocknil patch (bitcoin-wallet #526): F2's wallet budgets, by claim (see `coop_close`).
+	cpfp_budgets: Arc<coop_close::CpfpBudgets>,
 	node_metrics: Arc<PersistedNodeMetrics>,
 	om_mailbox: Option<Arc<OnionMessageMailbox>>,
 	async_payments_role: Option<AsyncPaymentsRole>,

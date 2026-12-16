@@ -28,7 +28,7 @@ use crate::fee_estimator::{
 	ConfirmationTarget, OnchainFeeEstimator,
 };
 use crate::io::utils::update_and_persist_node_metrics;
-use crate::logger::{log_bytes, log_debug, log_error, log_trace, log_warn, LdkLogger, Logger};
+use crate::logger::{log_bytes, log_debug, log_error, log_info, log_trace, log_warn, LdkLogger, Logger};
 use crate::mempool_fee::capped_by_mempool;
 use crate::payment::NodeOffersMessageHandler;
 use crate::tx_broadcaster::SortedTransactions;
@@ -506,7 +506,8 @@ impl EsploraChainSource {
 	pub(crate) async fn process_transaction_broadcast(&self, txs: SortedTransactions) {
 		let all_txs_are_v3 = txs.iter().all(|tx| tx.version == Version::non_standard(3));
 		match txs.len() {
-			2.. if all_txs_are_v3 => {
+			// Blocknil patch (bitcoin-wallet #526): or a batch `coop_close::batch_route` marks.
+			2.. if all_txs_are_v3 || txs.as_package() => {
 				let txids: Vec<_> = txs.iter().map(|tx| tx.compute_txid()).collect();
 				let timeout_fut = tokio::time::timeout(
 					Duration::from_secs(self.sync_config.timeouts_config.tx_broadcast_timeout_secs),
@@ -530,35 +531,46 @@ impl EsploraChainSource {
 								self.log_broadcast_error(format!("{:?}", result), &txids, &txs);
 							}
 						},
+						// Blocknil patch (bitcoin-wallet #526): an Esplora without `/txs/package`
+						// (older electrs) still gets a marked package's transactions one by one,
+						// parent first. Its child then relays as long as the parent does alone
+						// (a closing transaction or commitment that pays the minimum relay fee).
+						Err(esplora_client::Error::HttpResponse { status: 404, ref message })
+							if !all_txs_are_v3 =>
+						{
+							log_info!(
+								self.logger,
+								"The Esplora server has no package endpoint ({}): broadcasting {:?} one by one",
+								message,
+								txids
+							);
+							self.broadcast_each(&txs).await;
+						},
 						Err(e) => self.log_http_error(e, &txids, &txs),
 					},
 					Err(e) => self.log_broadcast_error(e, &txids, &txs),
 				}
 			},
-			_ => {
-				for tx in txs.iter() {
-					let txid = tx.compute_txid();
-					let timeout_fut = tokio::time::timeout(
-						Duration::from_secs(
-							self.sync_config.timeouts_config.tx_broadcast_timeout_secs,
-						),
-						self.esplora_client.broadcast(tx),
-					);
-					match timeout_fut.await {
-						Ok(res) => match res {
-							Ok(()) => {
-								log_trace!(
-									self.logger,
-									"Successfully broadcast transaction {}",
-									txid
-								);
-							},
-							Err(e) => self.log_http_error(e, &[txid], &txs),
-						},
-						Err(e) => self.log_broadcast_error(e, &[txid], &txs),
-					}
-				}
-			},
+			_ => self.broadcast_each(&txs).await,
+		}
+	}
+
+	async fn broadcast_each(&self, txs: &SortedTransactions) {
+		for tx in txs.iter() {
+			let txid = tx.compute_txid();
+			let timeout_fut = tokio::time::timeout(
+				Duration::from_secs(self.sync_config.timeouts_config.tx_broadcast_timeout_secs),
+				self.esplora_client.broadcast(tx),
+			);
+			match timeout_fut.await {
+				Ok(res) => match res {
+					Ok(()) => {
+						log_trace!(self.logger, "Successfully broadcast transaction {}", txid);
+					},
+					Err(e) => self.log_http_error(e, &[txid], txs),
+				},
+				Err(e) => self.log_broadcast_error(e, &[txid], txs),
+			}
 		}
 	}
 }

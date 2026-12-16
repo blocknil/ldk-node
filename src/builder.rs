@@ -1814,7 +1814,8 @@ fn build_with_store_internal(
 		}
 	}
 
-	let tx_broadcaster = Arc::new(TransactionBroadcaster::new(Arc::clone(&logger)));
+	let tx_broadcaster =
+		Arc::new(TransactionBroadcaster::new(Arc::clone(&logger), &config.storage_dir_path));
 	let fee_estimator = Arc::new(OnchainFeeEstimator::new());
 
 	let kv_store_ref = Arc::clone(&kv_store);
@@ -3083,6 +3084,7 @@ fn build_with_store_internal(
 		forwarded_payment_aggregation_retention_secs,
 		lnurl_auth,
 		is_running,
+		cpfp_budgets: Arc::new(crate::coop_close::CpfpBudgets::default()),
 		node_metrics,
 		om_mailbox,
 		async_payments_role,
