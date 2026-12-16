@@ -34,9 +34,9 @@ use common::{
 	premine_and_distribute_funds, premine_blocks, prepare_rbf, random_chain_source, random_config,
 	run_with_bounded_shutdown, setup_bitcoind_and_electrsd,
 	setup_bitcoind_and_electrsd_for_splice_rbf, setup_builder, setup_node, setup_node_with_store,
-	setup_two_nodes, splice_in_with_all, sync_wallets_from_now, wait_for_block,
-	wait_for_channel_ready_to_send, wait_for_outpoint_spend, wait_for_tx, InMemoryStore,
-	NodePaymentExt, TestChainSource, TestConfig, TestNode, TestStoreType, TestSyncStore,
+	setup_two_nodes, splice_in_with_all, wait_for_block, wait_for_channel_ready_to_send,
+	wait_for_outpoint_spend, wait_for_tx, InMemoryStore, NodePaymentExt, TestChainSource,
+	TestConfig, TestNode, TestStoreType, TestSyncStore,
 };
 use electrsd::corepc_node::Node as BitcoinD;
 use electrsd::electrum_client::ElectrumApi;
@@ -1148,7 +1148,7 @@ async fn a_sweep_confirmed_while_down_is_classified_for_a_channel_whose_facts_we
 		Amount::from_sat(5_000_000),
 	)
 	.await;
-	sync_wallets_from_now(&node_a);
+	node_a.sync_wallets().unwrap();
 
 	let funding_txo = open_channel(&node_a, &node_b, 4_000_000, false, &electrsd).await;
 	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
@@ -1630,8 +1630,8 @@ async fn a_claim_is_classified_after_its_record_graduated() {
 		Amount::from_sat(2_125_000),
 	)
 	.await;
-	sync_wallets_from_now(&node_a);
-	sync_wallets_from_now(&node_b);
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
 
 	let funding_txo = open_channel(&node_a, &node_b, 1_000_000, false, &electrsd).await;
 	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
@@ -3638,7 +3638,7 @@ async fn run_rbf_test(is_insert_block: bool) {
 		($expected_balance_sat:expr, $is_spendable:expr) => {
 			let spend_balance = if $is_spendable { $expected_balance_sat } else { 0 };
 			for node in &nodes {
-				sync_wallets_from_now(node);
+				node.sync_wallets().unwrap();
 				let balances = node.list_balances();
 				assert_eq!(balances.spendable_onchain_balance_sats, spend_balance);
 				assert_eq!(balances.total_onchain_balance_sats, $expected_balance_sat);
