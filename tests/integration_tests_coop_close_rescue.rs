@@ -1,0 +1,532 @@
+// This file is Copyright its original authors, visible in version control history.
+//
+// This file is licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+// http://www.apache.org/licenses/LICENSE-2.0> or the MIT license <LICENSE-MIT or
+// http://opensource.org/licenses/MIT>, at your option. You may not use this file except in
+// accordance with one or both of these licenses.
+
+//! Blocknil patch (LDK API, bitcoin-wallet #526): the cooperative closing transaction as the
+//! monitor holds it, its CPFP (F2), and the last resort's own guards (F3, F4). Run with
+//! `--features unsafe_coop_close_last_resort,blip36-test-peer`.
+//!
+//! CHECKPOINT (2026-12-16, monitor TLV design): the methods are `unimplemented!`; every test
+//! fails on them.
+
+#![cfg(all(feature = "unsafe_coop_close_last_resort", feature = "blip36-test-peer"))]
+
+mod common;
+
+use std::path::Path;
+use std::time::Duration;
+
+use bitcoin::hashes::Hash;
+use bitcoin::{Amount, OutPoint, Txid};
+use common::{
+	expect_channel_ready_event, expect_event, expect_payment_received_event,
+	expect_payment_successful_event, generate_blocks_and_wait, open_channel_push_amt,
+	premine_and_distribute_funds, random_chain_source, random_config, setup_bitcoind_and_electrsd,
+	setup_node, TestChainSource, TestConfig, TestNode, TestStoreType,
+};
+use electrsd::electrum_client::ElectrumApi;
+use electrsd::ElectrsD;
+use ldk_node::coop_close::{
+	CooperativeCloseCommitment, CooperativeCloseRefusal, CpfpOutcome, LastResortFired,
+	LastResortRefusal, TEST_DROP_BROADCASTS_FILE, TEST_DROP_COMMITMENTS_FILE,
+};
+use ldk_node::Event;
+use lightning::ln::types::ChannelId;
+use lightning_invoice::{Bolt11InvoiceDescription, Description};
+
+/// Two nodes on SQLite from configs the test keeps (to restart a node on its own folder), A funded, and a
+/// channel from A to B of 200,000 sat with 50,000 sat pushed to B, ready.
+async fn pair_with_channel(
+	chain_source: &TestChainSource<'_>, bitcoind: &electrsd::corepc_node::Node, electrsd: &ElectrsD,
+) -> (TestConfig, TestNode, TestConfig, TestNode, ChannelId, OutPoint) {
+	// On SQLite: `TestSyncStore` checks against an in-memory copy, which a restart from the
+	// folder loses.
+	let mut config_a = random_config();
+	config_a.store_type = TestStoreType::Sqlite;
+	let mut config_b = random_config();
+	config_b.store_type = TestStoreType::Sqlite;
+	let node_a = setup_node(chain_source, config_a.clone());
+	let node_b = setup_node(chain_source, config_b.clone());
+	let address_a = node_a.onchain_payment().new_address().unwrap();
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![address_a],
+		Amount::from_sat(1_000_000),
+	)
+	.await;
+	node_a.sync_wallets().unwrap();
+	let funding_txo =
+		open_channel_push_amt(&node_a, &node_b, 200_000, Some(50_000_000), false, electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
+	let channel_id = node_a.list_channels()[0].channel_id;
+	(config_a, node_a, config_b, node_b, channel_id, funding_txo)
+}
+
+/// Waits for `node`'s channels to be usable again after a restart (the peer reconnected).
+async fn usable(node: &TestNode) {
+	tokio::time::timeout(Duration::from_secs(60), async {
+		while !node.list_channels().iter().all(|c| c.is_usable) || node.list_channels().is_empty() {
+			tokio::time::sleep(Duration::from_millis(200)).await;
+		}
+	})
+	.await
+	.expect("the channel is usable again after the restart");
+}
+
+async fn pay(from: &TestNode, to: &TestNode, amount_msat: u64) {
+	let description = Bolt11InvoiceDescription::Direct(Description::new("x".to_owned()).unwrap());
+	let invoice = to.bolt11_payment().receive(amount_msat, &description.into(), 3600).unwrap();
+	let id = from.bolt11_payment().send(&invoice, None).unwrap();
+	expect_payment_successful_event!(from, id, None);
+	expect_payment_received_event!(to, amount_msat);
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+	std::fs::create_dir_all(to).unwrap();
+	for entry in std::fs::read_dir(from).unwrap() {
+		let entry = entry.unwrap();
+		let target = to.join(entry.file_name());
+		if entry.file_type().unwrap().is_dir() {
+			copy_dir(&entry.path(), &target);
+		} else {
+			std::fs::copy(entry.path(), target).unwrap();
+		}
+	}
+}
+
+/// The next `ChannelClosed`, handling the events before it.
+async fn next_channel_closed(
+	node: &TestNode,
+) -> Option<ldk_node::lightning::events::ClosureReason> {
+	tokio::time::timeout(Duration::from_secs(60), async {
+		loop {
+			let event = node.next_event_async().await;
+			node.event_handled().unwrap();
+			if let Event::ChannelClosed { reason, .. } = event {
+				return reason;
+			}
+		}
+	})
+	.await
+	.expect("no ChannelClosed")
+}
+
+fn drop_closing_broadcasts(configs: &[&TestConfig]) {
+	for config in configs {
+		let dir = Path::new(&config.node_config.storage_dir_path);
+		std::fs::write(dir.join(TEST_DROP_BROADCASTS_FILE), b"").unwrap();
+	}
+}
+
+fn in_mempool_or_chain(electrsd: &ElectrsD, txid: &Txid) -> bool {
+	electrsd.client.transaction_get(txid).is_ok()
+}
+
+/// A node restored from a stale copy of its folder is proven behind by its peer at the reconnect
+/// and closes without broadcasting (rl-15): its monitor is locked as a cooperative close locks
+/// it, but its lock update carries no closing transaction. F3 must refuse it on its own, even to
+/// a caller holding the monitor's facts: the monitor holds no cooperative closing transaction.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_fallen_behind_close_is_refused_by_the_last_resort() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+	let (config_a, node_a, _config_b, node_b, channel_id, _funding) =
+		pair_with_channel(&chain_source, &bitcoind, &electrsd).await;
+	pay(&node_a, &node_b, 1_000_000).await;
+
+	// The copy A will be restored from.
+	node_a.stop().unwrap();
+	let folder = Path::new(&config_a.node_config.storage_dir_path).to_path_buf();
+	let stale = folder.with_extension("stale");
+	copy_dir(&folder, &stale);
+	let node_a = setup_node(&chain_source, config_a.clone());
+	usable(&node_a).await;
+	// Two more states, so the copy is revoked.
+	pay(&node_a, &node_b, 1_000_000).await;
+	pay(&node_a, &node_b, 1_000_000).await;
+	node_a.stop().unwrap();
+	drop(node_a);
+	std::fs::remove_dir_all(&folder).unwrap();
+	copy_dir(&stale, &folder);
+
+	let node_a = setup_node(&chain_source, config_a.clone());
+	let reason = next_channel_closed(&node_a).await;
+	println!("the stale node closed: {reason:?}");
+	assert!(
+		!matches!(
+			reason,
+			Some(ldk_node::lightning::events::ClosureReason::LocallyInitiatedCooperativeClosure)
+				| Some(
+					ldk_node::lightning::events::ClosureReason::CounterpartyInitiatedCooperativeClosure
+				)
+		),
+		"{reason:?}"
+	);
+	assert!(node_a.list_channels().is_empty());
+	assert!(node_a.cooperative_closing_txs().is_empty());
+
+	// The worst case: a caller with the monitor's own facts in hand.
+	let facts = node_a.cooperative_close_commitment(&channel_id).unwrap();
+	assert!(facts.locked, "the stale close locks the monitor as a cooperative close does");
+	assert_eq!(facts.cooperative_closing_txid, None, "but carries no closing transaction");
+	assert_eq!(
+		node_a.unsafe_broadcast_holder_commitment_of_closed_channel(
+			&channel_id,
+			node_b.node_id(),
+			&facts
+		),
+		Err(LastResortRefusal::Monitor(CooperativeCloseRefusal::NoCooperativeClosingTx))
+	);
+	tokio::time::sleep(Duration::from_secs(3)).await;
+	assert!(!in_mempool_or_chain(&electrsd, &facts.commitment_txid), "the revoked state went out");
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+/// The monitor holds the closing transaction (from #525's lock update) on both sides, keeps it
+/// across a restart, and, once the network takes it (the drop hook removed), rebroadcasts it
+/// itself: no journal, no caller.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn the_monitor_keeps_and_rebroadcasts_a_closing_tx_the_network_never_took() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+	let (config_a, node_a, config_b, node_b, channel_id, funding) =
+		pair_with_channel(&chain_source, &bitcoind, &electrsd).await;
+	drop_closing_broadcasts(&[&config_a, &config_b]);
+
+	let user_channel_id = node_a.list_channels()[0].user_channel_id;
+	node_a.close_channel(&user_channel_id, node_b.node_id()).unwrap();
+	expect_event!(node_a, ChannelClosed);
+	expect_event!(node_b, ChannelClosed);
+
+	for node in [&node_a, &node_b] {
+		let held = node.cooperative_closing_txs();
+		assert_eq!(held.len(), 1, "{held:?}");
+		assert_eq!(held[0].channel_id, channel_id);
+		assert_eq!(held[0].tx.input.len(), 1);
+		assert_eq!(held[0].tx.input[0].previous_output, funding);
+	}
+	assert_eq!(node_a.cooperative_closing_txs()[0].counterparty_node_id, node_b.node_id());
+	let closing = node_a.cooperative_closing_txs()[0].tx.compute_txid();
+	assert_eq!(node_b.cooperative_closing_txs()[0].tx.compute_txid(), closing);
+	tokio::time::sleep(Duration::from_secs(3)).await;
+	assert!(!in_mempool_or_chain(&electrsd, &closing), "the drop hook let it out");
+
+	node_b.stop().unwrap();
+	node_a.stop().unwrap();
+	drop(node_a);
+	let node_a = setup_node(&chain_source, config_a.clone());
+	let held = node_a.cooperative_closing_txs();
+	assert_eq!(held.iter().map(|h| h.tx.compute_txid()).collect::<Vec<_>>(), vec![closing]);
+
+	std::fs::remove_file(
+		Path::new(&config_a.node_config.storage_dir_path).join(TEST_DROP_BROADCASTS_FILE),
+	)
+	.unwrap();
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	node_a.sync_wallets().unwrap();
+	common::wait_for_tx(&electrsd.client, closing).await;
+	node_a.stop().unwrap();
+}
+
+/// F2: a closing transaction in the mempool, bumped through the node's bump handler: a child
+/// spending our output of it (the node wallet's), with the package at the asked feerate or above,
+/// and no wallet coin in it (budget 0). Nothing to bump for a channel that isn't closed, or once
+/// the close confirmed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_closing_tx_is_bumped_through_the_bump_handler_from_our_own_output() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+	let (_config_a, node_a, _config_b, node_b, channel_id, _funding) =
+		pair_with_channel(&chain_source, &bitcoind, &electrsd).await;
+	assert_eq!(node_a.cpfp_cooperative_closing_tx(&channel_id, 2_500, 0), Ok(CpfpOutcome::NothingToBump));
+
+	let user_channel_id = node_a.list_channels()[0].user_channel_id;
+	node_a.close_channel(&user_channel_id, node_b.node_id()).unwrap();
+	expect_event!(node_a, ChannelClosed);
+	expect_event!(node_b, ChannelClosed);
+	let closing = node_a.cooperative_closing_txs()[0].tx.clone();
+	common::wait_for_tx(&electrsd.client, closing.compute_txid()).await;
+
+	let feerate = 2_500; // 10 sat/vB
+	assert_eq!(node_a.cpfp_cooperative_closing_tx(&channel_id, feerate, 0), Ok(CpfpOutcome::Sent));
+	let mut child = None;
+	for _ in 0..60 {
+		child = mempool_child(&bitcoind, &closing.compute_txid());
+		if child.is_some() {
+			break;
+		}
+		tokio::time::sleep(Duration::from_millis(500)).await;
+	}
+	let child = child.expect("the child reached the mempool");
+	let entry = bitcoind
+		.client
+		.call::<serde_json::Value>("getmempoolentry", &[serde_json::json!(child.to_string())])
+		.unwrap();
+	let package_rate = entry["fees"]["ancestor"].as_f64().unwrap() * 1e8
+		/ entry["ancestorsize"].as_f64().unwrap();
+	assert!(package_rate >= 10.0, "the package pays {package_rate} sat/vB");
+	let child_tx = electrsd.client.transaction_get(&child).unwrap();
+	assert_eq!(child_tx.input.len(), 1, "our output alone, no wallet coin");
+
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	node_a.sync_wallets().unwrap();
+	assert_eq!(node_a.cpfp_cooperative_closing_tx(&channel_id, feerate, 0), Ok(CpfpOutcome::NothingToBump));
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+/// F3 after a real cooperative close whose closing transaction never left: refused for another
+/// counterparty, for another commitment, for an open channel; with the facts read at the close it
+/// broadcasts exactly that commitment, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn the_last_resort_fires_only_the_expected_commitment_once() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+	let (config_a, node_a, config_b, node_b, channel_id, _funding) =
+		pair_with_channel(&chain_source, &bitcoind, &electrsd).await;
+
+	// An open channel: refused, whatever the facts.
+	let open_facts = node_a.cooperative_close_commitment(&channel_id).unwrap();
+	assert!(!open_facts.locked);
+	assert_eq!(
+		node_a.unsafe_broadcast_holder_commitment_of_closed_channel(
+			&channel_id,
+			node_b.node_id(),
+			&open_facts
+		),
+		Err(LastResortRefusal::ChannelOpen)
+	);
+
+	drop_closing_broadcasts(&[&config_a, &config_b]);
+	let user_channel_id = node_a.list_channels()[0].user_channel_id;
+	node_a.close_channel(&user_channel_id, node_b.node_id()).unwrap();
+	expect_event!(node_a, ChannelClosed);
+	expect_event!(node_b, ChannelClosed);
+	let facts = node_a.cooperative_close_commitment(&channel_id).unwrap();
+	assert!(facts.locked);
+
+	assert_eq!(
+		node_a.unsafe_broadcast_holder_commitment_of_closed_channel(
+			&channel_id,
+			node_a.node_id(),
+			&facts
+		),
+		Err(LastResortRefusal::CounterpartyMismatch)
+	);
+	let other =
+		CooperativeCloseCommitment { commitment_txid: Txid::from_byte_array([0xab; 32]), ..facts };
+	assert_eq!(
+		node_a.unsafe_broadcast_holder_commitment_of_closed_channel(
+			&channel_id,
+			node_b.node_id(),
+			&other
+		),
+		Err(LastResortRefusal::Monitor(CooperativeCloseRefusal::CommitmentMismatch))
+	);
+	tokio::time::sleep(Duration::from_secs(3)).await;
+	assert!(!in_mempool_or_chain(&electrsd, &facts.commitment_txid), "a refusal broadcast it");
+
+	assert_eq!(
+		node_a.unsafe_broadcast_holder_commitment_of_closed_channel(
+			&channel_id,
+			node_b.node_id(),
+			&facts
+		),
+		Ok(LastResortFired::Broadcast(facts.commitment_txid))
+	);
+	common::wait_for_tx(&electrsd.client, facts.commitment_txid).await;
+	// Called again, as the caller does at every tick: the monitor holds the claim.
+	assert_eq!(
+		node_a.unsafe_broadcast_holder_commitment_of_closed_channel(
+			&channel_id,
+			node_b.node_id(),
+			&facts
+		),
+		Ok(LastResortFired::AlreadyBroadcast)
+	);
+	// Another commitment is still refused once it fired.
+	assert_eq!(
+		node_a.unsafe_broadcast_holder_commitment_of_closed_channel(
+			&channel_id,
+			node_b.node_id(),
+			&other
+		),
+		Err(LastResortRefusal::Monitor(CooperativeCloseRefusal::CommitmentMismatch))
+	);
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+/// The claim F3 starts lives in the monitor's memory until the `ChainMonitor` persists it at the
+/// next block. Restarted before any block, the node may have lost it: F3, called again with the
+/// same facts, broadcasts the same commitment (or finds the claim persisted), and it reaches the
+/// mempool either way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn the_last_resort_fires_again_after_a_restart_before_the_monitor_persisted() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+	let (config_a, node_a, config_b, node_b, channel_id, _funding) =
+		pair_with_channel(&chain_source, &bitcoind, &electrsd).await;
+	drop_closing_broadcasts(&[&config_a, &config_b]);
+	let user_channel_id = node_a.list_channels()[0].user_channel_id;
+	node_a.close_channel(&user_channel_id, node_b.node_id()).unwrap();
+	expect_event!(node_a, ChannelClosed);
+	expect_event!(node_b, ChannelClosed);
+	node_b.stop().unwrap();
+	let facts = node_a.cooperative_close_commitment(&channel_id).unwrap();
+	// Broadcast, but kept from the chain server: as if the process died before it went out.
+	std::fs::write(
+		Path::new(&config_a.node_config.storage_dir_path).join(TEST_DROP_COMMITMENTS_FILE),
+		b"",
+	)
+	.unwrap();
+	assert_eq!(
+		node_a.unsafe_broadcast_holder_commitment_of_closed_channel(
+			&channel_id,
+			node_b.node_id(),
+			&facts
+		),
+		Ok(LastResortFired::Broadcast(facts.commitment_txid))
+	);
+	node_a.stop().unwrap();
+	drop(node_a);
+	std::fs::remove_file(
+		Path::new(&config_a.node_config.storage_dir_path).join(TEST_DROP_COMMITMENTS_FILE),
+	)
+	.unwrap();
+	let node_a = setup_node(&chain_source, config_a.clone());
+	let again = node_a.unsafe_broadcast_holder_commitment_of_closed_channel(
+		&channel_id,
+		node_b.node_id(),
+		&facts,
+	);
+	assert!(
+		matches!(
+			again,
+			Ok(LastResortFired::Broadcast(txid)) if txid == facts.commitment_txid
+		) || again == Ok(LastResortFired::AlreadyBroadcast),
+		"{again:?}"
+	);
+	common::wait_for_tx(&electrsd.client, facts.commitment_txid).await;
+	node_a.stop().unwrap();
+}
+
+/// The txid of a transaction in bitcoind's mempool spending an output of `parent`, if any.
+fn mempool_child(bitcoind: &electrsd::corepc_node::Node, parent: &Txid) -> Option<Txid> {
+	let mempool = bitcoind.client.call::<serde_json::Value>("getrawmempool", &[]).unwrap();
+	mempool.as_array().unwrap().iter().find_map(|txid| {
+		let txid: Txid = txid.as_str().unwrap().parse().unwrap();
+		let tx = bitcoind
+			.client
+			.call::<serde_json::Value>(
+				"getrawtransaction",
+				&[serde_json::json!(txid.to_string()), serde_json::json!(true)],
+			)
+			.unwrap();
+		tx["vin"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|input| input["txid"].as_str() == Some(&parent.to_string()))
+			.then_some(txid)
+	})
+}
+
+/// B5 (checkpoint review), the late cooperative close: the last resort fired (the commitment and
+/// its anchor child in the mempool), then the closing transaction, which the drop hook kept from
+/// the network, is mined over them. Six blocks later the monitor holds no claim, no further bump
+/// goes out, and the node wallet has its coins back: its side of the close, none spent on the
+/// evicted child, nothing left pending.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_closing_tx_mined_after_the_fire_ends_the_claim_and_restores_the_wallet() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+	let (config_a, node_a, config_b, node_b, channel_id, _funding) =
+		pair_with_channel(&chain_source, &bitcoind, &electrsd).await;
+	drop_closing_broadcasts(&[&config_a, &config_b]);
+	let user_channel_id = node_a.list_channels()[0].user_channel_id;
+	node_a.close_channel(&user_channel_id, node_b.node_id()).unwrap();
+	expect_event!(node_a, ChannelClosed);
+	expect_event!(node_b, ChannelClosed);
+	let closing = node_a.cooperative_closing_txs()[0].tx.clone();
+	node_a.sync_wallets().unwrap();
+	let before = node_a.list_balances();
+
+	let facts = node_a.cooperative_close_commitment(&channel_id).unwrap();
+	assert_eq!(
+		node_a.unsafe_broadcast_holder_commitment_of_closed_channel(
+			&channel_id,
+			node_b.node_id(),
+			&facts
+		),
+		Ok(LastResortFired::Broadcast(facts.commitment_txid))
+	);
+	common::wait_for_tx(&electrsd.client, facts.commitment_txid).await;
+	let mut child = None;
+	for _ in 0..60 {
+		child = mempool_child(&bitcoind, &facts.commitment_txid);
+		if child.is_some() {
+			break;
+		}
+		tokio::time::sleep(Duration::from_millis(500)).await;
+	}
+	let child = child.expect("the anchor child went out with the commitment");
+
+	// The closing transaction in a block of its own, over the commitment and its child.
+	let address = bitcoind.client.new_address().unwrap();
+	bitcoind
+		.client
+		.call::<serde_json::Value>(
+			"generateblock",
+			&[
+				serde_json::json!(address.to_string()),
+				serde_json::json!([bitcoin::consensus::encode::serialize_hex(&closing)]),
+			],
+		)
+		.unwrap();
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 5).await;
+	node_a.sync_wallets().unwrap();
+	assert!(!in_mempool_or_chain(&electrsd, &facts.commitment_txid), "the commitment is gone");
+	assert!(!in_mempool_or_chain(&electrsd, &child), "the child is gone");
+
+	// No claim left, and no bump after it.
+	let after = node_a.list_balances();
+	assert!(after.lightning_balances.is_empty(), "{:?}", after.lightning_balances);
+	assert!(
+		after.pending_balances_from_channel_closures.is_empty(),
+		"{:?}",
+		after.pending_balances_from_channel_closures
+	);
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 3).await;
+	tokio::time::sleep(Duration::from_secs(3)).await;
+	assert_eq!(
+		bitcoind.client.call::<serde_json::Value>("getrawmempool", &[]).unwrap(),
+		serde_json::json!([]),
+		"something was broadcast after the close confirmed"
+	);
+
+	// The wallet: its side of a 200,000 sat channel with 50,000 pushed, less the close's fee, and
+	// nothing spent on the evicted child nor left pending.
+	node_a.sync_wallets().unwrap();
+	let after = node_a.list_balances();
+	assert!(
+		after.total_onchain_balance_sats >= before.total_onchain_balance_sats + 140_000,
+		"{before:?} -> {after:?}"
+	);
+	assert_eq!(
+		after.spendable_onchain_balance_sats + after.total_anchor_channels_reserve_sats,
+		after.total_onchain_balance_sats,
+		"a coin is still pending: {after:?}"
+	);
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
