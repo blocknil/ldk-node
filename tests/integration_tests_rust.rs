@@ -10412,6 +10412,68 @@ async fn lsps2_service_fails_payment_if_it_cannot_open_channel() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn lsps2_sales_paused_offer_nothing_new_but_open_the_leases_already_sold() {
+	// Blocknil patch (bitcoin-wallet #347): the operator's pause. While paused, `get_info` gets an
+	// empty menu (bLIP-52: the LSP MAY), so no new JIT invoice can be made; a lease bought before
+	// the pause still gets its channel when its payment comes (§4's MUST). Resuming sells again.
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let service_store = TestSyncStore::new(random_config().node_config.storage_dir_path.into());
+	let (service_node, client_node, payer_node) =
+		setup_lsps2_nodes(&bitcoind, &electrsd, service_store, 10_000_000, true).await;
+	assert!(!service_node.lsps2_sales_paused(), "a node is built selling");
+
+	let description =
+		|text: &str| Bolt11InvoiceDescription::Direct(Description::new(text.to_string()).unwrap());
+	let jit_amount_msat = 100_000_000;
+	// Sold before the pause.
+	let sold = client_node
+		.bolt11_payment()
+		.receive_via_jit_channel(jit_amount_msat, &description("sold").into(), 1024)
+		.unwrap();
+
+	service_node.set_lsps2_sales_paused(true);
+	assert!(service_node.lsps2_sales_paused());
+	assert_eq!(
+		client_node.lsps2_opening_fee_params().unwrap().len(),
+		0,
+		"a paused service offers an empty menu"
+	);
+	assert!(
+		client_node
+			.bolt11_payment()
+			.receive_via_jit_channel(jit_amount_msat, &description("new").into(), 1024)
+			.is_err(),
+		"no new lease while paused"
+	);
+	assert!(
+		client_node
+			.bolt11_payment()
+			.receive_variable_amount_via_jit_channel(&description("new any").into(), 1024)
+			.is_err(),
+		"no new any-amount lease while paused"
+	);
+
+	// The lease sold before the pause is honoured.
+	let payment_id = payer_node.bolt11_payment().send(&sold, None).unwrap();
+	expect_channel_pending_event!(service_node, client_node.node_id());
+	expect_channel_ready_event!(service_node, client_node.node_id());
+	expect_event!(service_node, PaymentForwarded);
+	expect_channel_pending_event!(client_node, service_node.node_id());
+	expect_channel_ready_event!(client_node, service_node.node_id());
+	expect_payment_successful_event!(payer_node, payment_id, None);
+	expect_payment_received_event!(client_node, jit_amount_msat * 99 / 100);
+
+	// Resumed: offers again, and a new lease can be bought.
+	service_node.set_lsps2_sales_paused(false);
+	assert!(!service_node.lsps2_sales_paused());
+	assert_eq!(client_node.lsps2_opening_fee_params().unwrap().len(), 1, "offers again");
+	client_node
+		.bolt11_payment()
+		.receive_via_jit_channel(jit_amount_msat, &description("after").into(), 1024)
+		.expect("a new lease once resumed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn lsps2_service_holds_client_to_the_offered_max_to_self_delay() {
 	// Blocknil: the opening fee parameters the client selected promise a maximum `to_self_delay`
 	// (here 100 blocks). A client asking for more (LDK's default is 144) gets no channel, and the

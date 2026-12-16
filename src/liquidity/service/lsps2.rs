@@ -63,6 +63,9 @@ where
 	/// How many HTLCs the sweep at the first start failed back; `None` before it ran. Blocknil
 	/// patch.
 	pub(crate) stuck_channel_opens_failed: std::sync::Mutex<Option<usize>>,
+	/// Blocknil patch (bitcoin-wallet #347): new sales paused by the operator, for an incident. See
+	/// [`crate::Node::set_lsps2_sales_paused`].
+	pub(crate) sales_paused: std::sync::atomic::AtomicBool,
 }
 
 /// Represents the configuration of the LSPS2 service.
@@ -599,6 +602,16 @@ where
 		true
 	}
 
+	/// Blocknil patch (bitcoin-wallet #347): pauses or resumes new sales.
+	pub(crate) fn set_sales_paused(&self, paused: bool) {
+		self.sales_paused.store(paused, std::sync::atomic::Ordering::SeqCst);
+	}
+
+	/// Blocknil patch (bitcoin-wallet #347): whether new sales are paused.
+	pub(crate) fn sales_paused(&self) -> bool {
+		self.sales_paused.load(std::sync::atomic::Ordering::SeqCst)
+	}
+
 	/// Blocknil patch: how many HTLCs `fail_stuck_channel_opens_at_first_start` failed back.
 	pub(crate) fn stuck_channel_opens_failed(&self) -> usize {
 		self.stuck_channel_opens_failed.lock().expect("lock").unwrap_or(0)
@@ -639,6 +652,32 @@ where
 							});
 							return;
 						}
+					}
+
+					// Blocknil patch (bitcoin-wallet #347): while the operator has new sales paused,
+					// the menu is empty. bLIP-52: "The LSP MAY return an empty array; in which case,
+					// the client currently cannot use JIT Channels with this LSP." No divergence. A
+					// `buy` is still answered as before: it can only use an offer made before the
+					// pause, which ends at its `valid_until`, as the leases already sold do (§4 MUST
+					// still open those). The token is checked first, so a bad one still gets 200.
+					if self.sales_paused() {
+						log_info!(
+							self.logger,
+							"Offering no JIT channel to {}: new sales are paused",
+							counterparty_node_id,
+						);
+						if let Err(e) = lsps2_service_handler.opening_fee_params_generated(
+							&counterparty_node_id,
+							request_id,
+							Vec::new(),
+						) {
+							log_error!(
+								self.logger,
+								"Failed to handle generated opening fee params: {:?}",
+								e
+							);
+						}
+						return;
 					}
 
 					// Blocknil patch: the lifetime is configured (upstream: 48 hours).

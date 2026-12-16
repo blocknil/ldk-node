@@ -508,6 +508,7 @@ where
 				jit_waits: JitWaits::new(),
 				jit_waits_due: tokio::sync::Notify::new(),
 				stuck_channel_opens_failed: Mutex::new(None),
+				sales_paused: std::sync::atomic::AtomicBool::new(false),
 			}),
 			lsps5_service: Arc::new(LSPS5ServiceLiquiditySource {
 				webhook_sender: RwLock::new(None),

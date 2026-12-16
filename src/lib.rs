@@ -3879,6 +3879,29 @@ impl Node {
 	pub fn fail_stuck_jit_payments(&self) -> usize {
 		self.liquidity_source.lsps2_service().stuck_channel_opens_failed()
 	}
+
+	/// Pauses (`true`) or resumes (`false`) new just-in-time channel sales as an LSPS2 service: the
+	/// operator's switch for an incident. While paused, `lsps2.get_info` answers with an empty
+	/// `opening_fee_params_menu`, which bLIP-52 allows ("the client currently cannot use JIT
+	/// Channels with this LSP"). Nothing already sold changes: a lease bought before the pause, or a
+	/// `buy` of an offer made before it, still gets its channel when its payment comes, as bLIP-52
+	/// §4 requires, and both end at the offer's `valid_until`. An open under way is untouched.
+	///
+	/// Not saved: the application keeps the setting and sets it again before [`Node::start`], so a
+	/// restart never sells while paused. Off when the node is built. Takes effect at once, without
+	/// a restart.
+	///
+	/// Blocknil patch (bitcoin-wallet #347).
+	pub fn set_lsps2_sales_paused(&self, paused: bool) {
+		self.liquidity_source.lsps2_service().set_sales_paused(paused);
+	}
+
+	/// Whether new just-in-time channel sales are paused ([`Node::set_lsps2_sales_paused`]).
+	///
+	/// Blocknil patch (bitcoin-wallet #347).
+	pub fn lsps2_sales_paused(&self) -> bool {
+		self.liquidity_source.lsps2_service().sales_paused()
+	}
 }
 
 // TODO: Replace this helper with upstream LDK drain-output construction so the contribution
