@@ -64,6 +64,12 @@ impl OnchainFeeEstimator {
 		}
 	}
 
+	/// Blocknil patch (bitcoin-wallet#331): the cache as it is, so an update can keep a target's
+	/// previous estimate when the chain source has none.
+	pub(crate) fn fee_rate_cache(&self) -> HashMap<ConfirmationTarget, FeeRate> {
+		self.fee_rate_cache.read().expect("lock").clone()
+	}
+
 	/// Blocknil patch (bLIP-36 1/2): sets the channel-funding estimate alone, for a claim-only
 	/// node, which has no chain source to fill the cache (`Node::set_channel_funding_fee_rate`).
 	/// Every other target is left as it is, and the estimate is still clamped when it is read
@@ -162,13 +168,14 @@ pub(crate) fn get_fallback_rate_for_ldk_target(target: LdkConfirmationTarget) ->
 pub(crate) const ONE_SAT_PER_VB_SATS_PER_KWU: u64 = 250;
 
 /// Blocknil patch (bitcoin-wallet#331): the fee rate to cache for `target` when the chain source
-/// had no estimate for it. Named as in upstream ldk-node#1042, which proposes the same.
+/// had no estimate for it and the cache has no previous one (a node's first update). Named as in
+/// upstream ldk-node#1042, which proposes the same.
 ///
 /// Off regtest and signet it is the target's own default, the value a cache miss reads in
 /// [`OnchainFeeEstimator::estimate_fee_rate`], not run through
 /// [`apply_post_estimation_adjustments`]. Before, a missing estimate was cached as 1 sat/vB, which
-/// hid that default: `UrgentOnChainSweep`, which prices LDK's claims after a force close, read
-/// 250 sats/kWU instead of 5000.
+/// hid that default: `UrgentOnChainSweep`, which prices LDK's claims after a force close, was
+/// cached at 250 sats/kWU and read at the 253 floor instead of its 5000 default.
 ///
 /// On regtest and signet (Mutinynet) there is no fee market to speak of and the servers often
 /// have no estimates at all, so those networks keep the 1 sat/vB they have always cached,
