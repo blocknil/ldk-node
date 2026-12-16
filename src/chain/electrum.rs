@@ -947,8 +947,11 @@ pub(crate) async fn get_electrum_fee_rate_cache_update(
 /// - What can wait (`OnchainPayment`, `ChannelFunding`, `OutputSpendingFee`): the lower, then the
 ///   mempool cap. It can wait and be bumped; a stale spike would price every payment while the
 ///   server has no estimate.
-/// - Our own commitment and close targets (`AnchorChannelFee`, `NonAnchorChannelFee`,
-///   `ChannelCloseMinimum`): the previous one, the last the market said.
+/// - `ChannelCloseMinimum`, the lowest closing fee we take in a cooperative close we don't fund:
+///   the lower. A stale high minimum stalls the close (rust-lightning answers the peer's
+///   `closing_signed` with a warning, `ChannelError::Warn`).
+/// - Our own commitment targets (`AnchorChannelFee`, `NonAnchorChannelFee`): the previous one,
+///   the last the market said.
 fn fallback_from_previous(
 	target: ConfirmationTarget, previous: FeeRate, default: FeeRate,
 ) -> FeeRate {
@@ -960,6 +963,9 @@ fn fallback_from_previous(
 			LdkConfirmationTarget::MinAllowedAnchorChannelRemoteFee
 			| LdkConfirmationTarget::MinAllowedNonAnchorChannelRemoteFee,
 		) => previous.min(default),
+		ConfirmationTarget::Lightning(LdkConfirmationTarget::ChannelCloseMinimum) => {
+			previous.min(default)
+		},
 		_ if may_use_mempool_rate(target) => previous.min(default),
 		_ => previous,
 	}
@@ -1729,8 +1735,9 @@ mod tests {
 	/// `UrgentOnChainSweep` stays at 37,500 (LDK's anchor bumps, at most five times the estimate
 	/// or the previous rate, keep escalating) and `MaximumFeeEstimate` at its spike; the
 	/// `MinAllowed*` floors drop to their default (a stale 9,000 would force-close a peer whose
-	/// `update_fee` follows the market down); what can wait takes the lower, then the mempool cap;
-	/// our own commitment and close targets keep their previous estimates.
+	/// `update_fee` follows the market down); so does `ChannelCloseMinimum` (500: a stale minimum
+	/// stalls a cooperative close); what can wait takes the lower, then the mempool cap; our own
+	/// commitment targets keep their previous estimates.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn a_missing_electrum_estimate_keeps_the_targets_previous_estimate() {
 		let spike = [30_000, 30_000, 43_750, 37_500, 9_000, 9_000, 20_000, 30_000, 20_000, 30_000];
@@ -1748,7 +1755,7 @@ mod tests {
 		);
 		assert_eq!(
 			cache_in_sat_per_kwu(&cache),
-			expected_sat_per_kwu([253, 253, 43_750, 37_500, 253, 253, 20_000, 30_000, 20_000, 253])
+			expected_sat_per_kwu([253, 253, 43_750, 37_500, 253, 253, 20_000, 30_000, 500, 253])
 		);
 		assert_eq!(fell_back, get_all_conf_targets());
 
@@ -1764,7 +1771,7 @@ mod tests {
 		assert_eq!(
 			cache_in_sat_per_kwu(&result.unwrap().0),
 			expected_sat_per_kwu([
-				5_000, 1_000, 43_750, 37_500, 253, 253, 20_000, 30_000, 20_000, 1_000
+				5_000, 1_000, 43_750, 37_500, 253, 253, 20_000, 30_000, 500, 1_000
 			])
 		);
 
