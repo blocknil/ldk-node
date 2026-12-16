@@ -19,6 +19,125 @@ use crate::logger::{log_debug, log_error, log_info, log_warn, LdkLogger};
 use crate::types::{KeysManager, PeerManager};
 use crate::Error;
 
+/// Blocknil patch (bitcoin-wallet #527): whether this node completes peer connections.
+///
+/// Closed from build until [`Node::start`] opens it, and closed again first thing in
+/// [`Node::stop`]. While closed, [`NodeCustomMessageHandler`]'s `peer_connected` refuses every
+/// handshake that completes, so LDK disconnects it, whoever started the connection: a task the
+/// runtime tracks, a [`Node::connect`] parked on a caller's thread, an inbound accept. Without it a
+/// connection whose TCP connect finished after `stop`'s `disconnect_all_peers` completed its
+/// handshake and stayed up on the stopped node; its peer then refused the restarted node's
+/// connection as a duplicate.
+///
+/// The guarantee: no connection of a stopped node completes `Init` after `stop`'s disconnect. A
+/// connection registered before that and still half-open lingers until the peer's `Init` arrives,
+/// and is refused then.
+///
+/// [`Node::start`]: crate::Node::start
+/// [`Node::stop`]: crate::Node::stop
+/// [`Node::connect`]: crate::Node::connect
+/// [`NodeCustomMessageHandler`]: crate::message_handler::NodeCustomMessageHandler
+///
+/// A refused connection's `OnionMessagePeerConnected` is not withdrawn (LDK tells the other
+/// handlers before ours refuses): harmless, as the onion-message mailbox is in memory only.
+pub(crate) struct ConnectionGate {
+	open: AtomicBool,
+}
+
+impl ConnectionGate {
+	/// A closed gate: a node built but not started completes no connection.
+	pub(crate) fn new() -> Self {
+		Self { open: AtomicBool::new(false) }
+	}
+
+	pub(crate) fn open(&self) {
+		self.open.store(true, Ordering::Release);
+	}
+
+	pub(crate) fn close(&self) {
+		self.open.store(false, Ordering::Release);
+	}
+
+	/// Whether a connection completing now is refused.
+	pub(crate) fn refuses(&self) -> bool {
+		!self.open.load(Ordering::Acquire)
+	}
+}
+
+/// Blocknil patch (bitcoin-wallet #527): a test hook (`blip36-test-peer` only, which no release
+/// build has) that parks the next outbound connection attempt after its start check, so a test
+/// can stop the node while a connect is in flight. One-shot; off by default, one atomic load then.
+#[cfg(feature = "blip36-test-peer")]
+#[derive(Default)]
+pub(crate) struct TestConnectHold {
+	armed: AtomicBool,
+	reached: Mutex<bool>,
+	reached_signal: std::sync::Condvar,
+	released: AtomicBool,
+	release: tokio::sync::Notify,
+}
+
+#[cfg(feature = "blip36-test-peer")]
+impl TestConnectHold {
+	fn arm(self: &Arc<Self>) -> TestConnectHoldGuard {
+		*self.reached.lock().expect("lock") = false;
+		self.released.store(false, Ordering::Release);
+		self.armed.store(true, Ordering::Release);
+		TestConnectHoldGuard { hold: Arc::clone(self) }
+	}
+
+	async fn park_if_armed(&self) {
+		if !self.armed.load(Ordering::Acquire) {
+			return;
+		}
+		if self.armed.compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire).is_err() {
+			return;
+		}
+		*self.reached.lock().expect("lock") = true;
+		self.reached_signal.notify_all();
+		loop {
+			let released = self.release.notified();
+			tokio::pin!(released);
+			released.as_mut().enable();
+			if self.released.load(Ordering::Acquire) {
+				return;
+			}
+			released.await;
+		}
+	}
+}
+
+/// Blocknil patch (bitcoin-wallet #527): a test hook (`blip36-test-peer` only). Holds the next
+/// connection attempt of its node until dropped; see [`crate::Node::blip36_test_hold_next_connect`].
+#[cfg(feature = "blip36-test-peer")]
+pub struct TestConnectHoldGuard {
+	hold: Arc<TestConnectHold>,
+}
+
+#[cfg(feature = "blip36-test-peer")]
+impl TestConnectHoldGuard {
+	/// Waits, for at most `within`, until a connection attempt is parked in the hold. Returns
+	/// whether one is.
+	pub fn wait_until_parked(&self, within: Duration) -> bool {
+		let reached = self.hold.reached.lock().expect("lock");
+		let (reached, _) = self
+			.hold
+			.reached_signal
+			.wait_timeout_while(reached, within, |reached| !*reached)
+			.expect("lock");
+		*reached
+	}
+}
+
+#[cfg(feature = "blip36-test-peer")]
+impl Drop for TestConnectHoldGuard {
+	fn drop(&mut self) {
+		self.hold.armed.store(false, Ordering::Release);
+		self.hold.released.store(true, Ordering::Release);
+		self.hold.release.notify_waiters();
+	}
+}
+
 type PendingConnections =
 	Mutex<HashMap<PublicKey, Vec<tokio::sync::oneshot::Sender<Result<(), Error>>>>>;
 
@@ -59,6 +178,9 @@ where
 	pending_connections: PendingConnections,
 	peer_manager: Arc<PeerManager>,
 	connections_disabled: AtomicBool,
+	gate: Arc<ConnectionGate>,
+	#[cfg(feature = "blip36-test-peer")]
+	test_connect_hold: Arc<TestConnectHold>,
 	tor_proxy_config: Option<TorConfig>,
 	keys_manager: Arc<KeysManager>,
 	logger: L,
@@ -69,8 +191,8 @@ where
 	L::Target: LdkLogger,
 {
 	pub(crate) fn new(
-		peer_manager: Arc<PeerManager>, tor_proxy_config: Option<TorConfig>,
-		keys_manager: Arc<KeysManager>, logger: L,
+		peer_manager: Arc<PeerManager>, gate: Arc<ConnectionGate>,
+		tor_proxy_config: Option<TorConfig>, keys_manager: Arc<KeysManager>, logger: L,
 	) -> Self {
 		let pending_connections = Mutex::new(HashMap::new());
 
@@ -78,6 +200,9 @@ where
 			pending_connections,
 			peer_manager,
 			connections_disabled: AtomicBool::new(false),
+			gate,
+			#[cfg(feature = "blip36-test-peer")]
+			test_connect_hold: Arc::new(TestConnectHold::default()),
 			tor_proxy_config,
 			keys_manager,
 			logger,
@@ -100,8 +225,17 @@ where
 		self.peer_manager.disconnect_all_peers();
 	}
 
+	/// Whether no connection is to be started: after a background failure, or while the node is
+	/// not running (the gate is closed). The gate's check in `peer_connected` is what guarantees
+	/// it; this one only spares attempts that would be refused.
 	pub(crate) fn connections_disabled(&self) -> bool {
-		self.connections_disabled.load(Ordering::Acquire)
+		self.connections_disabled.load(Ordering::Acquire) || self.gate.refuses()
+	}
+
+	/// Blocknil patch (bitcoin-wallet #527): see [`TestConnectHoldGuard`].
+	#[cfg(feature = "blip36-test-peer")]
+	pub(crate) fn test_hold_next_connect(&self) -> TestConnectHoldGuard {
+		self.test_connect_hold.arm()
 	}
 
 	pub(crate) fn disconnect_peer(&self, node_id: PublicKey) {
@@ -135,9 +269,15 @@ where
 		&self, node_id: PublicKey, addr: SocketAddress,
 	) -> Result<(), Error> {
 		if self.connections_disabled() {
-			log_warn!(self.logger, "Lightning peer connections are disabled.");
+			log_warn!(
+				self.logger,
+				"Refused to connect: the node is stopped, stopping or failed in the background."
+			);
 			return Err(Error::ConnectionFailed);
 		}
+
+		#[cfg(feature = "blip36-test-peer")]
+		self.test_connect_hold.park_if_armed().await;
 
 		log_info!(self.logger, "Connecting to peer: {}@{}", node_id, addr);
 

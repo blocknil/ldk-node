@@ -20,10 +20,11 @@ use lightning::util::ser::{LengthLimitedRead, Writeable, Writer};
 use lightning_liquidity::lsps0::ser::RawLSPSMessage;
 use lightning_types::features::{InitFeatures, NodeFeatures};
 
+use crate::connection::ConnectionGate;
 use crate::error::Error;
 use crate::held_payments::HeldPayments;
 use crate::liquidity::LiquiditySource;
-use crate::logger::{log_debug, log_error};
+use crate::logger::{log_debug, log_error, log_info};
 use crate::on_the_fly::msgs::OnTheFlyMessage;
 use crate::on_the_fly::OnTheFly;
 
@@ -350,6 +351,9 @@ where
 	app_messages: Arc<AppMessages>,
 	/// Blocknil patch (bLIP-36 2/8): bLIP-36's four messages and bit 561, beside both.
 	on_the_fly: Arc<OnTheFly>,
+	/// Blocknil patch (bitcoin-wallet #527): closed while the node is stopped or stopping.
+	connection_gate: Arc<ConnectionGate>,
+	logger: Arc<crate::logger::Logger>,
 }
 
 impl<L: Deref> NodeCustomMessageHandler<L>
@@ -359,8 +363,9 @@ where
 	pub(crate) fn new(
 		liquidity_source: Arc<LiquiditySource<L>>, held_payments: Arc<HeldPayments>,
 		app_messages: Arc<AppMessages>, on_the_fly: Arc<OnTheFly>,
+		connection_gate: Arc<ConnectionGate>, logger: Arc<crate::logger::Logger>,
 	) -> Self {
-		Self { liquidity_source, held_payments, app_messages, on_the_fly }
+		Self { liquidity_source, held_payments, app_messages, on_the_fly, connection_gate, logger }
 	}
 }
 
@@ -423,6 +428,18 @@ where
 	fn peer_connected(
 		&self, their_node_id: PublicKey, msg: &Init, inbound: bool,
 	) -> Result<(), ()> {
+		// Blocknil patch (bitcoin-wallet #527): a handshake completing while the node is stopped
+		// or stopping is refused, so LDK disconnects it (see `ConnectionGate`). First, before any
+		// side effect below: on a refusal LDK tells the other handlers, not this one, that the
+		// peer disconnected, so nothing here may have counted it as connected.
+		if self.connection_gate.refuses() {
+			log_info!(
+				self.logger,
+				"Refused the connection of peer {}: the node is stopped or stopping.",
+				their_node_id
+			);
+			return Err(());
+		}
 		// Blocknil patch (bLIP-36, tests only; H7's N2): a peer a test keeps away is refused here,
 		// in both directions, as a node offline to it would be (`Node::blip36_test_block_peer`).
 		#[cfg(feature = "blip36-test-peer")]
