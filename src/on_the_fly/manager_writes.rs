@@ -107,14 +107,25 @@ impl ManagerWrites {
 
 /// The store the background processor writes with: `inner`, with its `ChannelManager` writes
 /// numbered in `writes` (module doc).
+///
+/// Blocknil patch (LDK API, bitcoin-wallet #526): with a journal ([`Self::with_journal`]), each
+/// `ChannelManager` write first awaits every cooperative closing transaction's journal write
+/// registered before it (`coop_close::JournalWrites::flush`), so a manager without a closed
+/// channel never lands before that channel's closing transaction is journaled.
 pub(crate) struct ManagerWriteCounter {
 	inner: Arc<DynStore>,
 	writes: Arc<ManagerWrites>,
+	journal: Option<Arc<crate::coop_close::JournalWrites>>,
 }
 
 impl ManagerWriteCounter {
 	pub(crate) fn new(inner: Arc<DynStore>, writes: Arc<ManagerWrites>) -> Self {
-		Self { inner, writes }
+		Self { inner, writes, journal: None }
+	}
+
+	/// The manager writes wait for `journal`'s writes. CHECKPOINT: `write_async` doesn't yet.
+	pub(crate) fn with_journal(self, journal: Arc<crate::coop_close::JournalWrites>) -> Self {
+		Self { journal: Some(journal), ..self }
 	}
 }
 
@@ -137,7 +148,8 @@ impl DynStoreTrait for ManagerWriteCounter {
 		if !is_manager(primary_namespace, secondary_namespace, key) {
 			return self.inner.write_async(primary_namespace, secondary_namespace, key, buf);
 		}
-		// Numbered when called, as the background processor calls it right after the encode.
+		let _ = &self.journal; // CHECKPOINT (#526): flushed here, before the number is taken.
+							   // Numbered when called, as the background processor calls it right after the encode.
 		let number = self.writes.begin();
 		let write = self.inner.write_async(primary_namespace, secondary_namespace, key, buf);
 		let writes = Arc::clone(&self.writes);

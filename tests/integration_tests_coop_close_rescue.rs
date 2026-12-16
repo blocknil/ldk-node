@@ -9,7 +9,8 @@
 //! last resort's own guards (F3, F4). Run with
 //! `--features unsafe_coop_close_last_resort,blip36-test-peer`.
 //!
-//! CHECKPOINT (2026-12-16): the methods are `unimplemented!`; every test fails on them.
+//! CHECKPOINT (2026-12-16, after the security and deep reviews): the methods are
+//! `unimplemented!`; every test fails on them.
 
 #![cfg(all(feature = "unsafe_coop_close_last_resort", feature = "blip36-test-peer"))]
 
@@ -29,8 +30,8 @@ use common::{
 use electrsd::electrum_client::ElectrumApi;
 use electrsd::ElectrsD;
 use ldk_node::coop_close::{
-	CooperativeCloseCommitment, CooperativeCloseRefusal, LastResortRefusal,
-	TEST_DROP_BROADCASTS_FILE,
+	CooperativeCloseCommitment, CooperativeCloseRefusal, LastResortFired, LastResortRefusal,
+	TEST_DROP_BROADCASTS_FILE, TEST_DROP_COMMITMENTS_FILE,
 };
 use ldk_node::Event;
 use lightning::ln::types::ChannelId;
@@ -194,6 +195,8 @@ async fn the_journal_keeps_a_closing_tx_dropped_before_the_network_across_a_rest
 		assert_eq!(journal[0].channel_id, channel_id);
 		assert_eq!(journal[0].tx.input.len(), 1);
 		assert_eq!(journal[0].tx.input[0].previous_output, funding);
+		// The chain source's synced height, the node's best block once synced.
+		assert_eq!(journal[0].height, node.status().current_best_block.height);
 	}
 	assert_eq!(node_a.cooperative_closing_txs().unwrap()[0].counterparty_node_id, node_b.node_id());
 	let closing = node_a.cooperative_closing_txs().unwrap()[0].tx.compute_txid();
@@ -271,17 +274,81 @@ async fn the_last_resort_fires_only_the_expected_commitment_once() {
 			node_b.node_id(),
 			&facts
 		),
-		Ok(facts.commitment_txid)
+		Ok(LastResortFired::Broadcast(facts.commitment_txid))
 	);
 	common::wait_for_tx(&electrsd.client, facts.commitment_txid).await;
+	// Called again, as the caller does at every tick: the monitor holds the claim.
 	assert_eq!(
 		node_a.unsafe_broadcast_holder_commitment_of_closed_channel(
 			&channel_id,
 			node_b.node_id(),
 			&facts
 		),
-		Err(LastResortRefusal::Monitor(CooperativeCloseRefusal::AlreadyBroadcast))
+		Ok(LastResortFired::AlreadyBroadcast)
+	);
+	// Another commitment is still refused once it fired.
+	assert_eq!(
+		node_a.unsafe_broadcast_holder_commitment_of_closed_channel(
+			&channel_id,
+			node_b.node_id(),
+			&other
+		),
+		Err(LastResortRefusal::Monitor(CooperativeCloseRefusal::CommitmentMismatch))
 	);
 	node_a.stop().unwrap();
 	node_b.stop().unwrap();
+}
+
+/// The claim F3 starts lives in the monitor's memory until the `ChainMonitor` persists it at the
+/// next block. Restarted before any block, the node may have lost it: F3, called again with the
+/// same facts, broadcasts the same commitment (or finds the claim persisted), and it reaches the
+/// mempool either way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn the_last_resort_fires_again_after_a_restart_before_the_monitor_persisted() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+	let (config_a, node_a, config_b, node_b, channel_id, _funding) =
+		pair_with_channel(&chain_source, &bitcoind, &electrsd).await;
+	drop_closing_broadcasts(&[&config_a, &config_b]);
+	let user_channel_id = node_a.list_channels()[0].user_channel_id;
+	node_a.close_channel(&user_channel_id, node_b.node_id()).unwrap();
+	expect_event!(node_a, ChannelClosed);
+	expect_event!(node_b, ChannelClosed);
+	node_b.stop().unwrap();
+	let facts = node_a.cooperative_close_commitment(&channel_id).unwrap();
+	// Broadcast, but kept from the chain server: as if the process died before it went out.
+	std::fs::write(
+		Path::new(&config_a.node_config.storage_dir_path).join(TEST_DROP_COMMITMENTS_FILE),
+		b"",
+	)
+	.unwrap();
+	assert_eq!(
+		node_a.unsafe_broadcast_holder_commitment_of_closed_channel(
+			&channel_id,
+			node_b.node_id(),
+			&facts
+		),
+		Ok(LastResortFired::Broadcast(facts.commitment_txid))
+	);
+	node_a.stop().unwrap();
+	drop(node_a);
+	std::fs::remove_file(
+		Path::new(&config_a.node_config.storage_dir_path).join(TEST_DROP_COMMITMENTS_FILE),
+	)
+	.unwrap();
+	let node_a = setup_node(&chain_source, config_a.clone());
+	let again = node_a.unsafe_broadcast_holder_commitment_of_closed_channel(
+		&channel_id,
+		node_b.node_id(),
+		&facts,
+	);
+	assert!(
+		matches!(
+			again,
+			Ok(LastResortFired::Broadcast(txid)) if txid == facts.commitment_txid
+		) || again == Ok(LastResortFired::AlreadyBroadcast),
+		"{again:?}"
+	);
+	common::wait_for_tx(&electrsd.client, facts.commitment_txid).await;
+	node_a.stop().unwrap();
 }

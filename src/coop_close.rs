@@ -14,26 +14,46 @@
 //! `blocknil-shared::coop_close_rescue`, which holds the policy (bitcoin-wallet
 //! `docs/coop-close-rescue.md`):
 //!
-//! - **F1, the journal.** `TransactionBroadcaster::broadcast_transactions` writes each transaction
-//!   typed `TransactionType::CooperativeClose` (only rust-lightning's three closing sites hand that
-//!   type over) to the KV store, namespace [`COOPERATIVE_CLOSING_TXS_NAMESPACE`], key = txid,
-//!   insert-if-absent, synchronously and before it queues it, with a short bounded wait: the
-//!   timer path calls it under a peer's lock. A write that fails or times out is logged (txid and
-//!   a classified cause only) and the transaction is still queued. Read back with
-//!   [`Node::cooperative_closing_txs`]; an entry whose key isn't its transaction's txid is
-//!   skipped and logged. Forgotten with [`Node::forget_cooperative_closing_tx`].
+//! - **F1, the journal.** `TransactionBroadcaster::broadcast_transactions` registers each
+//!   transaction typed `TransactionType::CooperativeClose` (only rust-lightning's three closing
+//!   sites hand that type over) in [`JournalWrites`], in memory and with no I/O, before it queues
+//!   it: two of the sites run under a peer's mutex on the message path, VSS is async only, and a
+//!   `block_on` there panics on a current-thread runtime. The write itself (KV namespace
+//!   [`COOPERATIVE_CLOSING_TXS_NAMESPACE`], key = txid, insert-if-absent, with the chain source's
+//!   synced height) runs on the runtime, retried until it lands. The `ChannelManager` write
+//!   wrapper (`on_the_fly::manager_writes::ManagerWriteCounter`) first waits for every journal
+//!   write registered before it: the registration happens under the manager's consistency read
+//!   lock, the encode under its write lock, so a manager written without the channel is always
+//!   written after its closing transaction's journal entry landed, and a journal write that keeps
+//!   failing holds the manager write back (the channel then reloads open, #525 §6 window 1).
+//!   Read back with [`Node::cooperative_closing_txs`]; an entry whose key isn't its transaction's
+//!   txid is skipped and logged. Forgotten with [`Node::forget_cooperative_closing_tx`].
 //! - **F2, CPFP.** [`Node::cpfp_cooperative_closing_tx`]: a child spending one output of a
-//!   journaled closing transaction that pays the node wallet, paying at most `max_fee_sats`, sent
-//!   as a package with its parent. Its broadcast isn't typed `CooperativeClose`, so it is never
-//!   journaled.
+//!   journaled closing transaction that pays the node wallet, sent with its parent as a package
+//!   through the chain source directly (`ChainSource::submit_cpfp_package`: bitcoind
+//!   `submitpackage`, Esplora `POST /txs/package`, Electrum parent then child). Not through the
+//!   broadcaster: its `process_transaction_broadcast` uses a package only when every transaction
+//!   is v3 (`chain/bitcoind.rs:762-765`, `chain/esplora.rs:506-508`, `chain/electrum.rs:413-415`),
+//!   and a legacy closing transaction is v2, so the parent and then the child would be refused one
+//!   by one. Its outcome is classified (accepted, rejected with a code, unknown) and logged with
+//!   the txids only, not with the broadcaster's `log_broadcast_error` (the server's error string
+//!   and, at trace, the transactions' bytes). The child is recorded in the wallet only once the
+//!   package is accepted.
 //! - **F4, the facts.** [`Node::cooperative_close_commitment`]: what the channel's monitor says
 //!   (rust-lightning `ChannelMonitor::cooperative_close_commitment`), for the caller's record.
 //! - **F3, the last resort.** [`Node::unsafe_broadcast_holder_commitment_of_closed_channel`].
+//!   The monitor's claim it starts lives in memory until the `ChainMonitor` persists the monitor
+//!   at the next block (`chainmonitor.rs:578-580`), so the caller marks its record first and calls
+//!   again at every tick while the funding output is unspent: an `AlreadyBroadcast` from the
+//!   monitor, after every other check passed, is [`LastResortFired::AlreadyBroadcast`].
 //!
 //! F3 and F4 are compiled only with the `unsafe_coop_close_last_resort` feature, and
 //! bitcoin-wallet's CI checks that `coop_close_rescue` is their only caller.
 //!
-//! CHECKPOINT (2026-12-16): the types and the tests are written; the methods are not.
+//! CHECKPOINT (2026-12-16, after the security and deep reviews): the types and the tests are
+//! written; the methods are not.
+
+use std::sync::Mutex;
 
 use bitcoin::secp256k1::PublicKey;
 use bitcoin::{Transaction, Txid};
@@ -48,10 +68,18 @@ use crate::{Error, Node};
 pub const COOPERATIVE_CLOSING_TXS_NAMESPACE: &str = "cooperative_closing_txs";
 
 /// Tests only (`blip36-test-peer`): while a file of this name is in the node's storage folder, the
-/// broadcaster drops a `CooperativeClose` transaction after the journal write and before the
-/// network, as a process killed there would (bitcoin-wallet's `TEST_DROP_BROADCASTS_FILE`).
+/// broadcaster drops a `CooperativeClose` transaction after registering its journal write and
+/// before the network, as a process killed there would (bitcoin-wallet's
+/// `TEST_DROP_BROADCASTS_FILE`). Compiled out of a release build; bitcoin-wallet's release check
+/// refuses a library carrying the name.
 #[cfg(feature = "blip36-test-peer")]
 pub const TEST_DROP_BROADCASTS_FILE: &str = "test-drop-broadcasts";
+
+/// Tests only (`blip36-test-peer`): while a file of this name is in the node's storage folder, the
+/// broadcaster drops every holder commitment, as a process killed before it went out would.
+/// Compiled out of a release build, like [`TEST_DROP_BROADCASTS_FILE`].
+#[cfg(feature = "blip36-test-peer")]
+pub const TEST_DROP_COMMITMENTS_FILE: &str = "test-drop-commitments";
 
 /// A closing transaction rust-lightning handed the broadcaster, as F1 journaled it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,8 +87,44 @@ pub struct CooperativeClosingTx {
 	pub channel_id: ChannelId,
 	pub counterparty_node_id: PublicKey,
 	pub tx: Transaction,
-	/// The best block height when it was journaled.
+	/// The chain source's synced height when it was journaled. On a node without a chain source
+	/// (bitcoin-wallet's claim-only extension) it may be far behind; the caller bounds it.
 	pub height: u32,
+}
+
+/// F1's journal writes not yet known to have landed. [`JournalWrites::register`] is called by the
+/// broadcaster under LDK's locks and does no I/O; [`JournalWrites::flush`] writes them, retrying,
+/// and is awaited by the `ChannelManager` write wrapper before each manager write.
+#[derive(Default)]
+pub(crate) struct JournalWrites {
+	pending: Mutex<Vec<CooperativeClosingTx>>,
+}
+
+impl JournalWrites {
+	/// Notes a closing transaction to journal, and starts its write on the runtime.
+	pub(crate) fn register(&self, entry: CooperativeClosingTx) {
+		let _ = (entry, &self.pending);
+		unimplemented!("bitcoin-wallet #526: written after the checkpoint's review")
+	}
+
+	/// Writes every entry registered so far that hasn't landed (insert-if-absent), retrying each
+	/// with a backoff until it does. Returns once all of them are in `store`.
+	pub(crate) async fn flush(&self, store: &crate::types::DynStore) {
+		let _ = store;
+		unimplemented!("bitcoin-wallet #526: written after the checkpoint's review")
+	}
+}
+
+/// What [`Node::unsafe_broadcast_holder_commitment_of_closed_channel`] did.
+#[cfg(feature = "unsafe_coop_close_last_resort")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LastResortFired {
+	/// The expected commitment, queued for broadcast now.
+	Broadcast(Txid),
+	/// The monitor already signed it for broadcast (an earlier call this run, or one it persisted
+	/// before a restart), and every other check passed: the monitor holds the claim and
+	/// rebroadcasts it itself.
+	AlreadyBroadcast,
 }
 
 /// Why [`Node::unsafe_broadcast_holder_commitment_of_closed_channel`] broadcast nothing.
@@ -94,13 +158,16 @@ impl Node {
 	}
 
 	/// F2: a child of the journaled closing transaction `closing_txid` through its output `vout`,
-	/// which must pay the node wallet, at `feerate_sat_per_kw` for the package and at most
-	/// `max_fee_sats`, sent with its parent as a package. Recorded in the wallet only once the
-	/// chain source accepted it.
+	/// which must pay the node wallet. The package's feerate is `feerate_sat_per_kw`, counted with
+	/// the parent's real fee (`funding_value_sats` less its outputs), so the child pays the
+	/// difference, from the closing output first; refused if that is more than `max_fee_sats` or
+	/// would leave the child's output at dust. Sent with its parent as a package straight to the
+	/// chain source, and recorded in the wallet only once accepted.
 	pub fn cpfp_cooperative_closing_tx(
-		&self, closing_txid: &Txid, vout: u32, feerate_sat_per_kw: u32, max_fee_sats: u64,
+		&self, closing_txid: &Txid, vout: u32, funding_value_sats: u64, feerate_sat_per_kw: u32,
+		max_fee_sats: u64,
 	) -> Result<Txid, Error> {
-		let _ = (closing_txid, vout, feerate_sat_per_kw, max_fee_sats);
+		let _ = (closing_txid, vout, funding_value_sats, feerate_sat_per_kw, max_fee_sats);
 		unimplemented!("bitcoin-wallet #526: written after the checkpoint's review")
 	}
 
@@ -126,12 +193,167 @@ impl Node {
 	/// `expected` under its own lock (rust-lightning
 	/// `unsafe_broadcast_holder_commitment_after_cooperative_close`). Even so, the caller must
 	/// hold its own record of a cooperative close: a journal entry alone isn't proof.
+	///
+	/// Safe to call again with the same `expected` (module doc, F3): the caller re-fires at every
+	/// tick while the funding output is unspent.
 	#[cfg(feature = "unsafe_coop_close_last_resort")]
 	pub fn unsafe_broadcast_holder_commitment_of_closed_channel(
 		&self, channel_id: &ChannelId, counterparty_node_id: PublicKey,
 		expected: &CooperativeCloseCommitment,
-	) -> Result<Txid, LastResortRefusal> {
+	) -> Result<LastResortFired, LastResortRefusal> {
 		let _ = (channel_id, counterparty_node_id, expected);
 		unimplemented!("bitcoin-wallet #526: written after the checkpoint's review")
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::future::Future;
+	use std::pin::Pin;
+	use std::sync::atomic::{AtomicUsize, Ordering};
+	use std::sync::Arc;
+
+	use bitcoin::hashes::Hash;
+	use bitcoin::secp256k1::{Secp256k1, SecretKey};
+	use lightning::util::persist::{
+		KVStore, PageToken, PaginatedListResponse, CHANNEL_MANAGER_PERSISTENCE_KEY,
+		CHANNEL_MANAGER_PERSISTENCE_PRIMARY_NAMESPACE,
+		CHANNEL_MANAGER_PERSISTENCE_SECONDARY_NAMESPACE,
+	};
+
+	use super::*;
+	use crate::io::test_utils::InMemoryStore;
+	use crate::on_the_fly::manager_writes::{ManagerWriteCounter, ManagerWrites};
+	use crate::types::{DynStore, DynStoreTrait, DynStoreWrapper};
+
+	fn entry(n: u8) -> CooperativeClosingTx {
+		let key = SecretKey::from_slice(&[n.max(1); 32]).unwrap();
+		CooperativeClosingTx {
+			channel_id: ChannelId([n; 32]),
+			counterparty_node_id: PublicKey::from_secret_key(&Secp256k1::new(), &key),
+			tx: Transaction {
+				version: bitcoin::transaction::Version::TWO,
+				lock_time: bitcoin::absolute::LockTime::ZERO,
+				input: vec![bitcoin::TxIn {
+					previous_output: bitcoin::OutPoint {
+						txid: Txid::from_byte_array([n; 32]),
+						vout: 0,
+					},
+					..Default::default()
+				}],
+				output: vec![],
+			},
+			height: 100,
+		}
+	}
+
+	fn journaled(store: &DynStore) -> Vec<String> {
+		let list = KVStore::list(store, COOPERATIVE_CLOSING_TXS_NAMESPACE, "");
+		tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(list).unwrap()
+	}
+
+	fn write_manager(
+		store: Arc<DynStore>,
+	) -> impl std::future::Future<Output = Result<(), bitcoin::io::Error>> {
+		KVStore::write(
+			&*store,
+			CHANNEL_MANAGER_PERSISTENCE_PRIMARY_NAMESPACE,
+			CHANNEL_MANAGER_PERSISTENCE_SECONDARY_NAMESPACE,
+			CHANNEL_MANAGER_PERSISTENCE_KEY,
+			vec![1],
+		)
+	}
+
+	/// The journal write registered under LDK's locks has landed before the `ChannelManager` write
+	/// called after it does: the crash-safety F1 rests on.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn a_manager_write_waits_for_a_journal_write_registered_before_it() {
+		let inner: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let journal = Arc::new(JournalWrites::default());
+		let store: Arc<DynStore> = Arc::new(
+			ManagerWriteCounter::new(Arc::clone(&inner), Arc::new(ManagerWrites::default()))
+				.with_journal(Arc::clone(&journal)),
+		);
+		let e = entry(1);
+		journal.register(e.clone());
+		write_manager(store).await.unwrap();
+		let listed = journaled(&inner);
+		assert_eq!(listed, vec![e.tx.compute_txid().to_string()]);
+	}
+
+	/// A journal write that fails holds the manager write back, and is retried until it lands; the
+	/// manager key is written only then.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn a_failing_journal_write_holds_back_the_manager_write_and_is_retried() {
+		/// The in-memory store, failing its first journal writes.
+		struct Flaky {
+			inner: Arc<DynStore>,
+			journal_failures_left: AtomicUsize,
+		}
+		type Fut<T> = Pin<Box<dyn Future<Output = Result<T, bitcoin::io::Error>> + Send + 'static>>;
+		impl DynStoreTrait for Flaky {
+			fn read_async(&self, p: &str, s: &str, k: &str) -> Fut<Vec<u8>> {
+				self.inner.read_async(p, s, k)
+			}
+			fn write_async(&self, p: &str, s: &str, k: &str, buf: Vec<u8>) -> Fut<()> {
+				let fail = p == COOPERATIVE_CLOSING_TXS_NAMESPACE
+					&& self
+						.journal_failures_left
+						.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+						.is_ok();
+				if fail {
+					return Box::pin(async { Err(bitcoin::io::ErrorKind::Other.into()) });
+				}
+				self.inner.write_async(p, s, k, buf)
+			}
+			fn remove_async(&self, p: &str, s: &str, k: &str, lazy: bool) -> Fut<()> {
+				self.inner.remove_async(p, s, k, lazy)
+			}
+			fn list_async(&self, p: &str, s: &str) -> Fut<Vec<String>> {
+				self.inner.list_async(p, s)
+			}
+			fn list_paginated_async(
+				&self, p: &str, s: &str, t: Option<PageToken>,
+			) -> Fut<PaginatedListResponse> {
+				self.inner.list_paginated_async(p, s, t)
+			}
+		}
+		let inner: Arc<DynStore> = Arc::new(Flaky {
+			inner: Arc::new(DynStoreWrapper(InMemoryStore::new())),
+			journal_failures_left: AtomicUsize::new(3),
+		});
+		let journal = Arc::new(JournalWrites::default());
+		let store: Arc<DynStore> = Arc::new(
+			ManagerWriteCounter::new(Arc::clone(&inner), Arc::new(ManagerWrites::default()))
+				.with_journal(Arc::clone(&journal)),
+		);
+		journal.register(entry(2));
+		write_manager(Arc::clone(&store)).await.unwrap();
+		assert_eq!(journaled(&inner).len(), 1, "the journal entry landed, after three failures");
+		let manager = KVStore::read(
+			&*inner,
+			CHANNEL_MANAGER_PERSISTENCE_PRIMARY_NAMESPACE,
+			CHANNEL_MANAGER_PERSISTENCE_SECONDARY_NAMESPACE,
+			CHANNEL_MANAGER_PERSISTENCE_KEY,
+		);
+		assert_eq!(manager.await.unwrap(), vec![1]);
+	}
+
+	/// Insert-if-absent: a second registration of the same transaction (a replayed broadcast) never
+	/// writes over the entry, and an entry already in the store is kept as it is.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn the_journal_write_is_insert_if_absent() {
+		let inner: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let e = entry(3);
+		let key = e.tx.compute_txid().to_string();
+		KVStore::write(&*inner, COOPERATIVE_CLOSING_TXS_NAMESPACE, "", &key, vec![0xee])
+			.await
+			.unwrap();
+		let journal = JournalWrites::default();
+		journal.register(e.clone());
+		journal.register(e);
+		journal.flush(&*inner).await;
+		let stored = KVStore::read(&*inner, COOPERATIVE_CLOSING_TXS_NAMESPACE, "", &key);
+		assert_eq!(stored.await.unwrap(), vec![0xee]);
 	}
 }
