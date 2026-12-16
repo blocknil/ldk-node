@@ -108,6 +108,12 @@ jobs:
         if: "matrix.platform != 'windows-latest'"
         run: |
           RUSTFLAGS="--cfg buggy_electrum_sync --cfg cycle_tests --cfg tokio_unstable" cargo test
+      # Blocknil (bitcoin-wallet #347): the LSPS2 test that needs the test-only hook feature, which
+      # the plain `cargo test` above compiles out.
+      - name: Test the LSPS2 test hooks on Rust ${{ matrix.toolchain }}
+        if: "matrix.platform != 'windows-latest'"
+        run: |
+          RUSTFLAGS="--cfg buggy_electrum_sync --cfg cycle_tests --cfg tokio_unstable" cargo test --features lsps2-test-hooks --test integration_tests_rust lsps2_a_menu
       - name: Test with UniFFI support on Rust ${{ matrix.toolchain }}
         if: "matrix.platform != 'windows-latest' && matrix.build-uniffi"
         run: |

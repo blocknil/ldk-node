@@ -10473,6 +10473,9 @@ async fn lsps2_sales_paused_offer_nothing_new_but_open_the_leases_already_sold()
 		.expect("a new lease once resumed");
 }
 
+// Only with the `lsps2-test-hooks` feature (its hook is never in a release build):
+// `cargo test --features lsps2-test-hooks --test integration_tests_rust lsps2_a_menu`.
+#[cfg(feature = "lsps2-test-hooks")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn lsps2_a_menu_got_before_the_pause_and_bought_after_it_is_honoured() {
 	// Blocknil patch (bitcoin-wallet #347): the pause empties `get_info`'s menu, and nothing else. A

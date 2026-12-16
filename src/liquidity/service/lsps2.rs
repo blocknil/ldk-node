@@ -67,7 +67,9 @@ where
 	/// [`crate::Node::set_lsps2_sales_paused`].
 	pub(crate) sales_paused: std::sync::atomic::AtomicBool,
 	/// Blocknil test hook (bitcoin-wallet #347): called after a `get_info` is answered with a
-	/// menu, so a test can pause between a client's `get_info` and its `buy`.
+	/// menu, so a test can pause between a client's `get_info` and its `buy`. Only with the
+	/// `lsps2-test-hooks` feature, which no release build has.
+	#[cfg(feature = "lsps2-test-hooks")]
 	pub(crate) after_get_info_test_hook: std::sync::Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
@@ -610,6 +612,15 @@ where
 		self.sales_paused.store(paused, std::sync::atomic::Ordering::SeqCst);
 	}
 
+	/// Blocknil test hook (bitcoin-wallet #347, `lsps2-test-hooks` only): runs the hook set with
+	/// `Node::set_lsps2_after_get_info_test_hook`, if any.
+	#[cfg(feature = "lsps2-test-hooks")]
+	fn run_after_get_info_test_hook(&self) {
+		if let Some(hook) = self.after_get_info_test_hook.lock().expect("lock").as_ref() {
+			hook();
+		}
+	}
+
 	/// Blocknil patch (bitcoin-wallet #347): whether new sales are paused.
 	pub(crate) fn sales_paused(&self) -> bool {
 		self.sales_paused.load(std::sync::atomic::Ordering::SeqCst)
@@ -733,9 +744,8 @@ where
 							e
 						);
 					}
-					if let Some(hook) = self.after_get_info_test_hook.lock().expect("lock").as_ref() {
-						hook();
-					}
+					#[cfg(feature = "lsps2-test-hooks")]
+					self.run_after_get_info_test_hook();
 				} else {
 					log_error!(self.logger, "Failed to handle LSPS2ServiceEvent as LSPS2 liquidity service was not configured.",);
 					return;

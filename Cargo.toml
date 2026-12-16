@@ -66,6 +66,11 @@ uniffi = ["dep:uniffi"]
 # Blocknil patch (bLIP-36): test-only hooks for `tests/integration_tests_on_the_fly.rs`. Never in a
 # release build.
 blip36-test-peer = []
+# Blocknil patch (bitcoin-wallet #347): the LSPS2 service's test hook for
+# `lsps2_a_menu_got_before_the_pause_and_bought_after_it_is_honoured`
+# (`cargo test --features lsps2-test-hooks --test integration_tests_rust lsps2_a_menu`). Never in a
+# release build.
+lsps2-test-hooks = []
 uniffi-default = [
 	"uniffi",
 	"chain-esplora",
