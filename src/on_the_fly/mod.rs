@@ -1418,24 +1418,21 @@ impl OnTheFly {
 		};
 		let cm = &context.channel_manager;
 		let hash = crate::hex_utils::to_string(&payment_hash.0);
-		let (_, offers) = match self.buyer.complete_offers(&payment_hash) {
-			Some(offers) => offers,
+		// bitcoin-wallet#541: the offers with what the payment is, for the policy. LDK refuses a
+		// part whose purpose differs from the parts' before it, so the offers agree; if they
+		// ever don't, they are refused here, before the policy is asked, and the policy is never
+		// shown one part's kind as the payment's (`Buyer::complete_payment`).
+		let (offers, payment_kind) = match self.buyer.complete_payment(&payment_hash) {
+			Some(buyer::CompletePayment::Ready { offers, payment_kind }) => (offers, payment_kind),
+			Some(buyer::CompletePayment::Refused(answers)) => {
+				log_error!(self.logger, "The offers of {} name different kinds: refused", hash);
+				self.rounds.forget(&payment_hash);
+				return self.send_refusals(answers);
+			},
 			None => {
 				// Its offers ended (the deadline, a disconnect, a change of provider).
 				self.rounds.forget(&payment_hash);
 				return false;
-			},
-		};
-		// bitcoin-wallet#541: what the payment is, for the policy. LDK refuses a part whose
-		// purpose differs from the parts' before it, so the offers agree; if they ever don't,
-		// the policy is never shown one part's kind as the payment's.
-		let payment_kind = match buyer::one_kind(&offers) {
-			Some(payment_kind) => payment_kind,
-			None => {
-				debug_assert!(false, "the offers of {} name different kinds", hash);
-				log_error!(self.logger, "The offers of {} name different kinds: refused", hash);
-				// Design §10 N: `temporary_node_failure`.
-				return self.refuse_payment(&payment_hash, |o| o.busy_failure());
 			},
 		};
 		// The channel with the provider: the largest usable one (the wallet has one).
@@ -1987,8 +1984,13 @@ impl OnTheFly {
 		failure: impl Fn(&OfferedHtlc) -> lightning::ln::channelmanager::OfferedHtlcFailure,
 	) -> bool {
 		self.rounds.forget(payment_hash);
+		self.send_refusals(self.buyer.refuse_all(payment_hash, failure))
+	}
+
+	/// Sends refusals `Buyer` made, each to its provider on its connection. Whether any was sent.
+	fn send_refusals(&self, answers: Vec<(PublicKey, Connection, OnTheFlyMessage)>) -> bool {
 		let mut sent = false;
-		for (provider, connection, answer) in self.buyer.refuse_all(payment_hash, failure) {
+		for (provider, connection, answer) in answers {
 			log_info!(self.logger, "Refused an offer from {}: {}", provider, describe(&answer));
 			let _ = self.send(provider, connection, answer);
 			sent = true;

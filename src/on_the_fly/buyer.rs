@@ -108,6 +108,15 @@ pub(crate) fn one_kind<O: Offered>(offers: &[(u64, O)]) -> Option<OfferedPayment
 	offers.iter().all(|(_, offer)| offer.payment_kind() == first).then_some(first)
 }
 
+/// bitcoin-wallet#541: what a complete payment's offers make, for `OnTheFly::ask`.
+pub(crate) enum CompletePayment<O> {
+	/// The offers, each with its `will_add_htlc` amount, and the one kind they all name.
+	Ready { offers: Vec<(u64, O)>, payment_kind: OfferedPaymentKind },
+	/// Offers whose kinds disagree: each refused with its `busy_failure`, and the payment
+	/// forgotten, so the policy is not asked. The answers, to send.
+	Refused(Vec<(PublicKey, Connection, OnTheFlyMessage)>),
+}
+
 /// Checks an offer as rust-lightning would check its HTLC (F11a).
 pub(crate) trait Checker {
 	type Offer: Offered;
@@ -422,6 +431,20 @@ impl<O: Offered> Buyer<O> {
 		let gathering = self.gathering.lock().expect("lock");
 		let g = gathering.get(payment_hash).filter(|g| g.complete)?;
 		Some((g.connection, g.offers.iter().map(|o| (o.amount_msat, o.offer.clone())).collect()))
+	}
+
+	/// bitcoin-wallet#541: the offers of a complete payment with the one kind they name
+	/// ([`one_kind`]), or, if their kinds disagree, all of them refused with `busy_failure` (design
+	/// §10 N: `temporary_node_failure`). `None` as for [`Buyer::complete_offers`].
+	pub(crate) fn complete_payment(&self, payment_hash: &PaymentHash) -> Option<CompletePayment<O>>
+	where
+		O: Clone,
+	{
+		let (_, offers) = self.complete_offers(payment_hash)?;
+		Some(match one_kind(&offers) {
+			Some(payment_kind) => CompletePayment::Ready { offers, payment_kind },
+			None => CompletePayment::Refused(self.refuse_all(payment_hash, |o| o.busy_failure())),
+		})
 	}
 
 	/// F12's signing step (design §7 F12 step 11): whether the offers of `payment_hash` still
@@ -744,6 +767,40 @@ mod tests {
 		assert_eq!(one_kind(&offers), None, "offers that disagree name no kind");
 
 		assert_eq!(one_kind::<Fake>(&[]), None);
+	}
+
+	/// bitcoin-wallet#541 (review L3): what `OnTheFly::ask` is handed. Offers of one kind come with
+	/// it; offers whose kinds disagree are all refused with their busy failure and the payment
+	/// forgotten, so the policy is never asked for it. Red if only the first offer's kind were
+	/// read.
+	#[test]
+	fn a_complete_payment_of_mixed_kinds_is_refused_before_the_policy() {
+		let checker = FakeChecker::default();
+		let now = Instant::now();
+		let hash = PaymentHash([9; 32]);
+		let same = Buyer::new();
+		same.offered(&checker, provider(), C, offer(1, 9, 500, 1_000), now);
+		same.offered(&checker, provider(), C, offer(2, 9, 500, 1_000), now);
+		match same.complete_payment(&hash) {
+			Some(CompletePayment::Ready { offers, payment_kind }) => {
+				assert_eq!(payment_kind, OfferedPaymentKind::Bolt11Invoice);
+				assert_eq!(offers.len(), 2);
+			},
+			_ => panic!("one kind: ready"),
+		}
+		assert_eq!(same.open_offers(&hash).len(), 2, "still open for the round");
+
+		let mixed = Buyer::new();
+		mixed.offered(&checker, provider(), C, offer(1, 9, 500, 1_000), now);
+		mixed.offered(&checker, provider(), C, offer(0x51, 9, 500, 1_000), now);
+		let answers = match mixed.complete_payment(&hash) {
+			Some(CompletePayment::Refused(answers)) => answers,
+			_ => panic!("mixed kinds: refused"),
+		};
+		let answers: Vec<_> = answers.into_iter().map(|(_, _, answer)| answer).collect();
+		assert_eq!(refused(&answers), vec![(1, BUSY), (0x51, BUSY)]);
+		assert!(mixed.open_offers(&hash).is_empty(), "forgotten");
+		assert!(mixed.complete_payment(&hash).is_none());
 	}
 
 	#[test]
