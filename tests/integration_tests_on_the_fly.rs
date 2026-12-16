@@ -3366,6 +3366,12 @@ async fn the_wallet_asks_at_its_providers_rate_and_signs_only_once_its_record_is
 	assert_eq!(sold.funding_feerate_per_kw, asked.feerate_per_kw, "the wallet's bid");
 	assert!(sold.added_sats >= sold.requested_sats);
 	assert_eq!(sold.fee_msat, asked.fee_msat, "the fee on the amount asked: {sold:?} {asked:?}");
+	// bitcoin-wallet#541: the policy is told what the payment is, as LDK's receive code found it.
+	assert_eq!(
+		asked.payment_kind,
+		ldk_node::lightning::ln::channelmanager::OfferedPaymentKind::Bolt11Invoice,
+		"{asked:?}"
+	);
 	// G7: this customer can pay from its balance, so it buys with 130, and the record owes
 	// nothing from the payment (the fee is paid in the splice; line 221).
 	let t130 = ldk_node::lightning::ln::liquidity_ads::PaymentType::FromChannelBalanceForFutureHtlc;
