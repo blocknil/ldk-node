@@ -759,7 +759,8 @@ impl BitcoindChainSource {
 	pub(crate) async fn process_transaction_broadcast(&self, txs: SortedTransactions) {
 		let all_txs_are_v3 = txs.iter().all(|tx| tx.version == Version::non_standard(3));
 		match txs.len() {
-			2.. if all_txs_are_v3 => {
+			// Blocknil patch (bitcoin-wallet #526): or a batch `coop_close::batch_route` marks.
+			2.. if all_txs_are_v3 || txs.as_package() => {
 				let txids: Vec<_> = txs.iter().map(|tx| tx.compute_txid()).collect();
 				let timeout_fut = tokio::time::timeout(
 					Duration::from_secs(DEFAULT_TX_BROADCAST_TIMEOUT_SECS),

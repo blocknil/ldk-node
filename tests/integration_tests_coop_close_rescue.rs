@@ -8,9 +8,6 @@
 //! Blocknil patch (LDK API, bitcoin-wallet #526): the cooperative closing transaction as the
 //! monitor holds it, its CPFP (F2), and the last resort's own guards (F3, F4). Run with
 //! `--features unsafe_coop_close_last_resort,blip36-test-peer`.
-//!
-//! CHECKPOINT (2026-12-16, monitor TLV design): the methods are `unimplemented!`; every test
-//! fails on them.
 
 #![cfg(all(feature = "unsafe_coop_close_last_resort", feature = "blip36-test-peer"))]
 
@@ -173,8 +170,16 @@ async fn a_fallen_behind_close_is_refused_by_the_last_resort() {
 	assert!(node_a.list_channels().is_empty());
 	assert!(node_a.cooperative_closing_txs().is_empty());
 
-	// The worst case: a caller with the monitor's own facts in hand.
-	let facts = node_a.cooperative_close_commitment(&channel_id).unwrap();
+	// The worst case: a caller with the monitor's own facts in hand. The close's monitor update
+	// can still be in flight at the event (the manager holds it behind earlier ones).
+	let mut facts = node_a.cooperative_close_commitment(&channel_id).unwrap();
+	for _ in 0..20 {
+		if facts.locked {
+			break;
+		}
+		tokio::time::sleep(Duration::from_millis(500)).await;
+		facts = node_a.cooperative_close_commitment(&channel_id).unwrap();
+	}
 	assert!(facts.locked, "the stale close locks the monitor as a cooperative close does");
 	assert_eq!(facts.cooperative_closing_txid, None, "but carries no closing transaction");
 	assert_eq!(
@@ -274,7 +279,13 @@ async fn a_closing_tx_is_bumped_through_the_bump_handler_from_our_own_output() {
 	let package_rate = entry["fees"]["ancestor"].as_f64().unwrap() * 1e8
 		/ entry["ancestorsize"].as_f64().unwrap();
 	assert!(package_rate >= 10.0, "the package pays {package_rate} sat/vB");
-	let child_tx = electrsd.client.transaction_get(&child).unwrap();
+	// From bitcoind: electrs may not have indexed the child yet.
+	let child_hex = bitcoind
+		.client
+		.call::<String>("getrawtransaction", &[serde_json::json!(child.to_string())])
+		.unwrap();
+	let child_tx: bitcoin::Transaction =
+		bitcoin::consensus::encode::deserialize_hex(&child_hex).unwrap();
 	assert_eq!(child_tx.input.len(), 1, "our output alone, no wallet coin");
 
 	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
@@ -441,8 +452,8 @@ fn mempool_child(bitcoind: &electrsd::corepc_node::Node, parent: &Txid) -> Optio
 	})
 }
 
-/// B5 (checkpoint review), the late cooperative close: the last resort fired (the commitment and
-/// its anchor child in the mempool), then the closing transaction, which the drop hook kept from
+/// B5 (checkpoint review), the late cooperative close: the last resort fired (the commitment, and
+/// its anchor child if its fee was under the target, in the mempool), then the closing transaction, which the drop hook kept from
 /// the network, is mined over them. Six blocks later the monitor holds no claim, no further bump
 /// goes out, and the node wallet has its coins back: its side of the close, none spent on the
 /// evicted child, nothing left pending.
@@ -471,15 +482,17 @@ async fn a_closing_tx_mined_after_the_fire_ends_the_claim_and_restores_the_walle
 		Ok(LastResortFired::Broadcast(facts.commitment_txid))
 	);
 	common::wait_for_tx(&electrsd.client, facts.commitment_txid).await;
+	// An anchor child goes out only if the commitment's own fee is under the target
+	// (`handle_channel_close`); on regtest the fee estimate is the floor the commitment was
+	// signed at, so there is usually none. When there is one, it must be evicted too.
 	let mut child = None;
-	for _ in 0..60 {
+	for _ in 0..10 {
 		child = mempool_child(&bitcoind, &facts.commitment_txid);
 		if child.is_some() {
 			break;
 		}
 		tokio::time::sleep(Duration::from_millis(500)).await;
 	}
-	let child = child.expect("the anchor child went out with the commitment");
 
 	// The closing transaction in a block of its own, over the commitment and its child.
 	let address = bitcoind.client.new_address().unwrap();
@@ -496,7 +509,9 @@ async fn a_closing_tx_mined_after_the_fire_ends_the_claim_and_restores_the_walle
 	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 5).await;
 	node_a.sync_wallets().unwrap();
 	assert!(!in_mempool_or_chain(&electrsd, &facts.commitment_txid), "the commitment is gone");
-	assert!(!in_mempool_or_chain(&electrsd, &child), "the child is gone");
+	if let Some(child) = child {
+		assert!(!in_mempool_or_chain(&electrsd, &child), "the child is gone");
+	}
 
 	// No claim left, and no bump after it.
 	let after = node_a.list_balances();

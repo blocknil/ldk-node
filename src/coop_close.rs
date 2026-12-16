@@ -46,18 +46,23 @@
 //!
 //! F3 and F4 are compiled only with the `unsafe_coop_close_last_resort` feature, and
 //! bitcoin-wallet's CI checks that `coop_close_rescue` is their only caller.
-//!
-//! CHECKPOINT (2026-12-16, monitor TLV design): the types and the tests are written; the methods
-//! are not.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use bitcoin::secp256k1::PublicKey;
-use bitcoin::{Transaction, Txid};
-use lightning::chain::chaininterface::TransactionType;
+use bitcoin::{FeeRate, Psbt, Transaction, TxOut, Txid};
+use lightning::chain::chaininterface::{BroadcasterInterface, TransactionType};
 use lightning::chain::ClaimId;
+use lightning::events::bump_transaction::BumpTransactionEventHandler;
 use lightning::ln::types::ChannelId;
+use lightning::util::wallet_utils::{CoinSelection, CoinSelectionSource, Input};
+
+use crate::logger::{log_error, log_info, LdkLogger};
+use crate::types::Broadcaster;
+use crate::wallet::Wallet;
 
 #[cfg(feature = "unsafe_coop_close_last_resort")]
 pub use lightning::chain::channelmonitor::{CooperativeCloseCommitment, CooperativeCloseRefusal};
@@ -98,8 +103,12 @@ pub(crate) struct FiredCommitments {
 impl FiredCommitments {
 	/// Noted by F3 at each fire and re-fire, before the monitor is asked.
 	pub(crate) fn note(&self, commitment_txid: Txid) {
-		let _ = (commitment_txid, &self.txids);
-		unimplemented!("bitcoin-wallet #526: written after the checkpoint's review")
+		self.txids.lock().expect("lock").insert(commitment_txid);
+	}
+
+	/// The commitments noted so far.
+	pub(crate) fn txids(&self) -> HashSet<Txid> {
+		self.txids.lock().expect("lock").clone()
 	}
 }
 
@@ -115,14 +124,17 @@ pub(crate) struct CpfpBudgets {
 impl CpfpBudgets {
 	/// Set by F2 before it hands the event to the handler.
 	pub(crate) fn set(&self, claim_id: ClaimId, sats: u64) {
-		let _ = (claim_id, sats, &self.sats);
-		unimplemented!("bitcoin-wallet #526: written after the checkpoint's review")
+		let mut budgets = self.sats.lock().expect("lock");
+		if sats == 0 {
+			budgets.remove(&claim_id);
+		} else {
+			budgets.insert(claim_id, sats);
+		}
 	}
 
 	/// What the coin selection may add for `claim_id`: 0 unless F2 set a budget.
 	pub(crate) fn get(&self, claim_id: &ClaimId) -> u64 {
-		let _ = claim_id;
-		unimplemented!("bitcoin-wallet #526: written after the checkpoint's review")
+		self.sats.lock().expect("lock").get(claim_id).copied().unwrap_or(0)
 	}
 }
 
@@ -143,8 +155,25 @@ pub(crate) enum BatchRoute {
 pub(crate) fn batch_route(
 	batch: &[(&Transaction, &TransactionType)], fired: &HashSet<Txid>,
 ) -> BatchRoute {
-	let _ = (batch, fired);
-	unimplemented!("bitcoin-wallet #526: written after the checkpoint's review")
+	let spends = |child: &Transaction, parent: &Transaction| {
+		let parent_txid = parent.compute_txid();
+		child.input.iter().any(|input| input.previous_output.txid == parent_txid)
+	};
+	let pair = match batch {
+		[a, b] if spends(b.0, a.0) => (a, b),
+		[a, b] if spends(a.0, b.0) => (b, a),
+		_ => return BatchRoute::AsBefore,
+	};
+	let ((parent, parent_type), (_, child_type)) = pair;
+	let bump_of_closing = matches!(parent_type, TransactionType::CooperativeClose { .. })
+		&& matches!(child_type, TransactionType::CooperativeCloseBump { .. });
+	let bump_of_fired = fired.contains(&parent.compute_txid())
+		&& matches!(child_type, TransactionType::AnchorBump { .. });
+	if bump_of_closing || bump_of_fired {
+		BatchRoute::Package
+	} else {
+		BatchRoute::AsBefore
+	}
 }
 
 /// Q1 (bitcoin-wallet design note §9.1): what the anchor bump of a fired commitment may spend, the
@@ -152,8 +181,67 @@ pub(crate) fn batch_route(
 /// (`total_anchor_channels_reserve_sats`). A bump that would need more is not made, and the
 /// wallet's rescue raises `ReserveShort`.
 pub(crate) fn last_resort_bump_budget(spendable_sats: u64, live_channels_reserve_sats: u64) -> u64 {
-	let _ = (spendable_sats, live_channels_reserve_sats);
-	unimplemented!("bitcoin-wallet #526: written after the checkpoint's review")
+	spendable_sats.saturating_sub(live_channels_reserve_sats)
+}
+
+/// F2's coin selection: the node wallet's, refusing a selection that takes more of the wallet than
+/// the claim's budget ([`CpfpBudgets`]), and the wallet's own signing.
+struct BudgetedWallet {
+	wallet: Arc<Wallet>,
+	budgets: Arc<CpfpBudgets>,
+	logger: Arc<crate::logger::Logger>,
+}
+
+impl CoinSelectionSource for BudgetedWallet {
+	fn select_confirmed_utxos<'a>(
+		&'a self, claim_id: Option<ClaimId>, must_spend: Vec<Input>, must_pay_to: &'a [TxOut],
+		target_feerate_sat_per_1000_weight: u32, _max_tx_weight: u64,
+	) -> impl Future<Output = Result<CoinSelection, ()>> + Send + 'a {
+		let budget = claim_id.map_or(0, |claim_id| self.budgets.get(&claim_id));
+		let fee_rate = FeeRate::from_sat_per_kwu(target_feerate_sat_per_1000_weight as u64);
+		async move {
+			if budget == 0 {
+				log_info!(self.logger, "No wallet budget for this cooperative close bump");
+				return Err(());
+			}
+			let selection =
+				Wallet::select_confirmed_utxos(&self.wallet, must_spend, must_pay_to, fee_rate).await?;
+			let spent: u64 =
+				selection.confirmed_utxos.iter().map(|utxo| utxo.output().value.to_sat()).sum();
+			let change = selection.change_output.as_ref().map_or(0, |o| o.value.to_sat());
+			let taken = spent.saturating_sub(change);
+			if taken > budget {
+				log_error!(
+					self.logger,
+					"A cooperative close bump would take {} sat of the wallet, over its budget of {} sat",
+					taken,
+					budget
+				);
+				// The selection's locks go at the wallet's sweep of unreferenced outpoints.
+				return Err(());
+			}
+			Ok(selection)
+		}
+	}
+
+	fn sign_psbt<'a>(
+		&'a self, psbt: Psbt,
+	) -> impl Future<Output = Result<Transaction, ()>> + Send + 'a {
+		async move { self.wallet.sign_psbt_inner(psbt) }
+	}
+}
+
+/// The node's broadcaster, noting whether the handler sent anything.
+struct Noting<'a> {
+	inner: &'a Broadcaster,
+	sent: AtomicBool,
+}
+
+impl BroadcasterInterface for Noting<'_> {
+	fn broadcast_transactions(&self, txs: &[(&Transaction, TransactionType)]) {
+		self.sent.store(true, Ordering::Release);
+		self.inner.broadcast_transactions(txs);
+	}
 }
 
 /// What [`Node::cpfp_cooperative_closing_tx`] did.
@@ -200,7 +288,19 @@ pub enum LastResortRefusal {
 impl Node {
 	/// Every cooperative closing transaction a loaded `ChannelMonitor` holds.
 	pub fn cooperative_closing_txs(&self) -> Vec<CooperativeClosingTx> {
-		unimplemented!("bitcoin-wallet #526: written after the checkpoint's review")
+		let mut txs = Vec::new();
+		for channel_id in self.chain_monitor.list_monitors() {
+			if let Ok(monitor) = self.chain_monitor.get_monitor(channel_id) {
+				if let Some(tx) = monitor.cooperative_closing_tx() {
+					txs.push(CooperativeClosingTx {
+						channel_id,
+						counterparty_node_id: monitor.get_counterparty_node_id(),
+						tx,
+					});
+				}
+			}
+		}
+		txs
 	}
 
 	/// F2: bumps the closing transaction the monitor of `channel_id` holds, so it and a child
@@ -211,8 +311,56 @@ impl Node {
 	pub fn cpfp_cooperative_closing_tx(
 		&self, channel_id: &ChannelId, package_feerate_sat_per_kw: u32, wallet_budget_sats: u64,
 	) -> Result<CpfpOutcome, Error> {
-		let _ = (channel_id, package_feerate_sat_per_kw, wallet_budget_sats);
-		unimplemented!("bitcoin-wallet #526: written after the checkpoint's review")
+		if !*self.is_running.read().expect("lock") {
+			return Err(Error::NotRunning);
+		}
+		let event = match self.chain_monitor.get_monitor(*channel_id) {
+			Ok(monitor) => monitor.cooperative_close_bump_event(package_feerate_sat_per_kw),
+			Err(()) => None,
+		};
+		let Some(event) = event else {
+			return Ok(CpfpOutcome::NothingToBump);
+		};
+		let claim_id = match &event {
+			lightning::events::bump_transaction::BumpTransactionEvent::CooperativeClose {
+				claim_id,
+				..
+			} => *claim_id,
+			_ => return Ok(CpfpOutcome::NothingToBump),
+		};
+		self.cpfp_budgets.set(claim_id, wallet_budget_sats);
+		let broadcaster = Noting { inner: &*self.tx_broadcaster, sent: AtomicBool::new(false) };
+		let handler = BumpTransactionEventHandler::new(
+			&broadcaster,
+			Arc::new(BudgetedWallet {
+				wallet: Arc::clone(&self.wallet),
+				budgets: Arc::clone(&self.cpfp_budgets),
+				logger: Arc::clone(&self.logger),
+			}),
+			Arc::clone(&self.keys_manager),
+			Arc::clone(&self.logger),
+		);
+		self.runtime.block_on(handler.handle_event(&event));
+		self.cpfp_budgets.set(claim_id, 0);
+		if broadcaster.sent.load(Ordering::Acquire) {
+			Ok(CpfpOutcome::Sent)
+		} else {
+			Ok(CpfpOutcome::NotBuilt)
+		}
+	}
+
+	/// The feerate the rescue's bump aims for: the node's estimate for on-chain payments (what
+	/// the wallet's own CPFP uses), in sat/kW.
+	pub fn cooperative_close_target_feerate_sat_per_kw(&self) -> u32 {
+		use crate::fee_estimator::{ConfirmationTarget, FeeEstimator};
+		let rate = self.fee_estimator.estimate_fee_rate(ConfirmationTarget::OnchainPayment);
+		rate.to_sat_per_kwu().min(u64::from(u32::MAX)) as u32
+	}
+
+	/// Whether `script` is the node wallet's: a closing transaction's output to our shutdown
+	/// script is (`WalletKeysManager` gives the wallet's addresses as shutdown scripts).
+	pub fn is_node_wallet_script(&self, script: &bitcoin::Script) -> bool {
+		self.wallet.is_mine(script.to_owned())
 	}
 
 	/// F4: what the closed channel's monitor says, read at the tick that may fire.
@@ -220,8 +368,9 @@ impl Node {
 	pub fn cooperative_close_commitment(
 		&self, channel_id: &ChannelId,
 	) -> Result<CooperativeCloseCommitment, Error> {
-		let _ = channel_id;
-		unimplemented!("bitcoin-wallet #526: written after the checkpoint's review")
+		let monitor =
+			self.chain_monitor.get_monitor(*channel_id).map_err(|()| Error::InvalidChannelId)?;
+		Ok(monitor.cooperative_close_commitment())
 	}
 
 	/// F3: broadcasts our latest holder commitment for a channel closed cooperatively whose
@@ -245,8 +394,39 @@ impl Node {
 		&self, channel_id: &ChannelId, counterparty_node_id: PublicKey,
 		expected: &CooperativeCloseCommitment,
 	) -> Result<LastResortFired, LastResortRefusal> {
-		let _ = (channel_id, counterparty_node_id, expected);
-		unimplemented!("bitcoin-wallet #526: written after the checkpoint's review")
+		if !*self.is_running.read().expect("lock") {
+			return Err(LastResortRefusal::NotRunning);
+		}
+		if self.channel_manager.list_channels().iter().any(|c| c.channel_id == *channel_id) {
+			return Err(LastResortRefusal::ChannelOpen);
+		}
+		let monitor = self
+			.chain_monitor
+			.get_monitor(*channel_id)
+			.map_err(|()| LastResortRefusal::NoMonitor)?;
+		if monitor.get_counterparty_node_id() != counterparty_node_id {
+			return Err(LastResortRefusal::CounterpartyMismatch);
+		}
+		// Before the monitor queues it: its anchor bump's batch goes as a package (B3).
+		self.tx_broadcaster.fired().note(expected.commitment_txid);
+		match monitor.unsafe_broadcast_holder_commitment_after_cooperative_close(
+			expected,
+			&*self.tx_broadcaster,
+			&*self.fee_estimator,
+			&*self.logger,
+		) {
+			Ok(txid) => {
+				log_error!(
+					self.logger,
+					"Last resort: broadcast our commitment {} of cooperatively closed channel {}",
+					txid,
+					channel_id
+				);
+				Ok(LastResortFired::Broadcast(txid))
+			},
+			Err(CooperativeCloseRefusal::AlreadyBroadcast) => Ok(LastResortFired::AlreadyBroadcast),
+			Err(refusal) => Err(LastResortRefusal::Monitor(refusal)),
+		}
 	}
 }
 
