@@ -53,7 +53,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bitcoin::secp256k1::PublicKey;
-use bitcoin::{FeeRate, Psbt, Transaction, TxOut, Txid};
+use bitcoin::{Psbt, Transaction, TxOut, Txid};
 use lightning::chain::chaininterface::{BroadcasterInterface, TransactionType};
 use lightning::chain::ClaimId;
 use lightning::events::bump_transaction::BumpTransactionEventHandler;
@@ -225,7 +225,7 @@ impl FiredBumps {
 	) -> Self {
 		let handler = BumpTransactionEventHandler::new(
 			Arc::clone(&broadcaster),
-			Arc::new(BudgetedWallet { wallet, budgets, logger: Arc::clone(&logger) }),
+			Arc::new(BudgetedWallet::new(wallet, budgets, Arc::clone(&logger))),
 			keys_manager,
 			logger,
 		);
@@ -247,28 +247,48 @@ impl FiredBumps {
 	}
 }
 
-/// F2's coin selection: the node wallet's, refusing a selection that takes more of the wallet than
-/// the claim's budget ([`CpfpBudgets`]), and the wallet's own signing.
+/// F2's and Q1's coin selection: rust-lightning's over the node wallet (what the node's own bump
+/// handler uses, `types::BumpTransactionEventHandler`), refusing a selection that takes more of the
+/// wallet than the claim's budget ([`CpfpBudgets`]), and the wallet's own signing. Not the node
+/// wallet's `select_confirmed_utxos`, a BDK transaction builder that refuses a transaction with no
+/// recipient, which an anchor child is ("Cannot build tx without recipients", found at the first
+/// regtest run of the last resort under the floor, 2026-12-16).
 struct BudgetedWallet {
-	wallet: Arc<Wallet>,
+	inner: lightning::util::wallet_utils::Wallet<Arc<Wallet>, Arc<crate::logger::Logger>>,
 	budgets: Arc<CpfpBudgets>,
 	logger: Arc<crate::logger::Logger>,
+}
+
+impl BudgetedWallet {
+	fn new(
+		wallet: Arc<Wallet>, budgets: Arc<CpfpBudgets>, logger: Arc<crate::logger::Logger>,
+	) -> Self {
+		let inner = lightning::util::wallet_utils::Wallet::new(wallet, Arc::clone(&logger));
+		Self { inner, budgets, logger }
+	}
 }
 
 impl CoinSelectionSource for BudgetedWallet {
 	fn select_confirmed_utxos<'a>(
 		&'a self, claim_id: Option<ClaimId>, must_spend: Vec<Input>, must_pay_to: &'a [TxOut],
-		target_feerate_sat_per_1000_weight: u32, _max_tx_weight: u64,
+		target_feerate_sat_per_1000_weight: u32, max_tx_weight: u64,
 	) -> impl Future<Output = Result<CoinSelection, ()>> + Send + 'a {
 		let budget = claim_id.map_or(0, |claim_id| self.budgets.get(&claim_id));
-		let fee_rate = FeeRate::from_sat_per_kwu(target_feerate_sat_per_1000_weight as u64);
 		async move {
 			if budget == 0 {
-				log_info!(self.logger, "No wallet budget for this cooperative close bump");
+				log_info!(self.logger, "No wallet budget for this bump");
 				return Err(());
 			}
-			let selection =
-				Wallet::select_confirmed_utxos(&self.wallet, must_spend, must_pay_to, fee_rate).await?;
+			let selection = self
+				.inner
+				.select_confirmed_utxos(
+					claim_id,
+					must_spend,
+					must_pay_to,
+					target_feerate_sat_per_1000_weight,
+					max_tx_weight,
+				)
+				.await?;
 			let spent: u64 =
 				selection.confirmed_utxos.iter().map(|utxo| utxo.output().value.to_sat()).sum();
 			let change = selection.change_output.as_ref().map_or(0, |o| o.value.to_sat());
@@ -290,7 +310,7 @@ impl CoinSelectionSource for BudgetedWallet {
 	fn sign_psbt<'a>(
 		&'a self, psbt: Psbt,
 	) -> impl Future<Output = Result<Transaction, ()>> + Send + 'a {
-		async move { self.wallet.sign_psbt_inner(psbt) }
+		self.inner.sign_psbt(psbt)
 	}
 }
 
@@ -395,11 +415,11 @@ impl Node {
 		let broadcaster = Noting { inner: &*self.tx_broadcaster, sent: AtomicBool::new(false) };
 		let handler = BumpTransactionEventHandler::new(
 			&broadcaster,
-			Arc::new(BudgetedWallet {
-				wallet: Arc::clone(&self.wallet),
-				budgets: Arc::clone(&self.cpfp_budgets),
-				logger: Arc::clone(&self.logger),
-			}),
+			Arc::new(BudgetedWallet::new(
+				Arc::clone(&self.wallet),
+				Arc::clone(&self.cpfp_budgets),
+				Arc::clone(&self.logger),
+			)),
 			Arc::clone(&self.keys_manager),
 			Arc::clone(&self.logger),
 		);
@@ -655,11 +675,11 @@ mod tests {
 		let commitment = Txid::from_byte_array([7; 32]);
 		let claim = fired_claim_id(&commitment);
 		assert_eq!(claim, ClaimId([7; 32]), "rust-lightning's claim id for a commitment's bump");
-		let wallet = BudgetedWallet {
-			wallet: Arc::clone(&node.wallet),
-			budgets: Arc::clone(&node.cpfp_budgets),
-			logger: Arc::clone(&node.logger),
-		};
+		let wallet = BudgetedWallet::new(
+			Arc::clone(&node.wallet),
+			Arc::clone(&node.cpfp_budgets),
+			Arc::clone(&node.logger),
+		);
 		let select = |claim| {
 			tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(wallet.select_confirmed_utxos(
 				Some(claim),
