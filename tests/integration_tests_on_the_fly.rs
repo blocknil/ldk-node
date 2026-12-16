@@ -5844,6 +5844,65 @@ fn customer_without_lsp(electrsd: &ElectrsD) -> (Arc<Node>, Arc<ConnectedPeers>)
 	(Arc::new(builder.build(config.node_entropy.into()).unwrap()), connected)
 }
 
+/// bitcoin-wallet #527: `start` opens connections only once its chain sync is done, not when it
+/// begins: a connection completing during that sync is refused.
+///
+/// A connect parked (a test hook) across a stop goes on while the next `start` is parked in its
+/// startup Lightning sync (another test hook). Opening the gate at the top of `start` would let it
+/// complete there, before the wallets are synced and before `apply_zero_conf_splice_depths` and
+/// `allow_underpaying` are in effect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_connection_completing_during_starts_chain_sync_is_refused() {
+	let (_bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let provider = node(&electrsd, false);
+	let (customer, connected) = customer_without_lsp(&electrsd);
+	customer.start().unwrap();
+
+	let provider_id = provider.node_id();
+	let customer_id = customer.node_id();
+	let address = provider.listening_addresses().unwrap().first().unwrap().clone();
+
+	let connect_hold = customer.blip36_test_hold_next_connect();
+	let connecting = {
+		let customer = Arc::clone(&customer);
+		let address = address.clone();
+		tokio::task::spawn_blocking(move || customer.connect(provider_id, address, false))
+	};
+	let parked =
+		tokio::task::block_in_place(|| connect_hold.wait_until_parked(Duration::from_secs(30)));
+	assert!(parked, "the customer's connect never reached the hold");
+	customer.stop().unwrap();
+
+	// The next start parks in its startup Lightning sync, before it opens connections.
+	let sync_hold = customer.blip36_test_hold_next_background_sync(ldk_node::SyncKind::Lightning);
+	let starting = {
+		let customer = Arc::clone(&customer);
+		tokio::task::spawn_blocking(move || customer.start())
+	};
+	let parked =
+		tokio::task::block_in_place(|| sync_hold.wait_until_parked(Duration::from_secs(60)));
+	assert!(parked, "start's Lightning sync never reached the hold");
+
+	drop(connect_hold);
+	let res = connecting.await.unwrap();
+	assert!(res.is_err(), "a connect completing during start's chain sync succeeded: {:?}", res);
+	until_within("the provider to drop the starting customer", Duration::from_secs(10), || {
+		!lists_connected(&provider, &customer_id)
+	})
+	.await;
+	assert!(!customer.blip36_test_held_payments_count_connected(&provider_id));
+	assert!(connected.0.lock().unwrap().is_empty(), "the app was told the provider connected");
+
+	drop(sync_hold);
+	starting.await.unwrap().unwrap();
+	tokio::task::block_in_place(|| customer.connect(provider_id, address, false)).unwrap();
+	until("the provider to list the started customer", || lists_connected(&provider, &customer_id))
+		.await;
+
+	customer.stop().unwrap();
+	provider.stop().unwrap();
+}
+
 /// bitcoin-wallet #527: after a background-processing failure (`disable_connections`, reached
 /// here by a test hook), a connection completing after its disconnect is refused, though the node
 /// is still running.
