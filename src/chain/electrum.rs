@@ -32,8 +32,8 @@ use crate::config::{
 };
 use crate::error::Error;
 use crate::fee_estimator::{
-	apply_post_estimation_adjustments, get_all_conf_targets, get_num_block_defaults_for_target,
-	ConfirmationTarget, OnchainFeeEstimator,
+	apply_post_estimation_adjustments, get_all_conf_targets, get_fallback_fee_rate_for_network,
+	get_num_block_defaults_for_target, ConfirmationTarget, OnchainFeeEstimator,
 };
 use crate::io::utils::update_and_persist_node_metrics;
 use crate::logger::{log_bytes, log_debug, log_error, log_trace, log_warn, LdkLogger, Logger};
@@ -811,31 +811,52 @@ pub(crate) async fn get_electrum_fee_rate_cache_update(
 		),
 	}
 
+	// Blocknil patch (bitcoin-wallet#331): an answer of -1 (the Electrum protocol's "no estimate",
+	// which electrs sends when Core's `estimatesmartfee` has none for that block count, e.g. after
+	// a long outage) or any other number at or below 0 no longer becomes 1 sat/vB. That hid the
+	// target's own default and priced `UrgentOnChainSweep`, LDK's claims after a force close, at
+	// 250 sats/kWU instead of 5000. Such a target now takes its default
+	// (`get_fallback_fee_rate_for_network`: off regtest/signet the default, on them the old 1
+	// sat/vB), still capped by the mempool if it can wait (decision 17), and the others keep their
+	// estimates. Even with no estimate at all on mainnet the update succeeds on defaults:
+	// failing it would fail `Node::start` (`initialize_wallets`), so a node couldn't start to
+	// claim; the price is that a regular update from such a server also replaces an estimate-based
+	// cache with defaults (urgent ones err high, which is the safe side for a deadline).
+	//
+	// An answer that isn't a number (`null`) is not "no estimate": it is a server error that
+	// electrum-client 0.25.2 lets through when another thread's reader routes the response (its
+	// channel path skips the `error` check, rust-electrum-client#229). The direct path fails the
+	// batch with `Error::Protocol`, so this fails the update the same way, and the cache stands.
 	let mut new_fee_rate_cache = HashMap::with_capacity(10);
+	let mut fell_back_targets = Vec::new();
 	for (target, raw_fee_rate_btc_per_kvb) in
 		confirmation_targets.into_iter().zip(raw_estimates_btc_kvb.into_iter())
 	{
-		// Parse the retrieved serde_json::Value and fall back to 1 sat/vb (10^3 / 10^8 = 10^-5
-		// = 0.00001 btc/kvb) if we fail or it yields less than that. This is mostly necessary
-		// to continue on `signet`/`regtest` where we might not get estimates (or bogus
-		// values).
-		let fee_rate_btc_per_kvb =
-			raw_fee_rate_btc_per_kvb.as_f64().map_or(0.00001, |converted| converted.max(0.00001));
+		let adjusted_fee_rate = match electrum_estimate(&raw_fee_rate_btc_per_kvb) {
+			ElectrumEstimate::Rate(fee_rate) => {
+				// Blocknil patch: what can wait pays what the mempool asks, if that's less (as the
+				// bitcoind chain source does).
+				let fee_rate = capped_by_mempool(target, fee_rate, histogram.as_deref());
 
-		// Electrum, just like Bitcoin Core, gives us a feerate in BTC/KvB.
-		// Thus, we multiply by 25_000_000 (10^8 / 4) to get satoshis/kwu.
-		let fee_rate = {
-			let fee_rate_sat_per_kwu = (fee_rate_btc_per_kvb * 25_000_000.0).round() as u64;
-			FeeRate::from_sat_per_kwu(fee_rate_sat_per_kwu)
+				// LDK 0.0.118 introduced changes to the `ConfirmationTarget` semantics that
+				// require some post-estimation adjustments to the fee rates, which we do here.
+				apply_post_estimation_adjustments(target, fee_rate)
+			},
+			ElectrumEstimate::NoEstimate => {
+				fell_back_targets.push(target);
+				let fallback = get_fallback_fee_rate_for_network(target, network);
+				capped_by_mempool(target, fallback, histogram.as_deref())
+			},
+			ElectrumEstimate::NotANumber => {
+				log_error!(
+					logger,
+					"Failed to retrieve fee rate estimates: the Electrum server's answer for {:?} is not a fee rate ({}), keeping the previous estimates",
+					target,
+					raw_fee_rate_btc_per_kvb,
+				);
+				return Err(Error::FeerateEstimationUpdateFailed);
+			},
 		};
-
-		// Blocknil patch: what can wait pays what the mempool asks, if that's less (as the
-		// bitcoind chain source does).
-		let fee_rate = capped_by_mempool(target, fee_rate, histogram.as_deref());
-
-		// LDK 0.0.118 introduced changes to the `ConfirmationTarget` semantics that
-		// require some post-estimation adjustments to the fee rates, which we do here.
-		let adjusted_fee_rate = apply_post_estimation_adjustments(target, fee_rate);
 
 		new_fee_rate_cache.insert(target, adjusted_fee_rate);
 
@@ -847,7 +868,41 @@ pub(crate) async fn get_electrum_fee_rate_cache_update(
 		);
 	}
 
+	// Every target falls back on regtest/signet, where a warning would be noise.
+	if !fell_back_targets.is_empty() && !matches!(network, Network::Regtest | Network::Signet) {
+		log_warn!(
+			logger,
+			"The Electrum server had no fee rate estimate for {:?}: using their defaults",
+			fell_back_targets,
+		);
+	}
+
 	Ok(new_fee_rate_cache)
+}
+
+/// Blocknil patch (bitcoin-wallet#331): what one `blockchain.estimatefee` answer says.
+#[derive(Debug, PartialEq)]
+enum ElectrumEstimate {
+	/// A fee rate, at least 1 sat/vB (10^3 / 10^8 = 10^-5 = 0.00001 BTC/kvB): a positive estimate
+	/// below that is raised to it, as before.
+	Rate(FeeRate),
+	/// -1 (the protocol's "no estimate"), or any other number at or below 0.
+	NoEstimate,
+	/// Not a number (`null` among them): a server error that electrum-client let through.
+	NotANumber,
+}
+
+fn electrum_estimate(raw_fee_rate_btc_per_kvb: &serde_json::Value) -> ElectrumEstimate {
+	match raw_fee_rate_btc_per_kvb.as_f64() {
+		None => ElectrumEstimate::NotANumber,
+		Some(btc_per_kvb) if !(btc_per_kvb > 0.0) => ElectrumEstimate::NoEstimate,
+		Some(btc_per_kvb) => {
+			// Electrum, just like Bitcoin Core, gives us a feerate in BTC/KvB.
+			// Thus, we multiply by 25_000_000 (10^8 / 4) to get satoshis/kwu.
+			let fee_rate_sat_per_kwu = (btc_per_kvb.max(0.00001) * 25_000_000.0).round() as u64;
+			ElectrumEstimate::Rate(FeeRate::from_sat_per_kwu(fee_rate_sat_per_kwu))
+		},
+	}
 }
 
 /// Blocknil patch: the server's `blockchain.estimatefee` answers for each of `num_blocks`, and
@@ -1295,12 +1350,29 @@ mod tests {
 	/// Core's estimate spiked to 50 sat/vB (0.0005 BTC/kvB) for every target: 12,500 sat/kWU.
 	const SPIKED_BTC_PER_KVB: f64 = 0.0005;
 
-	/// Asks a fake Electrum server for the fee rate cache. Every `blockchain.estimatefee` answers
-	/// `estimate_btc_per_kvb`; `mempool.get_fee_histogram` answers `histogram`, or with `None`
-	/// the error of a server that doesn't have the method. Also returns the methods asked.
+	/// Asks a fake Electrum server for the fee rate cache on mainnet. Every
+	/// `blockchain.estimatefee` answers `estimate_btc_per_kvb`; `mempool.get_fee_histogram`
+	/// answers `histogram`, or with `None` the error of a server that doesn't have the method.
+	/// Also returns the methods asked.
 	async fn fee_rate_cache_from_fake_server(
 		estimate_btc_per_kvb: f64, histogram: Option<serde_json::Value>,
 	) -> (HashMap<ConfirmationTarget, FeeRate>, Vec<String>) {
+		let (cache, methods) = fee_rate_cache_update_from_fake_server(
+			move |_| serde_json::json!(estimate_btc_per_kvb),
+			histogram,
+			Network::Bitcoin,
+		)
+		.await;
+		(cache.unwrap(), methods)
+	}
+
+	/// As `fee_rate_cache_from_fake_server`, on `network`, with `blockchain.estimatefee` answering
+	/// `estimate(block count)` as it is, so a test can answer -1, null or anything else per block
+	/// count. Returns the update's result as it is.
+	async fn fee_rate_cache_update_from_fake_server(
+		estimate: impl Fn(u64) -> serde_json::Value + Send + 'static,
+		histogram: Option<serde_json::Value>, network: Network,
+	) -> (Result<HashMap<ConfirmationTarget, FeeRate>, Error>, Vec<String>) {
 		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
 		let server_url = format!("tcp://{}", listener.local_addr().unwrap());
 		let server = thread::spawn(move || {
@@ -1316,7 +1388,9 @@ mod tests {
 				let method = request["method"].as_str().unwrap().to_string();
 				let result = match method.as_str() {
 					"server.version" => Ok(serde_json::json!(["test-server", "1.4"])),
-					"blockchain.estimatefee" => Ok(serde_json::json!(estimate_btc_per_kvb)),
+					"blockchain.estimatefee" => {
+						Ok(estimate(request["params"][0].as_u64().unwrap()))
+					},
 					"mempool.get_fee_histogram" => histogram.clone().ok_or(()),
 					_ => Err(()),
 				};
@@ -1339,11 +1413,20 @@ mod tests {
 		let runtime = Arc::new(Runtime::new(Arc::clone(&logger)).unwrap());
 		let config = ElectrumConfigBuilder::new().retry(0).build();
 		let client = Arc::new(ElectrumClient::from_config(&server_url, config).unwrap());
-		let cache =
-			get_electrum_fee_rate_cache_update(runtime, client, Network::Bitcoin, 10, logger)
-				.await
-				.unwrap();
-		(cache, server.join().unwrap())
+		let result = get_electrum_fee_rate_cache_update(runtime, client, network, 10, logger).await;
+		(result, server.join().unwrap())
+	}
+
+	/// Every target's cache entry, in sats/kWU, as `(target, rate)` pairs.
+	fn cache_in_sat_per_kwu(
+		cache: &HashMap<ConfirmationTarget, FeeRate>,
+	) -> Vec<(ConfirmationTarget, u64)> {
+		get_all_conf_targets().into_iter().map(|t| (t, cache[&t].to_sat_per_kwu())).collect()
+	}
+
+	/// `(target, rate)` pairs in `get_all_conf_targets`' order, from rates in that order.
+	fn expected_sat_per_kwu(rates: [u64; 10]) -> Vec<(ConfirmationTarget, u64)> {
+		get_all_conf_targets().into_iter().zip(rates).collect()
 	}
 
 	/// Decision 17: Core's estimate spikes and is slow to come down while the mempool is nearly
@@ -1432,6 +1515,152 @@ mod tests {
 				apply_post_estimation_adjustments(target, spiked),
 				"{target:?}"
 			);
+		}
+	}
+
+	/// bitcoin-wallet#331: one `estimatefee` answer, read without a server. -1 and the other
+	/// numbers at or below 0 are no estimate; a positive one is a rate of at least 1 sat/vB; what
+	/// isn't a number (`null` among them) is a server error that got through.
+	#[test]
+	fn electrum_estimates_read_as_a_rate_no_estimate_or_not_a_number() {
+		use serde_json::json;
+		for raw in [json!(-1), json!(-1.0), json!(0), json!(0.0), json!(-0.0001)] {
+			assert_eq!(electrum_estimate(&raw), ElectrumEstimate::NoEstimate, "{raw}");
+		}
+		assert_eq!(
+			electrum_estimate(&json!(0.0005)),
+			ElectrumEstimate::Rate(FeeRate::from_sat_per_kwu(12_500))
+		);
+		assert_eq!(
+			electrum_estimate(&json!(0.000001)),
+			ElectrumEstimate::Rate(FeeRate::from_sat_per_kwu(250))
+		);
+		for raw in [json!(null), json!("0.0005"), json!([0.0005]), json!({}), json!(true)] {
+			assert_eq!(electrum_estimate(&raw), ElectrumEstimate::NotANumber, "{raw}");
+		}
+	}
+
+	// `get_all_conf_targets`' order: OnchainPayment, ChannelFunding, MaximumFeeEstimate,
+	// UrgentOnChainSweep, MinAllowedAnchorChannelRemoteFee, MinAllowedNonAnchorChannelRemoteFee,
+	// AnchorChannelFee, NonAnchorChannelFee, ChannelCloseMinimum, OutputSpendingFee.
+
+	/// bitcoin-wallet#331: a server with no estimate at all (-1, as electrs answers when Core has
+	/// none) on mainnet. Every target takes its default, not 1 sat/vB: `UrgentOnChainSweep` 5000
+	/// and `MaximumFeeEstimate` 8000 (250 and 2775 before). The targets that can wait are still
+	/// capped by a quiet mempool (decision 17). The update succeeds: failing it would fail
+	/// `Node::start`. Answers of 0 read the same.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn missing_electrum_estimates_take_the_targets_defaults_on_mainnet() {
+		for no_estimate in [serde_json::json!(-1), serde_json::json!(0)] {
+			let answer = no_estimate.clone();
+			let (cache, _) = fee_rate_cache_update_from_fake_server(
+				move |_| answer.clone(),
+				Some(quiet_histogram()),
+				Network::Bitcoin,
+			)
+			.await;
+			let cache = cache.expect("an update on defaults, not a failure");
+			assert_eq!(
+				cache_in_sat_per_kwu(&cache),
+				expected_sat_per_kwu([253, 253, 8000, 5000, 253, 253, 500, 1000, 500, 253]),
+				"{no_estimate}"
+			);
+		}
+
+		// Without a histogram nothing is capped: the raw defaults.
+		let (cache, _) = fee_rate_cache_update_from_fake_server(
+			|_| serde_json::json!(-1),
+			None,
+			Network::Bitcoin,
+		)
+		.await;
+		assert_eq!(
+			cache_in_sat_per_kwu(&cache.unwrap()),
+			expected_sat_per_kwu([5000, 1000, 8000, 5000, 253, 253, 500, 1000, 500, 1000])
+		);
+	}
+
+	/// bitcoin-wallet#331: -1 for one block count only. 6 is the block count of both
+	/// `OnchainPayment` and `UrgentOnChainSweep`: both take their defaults (`OnchainPayment` then
+	/// capped by the quiet mempool), and every other target keeps the server's 50 sat/vB.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn one_missing_electrum_estimate_takes_its_targets_defaults_alone() {
+		let (cache, _) = fee_rate_cache_update_from_fake_server(
+			|num_blocks| {
+				if num_blocks == 6 {
+					serde_json::json!(-1)
+				} else {
+					serde_json::json!(SPIKED_BTC_PER_KVB)
+				}
+			},
+			Some(quiet_histogram()),
+			Network::Bitcoin,
+		)
+		.await;
+		// 12,500 is 50 sat/vB; MaximumFeeEstimate is 12,500 * 1.1 + 2,500; the remote fee floors
+		// are 250 less; ChannelFunding and OutputSpendingFee are capped by the quiet mempool.
+		assert_eq!(
+			cache_in_sat_per_kwu(&cache.unwrap()),
+			expected_sat_per_kwu([
+				253, 253, 16_250, 5000, 12_250, 12_250, 12_500, 12_500, 12_500, 253
+			])
+		);
+	}
+
+	/// bitcoin-wallet#331: an answer that isn't a number is a server error electrum-client 0.25.2
+	/// let through (`null`, rust-electrum-client#229), not "no estimate". The update fails, as it
+	/// does when the same error comes the direct way, so the node keeps the cache it has. One such
+	/// answer, for the urgent block count, is enough.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn an_electrum_estimate_that_is_not_a_number_fails_the_update() {
+		for not_a_number in [serde_json::json!(null), serde_json::json!("0.0005")] {
+			let answer = not_a_number.clone();
+			let (result, _) = fee_rate_cache_update_from_fake_server(
+				move |num_blocks| {
+					if num_blocks == 6 {
+						answer.clone()
+					} else {
+						serde_json::json!(SPIKED_BTC_PER_KVB)
+					}
+				},
+				Some(quiet_histogram()),
+				Network::Bitcoin,
+			)
+			.await;
+			assert!(
+				matches!(result, Err(Error::FeerateEstimationUpdateFailed)),
+				"{not_a_number}: {result:?}"
+			);
+		}
+		let (result, _) = fee_rate_cache_update_from_fake_server(
+			|_| serde_json::json!(null),
+			Some(quiet_histogram()),
+			Network::Bitcoin,
+		)
+		.await;
+		assert!(matches!(result, Err(Error::FeerateEstimationUpdateFailed)), "{result:?}");
+	}
+
+	/// bitcoin-wallet#331: regtest and signet (Mutinynet) keep what they cached before for a
+	/// missing estimate: 1 sat/vB, adjusted once (`MaximumFeeEstimate` 2775, the remote fee floors
+	/// at LDK's floor). Written out, so that a default here, or a second adjustment (5552), shows.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn missing_electrum_estimates_keep_the_old_values_on_regtest_and_signet() {
+		for network in [Network::Regtest, Network::Signet] {
+			for histogram in [Some(quiet_histogram()), None] {
+				let (cache, _) = fee_rate_cache_update_from_fake_server(
+					|_| serde_json::json!(-1),
+					histogram.clone(),
+					network,
+				)
+				.await;
+				assert_eq!(
+					cache_in_sat_per_kwu(&cache.unwrap()),
+					expected_sat_per_kwu([250, 250, 2775, 250, 253, 253, 250, 250, 250, 250]),
+					"{network}, histogram {}",
+					histogram.is_some()
+				);
+			}
 		}
 	}
 

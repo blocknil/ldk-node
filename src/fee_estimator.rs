@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::sync::RwLock;
 
-use bitcoin::FeeRate;
+use bitcoin::{FeeRate, Network};
 use lightning::chain::chaininterface::{
 	ConfirmationTarget as LdkConfirmationTarget, FeeEstimator as LdkFeeEstimator,
 	FEERATE_FLOOR_SATS_PER_KW,
@@ -156,6 +156,35 @@ pub(crate) fn get_fallback_rate_for_ldk_target(target: LdkConfirmationTarget) ->
 	}
 }
 
+/// 1 sat/vB in sats/kWU, the rate a chain source's missing estimate has always stood in for on
+/// regtest and signet. Note it sits just below LDK's `FEERATE_FLOOR_SATS_PER_KW`, which
+/// `estimate_fee_rate` clamps reads to.
+pub(crate) const ONE_SAT_PER_VB_SATS_PER_KWU: u64 = 250;
+
+/// Blocknil patch (bitcoin-wallet#331): the fee rate to cache for `target` when the chain source
+/// had no estimate for it. Named as in upstream ldk-node#1042, which proposes the same.
+///
+/// Off regtest and signet it is the target's own default, the value a cache miss reads in
+/// [`OnchainFeeEstimator::estimate_fee_rate`], not run through
+/// [`apply_post_estimation_adjustments`]. Before, a missing estimate was cached as 1 sat/vB, which
+/// hid that default: `UrgentOnChainSweep`, which prices LDK's claims after a force close, read
+/// 250 sats/kWU instead of 5000.
+///
+/// On regtest and signet (Mutinynet) there is no fee market to speak of and the servers often
+/// have no estimates at all, so those networks keep the 1 sat/vB they have always cached,
+/// adjusted as an estimate would be (`MaximumFeeEstimate` 2775 sats/kWU).
+pub(crate) fn get_fallback_fee_rate_for_network(
+	target: ConfirmationTarget, network: Network,
+) -> FeeRate {
+	match network {
+		Network::Regtest | Network::Signet => apply_post_estimation_adjustments(
+			target,
+			FeeRate::from_sat_per_kwu(ONE_SAT_PER_VB_SATS_PER_KWU),
+		),
+		_ => FeeRate::from_sat_per_kwu(get_fallback_rate_for_target(target) as u64),
+	}
+}
+
 pub(crate) fn get_all_conf_targets() -> [ConfirmationTarget; 10] {
 	[
 		ConfirmationTarget::OnchainPayment,
@@ -290,6 +319,34 @@ mod tests {
 				apply_post_estimation_adjustments(target, kwu(300)),
 				kwu(FEERATE_FLOOR_SATS_PER_KW as u64)
 			);
+		}
+	}
+
+	/// bitcoin-wallet#331: a target without an estimate gets its own default off regtest and
+	/// signet, and the old adjusted 1 sat/vB on them (written out, so that adjusting twice shows).
+	#[test]
+	fn fallback_fee_rates_are_network_aware() {
+		let urgent: ConfirmationTarget = LdkConfirmationTarget::UrgentOnChainSweep.into();
+		let max: ConfirmationTarget = LdkConfirmationTarget::MaximumFeeEstimate.into();
+		let min_anchor: ConfirmationTarget =
+			LdkConfirmationTarget::MinAllowedAnchorChannelRemoteFee.into();
+		for network in [Network::Bitcoin, Network::Testnet, Network::Testnet4] {
+			for target in get_all_conf_targets() {
+				assert_eq!(
+					get_fallback_fee_rate_for_network(target, network).to_sat_per_kwu(),
+					get_fallback_rate_for_target(target) as u64,
+					"{target:?} on {network}"
+				);
+			}
+			assert_eq!(get_fallback_fee_rate_for_network(urgent, network).to_sat_per_kwu(), 5000);
+			assert_eq!(get_fallback_fee_rate_for_network(max, network).to_sat_per_kwu(), 8000);
+		}
+		for network in [Network::Regtest, Network::Signet] {
+			let rate = |target| get_fallback_fee_rate_for_network(target, network).to_sat_per_kwu();
+			assert_eq!(rate(urgent), 250, "{network}");
+			assert_eq!(rate(max), 2775, "{network}");
+			assert_eq!(rate(min_anchor), FEERATE_FLOOR_SATS_PER_KW as u64, "{network}");
+			assert_eq!(rate(ConfirmationTarget::OnchainPayment), 250, "{network}");
 		}
 	}
 }
