@@ -280,8 +280,6 @@ harness = false
 # bitcoin-wallet #526: branch 526-coop-close-monitor-tlv-r3, blocknil-0.3-r10 (6f56fdb20) plus
 # #526's monitor-TLV LDK API, for the `unsafe_coop_close_last_resort` feature.
 [patch."https://github.com/lightningdevkit/rust-lightning"]
-# bitcoin-wallet #526: branch 526-coop-close-monitor-tlv-r3, blocknil-0.3-r10 (6f56fdb20) plus
-# #526's monitor-TLV LDK API, for the `unsafe_coop_close_last_resort` feature.
 lightning = { git = "https://github.com/blocknil/rust-lightning", rev = "c7e57d4dcdc386c9352f800e5cd584816c3584c5" }
 lightning-types = { git = "https://github.com/blocknil/rust-lightning", rev = "c7e57d4dcdc386c9352f800e5cd584816c3584c5" }
 lightning-invoice = { git = "https://github.com/blocknil/rust-lightning", rev = "c7e57d4dcdc386c9352f800e5cd584816c3584c5" }
