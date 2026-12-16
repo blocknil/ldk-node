@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use bitcoin::secp256k1::PublicKey;
 use bitcoin::Txid;
+use lightning::ln::channelmanager::OfferedPaymentKind;
 use lightning::ln::liquidity_ads::{fees, FundingRate, PaymentType, WillFundRates};
 
 use super::payment_type::Refusal;
@@ -43,6 +44,11 @@ pub struct OnTheFlyFundingRequest {
 	/// `FromChannelBalanceForFutureHtlc` (130), out of the wallet's channel balance inside the
 	/// splice, so it is spent once the splice locks, whether or not the payment then arrives.
 	pub payment_type: PaymentType,
+	/// What the payment is (bitcoin-wallet#541): the kind LDK's receive code found for its
+	/// offers when it accepted them, from what it verified with our keys: a BOLT 11 invoice of
+	/// ours, a payment to one of our BOLT 12 offers (async payments included), a refund, or a
+	/// keysend, which nothing ties to us. All the offers of the payment name it.
+	pub payment_kind: OfferedPaymentKind,
 }
 
 /// The policy: `true` lets the wallet ask. With none set the answer is no.
