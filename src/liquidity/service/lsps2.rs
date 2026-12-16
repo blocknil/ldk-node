@@ -66,6 +66,9 @@ where
 	/// Blocknil patch (bitcoin-wallet #347): new sales paused by the operator, for an incident. See
 	/// [`crate::Node::set_lsps2_sales_paused`].
 	pub(crate) sales_paused: std::sync::atomic::AtomicBool,
+	/// Blocknil test hook (bitcoin-wallet #347): called after a `get_info` is answered with a
+	/// menu, so a test can pause between a client's `get_info` and its `buy`.
+	pub(crate) after_get_info_test_hook: std::sync::Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 /// Represents the configuration of the LSPS2 service.
@@ -729,6 +732,9 @@ where
 							"Failed to handle generated opening fee params: {:?}",
 							e
 						);
+					}
+					if let Some(hook) = self.after_get_info_test_hook.lock().expect("lock").as_ref() {
+						hook();
 					}
 				} else {
 					log_error!(self.logger, "Failed to handle LSPS2ServiceEvent as LSPS2 liquidity service was not configured.",);

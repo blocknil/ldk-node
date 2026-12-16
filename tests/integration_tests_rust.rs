@@ -10474,6 +10474,82 @@ async fn lsps2_sales_paused_offer_nothing_new_but_open_the_leases_already_sold()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn lsps2_a_menu_got_before_the_pause_and_bought_after_it_is_honoured() {
+	// Blocknil patch (bitcoin-wallet #347): the pause empties `get_info`'s menu, and nothing else. A
+	// client that got the menu before the pause and buys after it gets its lease, and the payment
+	// opens its channel (bLIP-52 requires neither refusing the buy nor, once bought, the open).
+	// The test hook pauses the service right after it answers the client's `get_info`, so the
+	// client's `buy` comes in paused.
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let service_store = TestSyncStore::new(random_config().node_config.storage_dir_path.into());
+	let (service_node, client_node, payer_node) =
+		setup_lsps2_nodes(&bitcoind, &electrsd, service_store, 10_000_000, true).await;
+	let service_node = Arc::new(service_node);
+	let weak = Arc::downgrade(&service_node);
+	service_node.set_lsps2_after_get_info_test_hook(Some(Box::new(move || {
+		if let Some(node) = weak.upgrade() {
+			node.set_lsps2_sales_paused(true);
+		}
+	})));
+
+	let jit_amount_msat = 100_000_000;
+	let description = Bolt11InvoiceDescription::Direct(Description::new("late".to_string()).unwrap());
+	let invoice = client_node
+		.bolt11_payment()
+		.receive_via_jit_channel(jit_amount_msat, &description.into(), 1024)
+		.expect("the buy after the pause is answered");
+	assert!(service_node.lsps2_sales_paused(), "the buy came in paused");
+	service_node.set_lsps2_after_get_info_test_hook(None);
+
+	let payment_id = payer_node.bolt11_payment().send(&invoice, None).unwrap();
+	expect_channel_pending_event!(service_node, client_node.node_id());
+	expect_channel_ready_event!(service_node, client_node.node_id());
+	expect_event!(service_node, PaymentForwarded);
+	expect_channel_pending_event!(client_node, service_node.node_id());
+	expect_channel_ready_event!(client_node, service_node.node_id());
+	expect_payment_successful_event!(payer_node, payment_id, None);
+	expect_payment_received_event!(client_node, jit_amount_msat * 99 / 100);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn lsps2_sales_paused_before_the_start_apply_to_the_first_get_info() {
+	// Blocknil patch (bitcoin-wallet #347): the provider sets its saved pause after the build and
+	// before the start; the first `get_info` after the start already gets the empty menu.
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let service_store = TestSyncStore::new(random_config().node_config.storage_dir_path.into());
+	let (service_config, lsps2_service_config, service_node, client_node, _payer_node, _) =
+		setup_lsps2_nodes_inner(
+			&bitcoind,
+			&electrsd,
+			service_store.clone(),
+			10_000_000,
+			true,
+			1024,
+			false,
+			None,
+		)
+		.await;
+	let service_id = service_node.node_id();
+	let service_addr = service_node.listening_addresses().unwrap().first().unwrap().clone();
+	let service_node = restart_lsps2_service_paused(
+		service_node,
+		&service_config,
+		lsps2_service_config,
+		service_store,
+		&electrsd,
+		true,
+	)
+	.await;
+	assert!(service_node.lsps2_sales_paused());
+	client_node.connect(service_id, service_addr, false).unwrap();
+	assert_eq!(
+		client_node.lsps2_opening_fee_params().unwrap().len(),
+		0,
+		"the first get_info after the start gets the empty menu"
+	);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn lsps2_service_holds_client_to_the_offered_max_to_self_delay() {
 	// Blocknil: the opening fee parameters the client selected promise a maximum `to_self_delay`
 	// (here 100 blocks). A client asking for more (LDK's default is 144) gets no channel, and the
@@ -11288,6 +11364,23 @@ async fn restart_lsps2_service(
 	service_node: TestNode, service_config: &TestConfig, lsps2_service_config: LSPS2ServiceConfig,
 	service_store: TestSyncStore, electrsd: &ElectrsD,
 ) -> TestNode {
+	restart_lsps2_service_paused(
+		service_node,
+		service_config,
+		lsps2_service_config,
+		service_store,
+		electrsd,
+		false,
+	)
+	.await
+}
+
+/// The same, with new sales paused (`set_lsps2_sales_paused`) after the build and before the
+/// start, as the provider sets its saved pause (bitcoin-wallet #347).
+async fn restart_lsps2_service_paused(
+	service_node: TestNode, service_config: &TestConfig, lsps2_service_config: LSPS2ServiceConfig,
+	service_store: TestSyncStore, electrsd: &ElectrsD, paused: bool,
+) -> TestNode {
 	service_node.stop().unwrap();
 	drop(service_node);
 	let esplora_url = format!("http://{}", electrsd.esplora_url.as_ref().unwrap());
@@ -11299,6 +11392,9 @@ async fn restart_lsps2_service(
 	let service_node = service_builder
 		.build_with_store(service_config.node_entropy.clone().into(), service_store)
 		.unwrap();
+	if paused {
+		service_node.set_lsps2_sales_paused(true);
+	}
 	service_node.start().unwrap();
 	service_node
 }

@@ -3896,6 +3896,16 @@ impl Node {
 		self.liquidity_source.lsps2_service().set_sales_paused(paused);
 	}
 
+	/// Test hook (bitcoin-wallet #347): `hook` is called each time this LSPS2 service has answered a
+	/// `get_info` with a menu, on the node's event handling, so a test can pause new sales between
+	/// a client's `get_info` and its `buy`. `None` removes it. Not for production use.
+	///
+	/// Blocknil patch (bitcoin-wallet #347).
+	#[doc(hidden)]
+	pub fn set_lsps2_after_get_info_test_hook(&self, hook: Option<Box<dyn Fn() + Send + Sync>>) {
+		*self.liquidity_source.lsps2_service().after_get_info_test_hook.lock().expect("lock") = hook;
+	}
+
 	/// Whether new just-in-time channel sales are paused ([`Node::set_lsps2_sales_paused`]).
 	///
 	/// Blocknil patch (bitcoin-wallet #347).
