@@ -139,7 +139,7 @@ use bitcoin::secp256k1::PublicKey;
 pub use bitcoin::FeeRate;
 use bitcoin::{Address, Amount, BlockHash, Network};
 pub use builder::{BuildError, Builder};
-use chain::ChainSource;
+use chain::{ChainSource, SyncFreshness};
 use config::{
 	default_user_config, may_announce_channel, zero_conf_splice_depths, AsyncPaymentsRole,
 	ChannelConfig, Config, LNURL_AUTH_TIMEOUT_SECS, NODE_ANN_BCAST_INTERVAL,
@@ -151,6 +151,9 @@ use error::Error;
 pub use event::{Event, SpliceFailureReason, SpliceOutput, SpliceParameters};
 use event::{EventHandler, EventQueue};
 // Blocknil patch: see `FundingInputSigner`.
+/// Blocknil patch (bitcoin-wallet #529): test only (`blip36-test-peer`).
+#[cfg(feature = "blip36-test-peer")]
+pub use chain::{SyncKind, TestSyncHoldGuard};
 /// Blocknil patch (bitcoin-wallet #527): test only (`blip36-test-peer`).
 #[cfg(feature = "blip36-test-peer")]
 pub use connection::TestConnectHoldGuard;
@@ -3327,6 +3330,11 @@ impl Node {
 	/// However, if background syncing is disabled (i.e., `background_sync_config` is set to `None`),
 	/// this method must be called manually to keep wallets in sync with the chain state.
 	///
+	/// Blocknil patch (bitcoin-wallet #529): the wallets reflect the chain as of the call. A sync
+	/// in progress when it is called (a background one, which may have read the chain before the
+	/// caller's change) is waited out, not returned: this then runs its own, or joins one that
+	/// started after the call. So it can take up to one running sync longer.
+	///
 	/// [`EsploraSyncConfig::background_sync_config`]: crate::config::EsploraSyncConfig::background_sync_config
 	pub fn sync_wallets(&self) -> Result<(), Error> {
 		if !*self.is_running.read().expect("lock") {
@@ -3348,9 +3356,12 @@ impl Node {
 						sync_offers,
 						sync_cmon,
 						Arc::clone(&sync_sweeper),
+						SyncFreshness::StartedAfterCall,
 					)
 					.await?;
-				chain_source.sync_onchain_wallet(sync_wallet).await?;
+				chain_source
+					.sync_onchain_wallet(sync_wallet, SyncFreshness::StartedAfterCall)
+					.await?;
 			} else {
 				chain_source.update_fee_rate_estimates().await?;
 				chain_source
@@ -3360,6 +3371,7 @@ impl Node {
 						sync_offers,
 						sync_cmon,
 						Arc::clone(&sync_sweeper),
+						SyncFreshness::StartedAfterCall,
 					)
 					.await?;
 			}
@@ -4163,6 +4175,14 @@ impl Node {
 	/// match.
 	pub fn blip36_test_held_payments_count_connected(&self, peer: &PublicKey) -> bool {
 		self.held_payments.test_counts_connected(peer)
+	}
+
+	/// bitcoin-wallet #529: parks this node's next background sync of `kind` after it read the
+	/// chain and before it reports, until the returned guard is dropped. A test hook, one-shot.
+	pub fn blip36_test_hold_next_background_sync(
+		&self, kind: chain::SyncKind,
+	) -> chain::TestSyncHoldGuard {
+		self.chain_source.test_hold_next_background_sync(kind)
 	}
 
 	/// Whether `peer` is connected and its `init` set bLIP-36's bit (560 or 561).

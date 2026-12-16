@@ -18,7 +18,7 @@ use lightning::chain::{Confirm, Filter, WatchedOutput};
 use lightning::util::ser::Writeable;
 use lightning_transaction_sync::EsploraSyncClient;
 
-use super::{WalletSyncGuard, WalletSyncStatus};
+use super::{sync_once, SyncControl, SyncFreshness, SyncKind, WalletSyncStatus};
 use crate::config::{
 	clamp_full_scan_stop_gap, Config, EsploraSyncConfig, BDK_CLIENT_CONCURRENCY,
 	MAX_FULL_SCAN_STOP_GAP, MIN_FULL_SCAN_STOP_GAP,
@@ -47,6 +47,8 @@ pub(super) struct EsploraChainSource {
 	logger: Arc<Logger>,
 	node_metrics: Arc<PersistedNodeMetrics>,
 	force_wallet_full_scan: AtomicBool,
+	/// Blocknil patch (bitcoin-wallet #529): see `sync_once`.
+	pub(super) sync_control: SyncControl,
 }
 
 impl EsploraChainSource {
@@ -92,6 +94,7 @@ impl EsploraChainSource {
 			logger,
 			node_metrics,
 			force_wallet_full_scan,
+			sync_control: SyncControl::default(),
 		})
 	}
 
@@ -121,28 +124,19 @@ impl EsploraChainSource {
 	}
 
 	pub(super) async fn sync_onchain_wallet(
-		&self, onchain_wallet: Arc<Wallet>,
+		&self, onchain_wallet: Arc<Wallet>, freshness: SyncFreshness,
 	) -> Result<(), Error> {
-		let receiver_res = {
-			let mut status_lock = self.onchain_wallet_sync_status.lock().expect("lock");
-			status_lock.register_or_subscribe_pending_sync()
-		};
-		if let Some(mut sync_receiver) = receiver_res {
-			log_debug!(self.logger, "Sync in progress, skipping.");
-			return sync_receiver.recv().await.map_err(|e| {
-				debug_assert!(false, "Failed to receive wallet sync result: {:?}", e);
-				log_error!(self.logger, "Failed to receive wallet sync result: {:?}", e);
-				Error::WalletOperationFailed
-			})?;
-		}
-		let sync_guard =
-			WalletSyncGuard::new(&self.onchain_wallet_sync_status, Error::WalletOperationFailed);
-
-		let res = self.sync_onchain_wallet_inner(onchain_wallet).await;
-
-		sync_guard.complete(res);
-
-		res
+		// Blocknil patch (bitcoin-wallet #529): see `sync_once`.
+		sync_once(
+			&self.onchain_wallet_sync_status,
+			&self.sync_control,
+			SyncKind::Onchain,
+			freshness,
+			Error::WalletOperationFailed,
+			&self.logger,
+			|| self.sync_onchain_wallet_inner(onchain_wallet),
+		)
+		.await
 	}
 
 	async fn sync_onchain_wallet_inner(&self, onchain_wallet: Arc<Wallet>) -> Result<(), Error> {
@@ -274,35 +268,26 @@ impl EsploraChainSource {
 	pub(super) async fn sync_lightning_wallet(
 		&self, channel_manager: Arc<ChannelManager>,
 		offers_message_handler: Arc<NodeOffersMessageHandler>, chain_monitor: Arc<ChainMonitor>,
-		output_sweeper: Arc<Sweeper>,
+		output_sweeper: Arc<Sweeper>, freshness: SyncFreshness,
 	) -> Result<(), Error> {
-		let receiver_res = {
-			let mut status_lock = self.lightning_wallet_sync_status.lock().expect("lock");
-			status_lock.register_or_subscribe_pending_sync()
-		};
-		if let Some(mut sync_receiver) = receiver_res {
-			log_debug!(self.logger, "Sync in progress, skipping.");
-			return sync_receiver.recv().await.map_err(|e| {
-				debug_assert!(false, "Failed to receive wallet sync result: {:?}", e);
-				log_error!(self.logger, "Failed to receive wallet sync result: {:?}", e);
-				Error::WalletOperationFailed
-			})?;
-		}
-		let sync_guard =
-			WalletSyncGuard::new(&self.lightning_wallet_sync_status, Error::WalletOperationFailed);
-
-		let res = self
-			.sync_lightning_wallet_inner(
-				channel_manager,
-				offers_message_handler,
-				chain_monitor,
-				output_sweeper,
-			)
-			.await;
-
-		sync_guard.complete(res);
-
-		res
+		// Blocknil patch (bitcoin-wallet #529): see `sync_once`.
+		sync_once(
+			&self.lightning_wallet_sync_status,
+			&self.sync_control,
+			SyncKind::Lightning,
+			freshness,
+			Error::WalletOperationFailed,
+			&self.logger,
+			|| {
+				self.sync_lightning_wallet_inner(
+					channel_manager,
+					offers_message_handler,
+					chain_monitor,
+					output_sweeper,
+				)
+			},
+		)
+		.await
 	}
 
 	async fn sync_lightning_wallet_inner(
