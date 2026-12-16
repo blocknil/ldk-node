@@ -1161,6 +1161,22 @@ pub(crate) async fn premine_and_distribute_funds<E: ElectrumApi>(
 	generate_blocks_and_wait(bitcoind, electrs, 1).await;
 }
 
+/// Syncs `node`'s wallets with at least everything the chain had when this is called: every block
+/// mined and every transaction sent before it (bitcoin-wallet #529).
+///
+/// One `Node::sync_wallets` doesn't promise that. While a background sync is running, it waits for
+/// that one and returns its result instead of starting its own ("Sync in progress, skipping." in
+/// every chain source's `register_or_subscribe_pending_sync`). A sync that started before the
+/// caller's last block or transaction read the older tip and mempool, so the funds a test just
+/// mined can still be missing: on bitcoind, polled every 2 s, a funded `open_channel` then failed
+/// with `InsufficientFunds`. A second call is answered by a sync that started after the first call
+/// did: either its own, or a background one that could only start once the sync the first call
+/// waited for had finished.
+pub(crate) fn sync_wallets_from_now(node: &TestNode) {
+	node.sync_wallets().unwrap();
+	node.sync_wallets().unwrap();
+}
+
 pub(crate) async fn premine_blocks<E: ElectrumApi>(bitcoind: &BitcoindClient, electrs: &E) {
 	let _ = bitcoind.create_wallet("ldk_node_test");
 	let _ = bitcoind.load_wallet("ldk_node_test");
@@ -1381,8 +1397,8 @@ pub(crate) async fn do_channel_full_cycle<E: ElectrumApi>(
 		Amount::from_sat(premine_amount_sat),
 	)
 	.await;
-	node_a.sync_wallets().unwrap();
-	node_b.sync_wallets().unwrap();
+	sync_wallets_from_now(&node_a);
+	sync_wallets_from_now(&node_b);
 	assert_eq!(node_a.list_balances().spendable_onchain_balance_sats, premine_amount_sat);
 	assert_eq!(node_b.list_balances().spendable_onchain_balance_sats, premine_amount_sat);
 
