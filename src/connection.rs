@@ -37,14 +37,18 @@ use crate::Error;
 /// [`Node::stop`]: crate::Node::stop
 /// [`Node::connect`]: crate::Node::connect
 /// [`NodeCustomMessageHandler`]: crate::message_handler::NodeCustomMessageHandler
+///
+/// A background-processing failure closes it for good ([`ConnectionGate::fail`]): the same
+/// refusal then keeps a connection completing after that failure's disconnect from staying up.
 pub(crate) struct ConnectionGate {
 	open: AtomicBool,
+	failed: AtomicBool,
 }
 
 impl ConnectionGate {
 	/// A closed gate: a node built but not started completes no connection.
 	pub(crate) fn new() -> Self {
-		Self { open: AtomicBool::new(false) }
+		Self { open: AtomicBool::new(false), failed: AtomicBool::new(false) }
 	}
 
 	pub(crate) fn open(&self) {
@@ -55,9 +59,14 @@ impl ConnectionGate {
 		self.open.store(false, Ordering::Release);
 	}
 
+	/// Background processing failed: refuse every connection from now on, whatever `open` says.
+	pub(crate) fn fail(&self) {
+		self.failed.store(true, Ordering::Release);
+	}
+
 	/// Whether a connection completing now is refused.
 	pub(crate) fn refuses(&self) -> bool {
-		!self.open.load(Ordering::Acquire)
+		self.failed.load(Ordering::Acquire) || !self.open.load(Ordering::Acquire)
 	}
 }
 
@@ -174,7 +183,6 @@ where
 {
 	pending_connections: PendingConnections,
 	peer_manager: Arc<PeerManager>,
-	connections_disabled: AtomicBool,
 	gate: Arc<ConnectionGate>,
 	#[cfg(feature = "blip36-test-peer")]
 	test_connect_hold: Arc<TestConnectHold>,
@@ -196,7 +204,6 @@ where
 		Self {
 			pending_connections,
 			peer_manager,
-			connections_disabled: AtomicBool::new(false),
 			gate,
 			#[cfg(feature = "blip36-test-peer")]
 			test_connect_hold: Arc::new(TestConnectHold::default()),
@@ -218,15 +225,17 @@ where
 
 	/// Refuses any further peer connections and disconnects all connected peers.
 	pub(crate) fn disable_connections(&self) {
-		self.connections_disabled.store(true, Ordering::Release);
+		// Before the disconnect, as in `Node::shutdown`: a handshake completing after it is
+		// refused in `peer_connected`.
+		self.gate.fail();
 		self.peer_manager.disconnect_all_peers();
 	}
 
 	/// Whether no connection is to be started: after a background failure, or while the node is
-	/// not running (the gate is closed). The gate's check in `peer_connected` is what guarantees
+	/// not running (the gate refuses). The gate's check in `peer_connected` is what guarantees
 	/// it; this one only spares attempts that would be refused.
 	pub(crate) fn connections_disabled(&self) -> bool {
-		self.connections_disabled.load(Ordering::Acquire) || self.gate.refuses()
+		self.gate.refuses()
 	}
 
 	/// Blocknil patch (bitcoin-wallet #527): see [`TestConnectHoldGuard`].
@@ -487,5 +496,28 @@ mod tests {
 			"abandoned connection attempt should remove pending state"
 		);
 		assert_eq!(receiver.try_recv(), Ok(Err(Error::ConnectionFailed)));
+	}
+
+	#[test]
+	fn the_gate_refuses_until_opened_and_after_closed() {
+		let gate = ConnectionGate::new();
+		assert!(gate.refuses(), "a node built but not started completes no connection");
+		gate.open();
+		assert!(!gate.refuses());
+		gate.close();
+		assert!(gate.refuses());
+		gate.open();
+		assert!(!gate.refuses(), "a restart opens it again");
+	}
+
+	#[test]
+	fn a_background_failure_refuses_for_good() {
+		let gate = ConnectionGate::new();
+		gate.open();
+		gate.fail();
+		assert!(gate.refuses());
+		gate.close();
+		gate.open();
+		assert!(gate.refuses(), "a restart doesn't undo a background failure");
 	}
 }
