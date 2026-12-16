@@ -71,6 +71,11 @@ blip36-test-peer = []
 # (`cargo test --features lsps2-test-hooks --test integration_tests_rust lsps2_a_menu`). Never in a
 # release build.
 lsps2-test-hooks = []
+# Blocknil patch (LDK API, bitcoin-wallet #526): the last resort after a cooperative close that
+# never confirms (`coop_close.rs`, F3 and F4). Unsafe outside its one caller, bitcoin-wallet's
+# `coop_close_rescue`: for a channel locked by anything but a cooperative close it hands the peer
+# our whole side.
+unsafe_coop_close_last_resort = ["lightning/unsafe_coop_close_last_resort"]
 uniffi-default = [
 	"uniffi",
 	"chain-esplora",
@@ -272,16 +277,19 @@ harness = false
 # or a reorg of the splice, is still claimed. No API change. Two new monitor TLVs: 410411 is odd, so
 # older readers skip it; 410412 is even on purpose, written only after a close through an old
 # funding, so older code refuses that monitor and a downgrade can't start on it.
+# bitcoin-wallet #526 checkpoint: at f060ac816, branch 526-coop-close-monitor-tlv (r10 with
+# #525's r3 fix and #526's monitor-TLV LDK API stubs), for the `unsafe_coop_close_last_resort` feature. The
+# pin follows #525's and #526's series once they are reviewed.
 [patch."https://github.com/lightningdevkit/rust-lightning"]
-lightning = { git = "https://github.com/blocknil/rust-lightning", rev = "f04be5e288bee46ebdd3cb9228f708f9197d6e38" }
-lightning-types = { git = "https://github.com/blocknil/rust-lightning", rev = "f04be5e288bee46ebdd3cb9228f708f9197d6e38" }
-lightning-invoice = { git = "https://github.com/blocknil/rust-lightning", rev = "f04be5e288bee46ebdd3cb9228f708f9197d6e38" }
-lightning-net-tokio = { git = "https://github.com/blocknil/rust-lightning", rev = "f04be5e288bee46ebdd3cb9228f708f9197d6e38" }
-lightning-persister = { git = "https://github.com/blocknil/rust-lightning", rev = "f04be5e288bee46ebdd3cb9228f708f9197d6e38" }
-lightning-background-processor = { git = "https://github.com/blocknil/rust-lightning", rev = "f04be5e288bee46ebdd3cb9228f708f9197d6e38" }
-lightning-rapid-gossip-sync = { git = "https://github.com/blocknil/rust-lightning", rev = "f04be5e288bee46ebdd3cb9228f708f9197d6e38" }
-lightning-block-sync = { git = "https://github.com/blocknil/rust-lightning", rev = "f04be5e288bee46ebdd3cb9228f708f9197d6e38" }
-lightning-transaction-sync = { git = "https://github.com/blocknil/rust-lightning", rev = "f04be5e288bee46ebdd3cb9228f708f9197d6e38" }
-lightning-liquidity = { git = "https://github.com/blocknil/rust-lightning", rev = "f04be5e288bee46ebdd3cb9228f708f9197d6e38" }
-lightning-macros = { git = "https://github.com/blocknil/rust-lightning", rev = "f04be5e288bee46ebdd3cb9228f708f9197d6e38" }
-lightning-dns-resolver = { git = "https://github.com/blocknil/rust-lightning", rev = "f04be5e288bee46ebdd3cb9228f708f9197d6e38" }
+lightning = { git = "https://github.com/blocknil/rust-lightning", rev = "f060ac816766f958deca5810967f5b54e128ebad" }
+lightning-types = { git = "https://github.com/blocknil/rust-lightning", rev = "f060ac816766f958deca5810967f5b54e128ebad" }
+lightning-invoice = { git = "https://github.com/blocknil/rust-lightning", rev = "f060ac816766f958deca5810967f5b54e128ebad" }
+lightning-net-tokio = { git = "https://github.com/blocknil/rust-lightning", rev = "f060ac816766f958deca5810967f5b54e128ebad" }
+lightning-persister = { git = "https://github.com/blocknil/rust-lightning", rev = "f060ac816766f958deca5810967f5b54e128ebad" }
+lightning-background-processor = { git = "https://github.com/blocknil/rust-lightning", rev = "f060ac816766f958deca5810967f5b54e128ebad" }
+lightning-rapid-gossip-sync = { git = "https://github.com/blocknil/rust-lightning", rev = "f060ac816766f958deca5810967f5b54e128ebad" }
+lightning-block-sync = { git = "https://github.com/blocknil/rust-lightning", rev = "f060ac816766f958deca5810967f5b54e128ebad" }
+lightning-transaction-sync = { git = "https://github.com/blocknil/rust-lightning", rev = "f060ac816766f958deca5810967f5b54e128ebad" }
+lightning-liquidity = { git = "https://github.com/blocknil/rust-lightning", rev = "f060ac816766f958deca5810967f5b54e128ebad" }
+lightning-macros = { git = "https://github.com/blocknil/rust-lightning", rev = "f060ac816766f958deca5810967f5b54e128ebad" }
+lightning-dns-resolver = { git = "https://github.com/blocknil/rust-lightning", rev = "f060ac816766f958deca5810967f5b54e128ebad" }

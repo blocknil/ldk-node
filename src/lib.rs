@@ -93,6 +93,7 @@ mod builder;
 mod chain;
 pub mod config;
 mod connection;
+pub mod coop_close;
 mod data_store;
 pub mod entropy;
 mod error;
