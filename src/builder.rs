@@ -64,7 +64,7 @@ use crate::config::{
 	DEFAULT_ESPLORA_SERVER_URL, DEFAULT_LOG_FILENAME, DEFAULT_LOG_LEVEL, PAYMENT_CACHE_CAPACITY,
 	PAYMENT_CACHE_WARMUP_COUNT,
 };
-use crate::connection::ConnectionManager;
+use crate::connection::{ConnectionGate, ConnectionManager};
 use crate::data_store::{KeepAllEntries, KeepLeastRecentlyUsed};
 use crate::entropy::NodeEntropy;
 use crate::event::EventQueue;
@@ -2764,6 +2764,9 @@ fn build_with_store_internal(
 	// Blocknil patch: app messages beside LSPS (see `message_handler`).
 	let app_messages = Arc::new(AppMessages::new(app_message_handler, Arc::clone(&logger)));
 
+	// Blocknil patch (bitcoin-wallet #527): closed until `Node::start` opens it.
+	let connection_gate = Arc::new(ConnectionGate::new());
+
 	let (liquidity_source, custom_message_handler) = {
 		let mut liquidity_source_builder = LiquiditySourceBuilder::new(
 			Arc::clone(&wallet),
@@ -2834,6 +2837,8 @@ fn build_with_store_internal(
 			Arc::clone(&held_payments),
 			Arc::clone(&app_messages),
 			Arc::clone(&on_the_fly),
+			Arc::clone(&connection_gate),
+			Arc::clone(&logger),
 		));
 
 		(liquidity_source, custom_message_handler)
@@ -2901,6 +2906,7 @@ fn build_with_store_internal(
 
 	let connection_manager = Arc::new(ConnectionManager::new(
 		Arc::clone(&peer_manager),
+		Arc::clone(&connection_gate),
 		config.tor_config.clone(),
 		Arc::clone(&keys_manager),
 		Arc::clone(&logger),
@@ -3068,6 +3074,7 @@ fn build_with_store_internal(
 		onion_messenger,
 		offers_message_handler,
 		connection_manager,
+		connection_gate,
 		keys_manager,
 		network_graph,
 		gossip_source,

@@ -139,18 +139,24 @@ use bitcoin::secp256k1::PublicKey;
 pub use bitcoin::FeeRate;
 use bitcoin::{Address, Amount, BlockHash, Network};
 pub use builder::{BuildError, Builder};
-use chain::ChainSource;
+use chain::{ChainSource, SyncFreshness};
 use config::{
 	default_user_config, may_announce_channel, zero_conf_splice_depths, AsyncPaymentsRole,
 	ChannelConfig, Config, LNURL_AUTH_TIMEOUT_SECS, NODE_ANN_BCAST_INTERVAL,
 	PEER_RECONNECTION_INTERVAL, RGS_SYNC_INTERVAL,
 };
-use connection::ConnectionManager;
+use connection::{ConnectionGate, ConnectionManager};
 pub use error::Error as NodeError;
 use error::Error;
 pub use event::{Event, SpliceFailureReason, SpliceOutput, SpliceParameters};
 use event::{EventHandler, EventQueue};
 // Blocknil patch: see `FundingInputSigner`.
+/// Blocknil patch (bitcoin-wallet #529): test only (`blip36-test-peer`).
+#[cfg(feature = "blip36-test-peer")]
+pub use chain::{SyncKind, TestSyncHoldGuard};
+/// Blocknil patch (bitcoin-wallet #527): test only (`blip36-test-peer`).
+#[cfg(feature = "blip36-test-peer")]
+pub use connection::TestConnectHoldGuard;
 use fee_estimator::{
 	max_funding_feerate, rbf_splice_feerates, ConfirmationTarget, FeeEstimator, OnchainFeeEstimator,
 };
@@ -301,6 +307,8 @@ pub struct Node {
 	onion_messenger: Arc<OnionMessenger>,
 	offers_message_handler: Arc<NodeOffersMessageHandler>,
 	connection_manager: Arc<ConnectionManager<Arc<Logger>>>,
+	/// Blocknil patch (bitcoin-wallet #527): see [`ConnectionGate`].
+	connection_gate: Arc<ConnectionGate>,
 	keys_manager: Arc<KeysManager>,
 	network_graph: Arc<Graph>,
 	gossip_source: Arc<GossipSource>,
@@ -377,6 +385,9 @@ impl Node {
 		// Blocknil patch (bLIP-36 7/8): parts offered before the node stopped are failed before
 		// anything is served (design §10).
 		self.on_the_fly.start();
+		// Blocknil patch (bitcoin-wallet #529): undoes `shutdown`'s `begin_shutdown`, on every
+		// start: a claim-only one doesn't start the chain source below.
+		self.chain_source.allow_syncs();
 
 		// Blocknil patch: a claim-only start (`Config::claim_only`) does not touch the chain. It
 		// claims payments on channels it already has, between a push and the end of a few seconds
@@ -582,6 +593,12 @@ impl Node {
 				self.stop_sender.subscribe(),
 			);
 		}
+
+		// Blocknil patch (bitcoin-wallet #527): connections complete from here on, not earlier: a
+		// `Node::connect` parked across a stop and this start must not complete during the chain
+		// sync above, before `apply_zero_conf_splice_depths` and `allow_underpaying` are in
+		// effect and the wallets are synced. Closed again first thing in `shutdown`.
+		self.connection_gate.open();
 
 		if let Some(listening_addresses) = &self.config.listening_addresses {
 			// Setup networking
@@ -1230,6 +1247,14 @@ impl Node {
 	/// some of the background tasks below were never spawned and the shutdown signals accordingly
 	/// find no receivers.
 	fn shutdown(&self) -> Result<(), Error> {
+		// Blocknil patch (bitcoin-wallet #527): refuse every handshake that completes from now on,
+		// before `disconnect_all_peers` below. LDK completes a handshake (`peer_connected`) under
+		// its peers' read lock, and `disconnect_all_peers` takes the write lock: a handshake that
+		// completed before this is in the peers it drains, one that completes after it sees the
+		// gate closed and is refused. In the other order a connection could complete between the
+		// two and stay up on the stopped node (see `ConnectionGate`).
+		self.connection_gate.close();
+
 		// Prevent blocking Electrum syncs from making any further callbacks before persistence
 		// tasks stop accepting work.
 		self.chain_source.begin_shutdown();
@@ -3308,6 +3333,11 @@ impl Node {
 	/// However, if background syncing is disabled (i.e., `background_sync_config` is set to `None`),
 	/// this method must be called manually to keep wallets in sync with the chain state.
 	///
+	/// Blocknil patch (bitcoin-wallet #529): the wallets reflect the chain as of the call. A sync
+	/// in progress when it is called (a background one, which may have read the chain before the
+	/// caller's change) is waited out, not returned: this then runs its own, or joins one that
+	/// started after the call. So it can take up to one running sync longer.
+	///
 	/// [`EsploraSyncConfig::background_sync_config`]: crate::config::EsploraSyncConfig::background_sync_config
 	pub fn sync_wallets(&self) -> Result<(), Error> {
 		if !*self.is_running.read().expect("lock") {
@@ -3329,9 +3359,12 @@ impl Node {
 						sync_offers,
 						sync_cmon,
 						Arc::clone(&sync_sweeper),
+						SyncFreshness::StartedAfterCall,
 					)
 					.await?;
-				chain_source.sync_onchain_wallet(sync_wallet).await?;
+				chain_source
+					.sync_onchain_wallet(sync_wallet, SyncFreshness::StartedAfterCall)
+					.await?;
 			} else {
 				chain_source.update_fee_rate_estimates().await?;
 				chain_source
@@ -3341,6 +3374,7 @@ impl Node {
 						sync_offers,
 						sync_cmon,
 						Arc::clone(&sync_sweeper),
+						SyncFreshness::StartedAfterCall,
 					)
 					.await?;
 			}
@@ -4168,6 +4202,32 @@ impl Node {
 /// `blip36-test-peer` feature, which no release build has.
 #[cfg(feature = "blip36-test-peer")]
 impl Node {
+	/// bitcoin-wallet #527: parks this node's next outbound connection attempt, after its start
+	/// check, until the returned guard is dropped. A test hook, one-shot.
+	pub fn blip36_test_hold_next_connect(&self) -> connection::TestConnectHoldGuard {
+		self.connection_manager.test_hold_next_connect()
+	}
+
+	/// bitcoin-wallet #527: disables connections as a background-processing failure does
+	/// (`ConnectionManager::disable_connections`), with the node still running. A test hook.
+	pub fn blip36_test_disable_connections(&self) {
+		self.connection_manager.disable_connections();
+	}
+
+	/// bitcoin-wallet #527: whether `peer` counts as connected for held payments' lost-forward
+	/// match.
+	pub fn blip36_test_held_payments_count_connected(&self, peer: &PublicKey) -> bool {
+		self.held_payments.test_counts_connected(peer)
+	}
+
+	/// bitcoin-wallet #529: parks this node's next background sync of `kind` after it read the
+	/// chain and before it reports, until the returned guard is dropped. A test hook, one-shot.
+	pub fn blip36_test_hold_next_background_sync(
+		&self, kind: chain::SyncKind,
+	) -> chain::TestSyncHoldGuard {
+		self.chain_source.test_hold_next_background_sync(kind)
+	}
+
 	/// Whether `peer` is connected and its `init` set bLIP-36's bit (560 or 561).
 	pub fn blip36_test_peer_supports_on_the_fly(&self, peer: &PublicKey) -> bool {
 		self.on_the_fly.connection(peer).is_some()

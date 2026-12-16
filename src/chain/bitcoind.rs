@@ -33,7 +33,10 @@ use lightning_block_sync::{
 };
 use serde::Serialize;
 
-use super::{ChainListener, WalletSyncGuard, WalletSyncStatus};
+use super::{
+	sync_once, ChainListener, SyncControl, SyncFreshness, SyncKind, WalletSyncGuard,
+	WalletSyncStatus,
+};
 use crate::config::{
 	BitcoindRestClientConfig, Config, DEFAULT_FEE_RATE_CACHE_UPDATE_TIMEOUT_SECS,
 	DEFAULT_TX_BROADCAST_TIMEOUT_SECS,
@@ -194,6 +197,8 @@ pub(super) struct BitcoindChainSource {
 	config: Arc<Config>,
 	logger: Arc<Logger>,
 	node_metrics: Arc<PersistedNodeMetrics>,
+	/// Blocknil patch (bitcoin-wallet #529): see `sync_once`.
+	pub(super) sync_control: SyncControl,
 }
 
 impl BitcoindChainSource {
@@ -222,6 +227,7 @@ impl BitcoindChainSource {
 			config,
 			logger: Arc::clone(&logger),
 			node_metrics,
+			sync_control: SyncControl::default(),
 		}
 	}
 
@@ -254,6 +260,7 @@ impl BitcoindChainSource {
 			config,
 			logger: Arc::clone(&logger),
 			node_metrics,
+			sync_control: SyncControl::default(),
 		}
 	}
 
@@ -427,7 +434,8 @@ impl BitcoindChainSource {
 					Arc::clone(&channel_manager),
 					Arc::clone(&offers_message_handler),
 					Arc::clone(&chain_monitor),
-					Arc::clone(&output_sweeper)
+					Arc::clone(&output_sweeper),
+					SyncFreshness::JoinRunning,
 				) => {}
 			}
 
@@ -484,37 +492,27 @@ impl BitcoindChainSource {
 	pub(super) async fn poll_and_update_listeners(
 		&self, onchain_wallet: Arc<Wallet>, channel_manager: Arc<ChannelManager>,
 		offers_message_handler: Arc<NodeOffersMessageHandler>, chain_monitor: Arc<ChainMonitor>,
-		output_sweeper: Arc<Sweeper>,
+		output_sweeper: Arc<Sweeper>, freshness: SyncFreshness,
 	) -> Result<(), Error> {
-		let receiver_res = {
-			let mut status_lock = self.wallet_polling_status.lock().expect("lock");
-			status_lock.register_or_subscribe_pending_sync()
-		};
-
-		if let Some(mut sync_receiver) = receiver_res {
-			log_debug!(self.logger, "Sync in progress, skipping.");
-			return sync_receiver.recv().await.map_err(|e| {
-				debug_assert!(false, "Failed to receive wallet polling result: {:?}", e);
-				log_error!(self.logger, "Failed to receive wallet polling result: {:?}", e);
-				Error::WalletOperationFailed
-			})?;
-		}
-		let sync_guard =
-			WalletSyncGuard::new(&self.wallet_polling_status, Error::WalletOperationFailed);
-
-		let res = self
-			.poll_and_update_listeners_inner(
-				onchain_wallet,
-				channel_manager,
-				offers_message_handler,
-				chain_monitor,
-				output_sweeper,
-			)
-			.await;
-
-		sync_guard.complete(res);
-
-		res
+		// Blocknil patch (bitcoin-wallet #529): see `sync_once`.
+		sync_once(
+			&self.wallet_polling_status,
+			&self.sync_control,
+			SyncKind::Polling,
+			freshness,
+			Error::WalletOperationFailed,
+			&self.logger,
+			|| {
+				self.poll_and_update_listeners_inner(
+					onchain_wallet,
+					channel_manager,
+					offers_message_handler,
+					chain_monitor,
+					output_sweeper,
+				)
+			},
+		)
+		.await
 	}
 
 	async fn poll_and_update_listeners_inner(
