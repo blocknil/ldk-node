@@ -15,6 +15,8 @@ mod esplora;
 #[cfg(feature = "chain-esplora")]
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -37,7 +39,7 @@ use crate::config::ElectrumSyncConfig;
 use crate::config::EsploraSyncConfig;
 use crate::config::{BackgroundSyncConfig, Config, WALLET_SYNC_INTERVAL_MINIMUM_SECS};
 use crate::fee_estimator::OnchainFeeEstimator;
-use crate::logger::{log_debug, log_info, log_trace, LdkLogger, Logger};
+use crate::logger::{log_debug, log_error, log_info, log_trace, LdkLogger, Logger};
 use crate::payment::NodeOffersMessageHandler;
 use crate::runtime::Runtime;
 use crate::tx_broadcaster::BroadcastPackage;
@@ -144,6 +146,250 @@ impl WalletSyncStatus {
 				},
 			}
 		}
+	}
+}
+
+/// Blocknil patch (bitcoin-wallet #529): whether a sync call may return the result of a sync
+/// already running when it was called.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SyncFreshness {
+	/// Join a sync in progress and return its result: the background loops, which gain nothing
+	/// from waiting.
+	JoinRunning,
+	/// Never return the result of a sync that started before the call: wait for one in progress
+	/// to end, then run a sync or join one that started after it ended (so after the call).
+	/// [`Node::sync_wallets`], whose callers expect the chain as of the call.
+	///
+	/// [`Node::sync_wallets`]: crate::Node::sync_wallets
+	StartedAfterCall,
+}
+
+/// Blocknil patch (bitcoin-wallet #529): which of a chain source's syncs, for the test hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncKind {
+	/// Esplora's or Electrum's on-chain wallet sync.
+	Onchain,
+	/// Esplora's or Electrum's Lightning wallet sync.
+	Lightning,
+	/// Bitcoin Core's poll, which syncs both.
+	Polling,
+}
+
+/// Blocknil patch (bitcoin-wallet #529): what a chain source's syncs share: whether the node is
+/// shutting down, and (tests only) the hold.
+#[derive(Default)]
+pub(crate) struct SyncControl {
+	stopping: AtomicBool,
+	#[cfg(feature = "blip36-test-peer")]
+	test_hold: Arc<TestSyncHold>,
+}
+
+impl SyncControl {
+	pub(crate) fn set_stopping(&self, stopping: bool) {
+		self.stopping.store(stopping, Ordering::Release);
+	}
+
+	fn stopping(&self) -> bool {
+		self.stopping.load(Ordering::Acquire)
+	}
+}
+
+/// Runs `sync` under `status`, or returns the result of a sync in progress, as `freshness` says.
+///
+/// Lock ordering: `status` is locked only to register or subscribe, never across an `.await`.
+pub(crate) async fn sync_once<F, Fut>(
+	status: &Mutex<WalletSyncStatus>, control: &SyncControl, kind: SyncKind,
+	freshness: SyncFreshness, error: Error, logger: &Logger, sync: F,
+) -> Result<(), Error>
+where
+	F: FnOnce() -> Fut,
+	Fut: Future<Output = Result<(), Error>>,
+{
+	#[cfg(feature = "blip36-test-peer")]
+	if freshness == SyncFreshness::JoinRunning {
+		control.test_hold.wait_if_blocked(kind).await;
+	}
+	let mut waited = false;
+	let guard = loop {
+		let receiver = status.lock().expect("lock").register_or_subscribe_pending_sync();
+		let Some(mut receiver) = receiver else {
+			break WalletSyncGuard::new(status, error);
+		};
+		#[cfg(feature = "blip36-test-peer")]
+		control.test_hold.note_waiter(status);
+		if freshness == SyncFreshness::JoinRunning || waited {
+			// Joined: any sync in progress here started after the call (`waited`) or the caller
+			// takes whichever result (`JoinRunning`).
+			log_debug!(logger, "Sync in progress, joining it.");
+			return receiver.recv().await.map_err(|e| {
+				debug_assert!(false, "Failed to receive wallet sync result: {:?}", e);
+				log_error!(logger, "Failed to receive wallet sync result: {:?}", e);
+				error
+			})?;
+		}
+		log_debug!(
+			logger,
+			"A sync started before this call is in progress, waiting for it to end."
+		);
+		// Any outcome ends the wait: its result, or a closed channel (no result is ours to take).
+		let _ = receiver.recv().await;
+		waited = true;
+		if control.stopping() {
+			// The node is shutting down: no new sync, which could outlive the source's stop.
+			return Err(error);
+		}
+	};
+	let res = sync().await;
+	#[cfg(feature = "blip36-test-peer")]
+	if freshness == SyncFreshness::JoinRunning {
+		control.test_hold.park_if_armed(kind, status).await;
+	}
+	#[cfg(not(feature = "blip36-test-peer"))]
+	let _ = kind;
+	guard.complete(res);
+	res
+}
+
+/// Blocknil patch (bitcoin-wallet #529): a test hook (`blip36-test-peer` only, which no release
+/// build has) that parks the next background (`JoinRunning`) sync of one kind after it read the
+/// chain and before it reports its result, so a test can change the chain while that sync is
+/// still running. One-shot; off by default, one atomic load then.
+#[cfg(feature = "blip36-test-peer")]
+#[derive(Default)]
+pub(crate) struct TestSyncHold {
+	armed: Mutex<Option<SyncKind>>,
+	is_armed: AtomicBool,
+	parked: Mutex<bool>,
+	parked_signal: std::sync::Condvar,
+	/// The status the parked sync is registered under (its address).
+	parked_status: std::sync::atomic::AtomicUsize,
+	/// Whether a call waited on, or joined, the parked sync.
+	waited_on: Mutex<bool>,
+	waited_on_signal: std::sync::Condvar,
+	released: AtomicBool,
+	release: tokio::sync::Notify,
+	/// After [`TestSyncHoldGuard::release_parked`], background syncs of this kind wait before
+	/// they start, until the guard is dropped, so none updates the wallets behind the test.
+	blocking: Mutex<Option<SyncKind>>,
+	is_blocking: AtomicBool,
+}
+
+#[cfg(feature = "blip36-test-peer")]
+impl TestSyncHold {
+	async fn wait_if_blocked(&self, kind: SyncKind) {
+		if !self.is_blocking.load(Ordering::Acquire) {
+			return;
+		}
+		loop {
+			let unblocked = self.release.notified();
+			tokio::pin!(unblocked);
+			unblocked.as_mut().enable();
+			if *self.blocking.lock().expect("lock") != Some(kind) {
+				return;
+			}
+			unblocked.await;
+		}
+	}
+
+	fn arm(self: &Arc<Self>, kind: SyncKind) -> TestSyncHoldGuard {
+		*self.parked.lock().expect("lock") = false;
+		*self.waited_on.lock().expect("lock") = false;
+		self.released.store(false, Ordering::Release);
+		*self.armed.lock().expect("lock") = Some(kind);
+		self.is_armed.store(true, Ordering::Release);
+		TestSyncHoldGuard { hold: Arc::clone(self), kind }
+	}
+
+	/// A call is about to wait on, or join, the sync in progress under `status`.
+	fn note_waiter(&self, status: &Mutex<WalletSyncStatus>) {
+		let is_parked_one =
+			self.parked_status.load(Ordering::Acquire) == status as *const _ as usize;
+		if is_parked_one && *self.parked.lock().expect("lock") {
+			*self.waited_on.lock().expect("lock") = true;
+			self.waited_on_signal.notify_all();
+		}
+	}
+
+	async fn park_if_armed(&self, kind: SyncKind, status: &Mutex<WalletSyncStatus>) {
+		if !self.is_armed.load(Ordering::Acquire) {
+			return;
+		}
+		{
+			let mut armed = self.armed.lock().expect("lock");
+			if *armed != Some(kind) {
+				return;
+			}
+			*armed = None;
+			self.is_armed.store(false, Ordering::Release);
+		}
+		self.parked_status.store(status as *const _ as usize, Ordering::Release);
+		*self.parked.lock().expect("lock") = true;
+		self.parked_signal.notify_all();
+		loop {
+			let released = self.release.notified();
+			tokio::pin!(released);
+			released.as_mut().enable();
+			if self.released.load(Ordering::Acquire) {
+				return;
+			}
+			released.await;
+		}
+	}
+}
+
+/// Blocknil patch (bitcoin-wallet #529): a test hook (`blip36-test-peer` only). Holds the next
+/// background sync of its kind until dropped; see
+/// [`crate::Node::blip36_test_hold_next_background_sync`].
+#[cfg(feature = "blip36-test-peer")]
+pub struct TestSyncHoldGuard {
+	hold: Arc<TestSyncHold>,
+	kind: SyncKind,
+}
+
+#[cfg(feature = "blip36-test-peer")]
+impl TestSyncHoldGuard {
+	/// Waits, for at most `within`, until a sync is parked in the hold. Returns whether one is.
+	pub fn wait_until_parked(&self, within: Duration) -> bool {
+		let parked = self.hold.parked.lock().expect("lock");
+		let (parked, _) = self
+			.hold
+			.parked_signal
+			.wait_timeout_while(parked, within, |parked| !*parked)
+			.expect("lock");
+		*parked
+	}
+
+	/// Lets the parked sync report, and holds every later background sync of its kind before it
+	/// starts until this guard is dropped.
+	pub fn release_parked(&self) {
+		*self.hold.blocking.lock().expect("lock") = Some(self.kind);
+		self.hold.is_blocking.store(true, Ordering::Release);
+		self.hold.released.store(true, Ordering::Release);
+		self.hold.release.notify_waiters();
+	}
+
+	/// Waits, for at most `within`, until a call waits on, or joins, the parked sync. Returns
+	/// whether one does.
+	pub fn wait_until_waited_on(&self, within: Duration) -> bool {
+		let waited_on = self.hold.waited_on.lock().expect("lock");
+		let (waited_on, _) = self
+			.hold
+			.waited_on_signal
+			.wait_timeout_while(waited_on, within, |waited_on| !*waited_on)
+			.expect("lock");
+		*waited_on
+	}
+}
+
+#[cfg(feature = "blip36-test-peer")]
+impl Drop for TestSyncHoldGuard {
+	fn drop(&mut self) {
+		*self.hold.armed.lock().expect("lock") = None;
+		self.hold.is_armed.store(false, Ordering::Release);
+		*self.hold.blocking.lock().expect("lock") = None;
+		self.hold.is_blocking.store(false, Ordering::Release);
+		self.hold.released.store(true, Ordering::Release);
+		self.hold.release.notify_waiters();
 	}
 }
 
@@ -342,6 +588,31 @@ impl ChainSource {
 		(Self { kind, registered_txids, tx_broadcaster, logger }, best_block)
 	}
 
+	/// Blocknil patch (bitcoin-wallet #529): what this source's syncs share.
+	fn sync_control(&self) -> &SyncControl {
+		match &self.kind {
+			#[cfg(feature = "chain-esplora")]
+			ChainSourceKind::Esplora(source) => &source.sync_control,
+			#[cfg(feature = "chain-electrum")]
+			ChainSourceKind::Electrum(source) => &source.sync_control,
+			#[cfg(feature = "chain-bitcoind")]
+			ChainSourceKind::Bitcoind(source) => &source.sync_control,
+		}
+	}
+
+	/// Blocknil patch (bitcoin-wallet #529): see [`TestSyncHoldGuard`].
+	#[cfg(feature = "blip36-test-peer")]
+	pub(crate) fn test_hold_next_background_sync(&self, kind: SyncKind) -> TestSyncHoldGuard {
+		self.sync_control().test_hold.arm(kind)
+	}
+
+	/// Blocknil patch (bitcoin-wallet #529): lets a `sync_wallets` that waited out a sync start its
+	/// own again after `begin_shutdown`. Called on every start, a claim-only one included, which
+	/// skips [`ChainSource::start`].
+	pub(crate) fn allow_syncs(&self) {
+		self.sync_control().set_stopping(false);
+	}
+
 	pub(crate) fn start(&self, runtime: Arc<Runtime>) -> Result<(), Error> {
 		match &self.kind {
 			#[cfg(feature = "chain-electrum")]
@@ -364,6 +635,9 @@ impl ChainSource {
 	}
 
 	pub(crate) fn begin_shutdown(&self) {
+		// Blocknil patch (bitcoin-wallet #529): a `sync_wallets` that waited out a sync starts no
+		// new one from here on (see `sync_once`).
+		self.sync_control().set_stopping(true);
 		match &self.kind {
 			#[cfg(feature = "chain-electrum")]
 			ChainSourceKind::Electrum(electrum_chain_source) => electrum_chain_source.begin_shutdown(),
@@ -439,6 +713,7 @@ impl ChainSource {
 						offers_message_handler,
 						chain_monitor,
 						output_sweeper,
+						SyncFreshness::JoinRunning,
 					)
 					.await
 			},
@@ -450,6 +725,7 @@ impl ChainSource {
 						offers_message_handler,
 						chain_monitor,
 						output_sweeper,
+						SyncFreshness::JoinRunning,
 					)
 					.await
 			},
@@ -573,7 +849,9 @@ impl ChainSource {
 					return;
 				}
 				_ = onchain_wallet_sync_interval.tick() => {
-					let _ = self.sync_onchain_wallet(Arc::clone(&onchain_wallet)).await;
+					let _ = self
+						.sync_onchain_wallet(Arc::clone(&onchain_wallet), SyncFreshness::JoinRunning)
+						.await;
 				}
 				_ = fee_rate_update_interval.tick() => {
 					let _ = self.update_fee_rate_estimates().await;
@@ -584,6 +862,7 @@ impl ChainSource {
 						Arc::clone(&offers_message_handler),
 						Arc::clone(&chain_monitor),
 						Arc::clone(&output_sweeper),
+						SyncFreshness::JoinRunning,
 						).await;
 				}
 			}
@@ -593,16 +872,16 @@ impl ChainSource {
 	// Synchronize the onchain wallet via transaction-based protocols (i.e., Esplora, Electrum,
 	// etc.)
 	pub(crate) async fn sync_onchain_wallet(
-		&self, onchain_wallet: Arc<Wallet>,
+		&self, onchain_wallet: Arc<Wallet>, freshness: SyncFreshness,
 	) -> Result<(), Error> {
 		match &self.kind {
 			#[cfg(feature = "chain-esplora")]
 			ChainSourceKind::Esplora(esplora_chain_source) => {
-				esplora_chain_source.sync_onchain_wallet(onchain_wallet).await
+				esplora_chain_source.sync_onchain_wallet(onchain_wallet, freshness).await
 			},
 			#[cfg(feature = "chain-electrum")]
 			ChainSourceKind::Electrum(electrum_chain_source) => {
-				electrum_chain_source.sync_onchain_wallet(onchain_wallet).await
+				electrum_chain_source.sync_onchain_wallet(onchain_wallet, freshness).await
 			},
 			#[cfg(feature = "chain-bitcoind")]
 			ChainSourceKind::Bitcoind { .. } => {
@@ -618,7 +897,7 @@ impl ChainSource {
 	pub(crate) async fn sync_lightning_wallet(
 		&self, channel_manager: Arc<ChannelManager>,
 		offers_message_handler: Arc<NodeOffersMessageHandler>, chain_monitor: Arc<ChainMonitor>,
-		output_sweeper: Arc<Sweeper>,
+		output_sweeper: Arc<Sweeper>, freshness: SyncFreshness,
 	) -> Result<(), Error> {
 		match &self.kind {
 			#[cfg(feature = "chain-esplora")]
@@ -629,6 +908,7 @@ impl ChainSource {
 						offers_message_handler,
 						chain_monitor,
 						output_sweeper,
+						freshness,
 					)
 					.await
 			},
@@ -640,6 +920,7 @@ impl ChainSource {
 						offers_message_handler,
 						chain_monitor,
 						output_sweeper,
+						freshness,
 					)
 					.await
 			},
@@ -655,10 +936,11 @@ impl ChainSource {
 	pub(crate) async fn poll_and_update_listeners(
 		&self, onchain_wallet: Arc<Wallet>, channel_manager: Arc<ChannelManager>,
 		offers_message_handler: Arc<NodeOffersMessageHandler>, chain_monitor: Arc<ChainMonitor>,
-		output_sweeper: Arc<Sweeper>,
+		output_sweeper: Arc<Sweeper>, freshness: SyncFreshness,
 	) -> Result<(), Error> {
 		#[cfg(not(feature = "chain-bitcoind"))]
 		let _ = (
+			&freshness,
 			&onchain_wallet,
 			&channel_manager,
 			&offers_message_handler,
@@ -688,6 +970,7 @@ impl ChainSource {
 						offers_message_handler,
 						chain_monitor,
 						output_sweeper,
+						freshness,
 					)
 					.await
 			},
@@ -809,6 +1092,202 @@ impl Filter for ChainSource {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// A chain the syncs below read, and what each sync that ran saw.
+	#[derive(Default)]
+	struct Chain {
+		height: std::sync::atomic::AtomicU32,
+		/// The height each sync that ran read, in order.
+		runs: Mutex<Vec<u32>>,
+		/// For the n-th sync that runs: where it waits after reading, and what it returns.
+		holds: Mutex<std::collections::VecDeque<Arc<tokio::sync::Notify>>>,
+		results: Mutex<std::collections::VecDeque<Result<(), Error>>>,
+	}
+
+	struct Syncs {
+		chain: Arc<Chain>,
+		status: Arc<Mutex<WalletSyncStatus>>,
+		control: Arc<SyncControl>,
+	}
+
+	impl Syncs {
+		fn new(height: u32) -> Self {
+			let chain = Arc::new(Chain::default());
+			chain.height.store(height, Ordering::SeqCst);
+			Syncs {
+				chain,
+				status: Arc::new(Mutex::new(WalletSyncStatus::Completed)),
+				control: Arc::new(SyncControl::default()),
+			}
+		}
+
+		/// The next sync to run waits after reading until the returned `Notify` is notified,
+		/// then returns `res`.
+		fn hold_next(&self, res: Result<(), Error>) -> Arc<tokio::sync::Notify> {
+			let hold = Arc::new(tokio::sync::Notify::new());
+			self.chain.holds.lock().unwrap().push_back(Arc::clone(&hold));
+			self.chain.results.lock().unwrap().push_back(res);
+			hold
+		}
+
+		fn spawn(&self, freshness: SyncFreshness) -> tokio::task::JoinHandle<Result<(), Error>> {
+			let (chain, status, control) =
+				(Arc::clone(&self.chain), Arc::clone(&self.status), Arc::clone(&self.control));
+			tokio::spawn(async move {
+				let logger = Logger::new_log_facade();
+				sync_once(
+					&status,
+					&control,
+					SyncKind::Onchain,
+					freshness,
+					Error::WalletOperationFailed,
+					&logger,
+					|| async {
+						chain.runs.lock().unwrap().push(chain.height.load(Ordering::SeqCst));
+						let hold = chain.holds.lock().unwrap().pop_front();
+						let res = chain.results.lock().unwrap().pop_front().unwrap_or(Ok(()));
+						if let Some(hold) = hold {
+							hold.notified().await;
+						}
+						res
+					},
+				)
+				.await
+			})
+		}
+
+		fn runs(&self) -> Vec<u32> {
+			self.chain.runs.lock().unwrap().clone()
+		}
+
+		fn subscribers(&self) -> usize {
+			match &*self.status.lock().unwrap() {
+				WalletSyncStatus::Completed => 0,
+				WalletSyncStatus::InProgress { subscribers } => subscribers.receiver_count(),
+			}
+		}
+
+		async fn until(&self, what: &str, check: impl Fn(&Self) -> bool) {
+			tokio::time::timeout(Duration::from_secs(5), async {
+				while !check(self) {
+					tokio::task::yield_now().await;
+				}
+			})
+			.await
+			.unwrap_or_else(|_| panic!("timed out waiting for {}", what));
+		}
+	}
+
+	#[tokio::test]
+	async fn a_fresh_sync_never_returns_a_sync_started_before_it() {
+		let syncs = Syncs::new(102);
+		let a_hold = syncs.hold_next(Ok(()));
+		let a = syncs.spawn(SyncFreshness::JoinRunning);
+		syncs.until("the background sync to read the chain", |s| s.runs().len() == 1).await;
+
+		let b = syncs.spawn(SyncFreshness::StartedAfterCall);
+		syncs.until("the call to wait", |s| s.subscribers() == 1).await;
+		syncs.chain.height.store(103, Ordering::SeqCst);
+		a_hold.notify_one();
+
+		assert_eq!(a.await.unwrap(), Ok(()));
+		assert_eq!(b.await.unwrap(), Ok(()));
+		assert_eq!(syncs.runs(), vec![102, 103], "the call ran its own sync, after the change");
+	}
+
+	#[tokio::test]
+	async fn a_joining_sync_returns_the_running_ones_result() {
+		let syncs = Syncs::new(102);
+		let a_hold = syncs.hold_next(Err(Error::TxSyncFailed));
+		let a = syncs.spawn(SyncFreshness::JoinRunning);
+		syncs.until("the first sync to read the chain", |s| s.runs().len() == 1).await;
+
+		let b = syncs.spawn(SyncFreshness::JoinRunning);
+		syncs.until("the second to join", |s| s.subscribers() == 1).await;
+		syncs.chain.height.store(103, Ordering::SeqCst);
+		a_hold.notify_one();
+
+		assert_eq!(a.await.unwrap(), Err(Error::TxSyncFailed));
+		assert_eq!(b.await.unwrap(), Err(Error::TxSyncFailed));
+		assert_eq!(syncs.runs(), vec![102]);
+	}
+
+	#[tokio::test]
+	async fn a_fresh_sync_returns_its_own_result_after_an_earlier_one_failed() {
+		let syncs = Syncs::new(102);
+		let a_hold = syncs.hold_next(Err(Error::TxSyncFailed));
+		let a = syncs.spawn(SyncFreshness::JoinRunning);
+		syncs.until("the background sync to read the chain", |s| s.runs().len() == 1).await;
+
+		let b = syncs.spawn(SyncFreshness::StartedAfterCall);
+		syncs.until("the call to wait", |s| s.subscribers() == 1).await;
+		a_hold.notify_one();
+
+		assert_eq!(a.await.unwrap(), Err(Error::TxSyncFailed));
+		assert_eq!(b.await.unwrap(), Ok(()));
+		assert_eq!(syncs.runs().len(), 2);
+	}
+
+	#[tokio::test]
+	async fn a_fresh_sync_runs_its_own_after_an_earlier_one_was_cancelled() {
+		let syncs = Syncs::new(102);
+		let _a_hold = syncs.hold_next(Ok(()));
+		let a = syncs.spawn(SyncFreshness::JoinRunning);
+		syncs.until("the background sync to read the chain", |s| s.runs().len() == 1).await;
+
+		let b = syncs.spawn(SyncFreshness::StartedAfterCall);
+		syncs.until("the call to wait", |s| s.subscribers() == 1).await;
+		syncs.chain.height.store(103, Ordering::SeqCst);
+		a.abort();
+
+		assert_eq!(b.await.unwrap(), Ok(()));
+		assert_eq!(syncs.runs(), vec![102, 103]);
+	}
+
+	#[tokio::test]
+	async fn fresh_syncs_waiting_together_share_one_later_sync() {
+		let syncs = Syncs::new(102);
+		let a_hold = syncs.hold_next(Ok(()));
+		let a = syncs.spawn(SyncFreshness::JoinRunning);
+		syncs.until("the background sync to read the chain", |s| s.runs().len() == 1).await;
+
+		let b = syncs.spawn(SyncFreshness::StartedAfterCall);
+		let c = syncs.spawn(SyncFreshness::StartedAfterCall);
+		syncs.until("both calls to wait", |s| s.subscribers() == 2).await;
+		syncs.chain.height.store(103, Ordering::SeqCst);
+		let later_hold = syncs.hold_next(Ok(()));
+		a_hold.notify_one();
+
+		// One call runs the later sync, the other joins it.
+		syncs
+			.until("one later sync, joined by the other call", |s| {
+				s.runs().len() == 2 && s.subscribers() == 1
+			})
+			.await;
+		later_hold.notify_one();
+
+		assert_eq!(a.await.unwrap(), Ok(()));
+		assert_eq!(b.await.unwrap(), Ok(()));
+		assert_eq!(c.await.unwrap(), Ok(()));
+		assert_eq!(syncs.runs(), vec![102, 103]);
+	}
+
+	#[tokio::test]
+	async fn a_fresh_sync_starts_none_once_the_source_is_stopping() {
+		let syncs = Syncs::new(102);
+		let a_hold = syncs.hold_next(Ok(()));
+		let a = syncs.spawn(SyncFreshness::JoinRunning);
+		syncs.until("the background sync to read the chain", |s| s.runs().len() == 1).await;
+
+		let b = syncs.spawn(SyncFreshness::StartedAfterCall);
+		syncs.until("the call to wait", |s| s.subscribers() == 1).await;
+		syncs.control.set_stopping(true);
+		a_hold.notify_one();
+
+		assert_eq!(a.await.unwrap(), Ok(()));
+		assert_eq!(b.await.unwrap(), Err(Error::WalletOperationFailed));
+		assert_eq!(syncs.runs(), vec![102], "no sync started during shutdown");
+	}
 
 	#[test]
 	fn wallet_sync_guard_resets_abandoned_sync() {

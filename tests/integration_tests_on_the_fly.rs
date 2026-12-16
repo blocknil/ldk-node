@@ -21,7 +21,8 @@ use bitcoin::hashes::{sha256, Hash, HashEngine};
 use bitcoin::Amount;
 use common::logging::{CollectingLogWriter, TestLogWriter};
 use common::{
-	generate_blocks_and_wait, open_channel_no_wait, premine_and_distribute_funds, random_config,
+	configure_chain_source, distribute_funds_unconfirmed, generate_blocks_and_wait,
+	open_channel_no_wait, premine_and_distribute_funds, premine_blocks, random_config,
 	setup_bitcoind_and_electrsd, setup_builder, setup_node, TestChainSource, TestConfig, TestNode,
 	TestStoreType,
 };
@@ -5879,4 +5880,137 @@ async fn a_connection_completing_after_a_background_failure_is_refused() {
 
 	customer.stop().unwrap();
 	provider.stop().unwrap();
+}
+
+/// bitcoin-wallet #529: `sync_wallets` returns the chain as of the call, not the result of a
+/// background sync that read the chain before it.
+///
+/// A background sync of `kind` is parked (a test hook) after it read the chain and before it
+/// reports; the chain then changes (funds to the node, a block); `sync_wallets` is called and
+/// waits on the parked sync; the sync is released. Before the fix `sync_wallets` returned the
+/// parked sync's result, without the funds or the block: on bitcoind, polled every 2 s, a test's
+/// `open_channel` then failed with `InsufficientFunds`.
+async fn sync_wallets_sees_the_chain_after_a_sync_it_waited_out(
+	source: &str, kind: ldk_node::SyncKind,
+) {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	premine_blocks(&bitcoind.client, &electrsd.client).await;
+
+	let config = random_config();
+	setup_builder!(builder, config.node_config);
+	let background_sync_config = Some(ldk_node::config::BackgroundSyncConfig {
+		onchain_wallet_sync_interval_secs: 10,
+		lightning_wallet_sync_interval_secs: 10,
+		fee_rate_cache_update_interval_secs: 600,
+	});
+	match source {
+		"esplora" => {
+			let mut sync_config = EsploraSyncConfig::default();
+			sync_config.background_sync_config = background_sync_config;
+			let url = format!("http://{}", electrsd.esplora_url.as_ref().unwrap());
+			builder.set_chain_source_esplora(url, Some(sync_config));
+		},
+		"electrum" => {
+			let mut sync_config = ldk_node::config::ElectrumSyncConfig::default();
+			sync_config.background_sync_config = background_sync_config;
+			let url = format!("tcp://{}", electrsd.electrum_url);
+			builder.set_chain_source_electrum(url, Some(sync_config));
+		},
+		"bitcoind" => configure_chain_source(
+			&TestChainSource::BitcoindRpcSync(&bitcoind),
+			&mut builder,
+			&config,
+		),
+		_ => unreachable!(),
+	}
+	let node = Arc::new(builder.build(config.node_entropy.into()).unwrap());
+	node.start().unwrap();
+	let address = node.onchain_payment().new_address().unwrap();
+
+	let hold = node.blip36_test_hold_next_background_sync(kind);
+	let parked = tokio::task::block_in_place(|| hold.wait_until_parked(Duration::from_secs(60)));
+	assert!(parked, "no background {:?} sync reached the hold", kind);
+
+	// The chain changes while that sync, which read it before, is still running.
+	let amount = Amount::from_sat(100_000);
+	distribute_funds_unconfirmed(&bitcoind.client, &electrsd.client, vec![address], amount).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	let height = bitcoind.client.get_blockchain_info().unwrap().blocks as u32;
+
+	let syncing = {
+		let node = Arc::clone(&node);
+		tokio::task::spawn_blocking(move || node.sync_wallets())
+	};
+	let waited_on =
+		tokio::task::block_in_place(|| hold.wait_until_waited_on(Duration::from_secs(60)));
+	assert!(waited_on, "sync_wallets never reached the parked {:?} sync", kind);
+	// The parked sync reports; later background syncs of its kind wait until `hold` is dropped,
+	// so what the wallets show below is what `sync_wallets` brought.
+	hold.release_parked();
+
+	syncing.await.unwrap().unwrap();
+	assert_eq!(node.status().current_best_block.height, height, "the Lightning wallet's tip");
+	assert_eq!(
+		node.list_balances().total_onchain_balance_sats,
+		amount.to_sat(),
+		"the on-chain wallet's funds"
+	);
+	drop(hold);
+	node.stop().unwrap();
+}
+
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
+async fn sync_wallets_waits_out_a_background_esplora_onchain_sync() {
+	sync_wallets_sees_the_chain_after_a_sync_it_waited_out("esplora", ldk_node::SyncKind::Onchain)
+		.await;
+}
+
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
+async fn sync_wallets_waits_out_a_background_esplora_lightning_sync() {
+	sync_wallets_sees_the_chain_after_a_sync_it_waited_out(
+		"esplora",
+		ldk_node::SyncKind::Lightning,
+	)
+	.await;
+}
+
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
+async fn sync_wallets_waits_out_a_background_electrum_onchain_sync() {
+	sync_wallets_sees_the_chain_after_a_sync_it_waited_out("electrum", ldk_node::SyncKind::Onchain)
+		.await;
+}
+
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
+async fn sync_wallets_waits_out_a_background_electrum_lightning_sync() {
+	sync_wallets_sees_the_chain_after_a_sync_it_waited_out(
+		"electrum",
+		ldk_node::SyncKind::Lightning,
+	)
+	.await;
+}
+
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
+async fn sync_wallets_waits_out_a_background_bitcoind_poll() {
+	sync_wallets_sees_the_chain_after_a_sync_it_waited_out("bitcoind", ldk_node::SyncKind::Polling)
+		.await;
 }
