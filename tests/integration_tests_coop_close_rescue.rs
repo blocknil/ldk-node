@@ -408,6 +408,15 @@ async fn the_last_resort_fires_again_after_a_restart_before_the_monitor_persiste
 		),
 		Ok(LastResortFired::Broadcast(facts.commitment_txid))
 	);
+	// Q1: its anchor bump may take the wallet's coins above the live channels' reserve (none
+	// here), and no more.
+	let balances = node_a.list_balances();
+	assert_eq!(balances.total_anchor_channels_reserve_sats, 0);
+	assert!(balances.spendable_onchain_balance_sats > 0);
+	assert_eq!(
+		node_a.last_resort_bump_budget_of(&facts.commitment_txid),
+		balances.spendable_onchain_balance_sats
+	);
 	node_a.stop().unwrap();
 	drop(node_a);
 	std::fs::remove_file(

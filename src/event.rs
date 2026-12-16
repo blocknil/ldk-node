@@ -803,6 +803,8 @@ where
 	event_queue: Arc<EventQueue<L>>,
 	wallet: Arc<Wallet>,
 	bump_tx_event_handler: Arc<BumpTransactionEventHandler>,
+	/// Blocknil patch (LDK API, #526, Q1): a fired commitment's anchor bump, within its budget.
+	fired_bumps: Arc<crate::coop_close::FiredBumps>,
 	channel_manager: Arc<ChannelManager>,
 	chain_monitor: Arc<ChainMonitor>,
 	connection_manager: Arc<ConnectionManager<L>>,
@@ -836,6 +838,7 @@ where
 	pub fn new(
 		event_queue: Arc<EventQueue<L>>, wallet: Arc<Wallet>,
 		bump_tx_event_handler: Arc<BumpTransactionEventHandler>,
+		fired_bumps: Arc<crate::coop_close::FiredBumps>,
 		channel_manager: Arc<ChannelManager>, chain_monitor: Arc<ChainMonitor>,
 		connection_manager: Arc<ConnectionManager<L>>, output_sweeper: Arc<Sweeper>,
 		network_graph: Arc<Graph>, liquidity_source: Arc<LiquiditySource<Arc<Logger>>>,
@@ -852,6 +855,7 @@ where
 			event_queue,
 			wallet,
 			bump_tx_event_handler,
+			fired_bumps,
 			channel_manager,
 			chain_monitor,
 			connection_manager,
@@ -3420,7 +3424,11 @@ where
 				// otherwise broadcast nothing. Being trusted still means no reserve is kept for the
 				// peer. With no coins to bump with, rust-lightning broadcasts the commitment at its own
 				// fee rate.
-				self.bump_tx_event_handler.handle_event(&bte).await;
+				// Blocknil patch (LDK API, #526, Q1): a commitment the last resort fired bumps its
+				// anchor within its budget, never into the reserve live anchor channels keep.
+				if !self.fired_bumps.handle(&bte).await {
+					self.bump_tx_event_handler.handle_event(&bte).await;
+				}
 
 				// Record what the claim is spending only once it has been made: a claim must
 				// never wait on bookkeeping, and LDK re-offers the event until the claim
@@ -4275,10 +4283,18 @@ mod tests {
 			Arc::clone(&node.keys_manager),
 			Arc::clone(&node.logger),
 		));
+		let fired_bumps = Arc::new(crate::coop_close::FiredBumps::new(
+			Arc::clone(&node.tx_broadcaster),
+			Arc::clone(&node.wallet),
+			Arc::clone(&node.cpfp_budgets),
+			Arc::clone(&node.keys_manager),
+			Arc::clone(&node.logger),
+		));
 		let event_handler = EventHandler::new(
 			Arc::clone(&node.event_queue),
 			Arc::clone(&node.wallet),
 			bump_tx_event_handler,
+			fired_bumps,
 			Arc::clone(&node.channel_manager),
 			Arc::clone(&node.chain_monitor),
 			Arc::clone(&node.connection_manager),
