@@ -84,8 +84,11 @@ pub const TEST_DROP_COMMITMENTS_FILE: &str = "test-drop-commitments";
 /// A closing transaction rust-lightning handed the broadcaster, as F1 journaled it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CooperativeClosingTx {
+	/// The closed channel.
 	pub channel_id: ChannelId,
+	/// The channel's counterparty.
 	pub counterparty_node_id: PublicKey,
+	/// The fully signed closing transaction, spending the channel's funding output.
 	pub tx: Transaction,
 	/// The chain source's synced height when it was journaled. On a node without a chain source
 	/// (bitcoin-wallet's claim-only extension) it may be far behind; the caller bounds it.
@@ -131,9 +134,11 @@ pub enum LastResortFired {
 #[cfg(feature = "unsafe_coop_close_last_resort")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LastResortRefusal {
+	/// The node isn't running.
 	NotRunning,
 	/// The `ChannelManager` still has the channel: close it with `force_close` instead.
 	ChannelOpen,
+	/// No `ChannelMonitor` is loaded for the channel.
 	NoMonitor,
 	/// The monitor's counterparty isn't `counterparty_node_id`.
 	CounterpartyMismatch,
@@ -252,9 +257,7 @@ mod tests {
 		tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(list).unwrap()
 	}
 
-	fn write_manager(
-		store: Arc<DynStore>,
-	) -> impl std::future::Future<Output = Result<(), bitcoin::io::Error>> {
+	async fn write_manager(store: Arc<DynStore>) -> Result<(), bitcoin::io::Error> {
 		KVStore::write(
 			&*store,
 			CHANNEL_MANAGER_PERSISTENCE_PRIMARY_NAMESPACE,
@@ -262,6 +265,7 @@ mod tests {
 			CHANNEL_MANAGER_PERSISTENCE_KEY,
 			vec![1],
 		)
+		.await
 	}
 
 	/// The journal write registered under LDK's locks has landed before the `ChannelManager` write
@@ -277,7 +281,7 @@ mod tests {
 		let e = entry(1);
 		journal.register(e.clone());
 		write_manager(store).await.unwrap();
-		let listed = journaled(&inner);
+		let listed = journaled(&*inner);
 		assert_eq!(listed, vec![e.tx.compute_txid().to_string()]);
 	}
 
@@ -296,6 +300,8 @@ mod tests {
 				self.inner.read_async(p, s, k)
 			}
 			fn write_async(&self, p: &str, s: &str, k: &str, buf: Vec<u8>) -> Fut<()> {
+				// `fetch_update`, not its newer name, for the crate's MSRV.
+				#[allow(deprecated)]
 				let fail = p == COOPERATIVE_CLOSING_TXS_NAMESPACE
 					&& self
 						.journal_failures_left
@@ -329,7 +335,7 @@ mod tests {
 		);
 		journal.register(entry(2));
 		write_manager(Arc::clone(&store)).await.unwrap();
-		assert_eq!(journaled(&inner).len(), 1, "the journal entry landed, after three failures");
+		assert_eq!(journaled(&*inner).len(), 1, "the journal entry landed, after three failures");
 		let manager = KVStore::read(
 			&*inner,
 			CHANNEL_MANAGER_PERSISTENCE_PRIMARY_NAMESPACE,

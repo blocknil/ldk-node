@@ -25,7 +25,7 @@ use common::{
 	expect_channel_ready_event, expect_event, expect_payment_received_event,
 	expect_payment_successful_event, generate_blocks_and_wait, open_channel_push_amt,
 	premine_and_distribute_funds, random_chain_source, random_config, setup_bitcoind_and_electrsd,
-	setup_node, TestChainSource, TestConfig, TestNode,
+	setup_node, TestChainSource, TestConfig, TestNode, TestStoreType,
 };
 use electrsd::electrum_client::ElectrumApi;
 use electrsd::ElectrsD;
@@ -37,13 +37,17 @@ use ldk_node::Event;
 use lightning::ln::types::ChannelId;
 use lightning_invoice::{Bolt11InvoiceDescription, Description};
 
-/// Two nodes from configs the test keeps (to restart a node on its own folder), A funded, and a
+/// Two nodes on SQLite from configs the test keeps (to restart a node on its own folder), A funded, and a
 /// channel from A to B of 200,000 sat with 50,000 sat pushed to B, ready.
 async fn pair_with_channel(
 	chain_source: &TestChainSource<'_>, bitcoind: &electrsd::corepc_node::Node, electrsd: &ElectrsD,
 ) -> (TestConfig, TestNode, TestConfig, TestNode, ChannelId, OutPoint) {
-	let config_a = random_config();
-	let config_b = random_config();
+	// On SQLite: `TestSyncStore` checks against an in-memory copy, which a restart from the
+	// folder loses.
+	let mut config_a = random_config();
+	config_a.store_type = TestStoreType::Sqlite;
+	let mut config_b = random_config();
+	config_b.store_type = TestStoreType::Sqlite;
 	let node_a = setup_node(chain_source, config_a.clone());
 	let node_b = setup_node(chain_source, config_b.clone());
 	let address_a = node_a.onchain_payment().new_address().unwrap();
@@ -64,6 +68,17 @@ async fn pair_with_channel(
 	expect_channel_ready_event!(node_b, node_a.node_id());
 	let channel_id = node_a.list_channels()[0].channel_id;
 	(config_a, node_a, config_b, node_b, channel_id, funding_txo)
+}
+
+/// Waits for `node`'s channels to be usable again after a restart (the peer reconnected).
+async fn usable(node: &TestNode) {
+	tokio::time::timeout(Duration::from_secs(60), async {
+		while !node.list_channels().iter().all(|c| c.is_usable) || node.list_channels().is_empty() {
+			tokio::time::sleep(Duration::from_millis(200)).await;
+		}
+	})
+	.await
+	.expect("the channel is usable again after the restart");
 }
 
 async fn pay(from: &TestNode, to: &TestNode, amount_msat: u64) {
@@ -133,6 +148,7 @@ async fn a_fallen_behind_close_is_refused_by_the_last_resort() {
 	let stale = folder.with_extension("stale");
 	copy_dir(&folder, &stale);
 	let node_a = setup_node(&chain_source, config_a.clone());
+	usable(&node_a).await;
 	// Two more states, so the copy is revoked.
 	pay(&node_a, &node_b, 1_000_000).await;
 	pay(&node_a, &node_b, 1_000_000).await;
