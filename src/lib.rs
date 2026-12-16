@@ -900,10 +900,18 @@ impl Node {
 			None
 		};
 
+		let fired_bumps = Arc::new(coop_close::FiredBumps::new(
+			Arc::clone(&self.tx_broadcaster),
+			Arc::clone(&self.wallet),
+			Arc::clone(&self.cpfp_budgets),
+			Arc::clone(&self.keys_manager),
+			Arc::clone(&self.logger),
+		));
 		let event_handler = Arc::new(EventHandler::new(
 			Arc::clone(&self.event_queue),
 			Arc::clone(&self.wallet),
 			bump_tx_event_handler,
+			fired_bumps,
 			Arc::clone(&self.channel_manager),
 			Arc::clone(&self.chain_monitor),
 			Arc::clone(&self.connection_manager),

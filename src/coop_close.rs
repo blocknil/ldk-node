@@ -184,6 +184,69 @@ pub(crate) fn last_resort_bump_budget(spendable_sats: u64, live_channels_reserve
 	spendable_sats.saturating_sub(live_channels_reserve_sats)
 }
 
+/// The stuck close's target: the chain's 6-block estimate, uncapped (`UrgentOnChainSweep`, which
+/// has OnchainPayment's 6 blocks and no adjustment). Not OnchainPayment: a target that can wait is
+/// lowered to what the mempool's histogram asks (`mempool_fee::capped_by_mempool`), which reads a
+/// trimmed mempool as one that clears at the relay floor when it fits in six blocks, and
+/// ignores its `mempoolminfee`, the very floor a stuck closing transaction is under (found at the
+/// first regtest run, 2026-12-16: the target stayed 253 sat/kW under a 10 sat/vB floor while Core
+/// estimated 40). Core's own estimate is never under its mempool's minimum.
+pub(crate) fn cooperative_close_target(fee_estimator: &crate::fee_estimator::OnchainFeeEstimator) -> u32 {
+	use crate::fee_estimator::{ConfirmationTarget, FeeEstimator};
+	use lightning::chain::chaininterface::ConfirmationTarget as LdkConfirmationTarget;
+	let rate = fee_estimator
+		.estimate_fee_rate(ConfirmationTarget::Lightning(LdkConfirmationTarget::UrgentOnChainSweep));
+	rate.to_sat_per_kwu().min(u64::from(u32::MAX)) as u32
+}
+
+/// The claim id rust-lightning gives a commitment's anchor bump: the commitment's txid
+/// (`OnchainTxHandler`, `ClaimEvent::BumpCommitment`).
+pub(crate) fn fired_claim_id(commitment_txid: &Txid) -> ClaimId {
+	use bitcoin::hashes::Hash;
+	ClaimId(commitment_txid.to_byte_array())
+}
+
+/// Q1: the anchor bump of a commitment F3 fired, through [`BudgetedWallet`] with the budget F3 set
+/// for its claim; every other bump event goes to the node's own handler.
+pub(crate) struct FiredBumps {
+	broadcaster: Arc<Broadcaster>,
+	handler: BumpTransactionEventHandler<
+		Arc<Broadcaster>,
+		Arc<BudgetedWallet>,
+		Arc<crate::types::KeysManager>,
+		Arc<crate::logger::Logger>,
+	>,
+}
+
+impl FiredBumps {
+	pub(crate) fn new(
+		broadcaster: Arc<Broadcaster>, wallet: Arc<Wallet>, budgets: Arc<CpfpBudgets>,
+		keys_manager: Arc<crate::types::KeysManager>, logger: Arc<crate::logger::Logger>,
+	) -> Self {
+		let handler = BumpTransactionEventHandler::new(
+			Arc::clone(&broadcaster),
+			Arc::new(BudgetedWallet { wallet, budgets, logger: Arc::clone(&logger) }),
+			keys_manager,
+			logger,
+		);
+		Self { broadcaster, handler }
+	}
+
+	/// Whether `event` is a fired commitment's anchor bump, which this handled.
+	pub(crate) async fn handle(&self, event: &lightning::events::bump_transaction::BumpTransactionEvent) -> bool {
+		use lightning::events::bump_transaction::BumpTransactionEvent;
+		match event {
+			BumpTransactionEvent::ChannelClose { commitment_tx, .. }
+				if self.broadcaster.fired().txids().contains(&commitment_tx.compute_txid()) =>
+			{
+				self.handler.handle_event(event).await;
+				true
+			},
+			_ => false,
+		}
+	}
+}
+
 /// F2's coin selection: the node wallet's, refusing a selection that takes more of the wallet than
 /// the claim's budget ([`CpfpBudgets`]), and the wallet's own signing.
 struct BudgetedWallet {
@@ -352,9 +415,7 @@ impl Node {
 	/// The feerate the rescue's bump aims for: the node's estimate for on-chain payments (what
 	/// the wallet's own CPFP uses), in sat/kW.
 	pub fn cooperative_close_target_feerate_sat_per_kw(&self) -> u32 {
-		use crate::fee_estimator::{ConfirmationTarget, FeeEstimator};
-		let rate = self.fee_estimator.estimate_fee_rate(ConfirmationTarget::OnchainPayment);
-		rate.to_sat_per_kwu().min(u64::from(u32::MAX)) as u32
+		cooperative_close_target(&self.fee_estimator)
 	}
 
 	/// Whether `script` is the node wallet's: a closing transaction's output to our shutdown
@@ -407,8 +468,17 @@ impl Node {
 		if monitor.get_counterparty_node_id() != counterparty_node_id {
 			return Err(LastResortRefusal::CounterpartyMismatch);
 		}
-		// Before the monitor queues it: its anchor bump's batch goes as a package (B3).
+		// Before the monitor queues it: its anchor bump's batch goes as a package (B3), and takes
+		// no more of the wallet than the coins above the reserve live anchor channels keep (Q1).
+		// Set again at every re-fire, so it follows the wallet.
 		self.tx_broadcaster.fired().note(expected.commitment_txid);
+		let reserve =
+			crate::total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
+		let spendable = self.wallet.get_balances(0).map_or(0, |(_, spendable)| spendable);
+		self.cpfp_budgets.set(
+			fired_claim_id(&expected.commitment_txid),
+			last_resort_bump_budget(spendable, reserve),
+		);
 		match monitor.unsafe_broadcast_holder_commitment_after_cooperative_close(
 			expected,
 			&*self.tx_broadcaster,
@@ -428,10 +498,36 @@ impl Node {
 			Err(refusal) => Err(LastResortRefusal::Monitor(refusal)),
 		}
 	}
+
+	/// Test hook (`blip36-test-peer` only): the wallet budget the last resort set for the anchor
+	/// bump of `commitment_txid` (0 for none).
+	#[cfg(feature = "blip36-test-peer")]
+	pub fn last_resort_bump_budget_of(&self, commitment_txid: &Txid) -> u64 {
+		self.cpfp_budgets.get(&fired_claim_id(commitment_txid))
+	}
 }
 
 #[cfg(test)]
 mod tests {
+	#[test]
+	fn the_stuck_close_target_is_the_uncapped_six_block_estimate() {
+		use crate::fee_estimator::{ConfirmationTarget, OnchainFeeEstimator};
+		use bitcoin::FeeRate;
+		use lightning::chain::chaininterface::ConfirmationTarget as Ldk;
+		let estimator = OnchainFeeEstimator::new();
+		// The cache as a full, trimmed mempool leaves it: OnchainPayment capped to the floor, the
+		// urgent 6-block target at Core's 40 sat/vB.
+		estimator.set_fee_rate_cache(
+			[
+				(ConfirmationTarget::OnchainPayment, FeeRate::from_sat_per_kwu(253)),
+				(ConfirmationTarget::Lightning(Ldk::UrgentOnChainSweep), FeeRate::from_sat_per_kwu(10_000)),
+			]
+			.into_iter()
+			.collect(),
+		);
+		assert_eq!(super::cooperative_close_target(&estimator), 10_000);
+	}
+
 	use bitcoin::hashes::Hash;
 	use bitcoin::secp256k1::{Secp256k1, SecretKey};
 
@@ -538,6 +634,43 @@ mod tests {
 		assert_eq!(budgets.get(&ClaimId([2; 32])), 0);
 		budgets.set(claim, 0);
 		assert_eq!(budgets.get(&claim), 0);
+	}
+
+	/// Q1: the anchor bump of a fired commitment is the claim F3 sets a budget for, and with none
+	/// set the coin selection takes nothing.
+	#[test]
+	fn a_fired_commitments_bump_selects_nothing_without_a_budget() {
+		use crate::builder::NodeBuilder;
+		use crate::config::Config;
+		use crate::entropy::NodeEntropy;
+		use crate::io::test_utils::InMemoryStore;
+		let mut builder = NodeBuilder::from_config(Config::default());
+		builder.set_log_facade_logger();
+		#[cfg(not(feature = "uniffi"))]
+		let entropy = NodeEntropy::from_seed_bytes([42; 64]);
+		#[cfg(feature = "uniffi")]
+		let entropy = NodeEntropy::from_seed_bytes(vec![42; 64]).unwrap();
+		let node = builder.build_with_store(entropy, InMemoryStore::new()).unwrap();
+
+		let commitment = Txid::from_byte_array([7; 32]);
+		let claim = fired_claim_id(&commitment);
+		assert_eq!(claim, ClaimId([7; 32]), "rust-lightning's claim id for a commitment's bump");
+		let wallet = BudgetedWallet {
+			wallet: Arc::clone(&node.wallet),
+			budgets: Arc::clone(&node.cpfp_budgets),
+			logger: Arc::clone(&node.logger),
+		};
+		let select = |claim| {
+			tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(wallet.select_confirmed_utxos(
+				Some(claim),
+				Vec::new(),
+				&[],
+				253,
+				400_000,
+			))
+		};
+		assert!(select(claim).is_err(), "no budget: nothing selected");
+		assert!(select(ClaimId([8; 32])).is_err(), "another claim: none either");
 	}
 
 	/// N7 (§9.1): a fired commitment's bump never takes the reserve live channels keep.
