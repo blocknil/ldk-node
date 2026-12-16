@@ -5842,3 +5842,41 @@ fn customer_without_lsp(electrsd: &ElectrsD) -> (Arc<Node>, Arc<ConnectedPeers>)
 	builder.set_app_message_handler(Arc::clone(&connected) as Arc<dyn ldk_node::AppMessageHandler>);
 	(Arc::new(builder.build(config.node_entropy.into()).unwrap()), connected)
 }
+
+/// bitcoin-wallet #527: after a background-processing failure (`disable_connections`, reached
+/// here by a test hook), a connection completing after its disconnect is refused, though the node
+/// is still running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_connection_completing_after_a_background_failure_is_refused() {
+	let (_bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let provider = node(&electrsd, false);
+	let (customer, connected) = customer_without_lsp(&electrsd);
+	customer.start().unwrap();
+
+	let provider_id = provider.node_id();
+	let customer_id = customer.node_id();
+	let address = provider.listening_addresses().unwrap().first().unwrap().clone();
+
+	let hold = customer.blip36_test_hold_next_connect();
+	let connecting = {
+		let customer = Arc::clone(&customer);
+		tokio::task::spawn_blocking(move || customer.connect(provider_id, address, false))
+	};
+	let parked = tokio::task::block_in_place(|| hold.wait_until_parked(Duration::from_secs(30)));
+	assert!(parked, "the customer's connect never reached the hold");
+
+	customer.blip36_test_disable_connections();
+	drop(hold);
+
+	let res = connecting.await.unwrap();
+	assert!(res.is_err(), "a connect completing after a background failure succeeded: {:?}", res);
+	until_within("the provider to drop the failed customer", Duration::from_secs(10), || {
+		!lists_connected(&provider, &customer_id)
+	})
+	.await;
+	assert!(!customer.blip36_test_held_payments_count_connected(&provider_id));
+	assert!(connected.0.lock().unwrap().is_empty(), "the app was told the provider connected");
+
+	customer.stop().unwrap();
+	provider.stop().unwrap();
+}

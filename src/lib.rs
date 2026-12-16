@@ -4193,6 +4193,12 @@ impl Node {
 		self.connection_manager.test_hold_next_connect()
 	}
 
+	/// bitcoin-wallet #527: disables connections as a background-processing failure does
+	/// (`ConnectionManager::disable_connections`), with the node still running. A test hook.
+	pub fn blip36_test_disable_connections(&self) {
+		self.connection_manager.disable_connections();
+	}
+
 	/// bitcoin-wallet #527: whether `peer` counts as connected for held payments' lost-forward
 	/// match.
 	pub fn blip36_test_held_payments_count_connected(&self, peer: &PublicKey) -> bool {
