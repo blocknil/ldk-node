@@ -3426,6 +3426,9 @@ where
 				// never wait on bookkeeping, and LDK re-offers the event until the claim
 				// resolves, so a failure here costs a label rather than the funds.
 				let facts = match &bte {
+					// Blocknil patch (LDK API, #526): LDK never emits it; F2 hands it to the
+					// handler itself (`coop_close.rs`).
+					BumpTransactionEvent::CooperativeClose { .. } => Vec::new(),
 					BumpTransactionEvent::ChannelClose {
 						channel_id,
 						counterparty_node_id,
