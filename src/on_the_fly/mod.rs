@@ -1426,6 +1426,18 @@ impl OnTheFly {
 				return false;
 			},
 		};
+		// bitcoin-wallet#541: what the payment is, for the policy. LDK refuses a part whose
+		// purpose differs from the parts' before it, so the offers agree; if they ever don't,
+		// the policy is never shown one part's kind as the payment's.
+		let payment_kind = match buyer::one_kind(&offers) {
+			Some(payment_kind) => payment_kind,
+			None => {
+				debug_assert!(false, "the offers of {} name different kinds", hash);
+				log_error!(self.logger, "The offers of {} name different kinds: refused", hash);
+				// Design §10 N: `temporary_node_failure`.
+				return self.refuse_payment(&payment_hash, |o| o.busy_failure());
+			},
+		};
 		// The channel with the provider: the largest usable one (the wallet has one).
 		let channel = cm
 			.list_channels_with_counterparty(&provider)
@@ -1599,6 +1611,7 @@ impl OnTheFly {
 			onchain_share_sat,
 			feerate_per_kw,
 			payment_type,
+			payment_kind,
 		};
 		// The policy is shown an ask once, and again only if it costs more than what it said
 		// yes to, or is of another type (review of the G7 wiring, B2: with 130 the fee is spent
