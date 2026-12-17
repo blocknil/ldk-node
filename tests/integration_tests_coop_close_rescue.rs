@@ -138,6 +138,31 @@ fn drop_closing_broadcasts(configs: &[&TestConfig]) {
 	}
 }
 
+/// The closing transaction `node`'s monitor holds, once the lock update that carries it arrived
+/// (it can come after `ChannelClosed`).
+async fn held_after_close(node: &TestNode) -> ldk_node::coop_close::CooperativeClosingTx {
+	for _ in 0..50 {
+		if let Some(held) = node.cooperative_closing_txs().into_iter().next() {
+			return held;
+		}
+		tokio::time::sleep(Duration::from_millis(200)).await;
+	}
+	panic!("the monitor never got the closing transaction");
+}
+
+/// The monitor's facts once a cooperative close locked it (the update can come after
+/// `ChannelClosed`).
+async fn locked_facts(node: &TestNode, channel_id: &ChannelId) -> CooperativeCloseCommitment {
+	for _ in 0..50 {
+		let facts = node.cooperative_close_commitment(channel_id).unwrap();
+		if facts.locked {
+			return facts;
+		}
+		tokio::time::sleep(Duration::from_millis(200)).await;
+	}
+	panic!("the close never locked the monitor");
+}
+
 fn in_mempool_or_chain(electrsd: &ElectrsD, txid: &Txid) -> bool {
 	electrsd.client.transaction_get(txid).is_ok()
 }
@@ -228,7 +253,16 @@ async fn the_monitor_keeps_and_rebroadcasts_a_closing_tx_the_network_never_took(
 	expect_event!(node_b, ChannelClosed);
 
 	for node in [&node_a, &node_b] {
-		let held = node.cooperative_closing_txs();
+		// The lock update carrying the closing transaction reaches the monitor after
+		// `ChannelClosed` may: wait for it (deep review, 9: one run in seven read it empty).
+		let mut held = node.cooperative_closing_txs();
+		for _ in 0..50 {
+			if !held.is_empty() {
+				break;
+			}
+			tokio::time::sleep(Duration::from_millis(200)).await;
+			held = node.cooperative_closing_txs();
+		}
 		assert_eq!(held.len(), 1, "{held:?}");
 		assert_eq!(held[0].channel_id, channel_id);
 		assert_eq!(held[0].tx.input.len(), 1);
@@ -273,7 +307,7 @@ async fn a_closing_tx_is_bumped_through_the_bump_handler_from_our_own_output() {
 	node_a.close_channel(&user_channel_id, node_b.node_id()).unwrap();
 	expect_event!(node_a, ChannelClosed);
 	expect_event!(node_b, ChannelClosed);
-	let closing = node_a.cooperative_closing_txs()[0].tx.clone();
+	let closing = held_after_close(&node_a).await.tx;
 	common::wait_for_tx(&electrsd.client, closing.compute_txid()).await;
 
 	let feerate = 2_500; // 10 sat/vB
@@ -331,7 +365,7 @@ async fn a_package_bitcoind_refuses_goes_out_one_by_one() {
 	node_a.close_channel(&user_channel_id, node_b.node_id()).unwrap();
 	expect_event!(node_a, ChannelClosed);
 	expect_event!(node_b, ChannelClosed);
-	let closing = node_a.cooperative_closing_txs()[0].tx.clone();
+	let closing = held_after_close(&node_a).await.tx;
 	common::wait_for_tx(&electrsd.client, closing.compute_txid()).await;
 
 	assert_eq!(node_a.cpfp_cooperative_closing_tx(&channel_id, 2_500, 0), Ok(CpfpOutcome::Sent));
@@ -375,7 +409,7 @@ async fn the_last_resort_fires_only_the_expected_commitment_once() {
 	node_a.close_channel(&user_channel_id, node_b.node_id()).unwrap();
 	expect_event!(node_a, ChannelClosed);
 	expect_event!(node_b, ChannelClosed);
-	let facts = node_a.cooperative_close_commitment(&channel_id).unwrap();
+	let facts = locked_facts(&node_a, &channel_id).await;
 	assert!(facts.locked);
 
 	assert_eq!(
@@ -446,7 +480,7 @@ async fn the_last_resort_fires_again_after_a_restart_before_the_monitor_persiste
 	expect_event!(node_a, ChannelClosed);
 	expect_event!(node_b, ChannelClosed);
 	node_b.stop().unwrap();
-	let facts = node_a.cooperative_close_commitment(&channel_id).unwrap();
+	let facts = locked_facts(&node_a, &channel_id).await;
 	// Broadcast, but kept from the chain server: as if the process died before it went out.
 	std::fs::write(
 		Path::new(&config_a.node_config.storage_dir_path).join(TEST_DROP_COMMITMENTS_FILE),
@@ -516,7 +550,7 @@ async fn a_fired_commitments_bump_after_a_restart_takes_nothing_from_the_wallet(
 	node_a.close_channel(&user_channel_id, node_b.node_id()).unwrap();
 	expect_event!(node_a, ChannelClosed);
 	expect_event!(node_b, ChannelClosed);
-	let facts = node_a.cooperative_close_commitment(&channel_id).unwrap();
+	let facts = locked_facts(&node_a, &channel_id).await;
 
 	// Nothing spendable at the fire: its budget is 0, and no child is made.
 	let outside = bitcoind.client.new_address().unwrap();
@@ -630,11 +664,11 @@ async fn a_closing_tx_mined_after_the_fire_ends_the_claim_and_restores_the_walle
 	node_a.close_channel(&user_channel_id, node_b.node_id()).unwrap();
 	expect_event!(node_a, ChannelClosed);
 	expect_event!(node_b, ChannelClosed);
-	let closing = node_a.cooperative_closing_txs()[0].tx.clone();
+	let closing = held_after_close(&node_a).await.tx;
 	node_a.sync_wallets().unwrap();
 	let before = node_a.list_balances();
 
-	let facts = node_a.cooperative_close_commitment(&channel_id).unwrap();
+	let facts = locked_facts(&node_a, &channel_id).await;
 	assert_eq!(
 		node_a.unsafe_broadcast_holder_commitment_of_closed_channel(
 			&channel_id,
