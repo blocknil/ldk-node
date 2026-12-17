@@ -759,46 +759,65 @@ impl BitcoindChainSource {
 	pub(crate) async fn process_transaction_broadcast(&self, txs: SortedTransactions) {
 		let all_txs_are_v3 = txs.iter().all(|tx| tx.version == Version::non_standard(3));
 		match txs.len() {
-			2.. if all_txs_are_v3 => {
+			// Blocknil patch (bitcoin-wallet #526): or a batch `coop_close::batch_route` marks.
+			2.. if all_txs_are_v3 || txs.as_package() => {
 				let txids: Vec<_> = txs.iter().map(|tx| tx.compute_txid()).collect();
 				let timeout_fut = tokio::time::timeout(
 					Duration::from_secs(DEFAULT_TX_BROADCAST_TIMEOUT_SECS),
 					self.api_client.submit_package(&txs),
 				);
-				match timeout_fut.await {
-					Ok(res) => match res {
-						Ok(result) => {
-							log_trace!(self.logger, "Successfully broadcast package {:?}", txids);
-							log_trace!(self.logger, "Successfully broadcast package {}", result);
-						},
-						Err(e) => self.log_broadcast_error(e, &txids, &txs),
+				let sent = match timeout_fut.await {
+					Ok(Ok(result)) => {
+						log_trace!(self.logger, "Successfully broadcast package {:?}", txids);
+						log_trace!(self.logger, "Successfully broadcast package {}", result);
+						true
 					},
-					Err(e) => self.log_broadcast_error(e, &txids, &txs),
-				}
-			},
-			_ => {
-				for tx in txs.iter() {
-					let txid = tx.compute_txid();
-					let timeout_fut = tokio::time::timeout(
-						Duration::from_secs(DEFAULT_TX_BROADCAST_TIMEOUT_SECS),
-						self.api_client.broadcast_transaction(tx),
+					Ok(Err(e)) => {
+						self.log_broadcast_error(e, &txids, &txs);
+						false
+					},
+					Err(e) => {
+						self.log_broadcast_error(e, &txids, &txs);
+						false
+					},
+				};
+				// Blocknil patch (bitcoin-wallet #526, deep review 1): a marked package Core
+				// refused, or that an RPC login without `submitpackage` couldn't send (bitcoind
+				// answers a method outside the login's `rpcwhitelist` with HTTP 403 and no body, an
+				// unknown method with -32601 "Method not found": any error here), still goes
+				// out one by one, parent first, as on Esplora and Electrum. Its child then relays
+				// as long as the parent does alone (a closing transaction or commitment that pays
+				// the minimum relay fee). A v3 package keeps upstream's behaviour.
+				if !sent && !all_txs_are_v3 {
+					log_info!(
+						self.logger,
+						"The package {:?} didn't go out as one: broadcasting it one by one",
+						txids
 					);
-					match timeout_fut.await {
-						Ok(res) => match res {
-							Ok(id) => {
-								debug_assert_eq!(id, txid);
-								log_trace!(
-									self.logger,
-									"Successfully broadcast transaction {}",
-									txid
-								);
-							},
-							Err(e) => self.log_broadcast_error(e, &[txid], &txs),
-						},
-						Err(e) => self.log_broadcast_error(e, &[txid], &txs),
-					}
+					self.broadcast_each(&txs).await;
 				}
 			},
+			_ => self.broadcast_each(&txs).await,
+		}
+	}
+
+	async fn broadcast_each(&self, txs: &SortedTransactions) {
+		for tx in txs.iter() {
+			let txid = tx.compute_txid();
+			let timeout_fut = tokio::time::timeout(
+				Duration::from_secs(DEFAULT_TX_BROADCAST_TIMEOUT_SECS),
+				self.api_client.broadcast_transaction(tx),
+			);
+			match timeout_fut.await {
+				Ok(res) => match res {
+					Ok(id) => {
+						debug_assert_eq!(id, txid);
+						log_trace!(self.logger, "Successfully broadcast transaction {}", txid);
+					},
+					Err(e) => self.log_broadcast_error(e, &[txid], txs),
+				},
+				Err(e) => self.log_broadcast_error(e, &[txid], txs),
+			}
 		}
 	}
 }

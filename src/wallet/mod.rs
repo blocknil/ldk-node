@@ -505,6 +505,11 @@ impl Wallet {
 		self.inner.lock().expect("lock").tx_graph().full_txs().map(|tx_node| tx_node.tx).collect()
 	}
 
+	/// Blocknil patch (bitcoin-wallet #526): whether `script` is one of this wallet's.
+	pub(crate) fn is_mine(&self, script: ScriptBuf) -> bool {
+		self.inner.lock().expect("lock").is_mine(script)
+	}
+
 	#[cfg(feature = "chain-bitcoind")]
 	pub(crate) fn get_unconfirmed_txids(&self) -> Vec<Txid> {
 		self.inner
@@ -3048,7 +3053,7 @@ impl Wallet {
 		}
 	}
 
-	fn sign_psbt_inner(&self, mut psbt: Psbt) -> Result<Transaction, ()> {
+	pub(crate) fn sign_psbt_inner(&self, mut psbt: Psbt) -> Result<Transaction, ()> {
 		let locked_wallet = self.inner.lock().expect("lock");
 
 		// While BDK populates both `witness_utxo` and `non_witness_utxo` fields, LDK does not. As
@@ -5397,7 +5402,7 @@ mod tests {
 		};
 
 		let fee_estimator = Arc::new(OnchainFeeEstimator::new());
-		let broadcaster = Arc::new(Broadcaster::new(Arc::clone(&logger)));
+		let broadcaster = Arc::new(Broadcaster::new(Arc::clone(&logger), ""));
 		let node_metrics = Arc::new(PersistedNodeMetrics::new(NodeMetrics::default()));
 		#[cfg(feature = "chain-esplora")]
 		let (chain_source, _) = ChainSource::new_esplora(

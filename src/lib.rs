@@ -93,6 +93,7 @@ mod builder;
 mod chain;
 pub mod config;
 mod connection;
+pub mod coop_close;
 mod data_store;
 pub mod entropy;
 mod error;
@@ -324,6 +325,8 @@ pub struct Node {
 	forwarded_payment_aggregation_retention_secs: u64,
 	lnurl_auth: Arc<LnurlAuth>,
 	is_running: Arc<RwLock<bool>>,
+	/// Blocknil patch (bitcoin-wallet #526): F2's wallet budgets, by claim (see `coop_close`).
+	cpfp_budgets: Arc<coop_close::CpfpBudgets>,
 	node_metrics: Arc<PersistedNodeMetrics>,
 	om_mailbox: Option<Arc<OnionMessageMailbox>>,
 	async_payments_role: Option<AsyncPaymentsRole>,
@@ -897,10 +900,19 @@ impl Node {
 			None
 		};
 
+		let fired_bumps = Arc::new(coop_close::FiredBumps::new(
+			Arc::clone(&self.tx_broadcaster),
+			Arc::clone(&self.chain_monitor),
+			Arc::clone(&self.wallet),
+			Arc::clone(&self.cpfp_budgets),
+			Arc::clone(&self.keys_manager),
+			Arc::clone(&self.logger),
+		));
 		let event_handler = Arc::new(EventHandler::new(
 			Arc::clone(&self.event_queue),
 			Arc::clone(&self.wallet),
 			bump_tx_event_handler,
+			fired_bumps,
 			Arc::clone(&self.channel_manager),
 			Arc::clone(&self.chain_monitor),
 			Arc::clone(&self.connection_manager),

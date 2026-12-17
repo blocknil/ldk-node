@@ -405,7 +405,25 @@ impl ElectrumChainSource {
 
 		let all_txs_are_v3 = txs.iter().all(|tx| tx.version == Version::non_standard(3));
 		match txs.len() {
-			2.. if all_txs_are_v3 => electrum_client.submit_package(txs).await,
+			// Blocknil patch (bitcoin-wallet #526): or a batch `coop_close::batch_route` marks.
+			2.. if all_txs_are_v3 => {
+				electrum_client.submit_package(txs).await;
+			},
+			// Blocknil patch (bitcoin-wallet #526): a server without the package method (most
+			// Electrum servers) still gets a marked package one by one, parent first. Its child
+			// then relays as long as the parent does alone (a closing transaction or commitment
+			// that pays the minimum relay fee).
+			2.. if txs.as_package() => {
+				if !electrum_client.submit_package(txs.clone()).await {
+					log_info!(
+						self.logger,
+						"The package didn't go out as one: broadcasting its transactions one by one"
+					);
+					for tx in txs.into_inner() {
+						electrum_client.broadcast(tx).await
+					}
+				}
+			},
 			_ => {
 				for tx in txs.into_inner() {
 					electrum_client.broadcast(tx).await
@@ -723,7 +741,8 @@ impl ElectrumRuntimeClient {
 		}
 	}
 
-	async fn submit_package(&self, package: SortedTransactions) {
+	/// Whether the server took the package.
+	async fn submit_package(&self, package: SortedTransactions) -> bool {
 		let electrum_client = Arc::clone(&self.electrum_client);
 
 		let txids: Vec<_> = package.iter().map(|tx| tx.compute_txid()).collect();
@@ -752,14 +771,25 @@ impl ElectrumRuntimeClient {
 							"Successfully broadcast transaction(s) {:?}",
 							result
 						);
+						true
 					} else {
 						self.log_broadcast_error(format!("{:?}", result), &txids, &package);
+						false
 					}
 				},
-				Ok(Err(e)) => self.log_broadcast_error(e, &txids, &package),
-				Err(e) => self.log_broadcast_error(e, &txids, &package),
+				Ok(Err(e)) => {
+					self.log_broadcast_error(e, &txids, &package);
+					false
+				},
+				Err(e) => {
+					self.log_broadcast_error(e, &txids, &package);
+					false
+				},
 			},
-			Err(e) => self.log_broadcast_error(e, &txids, &package),
+			Err(e) => {
+				self.log_broadcast_error(e, &txids, &package);
+				false
+			},
 		}
 	}
 }

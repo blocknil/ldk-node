@@ -21,7 +21,7 @@ use crate::logger::{log_trace, LdkLogger};
 /// `broadcast_transactions` call, or a single transaction the wallet broadcasts itself. Queued
 /// until the background task sends it. Built only from one such source, so unrelated transactions
 /// can't be grouped into one package by accident.
-pub(crate) struct BroadcastPackage(Vec<Transaction>);
+pub(crate) struct BroadcastPackage(Vec<Transaction>, bool);
 
 impl BroadcastPackage {
 	/// The txids of the packaged transactions, identifying the package's effect on chain.
@@ -31,7 +31,9 @@ impl BroadcastPackage {
 
 	/// Consumes the package into its transactions, ready for the chain client.
 	pub(crate) fn into_sorted_transactions(self) -> SortedTransactions {
-		SortedTransactions::sort_parents_child_package_topologically(self.0)
+		let mut sorted = SortedTransactions::sort_parents_child_package_topologically(self.0);
+		sorted.1 = self.1;
+		sorted
 	}
 }
 
@@ -72,14 +74,17 @@ impl BroadcastQueue {
 	}
 }
 
-pub(crate) struct SortedTransactions(Vec<Transaction>);
+/// The transactions, parents first, and whether they go as one package through the chain source's
+/// package call whatever their version (Blocknil patch, bitcoin-wallet #526: `coop_close::batch_route`).
+#[derive(Clone)]
+pub(crate) struct SortedTransactions(Vec<Transaction>, bool);
 
 impl SortedTransactions {
 	pub(crate) fn sort_parents_child_package_topologically(
 		mut txs: Vec<Transaction>,
 	) -> SortedTransactions {
 		if txs.len() == 0 || txs.len() == 1 {
-			return SortedTransactions(txs);
+			return SortedTransactions(txs, false);
 		}
 		let txids: Vec<_> = txs.iter().map(|tx| tx.compute_txid()).collect();
 		let any_spends_from_package = |tx: &Transaction| -> bool {
@@ -100,7 +105,12 @@ impl SortedTransactions {
 			debug_assert_eq!(txs.iter().filter(|tx| any_spends_from_package(tx)).count(), 1);
 		}
 
-		SortedTransactions(txs)
+		SortedTransactions(txs, false)
+	}
+
+	/// Whether the chain source must submit these as one package (bitcoin-wallet #526).
+	pub(crate) fn as_package(&self) -> bool {
+		self.1
 	}
 
 	pub(crate) fn into_inner(self) -> Vec<Transaction> {
@@ -121,14 +131,31 @@ where
 {
 	queue: BroadcastQueue,
 	logger: L,
+	/// Blocknil patch (bitcoin-wallet #526): the commitments the last resort fired.
+	fired: crate::coop_close::FiredCommitments,
+	/// Blocknil patch (bitcoin-wallet #526): the node's storage folder, for the test drop files.
+	#[cfg(feature = "blip36-test-peer")]
+	storage_dir: std::path::PathBuf,
 }
 
 impl<L: Deref> TransactionBroadcaster<L>
 where
 	L::Target: LdkLogger,
 {
-	pub(crate) fn new(logger: L) -> Self {
-		Self { queue: BroadcastQueue::new(), logger }
+	pub(crate) fn new(logger: L, storage_dir: &str) -> Self {
+		let _ = storage_dir;
+		Self {
+			queue: BroadcastQueue::new(),
+			logger,
+			fired: Default::default(),
+			#[cfg(feature = "blip36-test-peer")]
+			storage_dir: storage_dir.into(),
+		}
+	}
+
+	/// The commitments the last resort fired (bitcoin-wallet #526).
+	pub(crate) fn fired(&self) -> &crate::coop_close::FiredCommitments {
+		&self.fired
 	}
 
 	/// The next queued package to broadcast, waiting for one when none is queued.
@@ -138,7 +165,7 @@ where
 
 	/// Queues a transaction the wallet broadcasts on its own behalf.
 	pub(crate) fn broadcast(&self, tx: Transaction) {
-		self.queue_package(BroadcastPackage(vec![tx]));
+		self.queue_package(BroadcastPackage(vec![tx], false));
 	}
 
 	fn queue_package(&self, package: BroadcastPackage) {
@@ -152,7 +179,56 @@ where
 	L::Target: LdkLogger,
 {
 	fn broadcast_transactions(&self, txs: &[(&Transaction, LdkTransactionType)]) {
-		self.queue_package(BroadcastPackage(txs.iter().map(|(tx, _)| (*tx).clone()).collect()));
+		#[cfg(feature = "blip36-test-peer")]
+		let txs = &self.test_drop(txs)[..];
+		if txs.is_empty() {
+			return;
+		}
+		// Blocknil patch (bitcoin-wallet #526, B3): a closing transaction and its bump, or a fired
+		// commitment and its anchor bump, go as one package.
+		let typed: Vec<(&Transaction, &LdkTransactionType)> =
+			txs.iter().map(|(tx, kind)| (*tx, kind)).collect();
+		let as_package = crate::coop_close::batch_route(&typed, &self.fired.txids())
+			== crate::coop_close::BatchRoute::Package;
+		self.queue_package(BroadcastPackage(
+			txs.iter().map(|(tx, _)| (*tx).clone()).collect(),
+			as_package,
+		));
+	}
+}
+
+#[cfg(feature = "blip36-test-peer")]
+impl<L: Deref> TransactionBroadcaster<L>
+where
+	L::Target: LdkLogger,
+{
+	/// Tests only: drops what the test drop files in the storage folder name
+	/// (`coop_close::TEST_DROP_BROADCASTS_FILE`, `TEST_DROP_COMMITMENTS_FILE`), and any child of a
+	/// dropped transaction.
+	fn test_drop<'a>(
+		&self, txs: &[(&'a Transaction, LdkTransactionType)],
+	) -> Vec<(&'a Transaction, LdkTransactionType)> {
+		let closing = self.storage_dir.join(crate::coop_close::TEST_DROP_BROADCASTS_FILE).exists();
+		let commitments =
+			self.storage_dir.join(crate::coop_close::TEST_DROP_COMMITMENTS_FILE).exists();
+		let mut dropped: Vec<Txid> = Vec::new();
+		let mut kept = Vec::new();
+		for (tx, kind) in txs {
+			let drop = (closing && matches!(kind, LdkTransactionType::CooperativeClose { .. }))
+				|| (commitments && matches!(kind, LdkTransactionType::UnilateralClose { .. }));
+			if drop {
+				dropped.push(tx.compute_txid());
+			} else {
+				kept.push((*tx, kind.clone()));
+			}
+		}
+		kept.retain(|(tx, _)| {
+			!tx.input.iter().any(|input| dropped.contains(&input.previous_output.txid))
+		});
+		if !dropped.is_empty() {
+			log_trace!(self.logger, "Test: dropped broadcast of {:?}", dropped);
+		}
+		kept
 	}
 }
 
@@ -321,9 +397,9 @@ mod tests {
 		let (tx_a, tx_b) = (parent_tx(1), parent_tx(2));
 		let queue = BroadcastQueue::new();
 
-		queue.push(BroadcastPackage(vec![tx_a.clone()]));
-		queue.push(BroadcastPackage(vec![tx_b.clone()]));
-		queue.push(BroadcastPackage(vec![tx_a.clone()]));
+		queue.push(BroadcastPackage(vec![tx_a.clone()], false));
+		queue.push(BroadcastPackage(vec![tx_b.clone()], false));
+		queue.push(BroadcastPackage(vec![tx_a.clone()], false));
 
 		assert_eq!(
 			drain(&queue).await,
@@ -344,7 +420,7 @@ mod tests {
 		let (_, next) = tokio::join!(
 			async {
 				tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-				queue.push(BroadcastPackage(vec![tx.clone()]));
+				queue.push(BroadcastPackage(vec![tx.clone()], false));
 			},
 			tokio::time::timeout(std::time::Duration::from_secs(5), queue.next()),
 		);
