@@ -208,8 +208,16 @@ pub(crate) fn fired_claim_id(commitment_txid: &Txid) -> ClaimId {
 
 /// Q1: the anchor bump of a commitment F3 fired, through [`BudgetedWallet`] with the budget F3 set
 /// for its claim; every other bump event goes to the node's own handler.
+///
+/// Which commitments F3 fired is read from persisted state, not only from F3's notes in memory
+/// (deep review, 2): a `ChannelClose` whose monitor holds a cooperative closing transaction can only
+/// be F3's, since the monitor signs no holder commitment after a cooperative close otherwise
+/// (rust-lightning R1). After a restart, before the rescue's first tick re-fires and sets the
+/// budget again, such a bump (from the start's chain sync or `rebroadcast_pending_claims`) finds a
+/// budget of 0 and takes nothing from the wallet.
 pub(crate) struct FiredBumps {
 	broadcaster: Arc<Broadcaster>,
+	chain_monitor: Arc<crate::types::ChainMonitor>,
 	handler: BumpTransactionEventHandler<
 		Arc<Broadcaster>,
 		Arc<BudgetedWallet>,
@@ -220,7 +228,8 @@ pub(crate) struct FiredBumps {
 
 impl FiredBumps {
 	pub(crate) fn new(
-		broadcaster: Arc<Broadcaster>, wallet: Arc<Wallet>, budgets: Arc<CpfpBudgets>,
+		broadcaster: Arc<Broadcaster>, chain_monitor: Arc<crate::types::ChainMonitor>,
+		wallet: Arc<Wallet>, budgets: Arc<CpfpBudgets>,
 		keys_manager: Arc<crate::types::KeysManager>, logger: Arc<crate::logger::Logger>,
 	) -> Self {
 		let handler = BumpTransactionEventHandler::new(
@@ -229,22 +238,45 @@ impl FiredBumps {
 			keys_manager,
 			logger,
 		);
-		Self { broadcaster, handler }
+		Self { broadcaster, chain_monitor, handler }
 	}
 
 	/// Whether `event` is a fired commitment's anchor bump, which this handled.
 	pub(crate) async fn handle(&self, event: &lightning::events::bump_transaction::BumpTransactionEvent) -> bool {
 		use lightning::events::bump_transaction::BumpTransactionEvent;
 		match event {
-			BumpTransactionEvent::ChannelClose { commitment_tx, .. }
-				if self.broadcaster.fired().txids().contains(&commitment_tx.compute_txid()) =>
+			BumpTransactionEvent::ChannelClose { channel_id, commitment_tx, .. }
+				if self.fired(channel_id, &commitment_tx.compute_txid()) =>
 			{
+				// Noted for the broadcaster too, so the commitment and its child go as a package
+				// (`batch_route`) after a restart as well.
+				self.broadcaster.fired().note(commitment_tx.compute_txid());
 				self.handler.handle_event(event).await;
 				true
 			},
 			_ => false,
 		}
 	}
+}
+
+impl FiredBumps {
+	fn fired(&self, channel_id: &ChannelId, commitment_txid: &Txid) -> bool {
+		fired_commitment(&self.broadcaster, &self.chain_monitor, channel_id, commitment_txid)
+	}
+}
+
+/// Whether F3 fired `commitment_txid` of `channel_id`, so its anchor bump is [`FiredBumps`]': noted
+/// in this run, or the channel's monitor holds a cooperative closing transaction (persisted, odd
+/// TLV 410417), which only a cooperative close puts there and after which only F3 signs a holder
+/// commitment.
+pub(crate) fn fired_commitment(
+	broadcaster: &Broadcaster, chain_monitor: &crate::types::ChainMonitor, channel_id: &ChannelId,
+	commitment_txid: &Txid,
+) -> bool {
+	broadcaster.fired().txids().contains(commitment_txid)
+		|| chain_monitor
+			.get_monitor(*channel_id)
+			.is_ok_and(|monitor| monitor.cooperative_closing_tx().is_some())
 }
 
 /// F2's and Q1's coin selection: rust-lightning's over the node wallet (what the node's own bump
@@ -517,6 +549,13 @@ impl Node {
 			Err(CooperativeCloseRefusal::AlreadyBroadcast) => Ok(LastResortFired::AlreadyBroadcast),
 			Err(refusal) => Err(LastResortRefusal::Monitor(refusal)),
 		}
+	}
+
+	/// Test hook (`blip36-test-peer` only): whether a `ChannelClose` bump of `commitment_txid` would
+	/// go through the budgeted handler (`FiredBumps`), whatever this run noted.
+	#[cfg(feature = "blip36-test-peer")]
+	pub fn last_resort_bump_is_budgeted(&self, channel_id: &ChannelId, commitment_txid: &Txid) -> bool {
+		fired_commitment(&self.tx_broadcaster, &self.chain_monitor, channel_id, commitment_txid)
 	}
 
 	/// Test hook (`blip36-test-peer` only): the wallet budget the last resort set for the anchor

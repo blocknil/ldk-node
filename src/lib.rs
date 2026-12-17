@@ -902,6 +902,7 @@ impl Node {
 
 		let fired_bumps = Arc::new(coop_close::FiredBumps::new(
 			Arc::clone(&self.tx_broadcaster),
+			Arc::clone(&self.chain_monitor),
 			Arc::clone(&self.wallet),
 			Arc::clone(&self.cpfp_budgets),
 			Arc::clone(&self.keys_manager),

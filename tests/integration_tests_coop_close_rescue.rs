@@ -39,6 +39,22 @@ use lightning_invoice::{Bolt11InvoiceDescription, Description};
 async fn pair_with_channel(
 	chain_source: &TestChainSource<'_>, bitcoind: &electrsd::corepc_node::Node, electrsd: &ElectrsD,
 ) -> (TestConfig, TestNode, TestConfig, TestNode, ChannelId, OutPoint) {
+	pair_with(chain_source, bitcoind, electrsd, false).await
+}
+
+/// [`pair_with_channel`] with B funded too, so it keeps the anchor reserve and the channel is an
+/// anchor channel (unfunded, B takes the channel without anchors, and a commitment has no anchor
+/// bump).
+async fn pair_with_anchor_channel(
+	chain_source: &TestChainSource<'_>, bitcoind: &electrsd::corepc_node::Node, electrsd: &ElectrsD,
+) -> (TestConfig, TestNode, TestConfig, TestNode, ChannelId, OutPoint) {
+	pair_with(chain_source, bitcoind, electrsd, true).await
+}
+
+async fn pair_with(
+	chain_source: &TestChainSource<'_>, bitcoind: &electrsd::corepc_node::Node, electrsd: &ElectrsD,
+	fund_b: bool,
+) -> (TestConfig, TestNode, TestConfig, TestNode, ChannelId, OutPoint) {
 	// On SQLite: `TestSyncStore` checks against an in-memory copy, which a restart from the
 	// folder loses.
 	let mut config_a = random_config();
@@ -47,15 +63,14 @@ async fn pair_with_channel(
 	config_b.store_type = TestStoreType::Sqlite;
 	let node_a = setup_node(chain_source, config_a.clone());
 	let node_b = setup_node(chain_source, config_b.clone());
-	let address_a = node_a.onchain_payment().new_address().unwrap();
-	premine_and_distribute_funds(
-		&bitcoind.client,
-		&electrsd.client,
-		vec![address_a],
-		Amount::from_sat(1_000_000),
-	)
-	.await;
+	let mut addresses = vec![node_a.onchain_payment().new_address().unwrap()];
+	if fund_b {
+		addresses.push(node_b.onchain_payment().new_address().unwrap());
+	}
+	premine_and_distribute_funds(&bitcoind.client, &electrsd.client, addresses, Amount::from_sat(1_000_000))
+		.await;
 	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
 	let funding_txo =
 		open_channel_push_amt(&node_a, &node_b, 200_000, Some(50_000_000), false, electrsd).await;
 	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
@@ -476,6 +491,79 @@ async fn the_last_resort_fires_again_after_a_restart_before_the_monitor_persiste
 	);
 	common::wait_for_tx(&electrsd.client, facts.commitment_txid).await;
 	node_a.stop().unwrap();
+}
+
+/// Q1 across a restart (deep review, 2): F3's notes and budgets live in memory, so a restarted
+/// node, before its rescue's first tick, gets the fired commitment's anchor bump (from the start's
+/// chain sync or `rebroadcast_pending_claims`) with neither. The bump must still be the fired
+/// one's, read from the monitor that holds the cooperative closing transaction, and take nothing
+/// from the wallet: the coins the node received while it was down stay unspent. (Whether LDK asks
+/// for the bump at all depends on the target: on regtest's estimates the commitment's own feerate
+/// suffices and it goes alone, so the routing is checked through `last_resort_bump_is_budgeted`.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_fired_commitments_bump_after_a_restart_takes_nothing_from_the_wallet() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+	let (config_a, node_a, config_b, node_b, channel_id, _funding) =
+		pair_with_anchor_channel(&chain_source, &bitcoind, &electrsd).await;
+	drop_closing_broadcasts(&[&config_a, &config_b]);
+	let channel_type = node_a.list_channels()[0].channel_type.clone().unwrap();
+	assert!(channel_type.supports_anchors_zero_fee_htlc_tx(), "{channel_type}");
+	// An open channel's commitment bump is the node's own.
+	let open_commitment = node_a.cooperative_close_commitment(&channel_id).unwrap().commitment_txid;
+	assert!(!node_a.last_resort_bump_is_budgeted(&channel_id, &open_commitment));
+	let user_channel_id = node_a.list_channels()[0].user_channel_id;
+	node_a.close_channel(&user_channel_id, node_b.node_id()).unwrap();
+	expect_event!(node_a, ChannelClosed);
+	expect_event!(node_b, ChannelClosed);
+	let facts = node_a.cooperative_close_commitment(&channel_id).unwrap();
+
+	// Nothing spendable at the fire: its budget is 0, and no child is made.
+	let outside = bitcoind.client.new_address().unwrap();
+	node_a.onchain_payment().send_all_to_address(&outside, false, None).unwrap();
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	node_a.sync_wallets().unwrap();
+	assert_eq!(node_a.list_balances().spendable_onchain_balance_sats, 0);
+	assert_eq!(
+		node_a.unsafe_broadcast_holder_commitment_of_closed_channel(
+			&channel_id,
+			node_b.node_id(),
+			&facts
+		),
+		Ok(LastResortFired::Broadcast(facts.commitment_txid))
+	);
+	assert_eq!(node_a.last_resort_bump_budget_of(&facts.commitment_txid), 0);
+
+	// Coins arrive while the node is down.
+	let address_a = node_a.onchain_payment().new_address().unwrap();
+	node_a.stop().unwrap();
+	drop(node_a);
+	bitcoind
+		.client
+		.call::<serde_json::Value>(
+			"sendtoaddress",
+			&[serde_json::json!(address_a.to_string()), serde_json::json!(0.005)],
+		)
+		.unwrap();
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+
+	// Restarted, never re-fired: blocks and time for the bump to be asked again.
+	let node_a = setup_node(&chain_source, config_a.clone());
+	node_a.sync_wallets().unwrap();
+	assert_eq!(node_a.list_balances().spendable_onchain_balance_sats, 500_000);
+	// Nothing noted in this run, no budget: the bump is still the fired one's, from the monitor.
+	assert!(node_a.last_resort_bump_is_budgeted(&channel_id, &facts.commitment_txid));
+	assert_eq!(node_a.last_resort_bump_budget_of(&facts.commitment_txid), 0);
+	for _ in 0..3 {
+		generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+		node_a.sync_wallets().unwrap();
+		tokio::time::sleep(Duration::from_secs(5)).await;
+	}
+	assert_eq!(mempool_child(&bitcoind, &facts.commitment_txid), None, "a bump spent the wallet");
+	node_a.sync_wallets().unwrap();
+	assert_eq!(node_a.list_balances().spendable_onchain_balance_sats, 500_000);
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
 }
 
 /// The txid of a transaction in bitcoind's mempool spending an output of `parent`, if any.

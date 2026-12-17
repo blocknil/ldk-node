@@ -4285,6 +4285,7 @@ mod tests {
 		));
 		let fired_bumps = Arc::new(crate::coop_close::FiredBumps::new(
 			Arc::clone(&node.tx_broadcaster),
+			Arc::clone(&node.chain_monitor),
 			Arc::clone(&node.wallet),
 			Arc::clone(&node.cpfp_budgets),
 			Arc::clone(&node.keys_manager),
