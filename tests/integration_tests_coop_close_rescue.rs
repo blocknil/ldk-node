@@ -378,6 +378,14 @@ async fn a_package_bitcoind_refuses_goes_out_one_by_one() {
 		tokio::time::sleep(Duration::from_millis(500)).await;
 	}
 	assert!(child.is_some(), "the child never reached the mempool");
+	// It went one by one because bitcoind refused the method, not for another reason.
+	let log = std::fs::read_to_string(
+		Path::new(&_config_a.node_config.storage_dir_path).join("ldk_node.log"),
+	)
+	.unwrap();
+	let refused = log.lines().find(|l| l.contains("Failed to broadcast transaction(s)")).unwrap_or("");
+	println!("bitcoind's refusal as the client saw it: {refused}");
+	assert!(log.contains("didn't go out as one: broadcasting it one by one"), "no fallback logged");
 	node_a.stop().unwrap();
 	node_b.stop().unwrap();
 }

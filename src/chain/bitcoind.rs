@@ -782,7 +782,9 @@ impl BitcoindChainSource {
 					},
 				};
 				// Blocknil patch (bitcoin-wallet #526, deep review 1): a marked package Core
-				// refused, or that an RPC login without `submitpackage` couldn't send, still goes
+				// refused, or that an RPC login without `submitpackage` couldn't send (bitcoind
+				// answers a method outside the login's `rpcwhitelist` with HTTP 403 and no body, an
+				// unknown method with -32601 "Method not found": any error here), still goes
 				// out one by one, parent first, as on Esplora and Electrum. Its child then relays
 				// as long as the parent does alone (a closing transaction or commitment that pays
 				// the minimum relay fee). A v3 package keeps upstream's behaviour.
