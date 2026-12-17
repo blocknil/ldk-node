@@ -356,7 +356,7 @@ pub(crate) fn setup_bitcoind_and_electrsd_for_splice_rbf() -> (BitcoinD, Electrs
 	setup_bitcoind_and_electrsd_with_args(&["-incrementalrelayfee=0.00000100"])
 }
 
-fn setup_bitcoind_and_electrsd_with_args(bitcoind_args: &[&'static str]) -> (BitcoinD, ElectrsD) {
+pub(crate) fn setup_bitcoind_and_electrsd_with_args(bitcoind_args: &[&'static str]) -> (BitcoinD, ElectrsD) {
 	let bitcoind_exe = env::var("BITCOIND_EXE")
 		.expect("set BITCOIND_EXE or source ./scripts/download_bitcoind_electrs.sh before testing");
 	let mut bitcoind_conf = corepc_node::Conf::default();
@@ -676,6 +676,10 @@ pub(crate) enum TestChainSource<'a> {
 	BitcoindRpcSync(&'a BitcoinD),
 	#[cfg(feature = "chain-bitcoind")]
 	BitcoindRestSync(&'a BitcoinD),
+	/// RPC as the given user rather than the cookie's (an `-rpcauth` user, e.g. one whose
+	/// `-rpcwhitelist` lacks a method).
+	#[cfg(feature = "chain-bitcoind")]
+	BitcoindRpcAs(&'a BitcoinD, &'static str, &'static str),
 }
 
 #[derive(Clone, Copy)]
@@ -784,6 +788,16 @@ pub(crate) fn configure_chain_source(
 				rpc_port,
 				rpc_user,
 				rpc_password,
+				config.wallet_rescan_from_height,
+			);
+		},
+		#[cfg(feature = "chain-bitcoind")]
+		TestChainSource::BitcoindRpcAs(bitcoind, user, password) => {
+			builder.set_chain_source_bitcoind_rpc(
+				bitcoind.params.rpc_socket.ip().to_string(),
+				bitcoind.params.rpc_socket.port(),
+				user.to_string(),
+				password.to_string(),
 				config.wallet_rescan_from_height,
 			);
 		},

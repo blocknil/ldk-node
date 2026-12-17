@@ -295,6 +295,44 @@ async fn a_closing_tx_is_bumped_through_the_bump_handler_from_our_own_output() {
 	node_b.stop().unwrap();
 }
 
+/// An RPC login whose `-rpcwhitelist` lacks `submitpackage`, as a production whitelist may (deep
+/// review, 1): the CPFP package is refused as one, and still goes out one by one, parent first.
+/// Before the fallback, bitcoind only logged the refusal and the child never left.
+#[cfg(feature = "chain-bitcoind")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_package_bitcoind_refuses_goes_out_one_by_one() {
+	const USER: &str = "pkg";
+	const PASSWORD: &str = "no-submitpackage";
+	let (bitcoind, electrsd) = common::setup_bitcoind_and_electrsd_with_args(&[
+		"-rpcauth=pkg:5e1f0c3a9b2d4e6f8a7c1b0d2e3f4a5b$fd5e724fe97e0f151bd73b28617489751ab8826ee23163ffb51bd2d1396eb47a",
+		"-rpcwhitelist=pkg:getblock,getblockchaininfo,getblockcount,getblockhash,getblockheader,getbestblockhash,gettxout,getmempoolentry,getmempoolinfo,getmempoolancestors,getnetworkinfo,getrawmempool,getrawtransaction,sendrawtransaction,estimatesmartfee,uptime",
+		"-rpcwhitelistdefault=0",
+	]);
+	let chain_source = TestChainSource::BitcoindRpcAs(&bitcoind, USER, PASSWORD);
+	let (_config_a, node_a, _config_b, node_b, channel_id, _funding) =
+		pair_with_channel(&chain_source, &bitcoind, &electrsd).await;
+
+	let user_channel_id = node_a.list_channels()[0].user_channel_id;
+	node_a.close_channel(&user_channel_id, node_b.node_id()).unwrap();
+	expect_event!(node_a, ChannelClosed);
+	expect_event!(node_b, ChannelClosed);
+	let closing = node_a.cooperative_closing_txs()[0].tx.clone();
+	common::wait_for_tx(&electrsd.client, closing.compute_txid()).await;
+
+	assert_eq!(node_a.cpfp_cooperative_closing_tx(&channel_id, 2_500, 0), Ok(CpfpOutcome::Sent));
+	let mut child = None;
+	for _ in 0..60 {
+		child = mempool_child(&bitcoind, &closing.compute_txid());
+		if child.is_some() {
+			break;
+		}
+		tokio::time::sleep(Duration::from_millis(500)).await;
+	}
+	assert!(child.is_some(), "the child never reached the mempool");
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
 /// F3 after a real cooperative close whose closing transaction never left: refused for another
 /// counterparty, for another commitment, for an open channel; with the facts read at the close it
 /// broadcasts exactly that commitment, once.
