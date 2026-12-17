@@ -171,7 +171,14 @@ fn in_mempool_or_chain(electrsd: &ElectrsD, txid: &Txid) -> bool {
 /// and closes without broadcasting (rl-15): its monitor is locked as a cooperative close locks
 /// it, but its lock update carries no closing transaction. F3 must refuse it on its own, even to
 /// a caller holding the monitor's facts: the monitor holds no cooperative closing transaction.
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+// Fix (tests, blocknil/bitcoin-wallet#309): its nodes may sync over Electrum
+// (`random_chain_source`), so the runtime is one that doesn't wait forever on a thread
+// left parked by electrum-client's lost wake-up when it is dropped (common/no_wait_runtime.rs).
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn a_fallen_behind_close_is_refused_by_the_last_resort() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -239,7 +246,14 @@ async fn a_fallen_behind_close_is_refused_by_the_last_resort() {
 /// The monitor holds the closing transaction (from #525's lock update) on both sides, keeps it
 /// across a restart, and, once the network takes it (the drop hook removed), rebroadcasts it
 /// itself: no journal, no caller.
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+// Fix (tests, blocknil/bitcoin-wallet#309): its nodes may sync over Electrum
+// (`random_chain_source`), so the runtime is one that doesn't wait forever on a thread
+// left parked by electrum-client's lost wake-up when it is dropped (common/no_wait_runtime.rs).
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn the_monitor_keeps_and_rebroadcasts_a_closing_tx_the_network_never_took() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -295,7 +309,14 @@ async fn the_monitor_keeps_and_rebroadcasts_a_closing_tx_the_network_never_took(
 /// spending our output of it (the node wallet's), with the package at the asked feerate or above,
 /// and no wallet coin in it (budget 0). Nothing to bump for a channel that isn't closed, or once
 /// the close confirmed.
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+// Fix (tests, blocknil/bitcoin-wallet#309): its nodes may sync over Electrum
+// (`random_chain_source`), so the runtime is one that doesn't wait forever on a thread
+// left parked by electrum-client's lost wake-up when it is dropped (common/no_wait_runtime.rs).
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn a_closing_tx_is_bumped_through_the_bump_handler_from_our_own_output() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -393,7 +414,14 @@ async fn a_package_bitcoind_refuses_goes_out_one_by_one() {
 /// F3 after a real cooperative close whose closing transaction never left: refused for another
 /// counterparty, for another commitment, for an open channel; with the facts read at the close it
 /// broadcasts exactly that commitment, once.
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+// Fix (tests, blocknil/bitcoin-wallet#309): its nodes may sync over Electrum
+// (`random_chain_source`), so the runtime is one that doesn't wait forever on a thread
+// left parked by electrum-client's lost wake-up when it is dropped (common/no_wait_runtime.rs).
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn the_last_resort_fires_only_the_expected_commitment_once() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -476,7 +504,14 @@ async fn the_last_resort_fires_only_the_expected_commitment_once() {
 /// next block. Restarted before any block, the node may have lost it: F3, called again with the
 /// same facts, broadcasts the same commitment (or finds the claim persisted), and it reaches the
 /// mempool either way.
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+// Fix (tests, blocknil/bitcoin-wallet#309): its nodes may sync over Electrum
+// (`random_chain_source`), so the runtime is one that doesn't wait forever on a thread
+// left parked by electrum-client's lost wake-up when it is dropped (common/no_wait_runtime.rs).
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn the_last_resort_fires_again_after_a_restart_before_the_monitor_persisted() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -542,7 +577,14 @@ async fn the_last_resort_fires_again_after_a_restart_before_the_monitor_persiste
 /// from the wallet: the coins the node received while it was down stay unspent. (Whether LDK asks
 /// for the bump at all depends on the target: on regtest's estimates the commitment's own feerate
 /// suffices and it goes alone, so the routing is checked through `last_resort_bump_is_budgeted`.)
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+// Fix (tests, blocknil/bitcoin-wallet#309): its nodes may sync over Electrum
+// (`random_chain_source`), so the runtime is one that doesn't wait forever on a thread
+// left parked by electrum-client's lost wake-up when it is dropped (common/no_wait_runtime.rs).
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn a_fired_commitments_bump_after_a_restart_takes_nothing_from_the_wallet() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -610,7 +652,14 @@ async fn a_fired_commitments_bump_after_a_restart_takes_nothing_from_the_wallet(
 
 /// Q1's cap itself (deep review, 3): with a budget set, a selection that would take more of the
 /// wallet is refused, and nothing leaves the wallet; under the budget it is made.
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+// Fix (tests, blocknil/bitcoin-wallet#309): its nodes may sync over Electrum
+// (`random_chain_source`), so the runtime is one that doesn't wait forever on a thread
+// left parked by electrum-client's lost wake-up when it is dropped (common/no_wait_runtime.rs).
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn a_bump_over_its_budget_is_refused() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -661,7 +710,14 @@ fn mempool_child(bitcoind: &electrsd::corepc_node::Node, parent: &Txid) -> Optio
 /// the network, is mined over them. Six blocks later the monitor holds no claim, no further bump
 /// goes out, and the node wallet has its coins back: its side of the close, none spent on the
 /// evicted child, nothing left pending.
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+// Fix (tests, blocknil/bitcoin-wallet#309): its nodes may sync over Electrum
+// (`random_chain_source`), so the runtime is one that doesn't wait forever on a thread
+// left parked by electrum-client's lost wake-up when it is dropped (common/no_wait_runtime.rs).
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn a_closing_tx_mined_after_the_fire_ends_the_claim_and_restores_the_wallet() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
