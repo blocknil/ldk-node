@@ -551,6 +551,25 @@ impl Node {
 		}
 	}
 
+	/// Test hook (`blip36-test-peer` only): the budgeted coin selection (`BudgetedWallet`) over this
+	/// node's wallet for a claim with a budget of `budget_sats`, at `feerate_sat_per_1000_weight`
+	/// for a child with no input or output of its own: what it takes from the wallet, or `Err` when
+	/// it refuses. Nothing is signed or broadcast.
+	#[cfg(feature = "blip36-test-peer")]
+	pub async fn budgeted_bump_selection(
+		&self, budget_sats: u64, feerate_sat_per_1000_weight: u32,
+	) -> Result<u64, ()> {
+		let claim = ClaimId([0x5a; 32]);
+		let budgets = Arc::new(CpfpBudgets::default());
+		budgets.set(claim, budget_sats);
+		let wallet = BudgetedWallet::new(Arc::clone(&self.wallet), budgets, Arc::clone(&self.logger));
+		let selection = wallet
+			.select_confirmed_utxos(Some(claim), Vec::new(), &[], feerate_sat_per_1000_weight, 400_000)
+			.await?;
+		let spent: u64 = selection.confirmed_utxos.iter().map(|utxo| utxo.output().value.to_sat()).sum();
+		Ok(spent - selection.change_output.map_or(0, |o| o.value.to_sat()))
+	}
+
 	/// Test hook (`blip36-test-peer` only): whether a `ChannelClose` bump of `commitment_txid` would
 	/// go through the budgeted handler (`FiredBumps`), whatever this run noted.
 	#[cfg(feature = "blip36-test-peer")]

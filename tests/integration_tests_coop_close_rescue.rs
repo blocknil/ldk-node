@@ -566,6 +566,33 @@ async fn a_fired_commitments_bump_after_a_restart_takes_nothing_from_the_wallet(
 	node_b.stop().unwrap();
 }
 
+/// Q1's cap itself (deep review, 3): with a budget set, a selection that would take more of the
+/// wallet is refused, and nothing leaves the wallet; under the budget it is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_bump_over_its_budget_is_refused() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+	let node = setup_node(&chain_source, random_config());
+	let address = node.onchain_payment().new_address().unwrap();
+	premine_and_distribute_funds(&bitcoind.client, &electrsd.client, vec![address], Amount::from_sat(1_000_000))
+		.await;
+	node.sync_wallets().unwrap();
+	let spendable = node.list_balances().spendable_onchain_balance_sats;
+	assert_eq!(spendable, 1_000_000);
+
+	// 100,000 sat/kW (400 sat/vB): a child of one input and a change output pays well over 1,000
+	// sat in fees.
+	let taken = node.budgeted_bump_selection(u64::MAX, 100_000).await.expect("no cap: selected");
+	assert!(taken > 1_000, "the selection takes {taken} sat");
+	assert_eq!(node.budgeted_bump_selection(1_000, 100_000).await, Err(()), "over the budget");
+	assert_eq!(node.budgeted_bump_selection(taken - 1, 100_000).await, Err(()), "one sat over");
+	assert_eq!(node.budgeted_bump_selection(taken, 100_000).await, Ok(taken), "exactly the budget");
+	tokio::time::sleep(Duration::from_secs(2)).await;
+	node.sync_wallets().unwrap();
+	assert_eq!(node.list_balances().spendable_onchain_balance_sats, spendable, "nothing broadcast");
+	node.stop().unwrap();
+}
+
 /// The txid of a transaction in bitcoind's mempool spending an output of `parent`, if any.
 fn mempool_child(bitcoind: &electrsd::corepc_node::Node, parent: &Txid) -> Option<Txid> {
 	let mempool = bitcoind.client.call::<serde_json::Value>("getrawmempool", &[]).unwrap();
