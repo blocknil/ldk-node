@@ -419,6 +419,14 @@ impl LSPS2LeaseState {
 		self.leases.remove(id);
 	}
 
+	/// Whether a lease from `lsp_node_id` is held that is still usable (its opening fee parameters
+	/// haven't expired). Blocknil patch, bitcoin-wallet#563: see `Node::holds_lsps2_lease`.
+	pub(crate) fn holds_usable_from(&self, lsp_node_id: &PublicKey) -> bool {
+		self.leases
+			.values()
+			.any(|lease| lease.id.lsp_node_id == *lsp_node_id && is_lease_usable(lease))
+	}
+
 	/// Returns the identifiers of all leases that may serve any of the given targets.
 	pub(crate) fn lease_ids_for_targets(
 		&self, target_ids: &[LeaseCacheTargetId],

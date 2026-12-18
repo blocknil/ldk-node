@@ -366,6 +366,12 @@ where
 		})
 	}
 
+	/// Whether a usable lease bought from `lsp_node_id` is held. Blocknil patch,
+	/// bitcoin-wallet#563: see `Node::holds_lsps2_lease`.
+	pub(crate) fn holds_usable_lease(&self, lsp_node_id: &PublicKey) -> bool {
+		self.lease_state.lock().expect("lock").holds_usable_from(lsp_node_id)
+	}
+
 	pub(crate) fn cache_targets(&self) -> Vec<LeaseCacheTarget> {
 		self.cache_target_store.targets()
 	}

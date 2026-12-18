@@ -3856,6 +3856,21 @@ impl Node {
 			.block_on(async move { lsps2_client.opening_fee_terms(&connection_manager).await })
 	}
 
+	/// Whether this node holds a usable lease bought from the LSP `lsp_node_id` ([LSPS2] `buy`,
+	/// kept so a payer of one of our offers need not wait for a negotiation; see
+	/// `Bolt12Payment::receive`), its opening fee parameters not yet expired.
+	///
+	/// Such a lease is what lightning-liquidity's LSPS5 service counts as prior activity from a
+	/// client with no channel (an LSPS2 request it still serves), so a `set_webhook` it refused
+	/// with `NoPriorActivityError` (1003) is accepted while one is held. Blocknil patch,
+	/// bitcoin-wallet#563: the wallet sends a refused registration again once this or a usable
+	/// channel holds.
+	///
+	/// [LSPS2]: https://github.com/lightning/blips/blob/master/blip-0052.md
+	pub fn holds_lsps2_lease(&self, lsp_node_id: PublicKey) -> bool {
+		self.liquidity_source.lsps2_client().holds_usable_lease(&lsp_node_id)
+	}
+
 	/// Where LSPS5 notifications go (see [`liquidity::OnWebhook`]): the provider POSTs them. It is
 	/// called on a thread of its own, so it may block; a failure drops the notification, as the
 	/// payment it announces waits only for the hold duration. Blocknil patch.
