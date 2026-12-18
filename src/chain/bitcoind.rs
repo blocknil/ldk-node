@@ -1794,9 +1794,9 @@ mod tests {
 	use serde_json::json;
 
 	use crate::chain::bitcoind::{
-		acquire_initial_wallet_sync_guard, emit_new_mempool_txs, CachedMempoolEntry, FeeResponse,
-		GetMempoolEntryResponse, GetRawMempoolResponse, GetRawTransactionResponse, MempoolEntry,
-		MempoolMinFeeResponse,
+		acquire_initial_wallet_sync_guard, emit_new_mempool_txs, BitcoindClient,
+		CachedMempoolEntry, FeeResponse, GetMempoolEntryResponse, GetRawMempoolResponse,
+		GetRawTransactionResponse, MempoolEntry, MempoolMinFeeResponse,
 	};
 	use crate::chain::{WalletSyncGuard, WalletSyncStatus};
 	use crate::Error;
@@ -1915,6 +1915,64 @@ mod tests {
 			"background sync should own the next sync"
 		);
 		acquired_guard.complete(Ok(()));
+	}
+
+	/// Blocknil patch (Fix #567): the mempool poll reads a `getrawmempool` answer over the old
+	/// 8 MB HTTP body cap. A stub bitcoind answers with 130,000 txids (about 8.7 MB, 67 bytes of
+	/// JSON each); on lightning-block-sync's old cap this failed with BodyOverflow, as every poll
+	/// on ln-mainnet did once its mempool passed about 120,000 transactions.
+	#[tokio::test]
+	async fn raw_mempool_over_old_body_cap_is_read() {
+		use std::io::{BufRead, BufReader, Read, Write};
+
+		const TXIDS: usize = 130_000;
+		let txids: Vec<Txid> = (0..TXIDS as u32)
+			.map(|i| {
+				let mut bytes = [0u8; 32];
+				bytes[..4].copy_from_slice(&i.to_le_bytes());
+				Txid::from_byte_array(bytes)
+			})
+			.collect();
+		let body = json!({ "result": txids, "error": null, "id": "0" }).to_string();
+		assert!(body.len() > 2 * 4_000_000 + 32_000);
+
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let port = listener.local_addr().unwrap().port();
+		let server = std::thread::spawn(move || {
+			let (stream, _) = listener.accept().unwrap();
+			let mut reader = BufReader::new(stream);
+			let mut content_length = 0;
+			loop {
+				let mut line = String::new();
+				reader.read_line(&mut line).unwrap();
+				if line == "\r\n" {
+					break;
+				}
+				if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+					content_length = value.trim().parse().unwrap();
+				}
+			}
+			let mut request = vec![0u8; content_length];
+			reader.read_exact(&mut request).unwrap();
+			let request: serde_json::Value = serde_json::from_slice(&request).unwrap();
+			assert_eq!(request["method"], "getrawmempool");
+			let response = format!(
+				"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+				body.len(),
+				body
+			);
+			reader.get_mut().write_all(response.as_bytes()).unwrap();
+		});
+
+		let client = BitcoindClient::new_rpc(
+			"127.0.0.1".to_string(),
+			port,
+			"user".to_string(),
+			"password".to_string(),
+		);
+		let mempool = client.get_raw_mempool().await.expect("the whole mempool is read");
+		assert_eq!(mempool, txids.into_iter().collect::<HashSet<Txid>>());
+		server.join().unwrap();
 	}
 
 	prop_compose! {
