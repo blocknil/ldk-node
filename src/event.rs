@@ -3495,23 +3495,25 @@ where
 				if let NextMessageHop::NodeId(peer_node_id) = next_hop {
 					if let Some(om_mailbox) = self.om_mailbox.as_ref() {
 						om_mailbox.onion_message_intercepted(peer_node_id, message);
-						// Blocknil patch: the message waits for an offline peer. If it is a client
-						// of ours (a channel with us), that is a phone with its app closed: wake it
-						// now (LSPS5), or the payer's invoice request times out.
+						// Blocknil patch: the message waits for an offline peer. If that peer
+						// registered an LSPS5 webhook, it is a phone with its app closed: wake it now
+						// (`lsps5.onion_message_incoming`), or the payer's invoice request times out.
+						// bLIP-55 ("Webhook Call"): the LSP SHOULD contact all of a client's webhooks
+						// while it is not connected and the LSP "has received one or more BOLT Onion
+						// Messages for the client", with no condition on a channel. So every held
+						// message goes to the LSPS5 service, which contacts only webhooks the peer
+						// registered (none for a node that never registered one, such as a payer's LSP
+						// in the branch below), with its 10 s cooldown per client.
+						// bitcoin-wallet#563: this woke only a peer with a ready channel, so a wallet
+						// with no channel yet was never woken for a payment to its name.
 						let lsps5_service = self.liquidity_source.lsps5_service();
-						let is_client = || {
-							self.channel_manager
-								.list_channels_with_counterparty(&peer_node_id)
-								.iter()
-								.any(|channel| channel.is_channel_ready)
-						};
-						if lsps5_service.is_enabled() && is_client() {
-							let woken = lsps5_service.notify_onion_message_incoming(peer_node_id);
+						if lsps5_service.is_enabled() {
+							let handed = lsps5_service.notify_onion_message_incoming(peer_node_id);
 							log_debug!(
 								self.logger,
-								"Onion message held for {}; webhook sent: {}",
+								"Onion message held for {}; handed to LSPS5 for its webhooks: {}",
 								peer_node_id,
-								woken
+								handed
 							);
 						}
 						// Blocknil patch: a message for a node we share no channel with isn't one
