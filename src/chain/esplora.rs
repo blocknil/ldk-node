@@ -24,8 +24,9 @@ use crate::config::{
 	MAX_FULL_SCAN_STOP_GAP, MIN_FULL_SCAN_STOP_GAP,
 };
 use crate::fee_estimator::{
-	apply_post_estimation_adjustments, get_all_conf_targets, get_num_block_defaults_for_target,
-	ConfirmationTarget, OnchainFeeEstimator,
+	apply_post_estimation_adjustments, fallback_from_previous, fell_back_notice,
+	get_all_conf_targets, get_fallback_fee_rate_for_network, get_num_block_defaults_for_target,
+	ConfirmationTarget, FellBackNotice, OnchainFeeEstimator,
 };
 use crate::io::utils::update_and_persist_node_metrics;
 use crate::logger::{log_bytes, log_debug, log_error, log_info, log_trace, log_warn, LdkLogger, Logger};
@@ -49,6 +50,9 @@ pub(super) struct EsploraChainSource {
 	force_wallet_full_scan: AtomicBool,
 	/// Blocknil patch (bitcoin-wallet #529): see `sync_once`.
 	pub(super) sync_control: SyncControl,
+	/// Blocknil patch (bitcoin-wallet#543): the targets the last fee update had no estimate for,
+	/// so a notice is logged only when they change (as on Electrum, #331).
+	last_fell_back_targets: Mutex<Vec<ConfirmationTarget>>,
 }
 
 impl EsploraChainSource {
@@ -95,6 +99,7 @@ impl EsploraChainSource {
 			node_metrics,
 			force_wallet_full_scan,
 			sync_control: SyncControl::default(),
+			last_fell_back_targets: Mutex::new(Vec::new()),
 		})
 	}
 
@@ -363,11 +368,15 @@ impl EsploraChainSource {
 			Error::FeerateEstimationUpdateFailed
 		})?;
 
+		// Blocknil patch (bitcoin-wallet#543): as upstream ldk-node#1042, an estimate at or below 0
+		// is no more usable than a missing one, and a map with no usable estimate fails the update
+		// on mainnet (the cache stands), as an empty one always did.
+		let estimates = usable_esplora_estimates(estimates);
 		if estimates.is_empty() && self.config.network == Network::Bitcoin {
 			// Ensure we fail if we didn't receive any estimates.
 			log_error!(
 						self.logger,
-						"Failed to retrieve fee rate estimates: empty fee estimates are dissallowed on Mainnet.",
+						"Failed to retrieve fee rate estimates: Esplora server didn't return any usable estimates. This is disallowed on Mainnet.",
 					);
 			return Err(Error::FeerateEstimationUpdateFailed);
 		}
@@ -412,7 +421,12 @@ impl EsploraChainSource {
 			},
 		};
 
-		let new_fee_rate_cache = esplora_fee_rate_cache(&estimates, histogram.as_deref());
+		let (new_fee_rate_cache, fell_back_targets) = esplora_fee_rate_cache(
+			&estimates,
+			histogram.as_deref(),
+			self.config.network,
+			&self.fee_estimator.fee_rate_cache(),
+		);
 		for (target, fee_rate) in &new_fee_rate_cache {
 			log_trace!(
 				self.logger,
@@ -423,6 +437,23 @@ impl EsploraChainSource {
 		}
 
 		self.fee_estimator.set_fee_rate_cache(new_fee_rate_cache);
+
+		{
+			let mut last_fell_back_targets = self.last_fell_back_targets.lock().expect("lock");
+			match fell_back_notice(&last_fell_back_targets, &fell_back_targets, self.config.network) {
+				Some(FellBackNotice::Missing) => log_warn!(
+					self.logger,
+					"The Esplora server has no fee rate estimate for {:?}: they keep their previous estimates (on the safe side), or take their defaults if they have none",
+					fell_back_targets,
+				),
+				Some(FellBackNotice::Back) => log_info!(
+					self.logger,
+					"The Esplora server has fee rate estimates for every target again"
+				),
+				None => {},
+			}
+			*last_fell_back_targets = fell_back_targets;
+		}
 
 		log_debug!(
 			self.logger,
@@ -569,35 +600,67 @@ impl Filter for EsploraChainSource {
 	}
 }
 
+/// Blocknil patch (bitcoin-wallet#543): Esplora's `estimates` without those at or below 0 (or NaN),
+/// as upstream ldk-node#1042 does. Such a value is no estimate, and dropped before a target's is
+/// picked, since `convert_fee_rate` settles on the nearest block count at or below the target's
+/// and a bogus one there would shadow a usable one further down.
+fn usable_esplora_estimates(mut estimates: HashMap<u16, f64>) -> HashMap<u16, f64> {
+	estimates.retain(|_, estimate| *estimate > 0.0);
+	estimates
+}
+
 /// The fee rate cache from Esplora's `estimates` (sat/vB by number of blocks), each target's
 /// lowered to what the mempool's `histogram` asks, if that's less (Blocknil patch,
-/// bitcoin-wallet#446: [`capped_by_mempool`], for the targets that can wait).
+/// bitcoin-wallet#446: [`capped_by_mempool`], for the targets that can wait). Also returns the
+/// targets that had no estimate.
+///
+/// Blocknil patch (bitcoin-wallet#543, the Esplora half of #331): a target with no estimate (no
+/// usable one at or below its block count, see `usable_esplora_estimates`) no longer becomes 1
+/// sat/vB. That hid the target's own default and put `UrgentOnChainSweep`, which prices LDK's
+/// claims after a force close, at the floor. As on Electrum (#331), it takes its default
+/// (`get_fallback_fee_rate_for_network`: off regtest/signet the target's default, on them the old
+/// 1 sat/vB) if `previous_fee_rate_cache` has none, else its previous estimate or its default,
+/// whichever is on the target's safe side (`fallback_from_previous`), and what can wait is still
+/// capped by the mempool. Upstream ldk-node#1042 takes the default alone; the previous estimate
+/// and the cap are ours, as on Electrum.
 fn esplora_fee_rate_cache(
-	estimates: &HashMap<u16, f64>, histogram: Option<&[(f64, u64)]>,
-) -> HashMap<ConfirmationTarget, FeeRate> {
+	estimates: &HashMap<u16, f64>, histogram: Option<&[(f64, u64)]>, network: Network,
+	previous_fee_rate_cache: &HashMap<ConfirmationTarget, FeeRate>,
+) -> (HashMap<ConfirmationTarget, FeeRate>, Vec<ConfirmationTarget>) {
 	let mut new_fee_rate_cache = HashMap::with_capacity(10);
+	let mut fell_back_targets = Vec::new();
 	for target in get_all_conf_targets() {
 		let num_blocks = get_num_block_defaults_for_target(target);
 
-		// Convert the retrieved fee rate and fall back to 1 sat/vb if we fail or it
-		// yields less than that. This is mostly necessary to continue on
-		// `signet`/`regtest` where we might not get estimates (or bogus values).
-		let converted_estimate_sat_vb =
-			esplora_client::convert_fee_rate(num_blocks, estimates.clone())
-				.map_or(1.0, |converted| converted.max(1.0));
+		let adjusted_fee_rate =
+			match esplora_client::convert_fee_rate(num_blocks, estimates.clone()) {
+				Some(converted_estimate_sat_vb) => {
+					// A positive estimate below 1 sat/vB is raised to it, as before.
+					let converted_estimate_sat_vb = converted_estimate_sat_vb.max(1.0);
+					let fee_rate =
+						FeeRate::from_sat_per_kwu((converted_estimate_sat_vb * 250.0) as u64);
 
-		let fee_rate = FeeRate::from_sat_per_kwu((converted_estimate_sat_vb * 250.0) as u64);
+					// Blocknil patch: what can wait pays what the mempool asks, if that's less.
+					let fee_rate = capped_by_mempool(target, fee_rate, histogram);
 
-		// Blocknil patch: what can wait pays what the mempool asks, if that's less.
-		let fee_rate = capped_by_mempool(target, fee_rate, histogram);
-
-		// LDK 0.0.118 introduced changes to the `ConfirmationTarget` semantics that
-		// require some post-estimation adjustments to the fee rates, which we do here.
-		let adjusted_fee_rate = apply_post_estimation_adjustments(target, fee_rate);
+					// LDK 0.0.118 introduced changes to the `ConfirmationTarget` semantics that
+					// require some post-estimation adjustments to the fee rates, which we do here.
+					apply_post_estimation_adjustments(target, fee_rate)
+				},
+				None => {
+					fell_back_targets.push(target);
+					let default = get_fallback_fee_rate_for_network(target, network);
+					let fallback = match previous_fee_rate_cache.get(&target) {
+						Some(&previous) => fallback_from_previous(target, previous, default),
+						None => default,
+					};
+					capped_by_mempool(target, fallback, histogram)
+				},
+			};
 
 		new_fee_rate_cache.insert(target, adjusted_fee_rate);
 	}
-	new_fee_rate_cache
+	(new_fee_rate_cache, fell_back_targets)
 }
 
 #[cfg(test)]
@@ -618,10 +681,109 @@ mod fee_tests {
 			lightning::chain::chaininterface::ConfirmationTarget::AnchorChannelFee,
 		);
 
-		let capped = esplora_fee_rate_cache(&estimates, Some(&quiet));
+		let none = HashMap::new();
+		let (capped, _) = esplora_fee_rate_cache(&estimates, Some(&quiet), Network::Bitcoin, &none);
 		assert_eq!(capped[&funding].to_sat_per_kwu(), 253);
-		let uncapped = esplora_fee_rate_cache(&estimates, None);
+		let (uncapped, _) = esplora_fee_rate_cache(&estimates, None, Network::Bitcoin, &none);
 		assert_eq!(uncapped[&funding].to_sat_per_kwu(), 500);
 		assert_eq!(capped[&commitment], uncapped[&commitment], "a commitment's isn't capped");
+	}
+
+	/// Each target's cached rate in sats/kWU, in `get_all_conf_targets` order: OnchainPayment,
+	/// ChannelFunding, MaximumFeeEstimate, UrgentOnChainSweep, MinAllowedAnchorChannelRemoteFee,
+	/// MinAllowedNonAnchorChannelRemoteFee, AnchorChannelFee, NonAnchorChannelFee,
+	/// ChannelCloseMinimum, OutputSpendingFee.
+	fn rates(cache: &HashMap<ConfirmationTarget, FeeRate>) -> Vec<u64> {
+		get_all_conf_targets().iter().map(|target| cache[target].to_sat_per_kwu()).collect()
+	}
+
+	/// Esplora's estimates for 144 and 1008 blocks only: every target under 144 blocks has none.
+	fn sparse() -> HashMap<u16, f64> {
+		[(144, 2.0), (1008, 1.0)].into()
+	}
+
+	/// Blocknil patch (bitcoin-wallet#543): on mainnet a target with no estimate takes its own
+	/// default, not 1 sat/vB, and the targets with one keep it. Red before #543, where the first
+	/// six read `[250, 250, 2775, 250, ...]` and NonAnchor and OutputSpending 250.
+	#[test]
+	fn missing_esplora_estimates_take_the_targets_defaults_on_mainnet() {
+		let (cache, fell_back) =
+			esplora_fee_rate_cache(&sparse(), None, Network::Bitcoin, &HashMap::new());
+		assert_eq!(rates(&cache), [5000, 1000, 8000, 5000, 253, 253, 250, 1000, 500, 1000]);
+		let all = get_all_conf_targets();
+		assert_eq!(fell_back, [all[0], all[1], all[2], all[3], all[7], all[9]]);
+
+		// What can wait is still capped by the mempool (#446): a quiet one asks the floor, and
+		// the floor confirms there. What must confirm in time isn't capped.
+		let quiet: [(f64, u64); 2] = [(2.0, 50_000), (1.0, 100_000)];
+		let (cache, _) =
+			esplora_fee_rate_cache(&sparse(), Some(&quiet), Network::Bitcoin, &HashMap::new());
+		assert_eq!(rates(&cache), [253, 253, 8000, 5000, 253, 253, 250, 1000, 500, 253]);
+	}
+
+	/// Blocknil patch (bitcoin-wallet#543): with a previous estimate, a target with none keeps
+	/// whichever of it and its default is on its safe side (`fallback_from_previous`, as on
+	/// Electrum, #331): the higher for what must confirm in time, the lower for what can wait,
+	/// the previous one for our own commitments.
+	#[test]
+	fn missing_esplora_estimates_keep_the_previous_ones_on_the_safe_side() {
+		let all = get_all_conf_targets();
+		let previous: HashMap<ConfirmationTarget, FeeRate> = [
+			(all[0], 10_000), // OnchainPayment: the lower, its default 5000
+			(all[1], 400),    // ChannelFunding: the lower, the previous 400
+			(all[2], 50_000), // MaximumFeeEstimate: the higher, the previous
+			(all[3], 37_500), // UrgentOnChainSweep: the higher, the previous
+			(all[7], 3_000),  // NonAnchorChannelFee: the previous
+		]
+		.into_iter()
+		.map(|(target, rate)| (target, FeeRate::from_sat_per_kwu(rate)))
+		.collect();
+		let (cache, _) = esplora_fee_rate_cache(&sparse(), None, Network::Bitcoin, &previous);
+		assert_eq!(rates(&cache), [5000, 400, 50_000, 37_500, 253, 253, 250, 3000, 500, 1000]);
+	}
+
+	/// Blocknil patch (bitcoin-wallet#543): an estimate at or below 0 (or NaN) is no estimate, and
+	/// is dropped before a target picks its own, so it neither becomes 1 sat/vB nor shadows a
+	/// usable one for fewer blocks. With none usable left, mainnet's update fails as on an empty
+	/// map, and the cache stands. Red before #543: -1 for 6 blocks priced OnchainPayment and
+	/// UrgentOnChainSweep at 250, and -1 for 1 block MaximumFeeEstimate at 2775.
+	#[test]
+	fn esplora_estimates_at_or_below_zero_are_no_estimates() {
+		let mut estimates = sparse();
+		estimates.extend([(1, 30.0), (6, -1.0)]);
+		let (cache, _) = esplora_fee_rate_cache(
+			&usable_esplora_estimates(estimates),
+			None,
+			Network::Bitcoin,
+			&HashMap::new(),
+		);
+		// 6 blocks takes the 1-block estimate, 30 sat/vB; 12 blocks too.
+		assert_eq!(rates(&cache), [7500, 7500, 10_750, 7500, 253, 253, 250, 7500, 500, 7500]);
+
+		let mut estimates = sparse();
+		estimates.extend([(1, -1.0), (3, 0.0), (6, f64::NAN)]);
+		let (cache, _) = esplora_fee_rate_cache(
+			&usable_esplora_estimates(estimates),
+			None,
+			Network::Bitcoin,
+			&HashMap::new(),
+		);
+		assert_eq!(rates(&cache), [5000, 1000, 8000, 5000, 253, 253, 250, 1000, 500, 1000]);
+
+		let none_usable: HashMap<u16, f64> =
+			[(1, -1.0), (6, 0.0), (144, -0.5), (1008, f64::NAN)].into();
+		assert!(usable_esplora_estimates(none_usable).is_empty());
+	}
+
+	/// Blocknil patch (bitcoin-wallet#543): regtest and signet (Mutinynet), whose servers often
+	/// have no estimates at all, keep the 1 sat/vB they always cached. A regression guard: this
+	/// passes before #543 too.
+	#[test]
+	fn missing_esplora_estimates_keep_the_old_values_on_regtest_and_signet() {
+		for network in [Network::Regtest, Network::Signet] {
+			let (cache, _) =
+				esplora_fee_rate_cache(&HashMap::new(), None, network, &HashMap::new());
+			assert_eq!(rates(&cache), [250, 250, 2775, 250, 253, 253, 250, 250, 250, 250]);
+		}
 	}
 }
