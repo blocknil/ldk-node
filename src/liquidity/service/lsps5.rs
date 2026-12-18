@@ -31,11 +31,44 @@ use crate::types::LiquidityManager;
 pub struct LSPS5ServiceConfig {
 	/// How many webhook URLs one client may register with us.
 	pub max_webhooks_per_client: u32,
+	/// Blocknil patch (bitcoin-wallet#563, B1): how many clients with no usable channel we keep
+	/// webhooks for. Any node id may register without a channel (bLIP-55 has no prior-activity
+	/// rule), so this bounds what a stranger can make us store; a new client over it is refused
+	/// with `TooManyWebhooks` (503).
+	pub max_clients_without_channel: usize,
 }
 
 impl Default for LSPS5ServiceConfig {
 	fn default() -> Self {
-		Self { max_webhooks_per_client: 10 }
+		Self {
+			max_webhooks_per_client: 10,
+			max_clients_without_channel:
+				lightning_liquidity::lsps5::service::DEFAULT_MAX_CLIENTS_WITHOUT_CHANNEL,
+		}
+	}
+}
+
+impl LSPS5ServiceConfig {
+	/// lightning-liquidity's config for these settings.
+	pub(crate) fn to_ldk(&self) -> lightning_liquidity::lsps5::service::LSPS5ServiceConfig {
+		lightning_liquidity::lsps5::service::LSPS5ServiceConfig {
+			max_webhooks_per_client: self.max_webhooks_per_client,
+			max_clients_without_channel: self.max_clients_without_channel,
+		}
+	}
+}
+
+#[cfg(test)]
+mod config_tests {
+	use super::LSPS5ServiceConfig;
+
+	/// #563 (B1): both limits reach lightning-liquidity as set.
+	#[test]
+	fn both_limits_reach_the_service() {
+		let ldk = LSPS5ServiceConfig { max_webhooks_per_client: 1, max_clients_without_channel: 7 }
+			.to_ldk();
+		assert_eq!(ldk.max_webhooks_per_client, 1);
+		assert_eq!(ldk.max_clients_without_channel, 7);
 	}
 }
 

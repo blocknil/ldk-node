@@ -30,7 +30,6 @@ use lightning_liquidity::lsps2::client::LSPS2ClientConfig as LdkLSPS2ClientConfi
 use lightning_liquidity::lsps2::event::LSPS2ServiceEvent;
 use lightning_liquidity::lsps2::service::LSPS2ServiceConfig as LdkLSPS2ServiceConfig;
 use lightning_liquidity::lsps5::client::LSPS5ClientConfig as LdkLSPS5ClientConfig;
-use lightning_liquidity::lsps5::service::LSPS5ServiceConfig as LdkLSPS5ServiceConfig;
 use lightning_liquidity::{LiquidityClientConfig, LiquidityServiceConfig};
 pub use service::jit_wait::OnJitWaiting;
 pub use service::lsps2::LSPS2ServiceConfig;
@@ -410,9 +409,7 @@ where
 		.then(|| {
 			let lsps2_service_config =
 				self.lsps2_service.as_ref().map(|s| s.ldk_service_config.clone());
-			let lsps5_service_config = self.lsps5_service.as_ref().map(|c| LdkLSPS5ServiceConfig {
-				max_webhooks_per_client: c.max_webhooks_per_client,
-			});
+			let lsps5_service_config = self.lsps5_service.as_ref().map(|c| c.to_ldk());
 			let advertise_service =
 				self.lsps2_service.as_ref().map_or(false, |s| s.service_config.advertise_service);
 			LiquidityServiceConfig {
