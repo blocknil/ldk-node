@@ -283,19 +283,19 @@ harness = false
 # tree as 6dfbd080): lightning-block-sync's
 # HTTP body cap raised from about 8 MB to 128 MiB, so getrawmempool's answer for a mempool over
 # about 120,000 transactions is read instead of failing every poll with BodyOverflow.
-# Now at 1c8f4a2d, bitcoin-wallet #563: r10 3a314682 plus the LSPS5 service accepting set_webhook from
+# Now at 156a0628, bitcoin-wallet #563: r10 3a314682 plus the LSPS5 service accepting set_webhook from
 # a client with no channel (bLIP-55 sets no prior-activity rule), capped at max_clients_without_channel (branch
 # claude/563-lsps5-no-prior-activity-r10, not merged yet: move to the merge commit once it is).
 [patch."https://github.com/lightningdevkit/rust-lightning"]
-lightning = { git = "https://github.com/blocknil/rust-lightning", rev = "1c8f4a2daca29fd357d1510cef4e89d77fba6048" }
-lightning-types = { git = "https://github.com/blocknil/rust-lightning", rev = "1c8f4a2daca29fd357d1510cef4e89d77fba6048" }
-lightning-invoice = { git = "https://github.com/blocknil/rust-lightning", rev = "1c8f4a2daca29fd357d1510cef4e89d77fba6048" }
-lightning-net-tokio = { git = "https://github.com/blocknil/rust-lightning", rev = "1c8f4a2daca29fd357d1510cef4e89d77fba6048" }
-lightning-persister = { git = "https://github.com/blocknil/rust-lightning", rev = "1c8f4a2daca29fd357d1510cef4e89d77fba6048" }
-lightning-background-processor = { git = "https://github.com/blocknil/rust-lightning", rev = "1c8f4a2daca29fd357d1510cef4e89d77fba6048" }
-lightning-rapid-gossip-sync = { git = "https://github.com/blocknil/rust-lightning", rev = "1c8f4a2daca29fd357d1510cef4e89d77fba6048" }
-lightning-block-sync = { git = "https://github.com/blocknil/rust-lightning", rev = "1c8f4a2daca29fd357d1510cef4e89d77fba6048" }
-lightning-transaction-sync = { git = "https://github.com/blocknil/rust-lightning", rev = "1c8f4a2daca29fd357d1510cef4e89d77fba6048" }
-lightning-liquidity = { git = "https://github.com/blocknil/rust-lightning", rev = "1c8f4a2daca29fd357d1510cef4e89d77fba6048" }
-lightning-macros = { git = "https://github.com/blocknil/rust-lightning", rev = "1c8f4a2daca29fd357d1510cef4e89d77fba6048" }
-lightning-dns-resolver = { git = "https://github.com/blocknil/rust-lightning", rev = "1c8f4a2daca29fd357d1510cef4e89d77fba6048" }
+lightning = { git = "https://github.com/blocknil/rust-lightning", rev = "156a0628b54a745cde2211926e1bf1a5f7004ed7" }
+lightning-types = { git = "https://github.com/blocknil/rust-lightning", rev = "156a0628b54a745cde2211926e1bf1a5f7004ed7" }
+lightning-invoice = { git = "https://github.com/blocknil/rust-lightning", rev = "156a0628b54a745cde2211926e1bf1a5f7004ed7" }
+lightning-net-tokio = { git = "https://github.com/blocknil/rust-lightning", rev = "156a0628b54a745cde2211926e1bf1a5f7004ed7" }
+lightning-persister = { git = "https://github.com/blocknil/rust-lightning", rev = "156a0628b54a745cde2211926e1bf1a5f7004ed7" }
+lightning-background-processor = { git = "https://github.com/blocknil/rust-lightning", rev = "156a0628b54a745cde2211926e1bf1a5f7004ed7" }
+lightning-rapid-gossip-sync = { git = "https://github.com/blocknil/rust-lightning", rev = "156a0628b54a745cde2211926e1bf1a5f7004ed7" }
+lightning-block-sync = { git = "https://github.com/blocknil/rust-lightning", rev = "156a0628b54a745cde2211926e1bf1a5f7004ed7" }
+lightning-transaction-sync = { git = "https://github.com/blocknil/rust-lightning", rev = "156a0628b54a745cde2211926e1bf1a5f7004ed7" }
+lightning-liquidity = { git = "https://github.com/blocknil/rust-lightning", rev = "156a0628b54a745cde2211926e1bf1a5f7004ed7" }
+lightning-macros = { git = "https://github.com/blocknil/rust-lightning", rev = "156a0628b54a745cde2211926e1bf1a5f7004ed7" }
+lightning-dns-resolver = { git = "https://github.com/blocknil/rust-lightning", rev = "156a0628b54a745cde2211926e1bf1a5f7004ed7" }
