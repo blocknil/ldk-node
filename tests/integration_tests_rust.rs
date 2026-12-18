@@ -11768,12 +11768,12 @@ async fn lsps5_webhook_wakes_a_client_a_first_payment_waits_for_until_removed() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn lsps5_wakes_a_client_with_no_channel_for_a_held_invoice_request() {
-	// Blocknil patch, bitcoin-wallet#563: a client with no channel yet publishes an offer whose
-	// path enters through the service (`route_messages_via_lsp`), holds a lease for its first
-	// payer, and registers a webhook. While it is offline a payer's invoice request is held by the
-	// service, which must wake it (`lsps5.onion_message_incoming`, bLIP-55 "Webhook Call"): before
-	// the fix it woke only peers with a ready channel. The client then comes back, answers, and is
-	// paid over a JIT channel.
+	// Blocknil patch, bitcoin-wallet#563: a client with no channel and no LSPS1/LSPS2 state
+	// registers a webhook (accepted since the rust-lightning patch for #563, as bLIP-55 allows),
+	// then publishes an offer whose path enters through the service (`route_messages_via_lsp`).
+	// While it is offline a payer's invoice request is held by the service, which must wake it
+	// (`lsps5.onion_message_incoming`, bLIP-55 "Webhook Call"): before the fix it woke only peers
+	// with a ready channel. The client then comes back, answers, and is paid over a JIT channel.
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let esplora_url = format!("http://{}", electrsd.esplora_url.as_ref().unwrap());
 	let mut sync_config = EsploraSyncConfig::default();
@@ -11835,9 +11835,16 @@ async fn lsps5_wakes_a_client_with_no_channel_for_a_held_invoice_request() {
 	})
 	.await;
 	assert!(client_node.list_channels().is_empty());
-	assert!(!client_node.holds_lsps2_lease(service_id), "no lease before any offer");
 
-	// Its offer: the path starts at the service, and a lease is bought for the first payer.
+	// Registered at once, with no channel and before any offer or lease: accepted.
+	let url = "https://push.example.org/wake/563";
+	client_node.set_webhook(service_id, "blocknil".to_string(), url.to_string()).unwrap();
+	wait_until("the registration notification", || {
+		!posts_with("lsps5.webhook_registered").is_empty()
+	})
+	.await;
+
+	// Its offer: the path starts at the service.
 	let offer = client_node.bolt12_payment().receive_variable_amount("name", None).unwrap();
 	assert!(!offer.paths().is_empty());
 	for path in offer.paths() {
@@ -11847,16 +11854,6 @@ async fn lsps5_wakes_a_client_with_no_channel_for_a_held_invoice_request() {
 			"the offer's path must start at the service"
 		);
 	}
-	wait_until("the lease", || client_node.holds_lsps2_lease(service_id)).await;
-	assert!(!client_node.holds_lsps2_lease(payer_node.node_id()), "a lease is per LSP");
-
-	// The lease is prior activity: the webhook is accepted with no channel.
-	let url = "https://push.example.org/wake/563";
-	client_node.set_webhook(service_id, "blocknil".to_string(), url.to_string()).unwrap();
-	wait_until("the registration notification", || {
-		!posts_with("lsps5.webhook_registered").is_empty()
-	})
-	.await;
 
 	// The app closes; a payer pays the offer. The service holds its invoice request and wakes the
 	// client's webhook.
