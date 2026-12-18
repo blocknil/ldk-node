@@ -10072,6 +10072,28 @@ async fn setup_lsps2_nodes_inner<S: PaginatedKVStore + Send + Sync + 'static>(
 	client_trusts_0conf: bool, max_client_to_self_delay: u32, lsps5: bool,
 	service_log: Option<Arc<CollectingLogWriter>>,
 ) -> (TestConfig, LSPS2ServiceConfig, TestNode, TestNode, TestNode, TestConfig) {
+	setup_lsps2_nodes_with_role(
+		bitcoind,
+		electrsd,
+		service_store,
+		service_funds_sat,
+		client_trusts_0conf,
+		max_client_to_self_delay,
+		lsps5,
+		service_log,
+		None,
+	)
+	.await
+}
+
+/// Blocknil: as `setup_lsps2_nodes_inner`, with the service's async payments role. Our provider is
+/// an async payments server, which is what makes its onion messenger hold messages for offline
+/// peers (`OnionMessageIntercepted`).
+async fn setup_lsps2_nodes_with_role<S: PaginatedKVStore + Send + Sync + 'static>(
+	bitcoind: &BitcoinD, electrsd: &ElectrsD, service_store: S, service_funds_sat: u64,
+	client_trusts_0conf: bool, max_client_to_self_delay: u32, lsps5: bool,
+	service_log: Option<Arc<CollectingLogWriter>>, service_role: Option<AsyncPaymentsRole>,
+) -> (TestConfig, LSPS2ServiceConfig, TestNode, TestNode, TestNode, TestConfig) {
 	let esplora_url = format!("http://{}", electrsd.esplora_url.as_ref().unwrap());
 
 	let mut sync_config = EsploraSyncConfig::default();
@@ -10103,6 +10125,7 @@ async fn setup_lsps2_nodes_inner<S: PaginatedKVStore + Send + Sync + 'static>(
 	if lsps5 {
 		service_builder.set_liquidity_provider_lsps5(Default::default());
 	}
+	service_builder.set_async_payments_role(service_role).unwrap();
 	let service_node = service_builder
 		.build_with_store(service_config.node_entropy.clone().into(), service_store)
 		.unwrap();
@@ -11739,6 +11762,137 @@ async fn lsps5_webhook_wakes_a_client_a_first_payment_waits_for_until_removed() 
 	service_node.notify_payment_incoming(client_id);
 	tokio::time::sleep(Duration::from_secs(2)).await;
 	assert_eq!(posts.lock().unwrap().len(), sent_before, "nothing is sent after the removal");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn lsps5_wakes_a_client_with_no_channel_for_a_held_invoice_request() {
+	// Blocknil patch, bitcoin-wallet#563: a client with no channel yet publishes an offer whose
+	// path enters through the service (`route_messages_via_lsp`), holds a lease for its first
+	// payer, and registers a webhook. While it is offline a payer's invoice request is held by the
+	// service, which must wake it (`lsps5.onion_message_incoming`, bLIP-55 "Webhook Call"): before
+	// the fix it woke only peers with a ready channel. The client then comes back, answers, and is
+	// paid over a JIT channel.
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let esplora_url = format!("http://{}", electrsd.esplora_url.as_ref().unwrap());
+	let mut sync_config = EsploraSyncConfig::default();
+	sync_config.background_sync_config = None;
+	let service_store = TestSyncStore::new(random_config().node_config.storage_dir_path.into());
+	// The service as our provider runs it: an async payments server (it holds onion messages for
+	// offline peers) with LSPS2 and LSPS5.
+	let (_, _, service_node, helper_client, payer_node, _) = setup_lsps2_nodes_with_role(
+		&bitcoind,
+		&electrsd,
+		service_store,
+		10_000_000,
+		true,
+		1024,
+		true,
+		None,
+		Some(AsyncPaymentsRole::Server),
+	)
+	.await;
+	helper_client.stop().unwrap();
+	let service_id = service_node.node_id();
+	let service_addr = service_node.listening_addresses().unwrap().first().unwrap().clone();
+
+	let posts = Arc::new(std::sync::Mutex::new(Vec::<ldk_node::liquidity::WebhookPost>::new()));
+	let sent = Arc::clone(&posts);
+	service_node.set_webhook_sender(Arc::new(move |post| sent.lock().unwrap().push(post)));
+	let posts_with = |method: &str| -> Vec<ldk_node::liquidity::WebhookPost> {
+		posts.lock().unwrap().iter().filter(|p| p.body.contains(method)).cloned().collect()
+	};
+	async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+		tokio::time::timeout(Duration::from_secs(common::INTEROP_TIMEOUT_SECS), async {
+			while !done() {
+				tokio::time::sleep(Duration::from_millis(100)).await;
+			}
+		})
+		.await
+		.unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+	}
+
+	// The phone: no channel, messages through its LSP, LSPS2 and LSPS5 clients.
+	let mut client_config = random_config();
+	client_config.node_config.route_messages_via_lsp = true;
+	let client_store =
+		TestSyncStore::new(client_config.node_config.storage_dir_path.clone().into());
+	let build_client = || {
+		setup_builder!(client_builder, client_config.node_config);
+		client_builder.set_chain_source_esplora(esplora_url.clone(), Some(sync_config));
+		client_builder.add_liquidity_source(service_id, service_addr.clone(), None, true);
+		client_builder.set_liquidity_client_lsps5();
+		client_builder
+			.build_with_store(client_config.node_entropy.clone().into(), client_store.clone())
+			.unwrap()
+	};
+	let client_node = build_client();
+	client_node.start().unwrap();
+	let client_id = client_node.node_id();
+	wait_until("the client to connect", || {
+		service_node.list_peers().iter().any(|p| p.node_id == client_id && p.is_connected)
+	})
+	.await;
+	assert!(client_node.list_channels().is_empty());
+	assert!(!client_node.holds_lsps2_lease(service_id), "no lease before any offer");
+
+	// Its offer: the path starts at the service, and a lease is bought for the first payer.
+	let offer = client_node.bolt12_payment().receive_variable_amount("name", None).unwrap();
+	assert!(!offer.paths().is_empty());
+	for path in offer.paths() {
+		assert_eq!(
+			*path.introduction_node(),
+			lightning::blinded_path::IntroductionNode::NodeId(service_id),
+			"the offer's path must start at the service"
+		);
+	}
+	wait_until("the lease", || client_node.holds_lsps2_lease(service_id)).await;
+	assert!(!client_node.holds_lsps2_lease(payer_node.node_id()), "a lease is per LSP");
+
+	// The lease is prior activity: the webhook is accepted with no channel.
+	let url = "https://push.example.org/wake/563";
+	client_node.set_webhook(service_id, "blocknil".to_string(), url.to_string()).unwrap();
+	wait_until("the registration notification", || {
+		!posts_with("lsps5.webhook_registered").is_empty()
+	})
+	.await;
+
+	// The app closes; a payer pays the offer. The service holds its invoice request and wakes the
+	// client's webhook.
+	client_node.stop().unwrap();
+	drop(client_node);
+	wait_until("the client to disconnect", || {
+		!service_node.list_peers().iter().any(|p| p.node_id == client_id && p.is_connected)
+	})
+	.await;
+	assert!(service_node.list_channels().iter().all(|c| c.counterparty.node_id != client_id));
+	let amount_msat = 20_000_000;
+	let payment_id = payer_node
+		.bolt12_payment()
+		.send_using_amount(&offer, amount_msat, None, None, None)
+		.unwrap();
+	wait_until("the onion message wake-up", || {
+		!posts_with("lsps5.onion_message_incoming").is_empty()
+	})
+	.await;
+	let post = posts_with("lsps5.onion_message_incoming").remove(0);
+	assert_eq!(post.url, url);
+	assert!(post.headers.iter().any(|(name, _)| name == "x-lsps5-signature"));
+
+	// The woken client comes back, answers the held request, and is paid over a JIT channel.
+	let client_node = build_client();
+	client_node.start().unwrap();
+	client_node.connect(service_id, service_addr.clone(), false).unwrap();
+	expect_channel_pending_event!(service_node, client_id);
+	expect_channel_ready_event!(service_node, client_id);
+	expect_event!(service_node, PaymentForwarded);
+	expect_channel_pending_event!(client_node, service_id);
+	expect_channel_ready_event!(client_node, service_id);
+	expect_payment_successful_event!(payer_node, payment_id, None);
+	expect_payment_received_event!(client_node, amount_msat * 99 / 100);
+
+	client_node.stop().unwrap();
+	payer_node.stop().unwrap();
+	service_node.stop().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
