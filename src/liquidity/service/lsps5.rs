@@ -31,7 +31,7 @@ use crate::types::LiquidityManager;
 pub struct LSPS5ServiceConfig {
 	/// How many webhook URLs one client may register with us.
 	pub max_webhooks_per_client: u32,
-	/// Blocknil patch (bitcoin-wallet#563, B1): how many clients with no usable channel we keep
+	/// Blocknil patch (bitcoin-wallet#563, B1): how many clients with no channel at all (any state) we keep
 	/// webhooks for. Any node id may register without a channel (bLIP-55 has no prior-activity
 	/// rule), so this bounds what a stranger can make us store; a new client over it is refused
 	/// with `TooManyWebhooks` (503).
