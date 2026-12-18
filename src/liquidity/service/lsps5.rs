@@ -34,7 +34,8 @@ pub struct LSPS5ServiceConfig {
 	/// Blocknil patch (bitcoin-wallet#563, B1): how many clients with no funded, ready or confirmed channel we keep
 	/// webhooks for. Any node id may register without a channel (bLIP-55 has no prior-activity
 	/// rule), so this bounds what a stranger can make us store; a new client over it is refused
-	/// with `TooManyWebhooks` (503).
+	/// with `TooManyWebhooks` (503), a divergence from bLIP-55 approved by Esra 2026-12-18 ("2
+	/// approve 503").
 	pub max_clients_without_channel: usize,
 }
 
