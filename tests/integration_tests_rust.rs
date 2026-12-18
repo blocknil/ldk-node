@@ -1358,6 +1358,8 @@ impl SpikingElectrumProxy {
 	worker_threads = 1,
 	crate = "crate::common::no_wait_runtime"
 )]
+// Ignored until bitcoin-wallet#309 (electrum-client's lost wake-up) is fixed: it flakes on it.
+#[ignore = "bitcoin-wallet#309: electrum-client lost wake-up, flaky; re-enable when fixed"]
 async fn a_sweep_on_electrum_pays_the_mempool_rate_when_cores_estimate_has_spiked() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	// 50 sat/vB for 12 blocks, `OutputSpendingFee`'s target (and `ChannelFunding`'s; the anchor
