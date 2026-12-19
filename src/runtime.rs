@@ -539,17 +539,20 @@ impl FutureSpawner for MonitorPersistenceSpawner {
 	) -> Self::SpawnedFutureResult<O> {
 		let (result, output) = tokio::sync::oneshot::channel();
 		let cancellation_token = self.cancellation_token.clone();
-		let _ = self.tasks.spawn_on(async move {
-			tokio::select! {
-				biased;
-				_ = cancellation_token.cancelled() => {},
-				// We don't care if the send works or not, if the receiver is dropped its not our
-				// problem.
-				res = future => {
-					let _ = result.send(res);
-				},
-			}
-		}, &self.handle);
+		let _ = self.tasks.spawn_on(
+			async move {
+				tokio::select! {
+					biased;
+					_ = cancellation_token.cancelled() => {},
+					// We don't care if the send works or not, if the receiver is dropped its not our
+					// problem.
+					res = future => {
+						let _ = result.send(res);
+					},
+				}
+			},
+			&self.handle,
+		);
 		output
 	}
 }
@@ -947,9 +950,8 @@ mod tests {
 		assert_eq!(runtime.monitor_persistence_tasks.len(), 1, "the task should still run");
 
 		let _ = release.send(());
-		let completed = runtime.block_on(async {
-			tokio::time::timeout(Duration::from_secs(1), done).await
-		});
+		let completed =
+			runtime.block_on(async { tokio::time::timeout(Duration::from_secs(1), done).await });
 		assert!(matches!(completed, Ok(Ok(()))), "the task should complete after the wait");
 		assert_eq!(runtime.wait_on_monitor_persistence(), 0);
 		assert_eq!(runtime.monitor_persistence_tasks.len(), 0);
