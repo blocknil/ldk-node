@@ -23,7 +23,8 @@ use common::logging::{CollectingLogWriter, TestLogWriter};
 use common::{
 	configure_chain_source, distribute_funds_unconfirmed, generate_blocks_and_wait,
 	open_channel_no_wait, premine_and_distribute_funds, premine_blocks, random_config,
-	setup_bitcoind_and_electrsd, setup_builder, setup_node, TestChainSource, TestConfig, TestNode,
+	setup_bitcoind_and_electrsd, setup_builder, setup_node, TestChainSource, TestConfig, TestElectrsD,
+	TestNode,
 	TestStoreType,
 };
 use electrsd::corepc_node::Node as BitcoinD;
@@ -303,7 +304,7 @@ async fn wait_for_within(
 /// customer as given.
 struct Setup {
 	_bitcoind: BitcoinD,
-	electrsd: ElectrsD,
+	electrsd: TestElectrsD,
 	payer: TestNode,
 	/// A second payer, with its own channel to the provider, for two parts of one hash (5/8).
 	second_payer: Option<TestNode>,

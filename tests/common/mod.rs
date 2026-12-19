@@ -345,14 +345,14 @@ macro_rules! expect_payment_successful_event {
 
 pub(crate) use expect_payment_successful_event;
 
-pub(crate) fn setup_bitcoind_and_electrsd() -> (BitcoinD, ElectrsD) {
+pub(crate) fn setup_bitcoind_and_electrsd() -> (BitcoinD, TestElectrsD) {
 	setup_bitcoind_and_electrsd_with_args(&[])
 }
 
 /// Like [`setup_bitcoind_and_electrsd`], but with a lower `incrementalrelayfee` so that LDK's
 /// minimum RBF feerate bump of 25 sat/kwu (0.1 sat/vB) satisfies BIP125's absolute fee increase
 /// requirement when replacing a splice transaction.
-pub(crate) fn setup_bitcoind_and_electrsd_for_splice_rbf() -> (BitcoinD, ElectrsD) {
+pub(crate) fn setup_bitcoind_and_electrsd_for_splice_rbf() -> (BitcoinD, TestElectrsD) {
 	setup_bitcoind_and_electrsd_with_args(&["-incrementalrelayfee=0.00000100"])
 }
 
@@ -387,7 +387,52 @@ pub(crate) fn start_bitcoind(bitcoind_exe: String, conf: &corepc_node::Conf) -> 
 	bitcoind
 }
 
-pub(crate) fn setup_bitcoind_and_electrsd_with_args(bitcoind_args: &[&'static str]) -> (BitcoinD, ElectrsD) {
+/// Blocknil (bitcoin-wallet#618): a test's electrs, which [`trigger_electrs`] can tell about new
+/// blocks and transactions while the test holds it.
+///
+/// Why: the esplora electrs the tests run (Blockstream a33e97e1) looks at bitcoind only every 5 s
+/// (`signal.wait(Duration::from_secs(5), true)` in its main loop), or at once on SIGUSR1 (its
+/// `Waiter`: "allow external triggering"). The waits below give it about 9.6 s
+/// ([`exponential_backoff_poll`]), so a 5 s poll plus a slow index under load ran them out
+/// ("Reached max tries."). rust-lightning's own txsync tests signal it on every poll
+/// (lightning-transaction-sync/tests/integration_tests.rs, `electrsd.trigger()`); these now do too.
+///
+/// The waits only get the Electrum client, not the `ElectrsD`, so each live electrs is kept in
+/// [`LIVE_ELECTRS`] as a `Weak`. A signal goes only through `ElectrsD::trigger` on an electrs that
+/// is still held (upgraded), so it can never reach a process that reused a dead electrs's pid.
+pub(crate) struct TestElectrsD(Arc<ElectrsD>);
+
+impl std::ops::Deref for TestElectrsD {
+	type Target = ElectrsD;
+	fn deref(&self) -> &ElectrsD {
+		&self.0
+	}
+}
+
+/// Blocknil (bitcoin-wallet#618): the electrs of the tests running in this process. See
+/// [`TestElectrsD`].
+static LIVE_ELECTRS: std::sync::Mutex<Vec<std::sync::Weak<ElectrsD>>> =
+	std::sync::Mutex::new(Vec::new());
+
+/// Blocknil (bitcoin-wallet#618): asks every electrs this process's tests hold to look at bitcoind
+/// now (SIGUSR1), not at its next 5 s poll. The waits call it on each poll, as rust-lightning's
+/// do: a signal that lands while electrs is updating makes it update again at once. Other tests'
+/// electrs (other threads) get an extra update, which is harmless; it is what their own next
+/// poll does.
+pub(crate) fn trigger_electrs() {
+	let live: Vec<Arc<ElectrsD>> = {
+		let mut weak = LIVE_ELECTRS.lock().unwrap();
+		weak.retain(|e| e.strong_count() > 0);
+		weak.iter().filter_map(|e| e.upgrade()).collect()
+	};
+	for electrsd in live.iter() {
+		// An electrs that has just exited fails the signal (ESRCH); its test's own wait then shows it.
+		let _ = electrsd.trigger();
+	}
+	// `live` is dropped here, outside the lock: if it held the last reference, that electrs stops.
+}
+
+pub(crate) fn setup_bitcoind_and_electrsd_with_args(bitcoind_args: &[&'static str]) -> (BitcoinD, TestElectrsD) {
 	let bitcoind_exe = env::var("BITCOIND_EXE")
 		.expect("set BITCOIND_EXE or source ./scripts/download_bitcoind_electrs.sh before testing");
 	let bitcoind = start_bitcoind(bitcoind_exe, &bitcoind_conf(bitcoind_args));
@@ -397,8 +442,9 @@ pub(crate) fn setup_bitcoind_and_electrsd_with_args(bitcoind_args: &[&'static st
 	let mut electrsd_conf = electrsd::Conf::default();
 	electrsd_conf.http_enabled = true;
 	electrsd_conf.network = "regtest";
-	let electrsd = ElectrsD::with_conf(electrs_exe, &bitcoind, &electrsd_conf).unwrap();
-	(bitcoind, electrsd)
+	let electrsd = Arc::new(ElectrsD::with_conf(electrs_exe, &bitcoind, &electrsd_conf).unwrap());
+	LIVE_ELECTRS.lock().unwrap().push(Arc::downgrade(&electrsd));
+	(bitcoind, TestElectrsD(electrsd))
 }
 
 pub(crate) fn random_chain_source<'a>(
@@ -1136,6 +1182,7 @@ pub(crate) async fn wait_for_block<E: ElectrumApi>(
 	// A height-only wait can return the old header during a same-height reorg. Require the
 	// replacement hash so callers cannot sync against the stale chain by mistake.
 	exponential_backoff_poll(|| {
+		trigger_electrs();
 		let header = electrs.block_header(min_height).ok()?;
 		(header.block_hash() == expected_block_hash).then_some(())
 	})
@@ -1148,6 +1195,7 @@ pub(crate) async fn wait_for_tx<E: ElectrumApi>(electrs: &E, txid: Txid) {
 	}
 
 	exponential_backoff_poll(|| {
+		trigger_electrs();
 		electrs.ping().unwrap();
 		electrs.transaction_get(&txid).ok()
 	})
@@ -1161,6 +1209,7 @@ pub(crate) async fn wait_for_outpoint_spend<E: ElectrumApi>(electrs: &E, outpoin
 	// Script history already contains the funding transaction itself, so wait until the exact
 	// funding outpoint leaves the unspent set instead of treating any history as a spend.
 	exponential_backoff_poll(|| {
+		trigger_electrs();
 		electrs.ping().unwrap();
 
 		let is_spent = !electrs.script_list_unspent(&txout_script).unwrap().iter().any(|output| {

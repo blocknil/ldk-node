@@ -19,7 +19,7 @@ use bitcoin::secp256k1::PublicKey;
 use bitcoin::Amount;
 use common::{
 	generate_blocks_and_wait, open_channel, open_channel_no_wait, premine_and_distribute_funds,
-	random_config, setup_bitcoind_and_electrsd, setup_node, TestChainSource, TestConfig, TestNode,
+	random_config, setup_bitcoind_and_electrsd, setup_node, TestChainSource, TestConfig, TestElectrsD, TestNode,
 	TestStoreType,
 };
 use electrsd::corepc_node::Node as BitcoinD;
@@ -168,7 +168,7 @@ async fn zero_conf_splice_depths_on_new_and_existing_channels() {
 /// disk, so it can restart.
 struct Setup {
 	bitcoind: BitcoinD,
-	electrsd: ElectrsD,
+	electrsd: TestElectrsD,
 	payer: TestNode,
 	provider: TestNode,
 	provider_config: TestConfig,
