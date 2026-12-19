@@ -1236,10 +1236,18 @@ pub(crate) async fn premine_blocks<E: ElectrumApi>(bitcoind: &BitcoindClient, el
 	let _ = bitcoind.create_wallet("ldk_node_test");
 	let _ = bitcoind.load_wallet("ldk_node_test");
 	// Fix (tests, blocknil/bitcoin-wallet#502): one block pays bitcoind's wallet and the other
-	// 100 go outside it (see `generate_blocks` for why). The wallet's spendable balance at the
-	// end is the same as when all 101 paid it: only the first coinbase is mature at 101 blocks,
-	// 50 BTC, far above any test's sends. 101 wallet blocks cost 20-38 s on the Mac under load,
-	// near corepc's 60 s RPC timeout, which `mine_to` now fails on.
+	// 100 go outside it (see `generate_blocks` for why). 101 wallet blocks cost 14-37 s on the
+	// Mac under load, near corepc's 60 s RPC timeout, which `mine_to` now fails on.
+	//
+	// The wallet's spendable balance right after the premine is the same as when all 101 paid
+	// it (only the first coinbase is mature at that height: 50 BTC), but it no longer grows as
+	// later blocks mature the other 100. So the wallet holds one coinbase per premine: 50 BTC,
+	// far above any test's sends (the largest is the interop scenarios' 0.5 + 0.5 BTC). One
+	// coin also means back-to-back sends chain on unconfirmed change; a test that needs
+	// confirmed coins splits them first (`bitcoind_fee_estimates_that_can_wait_are_capped_by_
+	// the_mempool`). The interop tests' long-lived docker bitcoind gets one coinbase per
+	// scenario, at a subsidy that halves every 150 regtest blocks: about 120 BTC over the
+	// chain's life, so about 120 scenarios of 1 BTC each on one docker chain.
 	print!("Premining 101 blocks, the first to bitcoind's wallet...");
 	let wallet_address = bitcoind.new_address().expect("failed to get new address");
 	mine_to(bitcoind, 1, &wallet_address);
