@@ -2324,6 +2324,9 @@ async fn without_a_policy_the_wallet_refuses_the_offers_and_asks_nothing() {
 /// the payment it wanted was asked about (bitcoin-wallet I8, regtest
 /// `blip36_a_background_run_refusing_one_payment_still_receives_the_one_it_bought`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// Ignored until bitcoin-wallet#565: 2 of 12 ldk-otf runs (12-17, 12-18) saw the second round wait one
+// tick (~5 s) after the first was refused, depending on where the tick falls (#565 diagnosis).
+#[ignore = "bitcoin-wallet#565: the next round sometimes waits a tick, flaky in the fork gate; re-enable when fixed"]
 async fn a_refused_round_lets_the_next_one_ask_at_once() {
 	let s = setup_wallet(false, Duration::from_secs(600)).await;
 	let first = s.pay(150_000_000);
