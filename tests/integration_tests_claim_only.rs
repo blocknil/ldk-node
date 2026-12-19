@@ -141,7 +141,15 @@ fn process_threads_and_resident_bytes() -> Option<(i32, u64)> {
 /// A wallet's claim-only start, the way its notification extension does it: built around the
 /// wallet core's store wrapper and a 2-worker runtime of its own, pointed at a chain server it
 /// cannot reach. It still starts, and claims a payment its provider forwards.
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+// Fix (tests, blocknil/bitcoin-wallet#562): it points a node at Electrum
+// (`set_chain_source_electrum`), so it takes the no-wait runtime the guard asks for
+// (no_wait_runtime_guard.rs). Harmless here: that node runs on `extension_runtime`, which is
+// let go with `shutdown_background`, so the test's runtime holds none of its Electrum threads.
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn claim_only_start_claims_without_the_chain() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = TestChainSource::Esplora(&electrsd);
