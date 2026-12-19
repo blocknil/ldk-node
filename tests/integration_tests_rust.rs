@@ -25,7 +25,7 @@ use common::logging::{
 	TestLogWriter,
 };
 use common::{
-	bump_fee_and_broadcast, configure_chain_source, distribute_funds_unconfirmed,
+	bitcoind_conf, bump_fee_and_broadcast, configure_chain_source, distribute_funds_unconfirmed,
 	do_channel_full_cycle, expect_channel_pending_event, expect_channel_ready_event,
 	expect_channel_ready_events, expect_event, expect_payment_claimable_event,
 	expect_payment_received_event, expect_payment_successful_event, expect_splice_negotiated_event,
@@ -33,9 +33,10 @@ use common::{
 	open_channel_no_wait, open_channel_push_amt, open_channel_with_all, pause_electrs,
 	premine_and_distribute_funds, premine_blocks, prepare_rbf, random_chain_source, random_config,
 	setup_bitcoind_and_electrsd, setup_bitcoind_and_electrsd_for_splice_rbf, setup_builder,
-	setup_node, setup_node_with_store, setup_two_nodes, splice_in_with_all, wait_for_block,
-	wait_for_channel_ready_to_send, wait_for_outpoint_spend, wait_for_tx, InMemoryStore,
-	NodePaymentExt, TestChainSource, TestConfig, TestNode, TestStoreType, TestSyncStore,
+	setup_node, setup_node_with_store, setup_two_nodes, splice_in_with_all, start_bitcoind,
+	wait_for_block, wait_for_channel_ready_to_send, wait_for_outpoint_spend, wait_for_tx,
+	InMemoryStore, NodePaymentExt, TestChainSource, TestConfig, TestNode, TestStoreType,
+	TestSyncStore,
 };
 use electrsd::corepc_node::Node as BitcoinD;
 use electrsd::electrum_client::ElectrumApi;
@@ -238,6 +239,54 @@ impl PaginatedKVStore for ContendedStore {
 			secondary_namespace,
 			page_token,
 		)
+	}
+}
+
+/// bitcoin-wallet#600: the harness asks corepc-node for no wallet and makes the "default" wallet
+/// itself once the bitcoind's warmup is over, its client being that wallet's (see
+/// `common::bitcoind_conf`). Checked on one bitcoind, so it runs with every test;
+/// `bitcoinds_started_together_each_get_a_wallet` is the stress check behind it.
+#[test]
+fn the_harness_makes_the_bitcoind_wallet_after_the_warmup() {
+	let conf = bitcoind_conf(&[]);
+	assert_eq!(conf.wallet, None, "corepc-node must not make the wallet (#600)");
+	let bitcoind_exe = std::env::var("BITCOIND_EXE").expect("set BITCOIND_EXE");
+	let bitcoind = start_bitcoind(bitcoind_exe, &conf);
+	// corepc-node's client shows only its URL: `…Client(jsonrpc::Client(<url>))`.
+	let client = format!("{:?}", bitcoind.client);
+	let wallet_url = bitcoind.rpc_url_with_wallet("default");
+	assert!(wallet_url.ends_with("/wallet/default"));
+	assert!(
+		client.ends_with(&format!("({}))", wallet_url)),
+		"the client must be the \"default\" wallet's, at {}",
+		wallet_url
+	);
+	bitcoind.client.new_address().expect("the default wallet answers");
+}
+
+/// bitcoin-wallet#600, stress check: 64 harness starts at once, several times the gate's Mac's
+/// cores, so that starting them side by side keeps each in RPC_IN_WARMUP (-28) longer than
+/// corepc-node 0.10's ~2 s `createwallet` window. Without the fix (corepc-node making the wallet)
+/// it was red 3 runs of 3 with "Could not create or load wallet", the 12-18 gate's error; with
+/// it, green 3 of 3. Ignored: beside other tests the crowd can also run out corepc-node's 5 s
+/// readiness window ("Failed to start the node after 5 attempts"), which the fix doesn't change.
+/// Run it on its own with `--ignored`.
+#[test]
+#[ignore = "stress check for #600: run on its own with --ignored"]
+fn bitcoinds_started_together_each_get_a_wallet() {
+	let starts: Vec<_> = (0..64)
+		.map(|_| {
+			std::thread::spawn(|| {
+				let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+				// The client is the wallet's: it can hand out an address.
+				bitcoind.client.new_address().expect("the default wallet answers");
+				drop(electrsd);
+				drop(bitcoind);
+			})
+		})
+		.collect();
+	for start in starts {
+		start.join().expect("a bitcoind started with its wallet");
 	}
 }
 
