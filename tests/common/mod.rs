@@ -979,14 +979,37 @@ pub(crate) async fn generate_blocks_and_wait<E: ElectrumApi>(
 /// Mines `num` blocks without waiting for electrs to index them, and returns the height to
 /// wait for. Split out of [`generate_blocks_and_wait`] so a test can mine while electrs is
 /// paused (see [`pause_electrs`]) and wait after resuming it.
+///
+/// Fix (tests, blocknil/bitcoin-wallet#502): the coinbase goes to a fresh random P2WPKH address
+/// that no wallet holds, not to a new wallet address. A wallet coinbase makes bitcoind's
+/// wallet write a transaction for every block, and on macOS its SQLite commits with
+/// `F_FULLFSYNC`: 142 blocks took 13 s on an idle Mac against 0.13 s outside the wallet, and
+/// 70 s or more under the gate's load. That stretched `reorg_test` to the gate's silence limit
+/// (the "hangs" of #502), and a call past corepc's 60 s RPC timeout was dropped unseen, so the
+/// test failed later as "Reached max tries" in `wait_for_block`. Only [`premine_blocks`] mines
+/// to the wallet, to fund it: its coinbases mature with height whoever mines the later blocks.
+/// The RPC's result is now checked, so a failed mine fails here, at its cause.
+///
+/// Fresh for every call, as the wallet address was: a fixed one makes the block that replaces an
+/// invalidated one in a 1-block reorg (same height, same coinbase, empty mempool, same second)
+/// identical to it, and bitcoind refuses it as invalid ("ProcessNewBlock, block not accepted").
 pub(crate) fn generate_blocks(bitcoind: &BitcoindClient, num: usize) -> usize {
 	let _ = bitcoind.create_wallet("ldk_node_test");
 	let _ = bitcoind.load_wallet("ldk_node_test");
+	let key_hash = bitcoin::WPubkeyHash::from_byte_array(rand::random());
+	let address = Address::from_script(&ScriptBuf::new_p2wpkh(&key_hash), Network::Regtest)
+		.expect("a P2WPKH script has an address");
+	mine_to(bitcoind, num, &address)
+}
+
+/// Mines `num` blocks paying `address` and returns the height to wait for, failing on an RPC
+/// error rather than leaving a later wait to time out without saying why.
+fn mine_to(bitcoind: &BitcoindClient, num: usize, address: &Address) -> usize {
 	let blockchain_info = bitcoind.get_blockchain_info().expect("failed to get blockchain info");
 	let cur_height = blockchain_info.blocks;
-	let address = bitcoind.new_address().expect("failed to get new address");
-	// TODO: expect this Result once the WouldBlock issue is resolved upstream.
-	let _block_hashes_res = bitcoind.generate_to_address(num, &address);
+	if let Err(e) = bitcoind.generate_to_address(num, address) {
+		panic!("generatetoaddress of {num} blocks at height {cur_height} failed: {e:?}");
+	}
 	cur_height as usize + num
 }
 
@@ -1206,7 +1229,13 @@ pub(crate) async fn premine_and_distribute_funds<E: ElectrumApi>(
 pub(crate) async fn premine_blocks<E: ElectrumApi>(bitcoind: &BitcoindClient, electrs: &E) {
 	let _ = bitcoind.create_wallet("ldk_node_test");
 	let _ = bitcoind.load_wallet("ldk_node_test");
-	generate_blocks_and_wait(bitcoind, electrs, 101).await;
+	// The one mine that pays bitcoind's wallet, so `distribute_funds_unconfirmed` and the tests'
+	// own sends have coins (see `generate_blocks` for why the others don't).
+	print!("Premining 101 blocks to bitcoind's wallet...");
+	let address = bitcoind.new_address().expect("failed to get new address");
+	let target_height = mine_to(bitcoind, 101, &address);
+	wait_for_block(bitcoind, electrs, target_height).await;
+	println!(" Done!\n");
 }
 
 pub(crate) async fn distribute_funds_unconfirmed<E: ElectrumApi>(
