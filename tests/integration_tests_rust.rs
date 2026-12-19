@@ -3581,6 +3581,16 @@ async fn bitcoind_fee_estimates_that_can_wait_are_capped_by_the_mempool() {
 	// is empty, so the floor will do.
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	premine_blocks(&bitcoind.client, &electrsd.client).await;
+	// Fix (tests, blocknil/bitcoin-wallet#502): split the premine's one coin into ten confirmed
+	// ones first. Core's fee estimator leaves out a transaction with a parent in the mempool,
+	// so sends that chain on unconfirmed change teach it next to nothing and the estimate below
+	// can fall short (2 of 5 parallel runs). With ten confirmed coins every send in a round can
+	// spend one (coin selection tries confirmed coins first), and each round's change confirms
+	// with its block.
+	let split: serde_json::Map<String, serde_json::Value> =
+		(0..10).map(|_| (bitcoind.client.new_address().unwrap().to_string(), json!(1.0))).collect();
+	let _: serde_json::Value = bitcoind.client.call("sendmany", &[json!(""), json!(split)]).unwrap();
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
 	let core_address = bitcoind.client.new_address().unwrap();
 	for _ in 0..6 {
 		for _ in 0..5 {
