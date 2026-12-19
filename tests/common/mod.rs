@@ -356,14 +356,41 @@ pub(crate) fn setup_bitcoind_and_electrsd_for_splice_rbf() -> (BitcoinD, Electrs
 	setup_bitcoind_and_electrsd_with_args(&["-incrementalrelayfee=0.00000100"])
 }
 
-pub(crate) fn setup_bitcoind_and_electrsd_with_args(bitcoind_args: &[&'static str]) -> (BitcoinD, ElectrsD) {
-	let bitcoind_exe = env::var("BITCOIND_EXE")
-		.expect("set BITCOIND_EXE or source ./scripts/download_bitcoind_electrs.sh before testing");
+/// Blocknil (bitcoin-wallet#600): the conf the harness starts a bitcoind with. It asks
+/// corepc-node for no wallet; [`start_bitcoind`] creates it instead.
+///
+/// A new regtest bitcoind writes its RPC cookie, then answers every call with RPC_IN_WARMUP (-28,
+/// "Loading block index…", "Verifying blocks…") until its init is done. corepc-node 0.10 gives its
+/// `createwallet` only 10 tries 200 ms apart from the cookie on, about 2 s. Many bitcoinds starting
+/// together on the gate's Mac stay in warmup 2.5 to 4 s each (measured with 12 and 16), so that
+/// window ran out, corepc-node started a fresh bitcoind into the same crowd, and after 5 attempts
+/// the test failed ("Could not create or load wallet", the 12-18 gate's error). Its last attempt
+/// also left that bitcoind running without its deleted datadir ("No such file … regtest/blocks").
+/// Its readiness check, `getblockchaininfo`, waits 5 s: enough at the gate's concurrency, though
+/// 64 starts at once can run that out too (`bitcoinds_started_together_each_get_a_wallet`).
+pub(crate) fn bitcoind_conf(bitcoind_args: &[&'static str]) -> corepc_node::Conf<'static> {
 	let mut bitcoind_conf = corepc_node::Conf::default();
 	bitcoind_conf.network = "regtest";
 	bitcoind_conf.args.push("-rest");
 	bitcoind_conf.args.extend_from_slice(bitcoind_args);
-	let bitcoind = BitcoinD::with_conf(bitcoind_exe, &bitcoind_conf).unwrap();
+	bitcoind_conf.wallet = None;
+	bitcoind_conf
+}
+
+/// Blocknil (bitcoin-wallet#600): starts a bitcoind with `conf` (from [`bitcoind_conf`]) and
+/// creates its "default" wallet. `with_conf` returned once `getblockchaininfo` answered, so the
+/// warmup is over and this `createwallet` gets its real answer at once. The same wallet
+/// corepc-node would have made, and the client is its wallet client, as before.
+pub(crate) fn start_bitcoind(bitcoind_exe: String, conf: &corepc_node::Conf) -> BitcoinD {
+	let mut bitcoind = BitcoinD::with_conf(bitcoind_exe, conf).unwrap();
+	bitcoind.client = bitcoind.create_wallet("default").unwrap();
+	bitcoind
+}
+
+pub(crate) fn setup_bitcoind_and_electrsd_with_args(bitcoind_args: &[&'static str]) -> (BitcoinD, ElectrsD) {
+	let bitcoind_exe = env::var("BITCOIND_EXE")
+		.expect("set BITCOIND_EXE or source ./scripts/download_bitcoind_electrs.sh before testing");
+	let bitcoind = start_bitcoind(bitcoind_exe, &bitcoind_conf(bitcoind_args));
 
 	let electrs_exe = env::var("ELECTRS_EXE")
 		.expect("set ELECTRS_EXE or source ./scripts/download_bitcoind_electrs.sh before testing");
