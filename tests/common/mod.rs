@@ -1170,7 +1170,7 @@ impl Drop for ElectrsPause {
 pub(crate) async fn wait_for_block<E: ElectrumApi>(
 	bitcoind: &BitcoindClient, electrs: &E, min_height: usize,
 ) {
-	let expected_block_hash = exponential_backoff_poll(|| {
+	let expected_block_hash = diag_poll("wait_for_block/bitcoind_height", || {
 		let bitcoind_height =
 			bitcoind.get_blockchain_info().expect("failed to get blockchain info").blocks as usize;
 		if bitcoind_height < min_height {
@@ -1181,7 +1181,7 @@ pub(crate) async fn wait_for_block<E: ElectrumApi>(
 	.await;
 	// A height-only wait can return the old header during a same-height reorg. Require the
 	// replacement hash so callers cannot sync against the stale chain by mistake.
-	exponential_backoff_poll(|| {
+	diag_poll("wait_for_block/electrs_header", || {
 		trigger_electrs();
 		let header = electrs.block_header(min_height).ok()?;
 		(header.block_hash() == expected_block_hash).then_some(())
@@ -1194,7 +1194,7 @@ pub(crate) async fn wait_for_tx<E: ElectrumApi>(electrs: &E, txid: Txid) {
 		return;
 	}
 
-	exponential_backoff_poll(|| {
+	diag_poll("wait_for_tx", || {
 		trigger_electrs();
 		electrs.ping().unwrap();
 		electrs.transaction_get(&txid).ok()
@@ -1208,7 +1208,7 @@ pub(crate) async fn wait_for_outpoint_spend<E: ElectrumApi>(electrs: &E, outpoin
 
 	// Script history already contains the funding transaction itself, so wait until the exact
 	// funding outpoint leaves the unspent set instead of treating any history as a spend.
-	exponential_backoff_poll(|| {
+	diag_poll("wait_for_outpoint_spend", || {
 		trigger_electrs();
 		electrs.ping().unwrap();
 
@@ -2538,4 +2538,40 @@ pub(crate) async fn drop_table(table_name: &str) {
 	let _ = client
 		.execute(&format!("DROP TABLE IF EXISTS {table_name}, {table_name}_node_lease"), &[])
 		.await;
+}
+
+/// DIAGNOSTIC (bitcoin-wallet#618, never merged): `exponential_backoff_poll` with the same budget,
+/// naming the wait and appending its outcome and time to $LDK_DIAG_WAITS.
+pub(crate) async fn diag_poll<T, F>(what: &str, mut poll: F) -> T
+where
+	F: FnMut() -> Option<T>,
+{
+	let started = std::time::Instant::now();
+	let record = |outcome: &str, tries: u32| {
+		if let Ok(path) = std::env::var("LDK_DIAG_WAITS") {
+			use std::io::Write;
+			let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+			let _ = writeln!(f, "{} {} {} {}", what, outcome, started.elapsed().as_millis(), tries);
+		}
+	};
+	let mut delay = Duration::from_millis(64);
+	let mut tries = 0;
+	loop {
+		match poll() {
+			Some(data) => {
+				record("ok", tries);
+				break data;
+			},
+			None if delay.as_millis() < 512 => {
+				delay = delay.mul_f32(2.0);
+			},
+			None => {},
+		}
+		if tries >= 20 {
+			record("TIMEOUT", tries);
+		}
+		assert!(tries < 20, "Reached max tries. (diag: {} after {:?})", what, started.elapsed());
+		tries += 1;
+		tokio::time::sleep(delay).await;
+	}
 }
