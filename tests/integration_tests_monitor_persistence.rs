@@ -7,7 +7,7 @@
 
 //! Tests that `ChannelMonitor` persistence which is in flight, or which is started, while
 //! [`Node::stop`] runs still completes, so the channel makes progress once the same `Node` is
-//! started again.
+//! started again. Since bitcoin-wallet#617, `Node::stop` also waits for it before it returns.
 //!
 //! [`Node::stop`]: ldk_node::Node::stop
 
@@ -22,8 +22,10 @@ use common::logging::{CollectingLogWriter, TestLogWriter};
 use common::{
 	expect_channel_ready_event, generate_blocks_and_wait, open_channel, open_channel_push_amt,
 	premine_and_distribute_funds, random_config, setup_bitcoind_and_electrsd, setup_node,
-	setup_node_with_store, wait_for_channel_ready_to_send, TestChainSource, TestNode,
+	setup_node_with_store, wait_for_channel_ready_to_send, TestChainSource, TestConfig, TestNode,
 };
+use electrsd::corepc_node::Node as BitcoinD;
+use electrsd::ElectrsD;
 use ldk_node::io::sqlite_store::SqliteStore;
 use ldk_node::Event;
 use lightning::ln::channelmanager::PaymentId;
@@ -43,6 +45,10 @@ enum HeldWrite {
 	MonitorCommitted,
 	/// The next `ChannelManager` write, held after it was committed.
 	ChannelManagerCommitted,
+	/// The next removal of a `ChannelMonitorUpdate`, held before it is handed to the store: the
+	/// first remove of the cleanup that follows a full `ChannelMonitor` write
+	/// (bitcoin-wallet#617).
+	MonitorUpdateRemove,
 }
 
 /// A [`SqliteStore`] that can hold one write until it is released.
@@ -108,7 +114,7 @@ impl KVStore for HoldingStore {
 						&& secondary_namespace.is_empty()
 						&& key == "manager"
 				},
-				None => false,
+				Some(HeldWrite::MonitorUpdateRemove) | None => false,
 			};
 			if hit {
 				armed.take()
@@ -151,7 +157,28 @@ impl KVStore for HoldingStore {
 	fn remove(
 		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, lazy: bool,
 	) -> impl Future<Output = Result<(), lightning::io::Error>> + 'static + Send {
-		KVStore::remove(&*self.inner, primary_namespace, secondary_namespace, key, lazy)
+		let held = {
+			let mut armed = self.armed.lock().unwrap();
+			if *armed == Some(HeldWrite::MonitorUpdateRemove)
+				&& primary_namespace == "monitor_updates"
+			{
+				armed.take()
+			} else {
+				None
+			}
+		};
+		let inner = Arc::clone(&self.inner);
+		let reached = Arc::clone(&self.reached);
+		let release = Arc::clone(&self.release);
+		let (primary_namespace, secondary_namespace, key) =
+			(primary_namespace.to_string(), secondary_namespace.to_string(), key.to_string());
+		async move {
+			if held.is_some() {
+				reached.notify_one();
+				release.acquire().await.expect("semaphore open").forget();
+			}
+			KVStore::remove(&*inner, &primary_namespace, &secondary_namespace, &key, lazy).await
+		}
 	}
 
 	fn list(
@@ -258,12 +285,23 @@ async fn do_payment_across_restart(held: HeldWrite) {
 		// The background processor is parked on the held write, so `stop` waits for it. Only
 		// release it once `stop` has cancelled the background tasks.
 		assert!(logs.wait_for("Disconnected all network peers.").await);
+		// bitcoin-wallet#617: the monitor update the background processor only flushes once
+		// released, while `stop` is waiting for it, is held too. `stop` must wait for it, which
+		// it only can once the background processor has stopped.
+		store.hold(HeldWrite::MonitorUpdateCommitted);
+		store.release();
+		store.wait_until_held().await;
+		tokio::time::sleep(Duration::from_secs(1)).await;
+		assert!(!stop.is_finished(), "stop returned while the flushed monitor update was held");
 		store.release();
 		tokio::task::spawn_blocking(move || stop.join().unwrap()).await.unwrap();
 	} else {
-		// Only let the held write finish once `stop` has returned.
-		tokio::task::spawn_blocking(move || stop.join().unwrap()).await.unwrap();
+		// bitcoin-wallet#617: `stop` waits for the held write, so let it finish only once `stop`
+		// says it waits, and check that `stop` did not return before.
+		assert!(logs.wait_for("ChannelMonitor persistence task(s) to finish.").await);
+		assert!(!stop.is_finished(), "stop returned while the monitor write was held");
 		store.release();
+		tokio::task::spawn_blocking(move || stop.join().unwrap()).await.unwrap();
 	}
 
 	node_a.start().unwrap();
@@ -300,7 +338,9 @@ async fn stop_with_initial_monitor_write_in_flight() {
 	let chain_source = TestChainSource::Esplora(&electrsd);
 
 	// B opens a channel to A, whose initial `ChannelMonitor` write is held.
-	let config_a = random_config();
+	let logs = Arc::new(CollectingLogWriter::new());
+	let mut config_a = random_config();
+	config_a.log_writer = TestLogWriter::Custom(logs.clone());
 	let store = HoldingStore::new(&config_a.node_config.storage_dir_path);
 	let node_a = Arc::new(setup_node_with_store(&chain_source, config_a, store.clone()));
 	let node_b = setup_node(&chain_source, random_config());
@@ -321,10 +361,13 @@ async fn stop_with_initial_monitor_write_in_flight() {
 	node_b.open_channel(node_a.node_id(), addr_a, 4_000_000, None, None, None).unwrap();
 	store.wait_until_held().await;
 
-	// Only let the held write finish once `stop` has returned.
+	// bitcoin-wallet#617: `stop` waits for the held write, so let it finish only once `stop` says
+	// it waits, and check that `stop` did not return before.
 	let stop = stop_in_thread(&node_a);
-	tokio::task::spawn_blocking(move || stop.join().unwrap()).await.unwrap();
+	assert!(logs.wait_for("ChannelMonitor persistence task(s) to finish.").await);
+	assert!(!stop.is_finished(), "stop returned while the initial monitor write was held");
 	store.release();
+	tokio::task::spawn_blocking(move || stop.join().unwrap()).await.unwrap();
 
 	node_a.start().unwrap();
 	let addr_b = node_b.listening_addresses().unwrap().first().unwrap().clone();
@@ -338,5 +381,87 @@ async fn stop_with_initial_monitor_write_in_flight() {
 	assert!(payment_succeeds(&node_b, payment_id).await, "payment over the new channel");
 
 	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+/// bitcoin-wallet#617: sets up A with a channel to B, then has A pay B until its channel reaches
+/// its 100th `ChannelMonitorUpdate` (about four per payment). That update is a full
+/// `ChannelMonitor` write, and the persister then removes the updates it replaces, one at a time,
+/// in the same task: the first of those removes is held when this returns.
+async fn a_node_whose_cleanup_is_held(
+	bitcoind: &BitcoinD, electrsd: &ElectrsD, chain_source: &TestChainSource<'_>,
+) -> (Arc<TestNode>, TestNode, HoldingStore, TestConfig) {
+	let config_a = random_config();
+	let store = HoldingStore::new(&config_a.node_config.storage_dir_path);
+	let node_a = Arc::new(setup_node_with_store(chain_source, config_a.clone(), store.clone()));
+	let node_b = setup_node(chain_source, random_config());
+
+	let address_a = node_a.onchain_payment().new_address().unwrap();
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![address_a],
+		Amount::from_sat(5_000_000),
+	)
+	.await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	open_channel(&node_a, &node_b, 4_000_000, false, electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
+	wait_for_channel_ready_to_send(&node_a, &node_b, 2_000_000).await;
+
+	store.hold(HeldWrite::MonitorUpdateRemove);
+	for _ in 0..60 {
+		let payment_id = send_payment(&node_a, &node_b, 10_000);
+		tokio::select! {
+			succeeded = payment_succeeds(&node_a, payment_id) => {
+				assert!(succeeded, "a payment before the full monitor write failed")
+			},
+			_ = store.wait_until_held() => return (node_a, node_b, store, config_a),
+		}
+	}
+	panic!("the cleanup after a full monitor write never started");
+}
+
+/// bitcoin-wallet#617: builds a new node on `config`'s SQLite file, beside the stopped one, as the
+/// wallet does when it reopens or its notification extension takes over, and checks it pays B.
+async fn a_new_node_on_the_same_store_pays(
+	chain_source: &TestChainSource<'_>, config: TestConfig, node_b: &TestNode,
+) {
+	let storage_dir = config.node_config.storage_dir_path.clone();
+	let node_a = setup_node_with_store(chain_source, config, HoldingStore::new(&storage_dir));
+	let addr_b = node_b.listening_addresses().unwrap().first().unwrap().clone();
+	let _ = node_a.connect(node_b.node_id(), addr_b, true);
+	wait_for_channel_ready_to_send(&node_a, node_b, 500_000).await;
+	let payment_id = send_payment(&node_a, node_b, 200_000);
+	assert!(payment_succeeds(&node_a, payment_id).await, "payment after the new node started");
+	node_a.stop().unwrap();
+}
+
+/// bitcoin-wallet#617: with the first remove of the cleanup after a full monitor write held,
+/// `Node::stop` must not return. A node built next on the same SQLite file would otherwise share
+/// it with writes still landing, and its own first write would time out on the store's lock
+/// ("database is locked").
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn stop_waits_for_the_cleanup_after_a_full_monitor_write() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::Esplora(&electrsd);
+	let (node_a, node_b, store, config_a) =
+		a_node_whose_cleanup_is_held(&bitcoind, &electrsd, &chain_source).await;
+
+	let stop = stop_in_thread(&node_a);
+	tokio::time::sleep(Duration::from_secs(1)).await;
+	assert!(
+		!stop.is_finished(),
+		"Node::stop returned while the cleanup after a full monitor write still ran"
+	);
+	store.release();
+	tokio::task::spawn_blocking(move || stop.join().unwrap()).await.unwrap();
+
+	a_new_node_on_the_same_store_pays(&chain_source, config_a, &node_b).await;
 	node_b.stop().unwrap();
 }
