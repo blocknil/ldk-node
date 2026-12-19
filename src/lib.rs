@@ -1230,6 +1230,12 @@ impl Node {
 	///
 	/// After this returns most API methods will return [`Error::NotRunning`].
 	///
+	/// Blocknil patch (bitcoin-wallet #617): it also waits, for up to 10 s, for the node's
+	/// `ChannelMonitor` writes to finish, so that another node can be built on the same store once
+	/// it returns. Past that time they go on in the background. The wait holds the lock
+	/// that API calls take to check whether the node runs, and dropping a running [`Node`], which
+	/// stops it, waits the same way.
+	///
 	/// Returns [`Error::PersistenceFailed`] if background event processing failed. The node is
 	/// shut down regardless.
 	pub fn stop(&self) -> Result<(), Error> {
@@ -1299,6 +1305,11 @@ impl Node {
 
 		// Finally, wait until background processing stopped, at least until a timeout is reached.
 		let background_processor_res = self.runtime.wait_on_background_processor_task();
+
+		// Blocknil patch (bitcoin-wallet #617): then for the `ChannelMonitor` writes still running,
+		// those the background processor's last pass started included, whatever it returned. Also
+		// on the way out of a failed `start`, which shuts down through here.
+		self.runtime.wait_on_monitor_persistence();
 
 		#[cfg(tokio_unstable)]
 		self.runtime.log_metrics();

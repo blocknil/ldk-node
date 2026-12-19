@@ -18,9 +18,10 @@ use tokio_util::task::TaskTracker;
 
 use crate::config::{
 	BACKGROUND_TASK_SHUTDOWN_TIMEOUT_SECS, LDK_EVENT_HANDLER_SHUTDOWN_TIMEOUT_SECS,
+	MONITOR_PERSISTENCE_SHUTDOWN_TIMEOUT_SECS,
 };
 use crate::error::Error;
-use crate::logger::{log_debug, log_error, log_trace, LdkLogger, Logger};
+use crate::logger::{log_debug, log_error, log_info, log_trace, LdkLogger, Logger};
 
 pub(crate) struct Runtime {
 	mode: RuntimeMode,
@@ -29,6 +30,12 @@ pub(crate) struct Runtime {
 	background_processor_task: Mutex<Option<JoinHandle<Result<(), lightning::io::Error>>>>,
 	/// Cancels the tasks of every [`MonitorPersistenceSpawner`] once the [`Runtime`] is dropped.
 	monitor_persistence_cancellation_token: CancellationToken,
+	/// Blocknil patch (bitcoin-wallet #617): tracks the tasks of every
+	/// [`MonitorPersistenceSpawner`], so that shutdown can wait for them
+	/// ([`Runtime::wait_on_monitor_persistence`]).
+	monitor_persistence_tasks: TaskTracker,
+	/// How long [`Runtime::wait_on_monitor_persistence`] waits; shorter in unit tests only.
+	monitor_persistence_shutdown_timeout: Duration,
 	logger: Arc<Logger>,
 }
 
@@ -88,6 +95,10 @@ impl Runtime {
 			cancellable_background_tasks,
 			background_processor_task,
 			monitor_persistence_cancellation_token,
+			monitor_persistence_tasks: TaskTracker::new(),
+			monitor_persistence_shutdown_timeout: Duration::from_secs(
+				MONITOR_PERSISTENCE_SHUTDOWN_TIMEOUT_SECS,
+			),
 			logger,
 		})
 	}
@@ -105,6 +116,10 @@ impl Runtime {
 			cancellable_background_tasks,
 			background_processor_task,
 			monitor_persistence_cancellation_token,
+			monitor_persistence_tasks: TaskTracker::new(),
+			monitor_persistence_shutdown_timeout: Duration::from_secs(
+				MONITOR_PERSISTENCE_SHUTDOWN_TIMEOUT_SECS,
+			),
 			logger,
 		}
 	}
@@ -287,6 +302,64 @@ impl Runtime {
 		Ok(())
 	}
 
+	/// Blocknil patch (bitcoin-wallet #617): waits until every [`MonitorPersistenceSpawner`] task
+	/// has finished, for at most [`MONITOR_PERSISTENCE_SHUTDOWN_TIMEOUT_SECS`].
+	///
+	/// Shutdown calls this once the background processor has stopped, as its last pass can still
+	/// spawn monitor writes. Tasks spawned while it waits are waited for too: closing the tracker
+	/// does not refuse spawns, it only lets [`TaskTracker::wait`] finish once none are left.
+	///
+	/// Without it, `Node::stop` returned while these tasks still wrote to the store, above all the
+	/// removal of the updates a full monitor write replaced (one store call per update, about 100,
+	/// after every `PERSISTER_MAX_PENDING_UPDATES`-th update). A node built next on the same store
+	/// then shared it with writes still landing, and on SQLite its first write timed out on the
+	/// lock.
+	///
+	/// On a timeout the tasks are left running, not cancelled: a cancelled write never reports its
+	/// completion, and the channel would wait on it after a restart of the same `Node` (#1229), nor
+	/// could a cancel stop a store call already under way. Returns how many are still running.
+	pub fn wait_on_monitor_persistence(&self) -> usize {
+		let tasks = &self.monitor_persistence_tasks;
+		let in_flight = tasks.len();
+		if in_flight == 0 {
+			return 0;
+		}
+		log_info!(
+			self.logger,
+			"Waiting for {} ChannelMonitor persistence task(s) to finish.",
+			in_flight
+		);
+		tasks.close();
+		let timeout = self.monitor_persistence_shutdown_timeout;
+		// Since it seems to make a difference to `tokio` (see
+		// https://docs.rs/tokio/latest/tokio/time/fn.timeout.html#panics) we make sure the futures
+		// are always put in an `async` / `.await` closure.
+		let res = self.block_on(async { tokio::time::timeout(timeout, tasks.wait()).await });
+		// Open again for the next shutdown of a node that is started again.
+		tasks.reopen();
+		match res {
+			Ok(()) => {
+				log_debug!(self.logger, "All ChannelMonitor persistence tasks finished.");
+				0
+			},
+			Err(_) => {
+				let left = tasks.len();
+				log_error!(
+					self.logger,
+					"{} ChannelMonitor persistence task(s) still running after {:?}; they continue writing to the store.",
+					left,
+					timeout
+				);
+				left
+			},
+		}
+	}
+
+	#[cfg(test)]
+	pub(crate) fn set_monitor_persistence_shutdown_timeout(&mut self, timeout: Duration) {
+		self.monitor_persistence_shutdown_timeout = timeout;
+	}
+
 	#[cfg(tokio_unstable)]
 	pub fn log_metrics(&self) {
 		let runtime_handle = self.handle();
@@ -436,11 +509,16 @@ impl FutureSpawner for RuntimeSpawner {
 /// node is rebuilt, so unlike [`Runtime::spawn_cancellable_background_task`] its tasks are neither
 /// cancelled nor refused when the node is stopped, and only cancelled once the [`Runtime`] is
 /// dropped.
+///
+/// Blocknil patch (bitcoin-wallet #617): stopping the node waits for them, for a bounded time
+/// ([`Runtime::wait_on_monitor_persistence`]), so that `Node::stop` returns only once the node's
+/// monitor writes are done.
 pub(crate) struct MonitorPersistenceSpawner {
 	// Only a handle rather than an `Arc<Runtime>`: the spawned tasks own the persister, which owns
 	// this spawner, so they must not keep the runtime alive.
 	handle: tokio::runtime::Handle,
 	cancellation_token: CancellationToken,
+	tasks: TaskTracker,
 }
 
 impl MonitorPersistenceSpawner {
@@ -448,6 +526,7 @@ impl MonitorPersistenceSpawner {
 		Self {
 			handle: runtime.handle().clone(),
 			cancellation_token: runtime.monitor_persistence_cancellation_token.clone(),
+			tasks: runtime.monitor_persistence_tasks.clone(),
 		}
 	}
 }
@@ -460,7 +539,7 @@ impl FutureSpawner for MonitorPersistenceSpawner {
 	) -> Self::SpawnedFutureResult<O> {
 		let (result, output) = tokio::sync::oneshot::channel();
 		let cancellation_token = self.cancellation_token.clone();
-		self.handle.spawn(async move {
+		let _ = self.tasks.spawn_on(async move {
 			tokio::select! {
 				biased;
 				_ = cancellation_token.cancelled() => {},
@@ -470,7 +549,7 @@ impl FutureSpawner for MonitorPersistenceSpawner {
 					let _ = result.send(res);
 				},
 			}
-		});
+		}, &self.handle);
 		output
 	}
 }
@@ -790,5 +869,89 @@ mod tests {
 			)
 		});
 		assert!(task_was_dropped, "dropping the runtime should cancel monitor persistence tasks");
+	}
+
+	/// A monitor persistence task held on a oneshot: returns the receiver its start is signalled
+	/// on, the sender that lets it finish, and the receiver of its completion.
+	fn spawn_held(
+		spawner: &MonitorPersistenceSpawner,
+	) -> (oneshot::Receiver<()>, oneshot::Sender<()>, oneshot::Receiver<()>) {
+		let (started_sender, started_receiver) = oneshot::channel();
+		let (release_sender, release_receiver) = oneshot::channel::<()>();
+		let done = spawner.spawn(async move {
+			let _ = started_sender.send(());
+			release_receiver.await.expect("test should still be running");
+		});
+		(started_receiver, release_sender, done)
+	}
+
+	// bitcoin-wallet#617: shutdown does not return while a monitor persistence task runs.
+	#[test]
+	fn waits_for_a_monitor_persistence_task() {
+		let runtime = Arc::new(test_runtime());
+		let spawner = MonitorPersistenceSpawner::new(&runtime);
+		let (started, release, done) = spawn_held(&spawner);
+		runtime.block_on(async { started.await.expect("task should start") });
+
+		let waiter = {
+			let runtime = Arc::clone(&runtime);
+			std::thread::spawn(move || runtime.wait_on_monitor_persistence())
+		};
+		std::thread::sleep(Duration::from_millis(300));
+		assert!(!waiter.is_finished(), "the wait returned while the task still ran");
+		let _ = release.send(());
+		assert_eq!(waiter.join().unwrap(), 0, "nothing should be left once the task finished");
+		assert!(runtime.block_on(done).is_ok());
+	}
+
+	// bitcoin-wallet#617: a task spawned while shutdown already waits, as the background
+	// processor's last pass can, is waited for too, even once the first one has finished.
+	#[test]
+	fn waits_for_a_monitor_persistence_task_spawned_during_the_wait() {
+		let runtime = Arc::new(test_runtime());
+		let spawner = MonitorPersistenceSpawner::new(&runtime);
+		let (first_started, first_release, first_done) = spawn_held(&spawner);
+		runtime.block_on(async { first_started.await.expect("first task should start") });
+
+		let waiter = {
+			let runtime = Arc::clone(&runtime);
+			std::thread::spawn(move || runtime.wait_on_monitor_persistence())
+		};
+		std::thread::sleep(Duration::from_millis(300));
+		assert!(!waiter.is_finished(), "the wait returned while the first task still ran");
+
+		// The late task starts while the first is still held and the wait is under way.
+		let (late_started, late_release, late_done) = spawn_held(&spawner);
+		runtime.block_on(async { late_started.await.expect("late task should start") });
+		let _ = first_release.send(());
+		assert!(runtime.block_on(first_done).is_ok());
+		std::thread::sleep(Duration::from_millis(300));
+		assert!(!waiter.is_finished(), "the wait returned while the late task still ran");
+
+		let _ = late_release.send(());
+		assert_eq!(waiter.join().unwrap(), 0);
+		assert!(runtime.block_on(late_done).is_ok());
+	}
+
+	// bitcoin-wallet#617: past the time limit the wait returns, says how many tasks are left, and
+	// leaves them running rather than cancelling them; the next wait works again.
+	#[test]
+	fn a_monitor_persistence_task_outliving_the_wait_still_completes() {
+		let mut runtime = test_runtime();
+		runtime.set_monitor_persistence_shutdown_timeout(Duration::from_millis(200));
+		let spawner = MonitorPersistenceSpawner::new(&runtime);
+		let (started, release, done) = spawn_held(&spawner);
+		runtime.block_on(async { started.await.expect("task should start") });
+
+		assert_eq!(runtime.wait_on_monitor_persistence(), 1, "one task should be left");
+		assert_eq!(runtime.monitor_persistence_tasks.len(), 1, "the task should still run");
+
+		let _ = release.send(());
+		let completed = runtime.block_on(async {
+			tokio::time::timeout(Duration::from_secs(1), done).await
+		});
+		assert!(matches!(completed, Ok(Ok(()))), "the task should complete after the wait");
+		assert_eq!(runtime.wait_on_monitor_persistence(), 0);
+		assert_eq!(runtime.monitor_persistence_tasks.len(), 0);
 	}
 }

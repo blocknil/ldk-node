@@ -200,6 +200,12 @@ pub(crate) const LDK_EVENT_HANDLER_SHUTDOWN_TIMEOUT_SECS: u64 = 30;
 // The timeout after which we give up waiting on a background task to exit on shutdown.
 pub(crate) const BACKGROUND_TASK_SHUTDOWN_TIMEOUT_SECS: u64 = 5;
 
+// Blocknil patch (bitcoin-wallet #617): the timeout after which we give up waiting on
+// `ChannelMonitor` persistence on shutdown. Usually nothing is left by then, or the removal of the
+// updates a full monitor write replaced (about 100, see `MonitorPersistenceSpawner`). Past it the
+// writes go on in the background. 10 s: Esra, 2026-12-20.
+pub(crate) const MONITOR_PERSISTENCE_SHUTDOWN_TIMEOUT_SECS: u64 = 10;
+
 // The maximum encoded size of an RGS snapshot we'll accept.
 // In practice the maximum we see is around 4MiB.
 pub(crate) const RGS_SNAPSHOT_MAX_SIZE: usize = 15 * 1024 * 1024;
