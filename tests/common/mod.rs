@@ -980,26 +980,32 @@ pub(crate) async fn generate_blocks_and_wait<E: ElectrumApi>(
 /// wait for. Split out of [`generate_blocks_and_wait`] so a test can mine while electrs is
 /// paused (see [`pause_electrs`]) and wait after resuming it.
 ///
-/// Fix (tests, blocknil/bitcoin-wallet#502): the coinbase goes to a fresh random P2WPKH address
-/// that no wallet holds, not to a new wallet address. A wallet coinbase makes bitcoind's
-/// wallet write a transaction for every block, and on macOS its SQLite commits with
+/// Fix (tests, blocknil/bitcoin-wallet#502): the coinbase goes to a fresh address that no wallet
+/// holds (see [`outside_wallet_address`]), not to a new wallet address. A wallet coinbase makes
+/// bitcoind's wallet write a transaction for every block, and on macOS its SQLite commits with
 /// `F_FULLFSYNC`: 142 blocks took 13 s on an idle Mac against 0.13 s outside the wallet, and
-/// 70 s or more under the gate's load. That stretched `reorg_test` to the gate's silence limit
-/// (the "hangs" of #502), and a call past corepc's 60 s RPC timeout was dropped unseen, so the
-/// test failed later as "Reached max tries" in `wait_for_block`. Only [`premine_blocks`] mines
-/// to the wallet, to fund it: its coinbases mature with height whoever mines the later blocks.
-/// The RPC's result is now checked, so a failed mine fails here, at its cause.
+/// 36-47 s inside `reorg_test`. That stretched `reorg_test` to the gate's silence limit (the
+/// "hangs" of #502), and a call past corepc's 60 s RPC timeout was dropped unseen, so the test
+/// failed later as "Reached max tries" in `wait_for_block`. The RPC's result is now checked, so
+/// a failed mine fails here, at its cause.
+///
+/// Only this function and [`premine_blocks`] changed: a test's own single `generateblock` to a
+/// wallet address still writes one wallet transaction, which costs nothing that matters.
+pub(crate) fn generate_blocks(bitcoind: &BitcoindClient, num: usize) -> usize {
+	let _ = bitcoind.create_wallet("ldk_node_test");
+	let _ = bitcoind.load_wallet("ldk_node_test");
+	mine_to(bitcoind, num, &outside_wallet_address())
+}
+
+/// A fresh random P2WPKH address that no wallet holds, for coinbases nobody needs.
 ///
 /// Fresh for every call, as the wallet address was: a fixed one makes the block that replaces an
 /// invalidated one in a 1-block reorg (same height, same coinbase, empty mempool, same second)
 /// identical to it, and bitcoind refuses it as invalid ("ProcessNewBlock, block not accepted").
-pub(crate) fn generate_blocks(bitcoind: &BitcoindClient, num: usize) -> usize {
-	let _ = bitcoind.create_wallet("ldk_node_test");
-	let _ = bitcoind.load_wallet("ldk_node_test");
+fn outside_wallet_address() -> Address {
 	let key_hash = bitcoin::WPubkeyHash::from_byte_array(rand::random());
-	let address = Address::from_script(&ScriptBuf::new_p2wpkh(&key_hash), Network::Regtest)
-		.expect("a P2WPKH script has an address");
-	mine_to(bitcoind, num, &address)
+	Address::from_script(&ScriptBuf::new_p2wpkh(&key_hash), Network::Regtest)
+		.expect("a P2WPKH script has an address")
 }
 
 /// Mines `num` blocks paying `address` and returns the height to wait for, failing on an RPC
@@ -1229,11 +1235,15 @@ pub(crate) async fn premine_and_distribute_funds<E: ElectrumApi>(
 pub(crate) async fn premine_blocks<E: ElectrumApi>(bitcoind: &BitcoindClient, electrs: &E) {
 	let _ = bitcoind.create_wallet("ldk_node_test");
 	let _ = bitcoind.load_wallet("ldk_node_test");
-	// The one mine that pays bitcoind's wallet, so `distribute_funds_unconfirmed` and the tests'
-	// own sends have coins (see `generate_blocks` for why the others don't).
-	print!("Premining 101 blocks to bitcoind's wallet...");
-	let address = bitcoind.new_address().expect("failed to get new address");
-	let target_height = mine_to(bitcoind, 101, &address);
+	// Fix (tests, blocknil/bitcoin-wallet#502): one block pays bitcoind's wallet and the other
+	// 100 go outside it (see `generate_blocks` for why). The wallet's spendable balance at the
+	// end is the same as when all 101 paid it: only the first coinbase is mature at 101 blocks,
+	// 50 BTC, far above any test's sends. 101 wallet blocks cost 20-38 s on the Mac under load,
+	// near corepc's 60 s RPC timeout, which `mine_to` now fails on.
+	print!("Premining 101 blocks, the first to bitcoind's wallet...");
+	let wallet_address = bitcoind.new_address().expect("failed to get new address");
+	mine_to(bitcoind, 1, &wallet_address);
+	let target_height = mine_to(bitcoind, 100, &outside_wallet_address());
 	wait_for_block(bitcoind, electrs, target_height).await;
 	println!(" Done!\n");
 }
