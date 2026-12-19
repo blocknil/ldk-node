@@ -203,7 +203,8 @@ pub(crate) const BACKGROUND_TASK_SHUTDOWN_TIMEOUT_SECS: u64 = 5;
 // Blocknil patch (bitcoin-wallet #617): the timeout after which we give up waiting on
 // `ChannelMonitor` persistence on shutdown. Usually nothing is left by then, or the removal of the
 // updates a full monitor write replaced (about 100, see `MonitorPersistenceSpawner`). Past it the
-// writes go on in the background. 10 s: Esra, 2026-12-20.
+// writes go on in the background, and `Node::monitor_persistence_in_flight` says how many.
+// 10 s: Esra, 2026-12-20.
 pub(crate) const MONITOR_PERSISTENCE_SHUTDOWN_TIMEOUT_SECS: u64 = 10;
 
 // The maximum encoded size of an RGS snapshot we'll accept.

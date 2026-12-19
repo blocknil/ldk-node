@@ -355,6 +355,12 @@ impl Runtime {
 		}
 	}
 
+	/// Blocknil patch (bitcoin-wallet #617): how many [`MonitorPersistenceSpawner`] tasks are
+	/// still running.
+	pub(crate) fn monitor_persistence_in_flight(&self) -> usize {
+		self.monitor_persistence_tasks.len()
+	}
+
 	#[cfg(test)]
 	pub(crate) fn set_monitor_persistence_shutdown_timeout(&mut self, timeout: Duration) {
 		self.monitor_persistence_shutdown_timeout = timeout;

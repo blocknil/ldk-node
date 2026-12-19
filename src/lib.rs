@@ -1232,7 +1232,8 @@ impl Node {
 	///
 	/// Blocknil patch (bitcoin-wallet #617): it also waits, for up to 10 s, for the node's
 	/// `ChannelMonitor` writes to finish, so that another node can be built on the same store once
-	/// it returns. Past that time they go on in the background. The wait holds the lock
+	/// it returns. Past that time they go on in the background, and
+	/// [`Node::monitor_persistence_in_flight`] says how many are left. The wait holds the lock
 	/// that API calls take to check whether the node runs, and dropping a running [`Node`], which
 	/// stops it, waits the same way.
 	///
@@ -1256,6 +1257,17 @@ impl Node {
 			},
 		}
 		shutdown_res
+	}
+
+	/// Blocknil patch (bitcoin-wallet #617): how many of this node's `ChannelMonitor` writes are
+	/// still running, the removal of the updates a full monitor write replaced included.
+	///
+	/// [`Node::stop`] waits for them for up to 10 s, so this is 0 once it returned, unless they
+	/// took longer. A caller that builds another node on the same store after a stop checks that
+	/// this is 0 first: until then this node still writes to it. Read-only; also answers once the
+	/// node is stopped, or after a failed [`Node::start`].
+	pub fn monitor_persistence_in_flight(&self) -> usize {
+		self.runtime.monitor_persistence_in_flight()
 	}
 
 	/// Winds down everything [`Node::start_inner`] may have brought up.

@@ -12233,8 +12233,6 @@ async fn lsps2_short_offer_lifetime_refill_asks_once_and_jit_invoice_is_paid() {
 	worker_threads = 1,
 	crate = "crate::common::no_wait_runtime"
 )]
-// Ignored until bitcoin-wallet#600: a restart failed with PersistenceFailed in the 12-18 release gate.
-#[ignore = "bitcoin-wallet#600: flaky in the release fork gate; re-enable when fixed"]
 async fn payment_persistence_after_restart() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -12317,6 +12315,16 @@ async fn payment_persistence_after_restart() {
 		println!("\nShutting down nodes...");
 		node_a.stop().unwrap();
 		node_b.stop().unwrap();
+
+		// bitcoin-wallet#617: node A's last full monitor write (update 800) is followed by the
+		// removal of the updates it replaced, which `stop` waits for, for up to 10 s. On a busy
+		// machine it can take longer; a node built on the same store before it is done shares the
+		// store with it. So check, as any caller reopening a store does.
+		let deadline = std::time::Instant::now() + Duration::from_secs(120);
+		while node_a.monitor_persistence_in_flight() != 0 {
+			assert!(std::time::Instant::now() < deadline, "node A's monitor writes never finished");
+			tokio::time::sleep(Duration::from_millis(100)).await;
+		}
 	}
 
 	// Restart node_a with the same config

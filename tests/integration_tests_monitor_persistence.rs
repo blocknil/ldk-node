@@ -465,3 +465,34 @@ async fn stop_waits_for_the_cleanup_after_a_full_monitor_write() {
 	a_new_node_on_the_same_store_pays(&chain_source, config_a, &node_b).await;
 	node_b.stop().unwrap();
 }
+
+/// bitcoin-wallet#617: with the cleanup held past `Node::stop`'s 10 s limit, `stop` returns and
+/// the held task is left running, not cancelled: `monitor_persistence_in_flight` says so until it
+/// finishes, and a new node is built on the store only then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_cleanup_outliving_stop_is_reported_until_it_finishes() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::Esplora(&electrsd);
+	let (node_a, node_b, store, config_a) =
+		a_node_whose_cleanup_is_held(&bitcoind, &electrsd, &chain_source).await;
+
+	let started = std::time::Instant::now();
+	let stop = stop_in_thread(&node_a);
+	tokio::task::spawn_blocking(move || stop.join().unwrap()).await.unwrap();
+	assert!(started.elapsed() >= Duration::from_secs(9), "stop returned before its time limit");
+	assert_ne!(
+		node_a.monitor_persistence_in_flight(),
+		0,
+		"the held cleanup should still be reported after stop"
+	);
+
+	store.release();
+	let deadline = std::time::Instant::now() + Duration::from_secs(60);
+	while node_a.monitor_persistence_in_flight() != 0 {
+		assert!(std::time::Instant::now() < deadline, "the cleanup never finished");
+		tokio::time::sleep(Duration::from_millis(100)).await;
+	}
+
+	a_new_node_on_the_same_store_pays(&chain_source, config_a, &node_b).await;
+	node_b.stop().unwrap();
+}
