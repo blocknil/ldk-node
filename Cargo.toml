@@ -71,6 +71,10 @@ blip36-test-peer = []
 # (`cargo test --features lsps2-test-hooks --test integration_tests_rust lsps2_a_menu`). Never in a
 # release build.
 lsps2-test-hooks = []
+# Blocknil patch (`LDK API (#568) 2/2`): a test-only hook for
+# `tests/integration_tests_close_refusals.rs`: a node that commits to its close script at open
+# (`config::close_test_hooks`). Never in a release build.
+close-test-hooks = []
 # Blocknil patch (LDK API, bitcoin-wallet #526): the last resort after a cooperative close that
 # never confirms (`coop_close.rs`, F3 and F4). Unsafe outside its one caller, bitcoin-wallet's
 # `coop_close_rescue`: for a channel locked by anything but a cooperative close it hands the peer

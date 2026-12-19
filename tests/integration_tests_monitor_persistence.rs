@@ -25,7 +25,7 @@ use common::{
 	setup_node_with_store, wait_for_channel_ready_to_send, TestChainSource, TestNode,
 };
 use ldk_node::io::sqlite_store::SqliteStore;
-use ldk_node::Event;
+use ldk_node::{ChannelShutdownState, Event, NodeError};
 use lightning::ln::channelmanager::PaymentId;
 use lightning::util::persist::{KVStore, PageToken, PaginatedKVStore, PaginatedListResponse};
 use lightning_invoice::{Bolt11InvoiceDescription, Description};
@@ -336,6 +336,91 @@ async fn stop_with_initial_monitor_write_in_flight() {
 
 	let payment_id = send_payment(&node_b, &node_a, 1_000_000);
 	assert!(payment_succeeds(&node_b, payment_id).await, "payment over the new channel");
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+/// Blocknil patch (`LDK API (#568) 2/2`): a cooperative close asked for while a `ChannelMonitor`
+/// update is in flight is refused with `ChannelCloseUnavailable`, to a script or not, and changes
+/// nothing; once the update completes the same close goes through. rust-lightning refuses a
+/// shutdown while the update holds our reply (`Channel::get_shutdown`), and BOLT 2 says a node
+/// MUST NOT send `shutdown` while updates are pending on the peer's commitment. A receives here:
+/// while the payer's HTLC is not yet committed on our side LDK would refuse for that instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_close_refused_while_a_monitor_update_is_in_flight_changes_nothing() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::Esplora(&electrsd);
+
+	let config_a = random_config();
+	let store = HoldingStore::new(&config_a.node_config.storage_dir_path);
+	let node_a = setup_node_with_store(&chain_source, config_a, store.clone());
+	let node_b = setup_node(&chain_source, random_config());
+
+	let address_a = node_a.onchain_payment().new_address().unwrap();
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![address_a],
+		Amount::from_sat(5_000_000),
+	)
+	.await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	open_channel_push_amt(&node_a, &node_b, 4_000_000, Some(1_500_000_000), false, &electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
+	wait_for_channel_ready_to_send(&node_b, &node_a, 2_000_000).await;
+
+	// B pays A; A's first monitor update of it (B's `commitment_signed`) is held after its write.
+	store.hold(HeldWrite::MonitorUpdateCommitted);
+	let payment_id = send_payment(&node_b, &node_a, 1_000_000);
+	store.wait_until_held().await;
+
+	let channel = node_a.list_channels().pop().unwrap();
+	let script = node_a.onchain_payment().new_address().unwrap().script_pubkey();
+	assert_eq!(
+		node_a.close_channel_to(&channel.user_channel_id, node_b.node_id(), script.clone()),
+		Err(NodeError::ChannelCloseUnavailable)
+	);
+	assert_eq!(
+		node_a.close_channel(&channel.user_channel_id, node_b.node_id()),
+		Err(NodeError::ChannelCloseUnavailable)
+	);
+	// Nothing changed: the channel is listed, not shutting down, and the payment completes.
+	let after = node_a.list_channels().pop().unwrap();
+	assert_eq!(after.channel_id, channel.channel_id);
+	assert_eq!(after.channel_shutdown_state, Some(ChannelShutdownState::NotShuttingDown));
+
+	store.release();
+	assert!(payment_succeeds(&node_b, payment_id).await, "the payment completes after the refusal");
+
+	// The same close to the script, asked again while LDK still refuses it for now. The test's
+	// own retry, as the wallet does it (bitcoin-wallet #568): every refusal must be this one.
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+	loop {
+		match node_a.close_channel_to(&channel.user_channel_id, node_b.node_id(), script.clone()) {
+			Ok(()) => break,
+			Err(NodeError::ChannelCloseUnavailable) if tokio::time::Instant::now() < deadline => {
+				tokio::time::sleep(Duration::from_millis(250)).await
+			},
+			Err(e) => panic!("the close after the update: {e:?}"),
+		}
+	}
+	let closed = tokio::time::timeout(Duration::from_secs(60), async {
+		loop {
+			let event = node_a.next_event_async().await;
+			node_a.event_handled().unwrap();
+			if matches!(event, Event::ChannelClosed { .. }) {
+				break;
+			}
+		}
+	})
+	.await;
+	assert!(closed.is_ok(), "A's channel never closed");
 
 	node_a.stop().unwrap();
 	node_b.stop().unwrap();

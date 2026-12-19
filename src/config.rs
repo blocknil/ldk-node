@@ -754,6 +754,26 @@ pub(crate) fn may_announce_channel(config: &Config) -> Result<(), AnnounceError>
 	}
 }
 
+/// Blocknil patch (`LDK API (#568) 2/2`): test-only hooks, compiled only with the
+/// `close-test-hooks` feature, which no release build has.
+#[cfg(feature = "close-test-hooks")]
+pub mod close_test_hooks {
+	use std::sync::Mutex;
+
+	static COMMITTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+	/// Every channel the node on `storage_dir_path` opens or accepts from now on commits to its
+	/// close script (`commit_upfront_shutdown_pubkey`, LDK's default), as before the Blocknil
+	/// patch in `default_user_config`. Call it before the node is built.
+	pub fn commit_upfront_shutdown_script(storage_dir_path: &str) {
+		COMMITTED.lock().expect("lock").push(storage_dir_path.to_string());
+	}
+
+	pub(crate) fn commits_upfront_shutdown_script(storage_dir_path: &str) -> bool {
+		COMMITTED.lock().expect("lock").iter().any(|dir| dir == storage_dir_path)
+	}
+}
+
 pub(crate) fn default_user_config(config: &Config) -> UserConfig {
 	// Initialize the default config values.
 	//
@@ -771,6 +791,12 @@ pub(crate) fn default_user_config(config: &Config) -> UserConfig {
 	// a second transaction forwarding the money. Uncommitted, `Node::close_channel_to` can close
 	// straight to the address.
 	user_config.channel_handshake_config.commit_upfront_shutdown_pubkey = false;
+	// Blocknil patch (`LDK API (#568) 2/2`), tests only: a node can open channels the old way, with
+	// the close script committed, as channels opened before the patch above were.
+	#[cfg(feature = "close-test-hooks")]
+	if close_test_hooks::commits_upfront_shutdown_script(&config.storage_dir_path) {
+		user_config.channel_handshake_config.commit_upfront_shutdown_pubkey = true;
+	}
 	// Blocknil patch: the confirmations we ask of an inbound channel's funding.
 	if let Some(depth) = config.inbound_channel_minimum_depth {
 		user_config.channel_handshake_config.minimum_depth = depth.max(1);

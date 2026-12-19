@@ -5129,6 +5129,45 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn close_refusals_map_to_their_errors() {
+		// Blocknil patch (`LDK API (#568) 2/2`): each `APIError` a cooperative close can give.
+		// `IncompatibleShutdownScript` only here: the integration tests run LDK on both sides,
+		// which accepts every script BOLT 2 allows.
+		use bitcoin::hashes::Hash;
+		use lightning::ln::script::ShutdownScript;
+		use lightning::util::errors::APIError;
+		let unavailable = APIError::ChannelUnavailable {
+			err: "Cannot begin shutdown while peer is disconnected or we're waiting on a monitor update, maybe force-close instead?".to_owned(),
+		};
+		let committed = APIError::APIMisuseError {
+			err: "Cannot override shutdown script for a channel with one already set".to_owned(),
+		};
+		let script = ShutdownScript::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([7; 20]));
+		let incompatible = APIError::IncompatibleShutdownScript { script };
+		let quiescent =
+			APIError::APIMisuseError { err: "Cannot begin shutdown while quiescent".to_owned() };
+		for to_script in [false, true] {
+			assert_eq!(
+				close_refusal_error(&unavailable, to_script),
+				Error::ChannelCloseUnavailable
+			);
+			assert_eq!(close_refusal_error(&quiescent, to_script), Error::ChannelClosingFailed);
+			assert_eq!(
+				close_refusal_error(
+					&APIError::APIMisuseError { err: "Shutdown already in progress".to_owned() },
+					to_script
+				),
+				Error::ChannelClosingFailed
+			);
+		}
+		assert_eq!(close_refusal_error(&committed, true), Error::ChannelCloseScriptRefused);
+		assert_eq!(close_refusal_error(&incompatible, true), Error::ChannelCloseScriptRefused);
+		// A close to this node's wallet has no script to refuse.
+		assert_eq!(close_refusal_error(&committed, false), Error::ChannelClosingFailed);
+		assert_eq!(close_refusal_error(&incompatible, false), Error::ChannelClosingFailed);
+	}
+
+	#[test]
 	fn quiescence_refusals_map_to_their_errors() {
 		// Blocknil patch (ldk3-quiescence-276). Each refusal, one by one: a peer without
 		// `option_quiesce` can't be reached by the integration test, which runs LDK on both sides.
