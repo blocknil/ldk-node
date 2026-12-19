@@ -906,22 +906,27 @@ pub(crate) fn setup_two_nodes_with_store(
 }
 
 pub(crate) fn setup_node(chain_source: &TestChainSource, config: TestConfig) -> TestNode {
+	start_node(build_node(chain_source, config).unwrap())
+}
+
+/// Like [`setup_node`], but neither starts the node nor unwraps the build, for a test that
+/// reports what went wrong itself (bitcoin-wallet#600).
+pub(crate) fn build_node(
+	chain_source: &TestChainSource, config: TestConfig,
+) -> Result<TestNode, ldk_node::BuildError> {
 	let builder = configured_builder(chain_source, &config);
 
 	let node = match config.store_type {
 		TestStoreType::TestSyncStore => {
 			let kv_store = TestSyncStore::new(config.node_config.storage_dir_path.into());
-			builder.build_with_store(config.node_entropy.into(), kv_store).unwrap()
+			builder.build_with_store(config.node_entropy.into(), kv_store)?
 		},
 		#[cfg(feature = "storage-sqlite")]
-		TestStoreType::Sqlite => builder.build(config.node_entropy.into()).unwrap(),
+		TestStoreType::Sqlite => builder.build(config.node_entropy.into())?,
 		#[cfg(feature = "storage-filesystem")]
-		TestStoreType::FilesystemStore => {
-			builder.build_with_fs_store(config.node_entropy.into()).unwrap()
-		},
+		TestStoreType::FilesystemStore => builder.build_with_fs_store(config.node_entropy.into())?,
 	};
-
-	start_node(node)
+	Ok(node)
 }
 
 /// Like [`setup_node`], but around `kv_store`, which the test keeps hold of: to read or change

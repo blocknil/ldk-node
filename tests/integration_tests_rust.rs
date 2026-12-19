@@ -25,18 +25,18 @@ use common::logging::{
 	TestLogWriter,
 };
 use common::{
-	bitcoind_conf, bump_fee_and_broadcast, configure_chain_source, distribute_funds_unconfirmed,
-	do_channel_full_cycle, expect_channel_pending_event, expect_channel_ready_event,
-	expect_channel_ready_events, expect_event, expect_payment_claimable_event,
-	expect_payment_received_event, expect_payment_successful_event, expect_splice_negotiated_event,
-	generate_blocks_and_wait, generate_listening_addresses, invalidate_blocks, open_channel,
-	open_channel_no_wait, open_channel_push_amt, open_channel_with_all, pause_electrs,
-	premine_and_distribute_funds, premine_blocks, prepare_rbf, random_chain_source, random_config,
-	setup_bitcoind_and_electrsd, setup_bitcoind_and_electrsd_for_splice_rbf, setup_builder,
-	setup_node, setup_node_with_store, setup_two_nodes, splice_in_with_all, start_bitcoind,
-	wait_for_block, wait_for_channel_ready_to_send, wait_for_outpoint_spend, wait_for_tx,
-	InMemoryStore, NodePaymentExt, TestChainSource, TestConfig, TestNode, TestStoreType,
-	TestSyncStore,
+	bitcoind_conf, build_node, bump_fee_and_broadcast, configure_chain_source,
+	distribute_funds_unconfirmed, do_channel_full_cycle, expect_channel_pending_event,
+	expect_channel_ready_event, expect_channel_ready_events, expect_event,
+	expect_payment_claimable_event, expect_payment_received_event, expect_payment_successful_event,
+	expect_splice_negotiated_event, generate_blocks_and_wait, generate_listening_addresses,
+	invalidate_blocks, open_channel, open_channel_no_wait, open_channel_push_amt,
+	open_channel_with_all, pause_electrs, premine_and_distribute_funds, premine_blocks,
+	prepare_rbf, random_chain_source, random_config, setup_bitcoind_and_electrsd,
+	setup_bitcoind_and_electrsd_for_splice_rbf, setup_builder, setup_node, setup_node_with_store,
+	setup_two_nodes, splice_in_with_all, start_bitcoind, wait_for_block,
+	wait_for_channel_ready_to_send, wait_for_outpoint_spend, wait_for_tx, InMemoryStore,
+	NodePaymentExt, TestChainSource, TestConfig, TestNode, TestStoreType, TestSyncStore,
 };
 use electrsd::corepc_node::Node as BitcoinD;
 use electrsd::electrum_client::ElectrumApi;
@@ -12321,7 +12321,25 @@ async fn payment_persistence_after_restart() {
 
 	// Restart node_a with the same config
 	println!("\nRestarting node A...");
-	let restarted_node_a = setup_node(&chain_source, config_a);
+	// bitcoin-wallet#600: the 12-18 gate saw this start fail with PersistenceFailed and nothing
+	// else; the node's log, which names the write and its store error, went with the run's temp
+	// dir. Print it on a failure here. What it showed is bitcoin-wallet#617: the first instance's
+	// monitor-update cleanup outlives `stop()` and holds the SQLite write lock past the restarted
+	// node's 5 s busy timeout ("database is locked" on `node_metrics`).
+	let storage_dir_a = config_a.node_config.storage_dir_path.clone();
+	let restarted_node_a = match build_node(&chain_source, config_a) {
+		Ok(node) => match node.start() {
+			Ok(()) => node,
+			Err(e) => {
+				print_restart_diagnostics(&storage_dir_a);
+				panic!("restarting node A: start failed: {:?}", e);
+			},
+		},
+		Err(e) => {
+			print_restart_diagnostics(&storage_dir_a);
+			panic!("restarting node A: build failed: {:?}", e);
+		},
+	};
 
 	// Assert all 200 payments are still in the store
 	let outbound_payments_after = restarted_node_a.list_payments_matching(|p| {
@@ -12354,6 +12372,95 @@ async fn payment_persistence_after_restart() {
 
 	restarted_node_a.stop().unwrap();
 }
+
+/// bitcoin-wallet#600: what `payment_persistence_after_restart` prints when node A's restart
+/// fails. From the log at `storage_dir`: every ERROR and WARN line since the first instance began
+/// shutting down (the failing write and its key and store error are logged there, e.g. by
+/// `update_and_persist_node_metrics` or the wallet persister), the monitor persistence lines
+/// around the stop (whether an update was still in flight when it began, and whether the reload
+/// found it completed), and the log's last 60 lines.
+fn print_restart_diagnostics(storage_dir: &str) {
+	let path = std::path::Path::new(storage_dir).join(ldk_node::config::DEFAULT_LOG_FILENAME);
+	let log = match std::fs::read_to_string(&path) {
+		Ok(log) => log,
+		Err(e) => {
+			println!("#600 diagnostics: could not read {}: {}", path.display(), e);
+			return;
+		},
+	};
+	let lines: Vec<&str> = log.lines().collect();
+	let since_stop = lines
+		.iter()
+		.rposition(|line| line.contains("Shutting down LDK Node"))
+		.map_or(0, |i| i.saturating_sub(40));
+	println!("#600 diagnostics: {} ({} lines)", path.display(), lines.len());
+	println!("-- ERROR/WARN and monitor persistence from 40 lines before the last stop on --");
+	for line in &lines[since_stop..] {
+		if line.contains(" ERROR ")
+			|| line.contains(" WARN ")
+			|| line.contains("ChannelMonitorUpdate")
+			|| line.contains("Successfully loaded at update_id")
+			|| line.contains("Shutting down")
+			|| line.contains("Shutdown complete")
+			|| line.contains("Starting up")
+		{
+			// Each poll logs bitcoind's missing fee estimate as an ERROR; it says nothing here.
+			if !line.contains("Failed to retrieve fee rate estimates") {
+				println!("{}", line);
+			}
+		}
+	}
+	println!("-- last 60 lines --");
+	for line in &lines[lines.len().saturating_sub(60)..] {
+		println!("{}", line);
+	}
+	print_monitor_update_rows(storage_dir);
+}
+
+/// bitcoin-wallet#600: the stored `ChannelMonitorUpdate`s, three times over three seconds, read
+/// from a connection of our own. The first instance's last full monitor write (update 800 of 200
+/// payments) is followed by `cleanup_in_range`, one `remove` per update id, from a task that
+/// outlives `Node::stop()`: a count that falls between the samples says those removes are still
+/// taking the database's write lock while the restarted node writes (bitcoin-wallet#617).
+#[cfg(feature = "storage-sqlite")]
+fn print_monitor_update_rows(storage_dir: &str) {
+	use ldk_node::io::sqlite_store::{KV_TABLE_NAME, SQLITE_DB_FILE_NAME};
+	let path = std::path::Path::new(storage_dir).join(SQLITE_DB_FILE_NAME);
+	let conn = match rusqlite::Connection::open_with_flags(
+		&path,
+		rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+	) {
+		Ok(conn) => conn,
+		Err(e) => {
+			println!("#600 diagnostics: could not open {}: {}", path.display(), e);
+			return;
+		},
+	};
+	let sql = format!(
+		"SELECT COUNT(*), MIN(CAST(key AS INTEGER)), MAX(CAST(key AS INTEGER)) FROM {} \
+		 WHERE primary_namespace = 'monitor_updates'",
+		KV_TABLE_NAME
+	);
+	let started = std::time::Instant::now();
+	for _ in 0..3 {
+		let row = conn.query_row(&sql, [], |row| {
+			Ok((
+				row.get::<_, i64>(0)?,
+				row.get::<_, Option<i64>>(1)?,
+				row.get::<_, Option<i64>>(2)?,
+			))
+		});
+		println!(
+			"#600 diagnostics: +{:?} monitor_updates rows (count, min id, max id): {:?}",
+			started.elapsed(),
+			row
+		);
+		std::thread::sleep(std::time::Duration::from_secs(1));
+	}
+}
+
+#[cfg(not(feature = "storage-sqlite"))]
+fn print_monitor_update_rows(_storage_dir: &str) {}
 
 enum OldLdkVersion {
 	V0_6_2,
