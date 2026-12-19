@@ -15,14 +15,22 @@
 //! of them hung the fork gate (#562). Nothing told its author to opt in; this test does.
 //!
 //! **What.** It reads every `tests/*.rs` file as text and fails, naming each one, for every
-//! `#[tokio::test]` whose function body calls `random_chain_source(` or names
-//! `TestChainSource::Electrum` but whose attribute lacks
+//! `#[tokio::test]` (or `#[::tokio::test]`) whose function body calls `random_chain_source(` or
+//! `set_chain_source_electrum(`, or names `TestChainSource::Electrum`, but whose attribute lacks
 //! `crate = "crate::common::no_wait_runtime"`. The body is found by matching braces, with comments,
 //! string and char literals blanked first, so a brace or a name in a comment or string neither
-//! ends a body early nor counts. Its limit: it reads the test's own body only, so a test reaching
-//! Electrum through a helper function of its file is not seen. It doesn't build anything and
+//! ends a body early nor counts. The attribute is read with its comments blanked and its strings
+//! kept, so a commented-out `crate = ..` doesn't count as opted in. It doesn't build anything and
 //! needs no node, so it runs in every build of the tests (no feature, no cfg). It lives outside
 //! common/ so it runs once, not once per test binary.
+//!
+//! **Its limits.** It reads the test's own body only, so it doesn't see:
+//! - a test that reaches Electrum only through a helper function (directly or through further
+//!   helpers), such as the `sync_wallets_sees_the_chain_after_a_sync_it_waited_out` callers in
+//!   integration_tests_on_the_fly.rs;
+//! - a plain `#[test]` that builds its own runtime, such as `reorg_test` (it uses the no-wait
+//!   builder itself), or any test whose attribute isn't `tokio::test`;
+//! - a node pointed at Electrum through a builder or config helper with another name.
 
 use std::path::{Path, PathBuf};
 
@@ -32,6 +40,16 @@ const NO_WAIT_CRATE: &str = "crate=\"crate::common::no_wait_runtime\"";
 /// `src` with every comment, string literal and char literal replaced by spaces (newlines kept),
 /// so offsets and line numbers stay those of `src`.
 fn blank_comments_and_literals(src: &str) -> Vec<u8> {
+	blank(src, true)
+}
+
+/// `src` with every comment replaced by spaces, string and char literals kept (they are still
+/// skipped as units, so a `//` inside a string isn't taken for a comment).
+fn blank_comments(src: &str) -> Vec<u8> {
+	blank(src, false)
+}
+
+fn blank(src: &str, literals_too: bool) -> Vec<u8> {
 	let b = src.as_bytes();
 	let mut out = b.to_vec();
 	let blank = |out: &mut Vec<u8>, from: usize, to: usize| {
@@ -96,14 +114,18 @@ fn blank_comments_and_literals(src: &str) -> Vec<u8> {
 				j += 1;
 			}
 			i = j;
-			blank(&mut out, start, i);
+			if literals_too {
+				blank(&mut out, start, i);
+			}
 		} else if b[i] == b'"' {
 			i += 1;
 			while i < b.len() && b[i] != b'"' {
 				i += if b[i] == b'\\' { 2 } else { 1 };
 			}
 			i += 1;
-			blank(&mut out, start, i.min(b.len()));
+			if literals_too {
+				blank(&mut out, start, i.min(b.len()));
+			}
 		} else if b[i] == b'\'' {
 			// A char literal ('{', '\'', '\u{7b}', 'é') or a lifetime ('a), which is left alone.
 			if b.get(i + 1) == Some(&b'\\') {
@@ -112,12 +134,16 @@ fn blank_comments_and_literals(src: &str) -> Vec<u8> {
 					i += 1;
 				}
 				i += 1;
-				blank(&mut out, start, i.min(b.len()));
+				if literals_too {
+					blank(&mut out, start, i.min(b.len()));
+				}
 			} else if let Some(c) = src[i + 1..].chars().next() {
 				let after = i + 1 + c.len_utf8();
 				if b.get(after) == Some(&b'\'') {
 					i = after + 1;
-					blank(&mut out, start, i);
+					if literals_too {
+						blank(&mut out, start, i);
+					}
 				} else {
 					i += 1;
 				}
@@ -166,33 +192,44 @@ fn find_word(code: &[u8], word: &str) -> Vec<usize> {
 		.collect()
 }
 
-/// Whether `body` (blanked) can choose Electrum: it calls `random_chain_source(` or names
-/// `TestChainSource::Electrum`.
+/// Whether `body` (blanked) can choose Electrum: it calls `random_chain_source(` or
+/// `set_chain_source_electrum(`, or names `TestChainSource::Electrum`.
 fn can_use_electrum(body: &[u8]) -> bool {
-	let calls_random = find_word(body, "random_chain_source").into_iter().any(|i| {
-		let rest = &body[i + "random_chain_source".len()..];
-		rest.iter().find(|c| !c.is_ascii_whitespace()) == Some(&b'(')
-	});
+	let calls = |name: &str| {
+		find_word(body, name).into_iter().any(|i| {
+			let rest = &body[i + name.len()..];
+			rest.iter().find(|c| !c.is_ascii_whitespace()) == Some(&b'(')
+		})
+	};
 	let squashed: Vec<u8> = body.iter().copied().filter(|c| !c.is_ascii_whitespace()).collect();
-	calls_random || !find_word(&squashed, "TestChainSource::Electrum").is_empty()
+	calls("random_chain_source")
+		|| calls("set_chain_source_electrum")
+		|| !find_word(&squashed, "TestChainSource::Electrum").is_empty()
 }
 
 /// `(line, fn name)` of each `#[tokio::test]` in `src` whose body can use Electrum, with whether
 /// its attribute picks the no-wait runtime.
 fn electrum_tests(src: &str) -> Vec<(usize, String, bool)> {
 	let code = blank_comments_and_literals(src);
+	let uncommented = blank_comments(src);
 	let line_of = |off: usize| src[..off].bytes().filter(|&c| c == b'\n').count() + 1;
 	let mut found = Vec::new();
 	for at in find_word(&code, "tokio") {
-		// `#[tokio::test` or `#[tokio :: test`, with the `#[` right before.
+		// `#[tokio::test`, `#[tokio :: test` or `#[::tokio::test`, with the `#[` right before.
 		let before: Vec<u8> =
-			code[..at].iter().rev().copied().filter(|c| !c.is_ascii_whitespace()).take(2).collect();
-		if before != b"[#" {
+			code[..at].iter().rev().copied().filter(|c| !c.is_ascii_whitespace()).take(4).collect();
+		if !(before.starts_with(b"[#") || before == b"::[#") {
 			continue;
 		}
 		let open = code[..at].iter().rposition(|&c| c == b'[').unwrap();
 		let attr_end = matching_close(&code, open);
-		let attr: String = src[open..attr_end].chars().filter(|c| !c.is_whitespace()).collect();
+		// Read from the text with comments blanked and strings kept: the `crate = ".."` string
+		// is what's checked, and a commented-out one must not count.
+		let attr: String = String::from_utf8_lossy(&uncommented[open..attr_end])
+			.chars()
+			.filter(|c| !c.is_whitespace())
+			.collect();
+		let attr = attr.replacen("[::tokio::", "[tokio::", 1);
 		if !(attr.starts_with("[tokio::test]") || attr.starts_with("[tokio::test(")) {
 			continue;
 		}
@@ -253,16 +290,17 @@ fn every_test_that_can_sync_over_electrum_uses_the_no_wait_runtime() {
 	);
 	assert!(
 		missing.is_empty(),
-		"{} #[tokio::test]s can sync over Electrum (random_chain_source or \
-		 TestChainSource::Electrum) without `crate = \"crate::common::no_wait_runtime\"` \
+		"{} #[tokio::test]s can sync over Electrum (random_chain_source, \
+		 set_chain_source_electrum or TestChainSource::Electrum) without `crate = \"crate::common::no_wait_runtime\"` \
 		 (bitcoin-wallet#309, #562); add it as in integration_tests_rust.rs:\n{}",
 		missing.len(),
 		missing.join("\n")
 	);
 }
 
-/// The scanner's own cases: braces and names in comments, strings and chars don't count, and the
-/// body ends at its own closing brace, not at the next attribute.
+/// The scanner's own cases: braces and names in comments, strings and chars don't count, the
+/// body ends at its own closing brace, not at the next attribute, a commented-out opt-in doesn't
+/// count, and `#[::tokio::test]` and `set_chain_source_electrum(` are seen.
 #[test]
 fn the_scan_reads_bodies_by_their_braces() {
 	let src = r##"
@@ -295,11 +333,41 @@ async fn esplora_only() {
 	let chain_source = TestChainSource::Esplora(&electrsd);
 }
 fn helper() { random_chain_source(&bitcoind, &electrsd); }
+
+#[tokio::test(
+	flavor = "multi_thread",
+	// crate = "crate::common::no_wait_runtime"
+)]
+async fn opt_in_commented_out() {
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+}
+
+#[tokio::test(flavor = "multi_thread" /* , crate = "crate::common::no_wait_runtime" */)]
+async fn opt_in_in_a_block_comment() {
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+}
+
+#[::tokio::test(flavor = "multi_thread")]
+async fn absolute_path_builder_electrum() {
+	builder.set_chain_source_electrum(url, None);
+}
+
+#[::tokio::test(crate = "crate::common::no_wait_runtime")]
+async fn absolute_path_opted_in() {
+	builder.set_chain_source_electrum (url, None);
+}
 "##;
 	let found: Vec<(String, bool)> =
 		electrum_tests(src).into_iter().map(|(_, name, no_wait)| (name, no_wait)).collect();
 	assert_eq!(
 		found,
-		vec![("plain_random".to_string(), false), ("opted_in_electrum".to_string(), true)]
+		vec![
+			("plain_random".to_string(), false),
+			("opted_in_electrum".to_string(), true),
+			("opt_in_commented_out".to_string(), false),
+			("opt_in_in_a_block_comment".to_string(), false),
+			("absolute_path_builder_electrum".to_string(), false),
+			("absolute_path_opted_in".to_string(), true),
+		]
 	);
 }
