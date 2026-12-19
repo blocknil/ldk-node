@@ -1405,8 +1405,6 @@ async fn a_part_whose_fail_a_crash_lost_is_failed_again() {
 /// record per hash), beside the first part's tombstone. A second rebuild fails the retry's part
 /// in turn; nothing is held or offered twice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-// Ignored until bitcoin-wallet#600: its bitcoind or node failed to start under load in the 12-18 release gate.
-#[ignore = "bitcoin-wallet#600: flaky in the release fork gate; re-enable when fixed"]
 async fn a_retry_after_a_restart_is_offered_in_the_same_record_and_failed_at_the_next() {
 	let s = setup(true, true).await;
 	let invoice = s.invoice(150_000_000);
@@ -4481,8 +4479,9 @@ async fn a_replayed_signing_step_signs_the_sale_again() {
 /// the purchase signed, the record in D with its part held (never failed, never forwarded
 /// plain). With the customer back the round completes, locks, and is relayed, paid.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-// Ignored until bitcoin-wallet#600: its bitcoind or node failed to start under load in the 12-18 release gate.
-#[ignore = "bitcoin-wallet#600: flaky in the release fork gate; re-enable when fixed"]
+// Ignored until bitcoin-wallet#618: in the 12-18 release gate it failed with "Reached max tries",
+// waiting for electrs to catch up with bitcoind, not at a bitcoind start (#600).
+#[ignore = "bitcoin-wallet#618: electrs catch-up flake in the release fork gate; re-enable when fixed"]
 async fn a_restart_in_d_before_the_exchange_keeps_the_sale() {
 	let (s, amount_msat) = poor_selling_setup(false, sale_rate()).await;
 	let payment_hash = s.pay(amount_msat);
@@ -4647,8 +4646,6 @@ async fn the_margin_in_d_after_the_lock_ends_it_unpaid() {
 /// `an_outcome_counts_only_the_parts_sold_in_its_funding`: this unsold tombstone carries no fee,
 /// so counted or not the outcome is the same for a 128.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-// Ignored until bitcoin-wallet#600: its bitcoind or node failed to start under load in the 12-18 release gate.
-#[ignore = "bitcoin-wallet#600: flaky in the release fork gate; re-enable when fixed"]
 async fn a_retry_after_an_unsold_part_ended_is_offered_again_and_its_sale_is_paid() {
 	let (s, amount_msat) = poor_selling_setup(true, sale_rate()).await;
 	let invoice = s.invoice(amount_msat);
@@ -4686,8 +4683,6 @@ async fn a_retry_after_an_unsold_part_ended_is_offered_again_and_its_sale_is_pai
 /// offered beside it and sold with 130, its fee paid in the splice. The purchase ends delivered: only the parts sold
 /// in its funding make its outcome.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-// Ignored until bitcoin-wallet#600: its bitcoind or node failed to start under load in the 12-18 release gate.
-#[ignore = "bitcoin-wallet#600: flaky in the release fork gate; re-enable when fixed"]
 async fn a_retry_after_an_unsold_part_ended_is_sold_with_130_and_delivered() {
 	let s = selling_setup(true, sale_rate()).await;
 	let invoice = s.invoice(150_000_000);
