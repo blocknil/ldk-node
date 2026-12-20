@@ -480,10 +480,10 @@ async fn a_close_reasked_through_a_monitor_update_in_flight_goes_through() {
 	close_channel_reasking(&node_a, &channel.user_channel_id, node_b.node_id()).await;
 	releaser.await.unwrap();
 
-	// The close completes on both sides. The payment's own outcome isn't asserted: if A's
-	// `shutdown` goes out before the HTLC is irrevocably committed, rust-lightning fails it back
-	// (`can_accept_incoming_htlc`, channel.rs:13269 at r10), else A claims it; a closing
-	// negotiation waits for either.
+	// The close completes on both sides. The payment's own outcome isn't asserted: if A sent its
+	// `shutdown` before it processed the HTLC (already irrevocably committed by then),
+	// rust-lightning fails it back (`can_accept_incoming_htlc`, channel.rs:13269 at r10), else
+	// A claims it; a closing negotiation waits for either.
 	for node in [&node_a, &node_b] {
 		let closed = tokio::time::timeout(Duration::from_secs(60), async {
 			loop {
