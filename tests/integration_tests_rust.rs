@@ -24,6 +24,7 @@ use common::logging::{
 	init_log_logger, validate_log_entry, CollectingLogWriter, MarkerLogWriter, MultiNodeLogger,
 	TestLogWriter,
 };
+use common::{close_channel_reasking, close_channel_to_reasking};
 use common::{
 	bitcoind_conf, bump_fee_and_broadcast, configure_chain_source, distribute_funds_unconfirmed,
 	do_channel_full_cycle, expect_channel_pending_event, expect_channel_ready_event,
@@ -1085,10 +1086,11 @@ async fn a_close_is_classified_for_a_channel_whose_facts_were_never_recorded() {
 
 	let node_addr_b = node_b.listening_addresses().unwrap().first().unwrap().clone();
 	node_a.connect(node_b.node_id(), node_addr_b, false).unwrap();
-	// Closing before channel reestablish completes fails with `ChannelClosingFailed`.
+	// Closing before channel reestablish completes is refused (`ChannelCloseUnavailable`).
 	wait_for_channel_ready_to_send(&node_a, &node_b, 0).await;
 	let user_channel_id_a = node_a.list_channels().first().unwrap().user_channel_id;
-	node_a.close_channel(&user_channel_id_a, node_b.node_id()).unwrap();
+	// Blocknil (tests, #568): re-asked while `get_shutdown` refuses for now.
+	close_channel_reasking(&node_a, &user_channel_id_a, node_b.node_id()).await;
 	expect_event!(node_a, ChannelClosed);
 	expect_event!(node_b, ChannelClosed);
 	wait_for_outpoint_spend(&electrsd.client, funding_txo).await;
@@ -1152,7 +1154,8 @@ async fn close_channel_to_pays_our_side_straight_to_a_script() {
 
 	// Our side goes straight to C's address.
 	let script = node_c.onchain_payment().new_address().unwrap().script_pubkey();
-	node_a.close_channel_to(&channel_a.user_channel_id, node_b.node_id(), script).unwrap();
+	// Blocknil (tests, #568): re-asked while `get_shutdown` refuses for now.
+	close_channel_to_reasking(&node_a, &channel_a.user_channel_id, node_b.node_id(), script).await;
 	expect_event!(node_a, ChannelClosed);
 	expect_event!(node_b, ChannelClosed);
 	wait_for_outpoint_spend(&electrsd.client, funding_txo).await;
@@ -10457,14 +10460,9 @@ async fn lsps2_service_prunes_closed_channel_state() {
 	assert_eq!(list_lsps2_peer_states().await, vec![client_node.node_id().to_string()]);
 
 	// The client may still be persisting the monitor updates for the claim it just made, and LDK
-	// won't begin a cooperative shutdown while one is in flight.
-	tokio::time::timeout(Duration::from_secs(common::INTEROP_TIMEOUT_SECS), async {
-		while client_node.close_channel(&client_user_channel_id, service_node.node_id()).is_err() {
-			tokio::time::sleep(Duration::from_millis(100)).await;
-		}
-	})
-	.await
-	.expect("the client should be able to close the channel");
+	// won't begin a cooperative shutdown while one is in flight. Blocknil (tests, #568): re-asked
+	// on that refusal (`ChannelCloseUnavailable`) only; any other error fails at once.
+	close_channel_reasking(&client_node, &client_user_channel_id, service_node.node_id()).await;
 	expect_event!(client_node, ChannelClosed);
 	expect_event!(service_node, ChannelClosed);
 

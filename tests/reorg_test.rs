@@ -9,6 +9,7 @@ use proptest::prelude::prop;
 use proptest::proptest;
 use serde_json::json;
 
+use crate::common::close_channel_reasking;
 use crate::common::{
 	expect_event, exponential_backoff_poll, generate_blocks, generate_blocks_and_wait,
 	invalidate_blocks, open_channel, pause_electrs, premine_and_distribute_funds,
@@ -277,7 +278,8 @@ proptest! {
 				if force_close {
 					node.force_close_channel(&user_channel_id, next_node.node_id(), None).unwrap();
 				} else {
-					node.close_channel(&user_channel_id, next_node.node_id()).unwrap();
+					// Blocknil (tests, #568): re-asked while `get_shutdown` refuses for now.
+					close_channel_reasking(node, user_channel_id, next_node.node_id()).await;
 				}
 
 				expect_event!(node, ChannelClosed);

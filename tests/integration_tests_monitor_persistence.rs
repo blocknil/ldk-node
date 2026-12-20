@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use bitcoin::Amount;
 use common::logging::{CollectingLogWriter, TestLogWriter};
+use common::close_channel_reasking;
 use common::{
 	expect_channel_ready_event, generate_blocks_and_wait, open_channel, open_channel_push_amt,
 	premine_and_distribute_funds, random_config, setup_bitcoind_and_electrsd, setup_node,
@@ -421,6 +422,81 @@ async fn a_close_refused_while_a_monitor_update_is_in_flight_changes_nothing() {
 	})
 	.await;
 	assert!(closed.is_ok(), "A's channel never closed");
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+/// Blocknil (tests, bitcoin-wallet #568): the tests' `close_channel_reasking` gets a cooperative
+/// close through a refusal for an update in flight, as `channel_full_cycle_0conf_0reserve` met
+/// one under load (A's close refused, the update completing ~150 ms later). A's update is held
+/// here and let go 1 s after the close is first asked, a refusal a single ask can't get past.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_close_reasked_through_a_monitor_update_in_flight_goes_through() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::Esplora(&electrsd);
+
+	let config_a = random_config();
+	let store = HoldingStore::new(&config_a.node_config.storage_dir_path);
+	let node_a = setup_node_with_store(&chain_source, config_a, store.clone());
+	let node_b = setup_node(&chain_source, random_config());
+
+	let address_a = node_a.onchain_payment().new_address().unwrap();
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![address_a],
+		Amount::from_sat(5_000_000),
+	)
+	.await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	open_channel_push_amt(&node_a, &node_b, 4_000_000, Some(1_500_000_000), false, &electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
+	wait_for_channel_ready_to_send(&node_b, &node_a, 2_000_000).await;
+
+	// B pays A; A's first monitor update of it is held after its write.
+	store.hold(HeldWrite::MonitorUpdateCommitted);
+	let _payment_id = send_payment(&node_b, &node_a, 1_000_000);
+	store.wait_until_held().await;
+	let channel = node_a.list_channels().pop().unwrap();
+	assert_eq!(
+		node_a.close_channel(&channel.user_channel_id, node_b.node_id()),
+		Err(NodeError::ChannelCloseUnavailable),
+		"the close is refused while the update is held"
+	);
+
+	let releaser = {
+		let store = store.clone();
+		tokio::spawn(async move {
+			tokio::time::sleep(Duration::from_secs(1)).await;
+			store.release();
+		})
+	};
+	close_channel_reasking(&node_a, &channel.user_channel_id, node_b.node_id()).await;
+	releaser.await.unwrap();
+
+	// The close completes on both sides. The payment's own outcome isn't asserted: if A's
+	// `shutdown` goes out before the HTLC is irrevocably committed, rust-lightning fails it back
+	// (`can_accept_incoming_htlc`, channel.rs:13269 at r10), else A claims it; a closing
+	// negotiation waits for either.
+	for node in [&node_a, &node_b] {
+		let closed = tokio::time::timeout(Duration::from_secs(60), async {
+			loop {
+				let event = node.next_event_async().await;
+				node.event_handled().unwrap();
+				if matches!(event, Event::ChannelClosed { .. }) {
+					break;
+				}
+			}
+		})
+		.await;
+		assert!(closed.is_ok(), "{}'s channel never closed", node.node_id());
+	}
 
 	node_a.stop().unwrap();
 	node_b.stop().unwrap();

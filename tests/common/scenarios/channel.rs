@@ -70,7 +70,8 @@ pub(crate) async fn cooperative_close<E: ElectrumApi>(
 	match initiator {
 		Side::Ldk => {
 			let ext_node_id = peer.get_node_id().await.unwrap();
-			node.close_channel(user_channel_id, ext_node_id).unwrap();
+			// Blocknil (tests, #568): re-asked while `get_shutdown` refuses for now.
+			super::super::close_channel_reasking(node, user_channel_id, ext_node_id).await;
 		},
 		Side::External => {
 			peer.close_channel(ext_channel_id).await.unwrap();

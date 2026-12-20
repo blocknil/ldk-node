@@ -19,6 +19,7 @@
 mod common;
 
 use bitcoin::Amount;
+use common::close_channel_reasking;
 use common::{
 	expect_channel_ready_event, expect_event, generate_blocks_and_wait, open_channel,
 	premine_and_distribute_funds, random_config, setup_bitcoind_and_electrsd, setup_node,
@@ -68,7 +69,8 @@ async fn close_to_a_committed_script_is_refused() {
 	assert!(after.is_usable);
 	assert_eq!(after.channel_shutdown_state, Some(ChannelShutdownState::NotShuttingDown));
 
-	node_a.close_channel(&channel.user_channel_id, node_b.node_id()).unwrap();
+	// Blocknil (tests, #568): re-asked while `get_shutdown` refuses for now.
+	close_channel_reasking(&node_a, &channel.user_channel_id, node_b.node_id()).await;
 	expect_event!(node_a, ChannelClosed);
 	expect_event!(node_b, ChannelClosed);
 
