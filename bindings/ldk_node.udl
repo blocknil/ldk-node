@@ -225,6 +225,8 @@ enum NodeError {
 	"QuiescenceUnsupported",
 	"QuiescenceFailed",
 	"NotClaimOnly",
+	"ChannelCloseUnavailable",
+	"ChannelCloseScriptRefused",
 };
 
 typedef dictionary NodeStatus;

@@ -169,6 +169,18 @@ pub enum Error {
 	/// Blocknil patch (bLIP-36 1/2): only a claim-only node takes its funding estimate from the
 	/// application (`Node::set_channel_funding_fee_rate`).
 	NotClaimOnly,
+	/// Blocknil patch (#568): a cooperative close was refused with LDK's
+	/// `APIError::ChannelUnavailable`. Mostly a refusal for now: a `ChannelMonitor` update is in
+	/// flight (LDK won't start a shutdown then; with deferred, asynchronous monitor writes that is
+	/// a moment after every payment), the shutdown script couldn't be had yet (the wallet's address
+	/// pool is being refilled), or the peer is disconnected. It also covers a channel or peer that
+	/// is gone and a close the peer has already started, which don't clear by themselves: a caller
+	/// that tries again must check for those itself. Nothing was changed on the channel.
+	ChannelCloseUnavailable,
+	/// Blocknil patch (#568): [`crate::Node::close_channel_to`] can't close to the given script:
+	/// the channel committed to its close script when it opened, or the peer doesn't accept the
+	/// script. [`crate::Node::close_channel`] still closes it, to this node's wallet.
+	ChannelCloseScriptRefused,
 }
 
 impl fmt::Display for Error {
@@ -289,6 +301,12 @@ impl fmt::Display for Error {
 			Self::QuiescenceFailed => write!(f, "Failed to propose quiescence."),
 			Self::NotClaimOnly => {
 				write!(f, "Only a claim-only node takes its funding estimate from the application.")
+			},
+			Self::ChannelCloseUnavailable => {
+				write!(f, "The channel can't be closed right now; try again shortly.")
+			},
+			Self::ChannelCloseScriptRefused => {
+				write!(f, "The channel can't close to that script.")
 			},
 		}
 	}
