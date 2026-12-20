@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use bitcoin::hashes::Hash;
 use bitcoin::{Amount, OutPoint, Txid};
+use common::close_channel_reasking;
 use common::{
 	expect_channel_ready_event, expect_event, expect_payment_received_event,
 	expect_payment_successful_event, generate_blocks_and_wait, open_channel_push_amt,
@@ -262,7 +263,8 @@ async fn the_monitor_keeps_and_rebroadcasts_a_closing_tx_the_network_never_took(
 	drop_closing_broadcasts(&[&config_a, &config_b]);
 
 	let user_channel_id = node_a.list_channels()[0].user_channel_id;
-	node_a.close_channel(&user_channel_id, node_b.node_id()).unwrap();
+	// Blocknil (tests, #568): re-asked while `get_shutdown` refuses for now.
+	close_channel_reasking(&node_a, &user_channel_id, node_b.node_id()).await;
 	expect_event!(node_a, ChannelClosed);
 	expect_event!(node_b, ChannelClosed);
 
@@ -325,7 +327,8 @@ async fn a_closing_tx_is_bumped_through_the_bump_handler_from_our_own_output() {
 	assert_eq!(node_a.cpfp_cooperative_closing_tx(&channel_id, 2_500, 0), Ok(CpfpOutcome::NothingToBump));
 
 	let user_channel_id = node_a.list_channels()[0].user_channel_id;
-	node_a.close_channel(&user_channel_id, node_b.node_id()).unwrap();
+	// Blocknil (tests, #568): re-asked while `get_shutdown` refuses for now.
+	close_channel_reasking(&node_a, &user_channel_id, node_b.node_id()).await;
 	expect_event!(node_a, ChannelClosed);
 	expect_event!(node_b, ChannelClosed);
 	let closing = held_after_close(&node_a).await.tx;
@@ -383,7 +386,8 @@ async fn a_package_bitcoind_refuses_goes_out_one_by_one() {
 		pair_with_channel(&chain_source, &bitcoind, &electrsd).await;
 
 	let user_channel_id = node_a.list_channels()[0].user_channel_id;
-	node_a.close_channel(&user_channel_id, node_b.node_id()).unwrap();
+	// Blocknil (tests, #568): re-asked while `get_shutdown` refuses for now.
+	close_channel_reasking(&node_a, &user_channel_id, node_b.node_id()).await;
 	expect_event!(node_a, ChannelClosed);
 	expect_event!(node_b, ChannelClosed);
 	let closing = held_after_close(&node_a).await.tx;
@@ -442,7 +446,8 @@ async fn the_last_resort_fires_only_the_expected_commitment_once() {
 
 	drop_closing_broadcasts(&[&config_a, &config_b]);
 	let user_channel_id = node_a.list_channels()[0].user_channel_id;
-	node_a.close_channel(&user_channel_id, node_b.node_id()).unwrap();
+	// Blocknil (tests, #568): re-asked while `get_shutdown` refuses for now.
+	close_channel_reasking(&node_a, &user_channel_id, node_b.node_id()).await;
 	expect_event!(node_a, ChannelClosed);
 	expect_event!(node_b, ChannelClosed);
 	let facts = locked_facts(&node_a, &channel_id).await;
@@ -519,7 +524,8 @@ async fn the_last_resort_fires_again_after_a_restart_before_the_monitor_persiste
 		pair_with_channel(&chain_source, &bitcoind, &electrsd).await;
 	drop_closing_broadcasts(&[&config_a, &config_b]);
 	let user_channel_id = node_a.list_channels()[0].user_channel_id;
-	node_a.close_channel(&user_channel_id, node_b.node_id()).unwrap();
+	// Blocknil (tests, #568): re-asked while `get_shutdown` refuses for now.
+	close_channel_reasking(&node_a, &user_channel_id, node_b.node_id()).await;
 	expect_event!(node_a, ChannelClosed);
 	expect_event!(node_b, ChannelClosed);
 	node_b.stop().unwrap();
@@ -597,7 +603,8 @@ async fn a_fired_commitments_bump_after_a_restart_takes_nothing_from_the_wallet(
 	let open_commitment = node_a.cooperative_close_commitment(&channel_id).unwrap().commitment_txid;
 	assert!(!node_a.last_resort_bump_is_budgeted(&channel_id, &open_commitment));
 	let user_channel_id = node_a.list_channels()[0].user_channel_id;
-	node_a.close_channel(&user_channel_id, node_b.node_id()).unwrap();
+	// Blocknil (tests, #568): re-asked while `get_shutdown` refuses for now.
+	close_channel_reasking(&node_a, &user_channel_id, node_b.node_id()).await;
 	expect_event!(node_a, ChannelClosed);
 	expect_event!(node_b, ChannelClosed);
 	let facts = locked_facts(&node_a, &channel_id).await;
@@ -725,7 +732,8 @@ async fn a_closing_tx_mined_after_the_fire_ends_the_claim_and_restores_the_walle
 		pair_with_channel(&chain_source, &bitcoind, &electrsd).await;
 	drop_closing_broadcasts(&[&config_a, &config_b]);
 	let user_channel_id = node_a.list_channels()[0].user_channel_id;
-	node_a.close_channel(&user_channel_id, node_b.node_id()).unwrap();
+	// Blocknil (tests, #568): re-asked while `get_shutdown` refuses for now.
+	close_channel_reasking(&node_a, &user_channel_id, node_b.node_id()).await;
 	expect_event!(node_a, ChannelClosed);
 	expect_event!(node_b, ChannelClosed);
 	let closing = held_after_close(&node_a).await.tx;

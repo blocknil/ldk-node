@@ -1263,6 +1263,57 @@ pub(crate) async fn wait_for_channel_ready_to_send(
 	);
 }
 
+/// How long [`close_channel_reasking`] keeps asking, and how often.
+pub(crate) const CLOSE_REASK_FOR: Duration = Duration::from_secs(10);
+pub(crate) const CLOSE_REASK_EVERY: Duration = Duration::from_millis(250);
+
+/// Blocknil (tests, bitcoin-wallet #568): a cooperative close of `node`'s channel, asked again
+/// while it is refused for now, as the wallet's `close_retrying` does.
+///
+/// rust-lightning refuses to begin a shutdown while a `ChannelMonitor` update is in flight or the
+/// peer is disconnected (`Channel::get_shutdown`, channel.rs:17479-17484 at r10 `dd1b300bb`), and
+/// ldk-node gives that refusal as `ChannelCloseUnavailable` (#194). A test that closes right after
+/// a payment, a reconnect or a splice can hit it whenever persistence runs late (under load, the
+/// update completed ~150 ms after `channel_full_cycle_0conf_0reserve`'s close was refused).
+///
+/// Re-asks on `ChannelCloseUnavailable` only, every [`CLOSE_REASK_EVERY`] for at most
+/// [`CLOSE_REASK_FOR`]; any other error fails at once. A refused close changes nothing, and the
+/// loop stops at the first `Ok`, so it never sends a second `shutdown` ("Shutdown already in
+/// progress" is `ChannelClosingFailed`, never re-asked). A shutdown the peer started is
+/// `ChannelCloseUnavailable` too: re-asking it changes nothing, and it fails after the bound.
+pub(crate) async fn close_channel_reasking(
+	node: &Node, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey,
+) {
+	reask_close("close_channel", || node.close_channel(user_channel_id, counterparty_node_id))
+		.await
+}
+
+/// [`close_channel_reasking`] for `close_channel_to`: our side paid to `script`.
+pub(crate) async fn close_channel_to_reasking(
+	node: &Node, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey,
+	script: ScriptBuf,
+) {
+	reask_close("close_channel_to", || {
+		node.close_channel_to(user_channel_id, counterparty_node_id, script.clone())
+	})
+	.await
+}
+
+async fn reask_close(what: &str, mut close: impl FnMut() -> Result<(), NodeError>) {
+	let deadline = tokio::time::Instant::now() + CLOSE_REASK_FOR;
+	loop {
+		match close() {
+			Ok(()) => return,
+			Err(NodeError::ChannelCloseUnavailable) if tokio::time::Instant::now() < deadline => {
+				tokio::time::sleep(CLOSE_REASK_EVERY).await
+			},
+			Err(e) => panic!(
+				"{what} refused: {e:?} (ChannelCloseUnavailable re-asked for {CLOSE_REASK_FOR:?})"
+			),
+		}
+	}
+}
+
 pub(crate) async fn exponential_backoff_poll<T, F>(poll: F) -> T
 where
 	F: FnMut() -> Option<T>,
@@ -2073,11 +2124,16 @@ pub(crate) async fn do_channel_full_cycle<E: ElectrumApi>(
 	}
 
 	println!("\nB close_channel (force: {})", force_close);
-	tokio::time::sleep(Duration::from_secs(1)).await;
 	if force_close {
+		// Upstream's wait, where it was before its deferred-writes change (b088b35c) put it ahead
+		// of the cooperative close too, to cover the refusal re-asked below.
+		tokio::time::sleep(Duration::from_secs(1)).await;
 		node_a.force_close_channel(&user_channel_id_a, node_b.node_id(), None).unwrap();
 	} else {
-		node_a.close_channel(&user_channel_id_a, node_b.node_id()).unwrap();
+		// Blocknil (tests, #568): re-asked while rust-lightning's `get_shutdown` refuses for an
+		// update still in flight from the payments above, in place of the fixed 1 s wait that
+		// load outran (the update completed ~150 ms after the refusal).
+		close_channel_reasking(&node_a, &user_channel_id_a, node_b.node_id()).await;
 		// The cooperative shutdown may complete before we get to check, but if the channel
 		// is still visible it must already be in a shutdown state.
 		if let Some(channel) =
