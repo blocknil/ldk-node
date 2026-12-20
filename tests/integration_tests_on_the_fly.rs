@@ -2323,12 +2323,32 @@ async fn without_a_policy_the_wallet_refuses_the_offers_and_asks_nothing() {
 /// closed-app run, which stops soon after a refusal with nothing more asked, stopped before
 /// the payment it wanted was asked about (bitcoin-wallet I8, regtest
 /// `blip36_a_background_run_refusing_one_payment_still_receives_the_one_it_bought`).
+///
+/// The provider sells and recommends feerates, and the hold is let go only once the wallet has
+/// its recommendation, so each round reaches the policy (bitcoin-wallet#565). With no
+/// recommendation (bLIP-34 4/4), each round is instead refused at the first tick after its own
+/// `RECOMMENDATION_WAIT`, counted from its own hand-in, so a tick falling between the two rounds'
+/// marks made the second wait one tick: the test then timed the tick, not the freed provider.
+/// That refusal has its own test, `a_wallet_without_a_recommendation_is_refused_at_the_bound_not_before`.
+///
+/// Nothing but #174's re-ask may ask the second round early (review of 53e1b78a, F1): a wake
+/// (`ask_when_woken`) between ticks would ask it too. So, while the rounds are timed, the provider
+/// sends no new recommendation (`blip36_test_quiet_recommendations`) and keeps the payer away
+/// (`blip36_test_block_peer`): a refused payment's failure doesn't reach the payer, whose retry
+/// would otherwise be handed in, wake the task and race the second round for the provider.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 // Ignored until bitcoin-wallet#565: 2 of 12 ldk-otf runs (12-17, 12-18) saw the second round wait one
 // tick (~5 s) after the first was refused, depending on where the tick falls (#565 diagnosis).
 #[ignore = "bitcoin-wallet#565: the next round sometimes waits a tick, flaky in the fork gate; re-enable when fixed"]
 async fn a_refused_round_lets_the_next_one_ask_at_once() {
-	let s = setup_wallet(false, Duration::from_secs(600)).await;
+	let logs = Arc::new(CollectingLogWriter::new());
+	let s = setup_rate(true, true, false, Some(Arc::clone(&logs)), None, Some(sale_rate())).await;
+	s.customer.set_fee_provider(Some(s.provider.node_id()));
+	s.customer.blip36_test_set_offer_deadline(Duration::from_secs(600));
+	s.customer.blip36_test_hold_asks(true);
+	until("the provider's recommendation", || !recommendations_received(&s.customer).is_empty())
+		.await;
+	s.provider.blip36_test_quiet_recommendations(true);
 	let first = s.pay(150_000_000);
 	let second = s.pay(160_000_000);
 	until("both payments gathered complete", || {
@@ -2337,6 +2357,7 @@ async fn a_refused_round_lets_the_next_one_ask_at_once() {
 	})
 	.await;
 	assert!(refusals_received(&s).is_empty(), "nothing asked while held");
+	s.provider.blip36_test_block_peer(s.payer.node_id(), true);
 	// The payments refused so far, by the hash of the offer each refusal names.
 	let refused = |s: &Setup| -> Vec<[u8; 32]> {
 		let offers = s.offers_received();
@@ -2357,6 +2378,18 @@ async fn a_refused_round_lets_the_next_one_ask_at_once() {
 		"the second round waited {:?}, a tick, after the first was refused",
 		one_refused.elapsed()
 	);
+	// Each by the policy (none set), not for want of a recommendation (review of 53e1b78a, F2,
+	// F3). The log line names the payment hash.
+	for hash in [first, second] {
+		let hash_hex: String = hash.0.iter().map(|b| format!("{b:02x}")).collect();
+		let said_no = format!("The policy said no to asking for room for {hash_hex}");
+		assert!(logs.count(&said_no) >= 1, "{hash_hex}: {:#?}", logs.lines());
+	}
+	assert_eq!(s.customer.on_the_fly_refused_without_feerates(), 0);
+	assert_eq!(logs.count("no feerate recommended by our provider"), 0, "{:#?}", logs.lines());
+	// The payer back, so the refusals reach it.
+	s.provider.blip36_test_block_peer(s.payer.node_id(), false);
+	reconnect(&s.provider, &[&s.payer]).await;
 	// Either may be refused first (the rounds are in a map): wait for both failures in any order.
 	let mut failed = Vec::new();
 	while failed.len() < 2 {
