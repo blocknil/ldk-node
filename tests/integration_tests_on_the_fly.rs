@@ -2330,6 +2330,12 @@ async fn without_a_policy_the_wallet_refuses_the_offers_and_asks_nothing() {
 /// `RECOMMENDATION_WAIT`, counted from its own hand-in, so a tick falling between the two rounds'
 /// marks made the second wait one tick: the test then timed the tick, not the freed provider.
 /// That refusal has its own test, `a_wallet_without_a_recommendation_is_refused_at_the_bound_not_before`.
+///
+/// Nothing but #174's re-ask may ask the second round early (review of 53e1b78a, F1): a wake
+/// (`ask_when_woken`) between ticks would ask it too. So, while the rounds are timed, the provider
+/// sends no new recommendation (`blip36_test_quiet_recommendations`) and keeps the payer away
+/// (`blip36_test_block_peer`): a refused payment's failure doesn't reach the payer, whose retry
+/// would otherwise be handed in, wake the task and race the second round for the provider.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_round_lets_the_next_one_ask_at_once() {
 	let logs = Arc::new(CollectingLogWriter::new());
@@ -2339,6 +2345,7 @@ async fn a_refused_round_lets_the_next_one_ask_at_once() {
 	s.customer.blip36_test_hold_asks(true);
 	until("the provider's recommendation", || !recommendations_received(&s.customer).is_empty())
 		.await;
+	s.provider.blip36_test_quiet_recommendations(true);
 	let first = s.pay(150_000_000);
 	let second = s.pay(160_000_000);
 	until("both payments gathered complete", || {
@@ -2347,6 +2354,7 @@ async fn a_refused_round_lets_the_next_one_ask_at_once() {
 	})
 	.await;
 	assert!(refusals_received(&s).is_empty(), "nothing asked while held");
+	s.provider.blip36_test_block_peer(s.payer.node_id(), true);
 	// The payments refused so far, by the hash of the offer each refusal names.
 	let refused = |s: &Setup| -> Vec<[u8; 32]> {
 		let offers = s.offers_received();
@@ -2367,11 +2375,18 @@ async fn a_refused_round_lets_the_next_one_ask_at_once() {
 		"the second round waited {:?}, a tick, after the first was refused",
 		one_refused.elapsed()
 	);
-	// Both by the policy (none set), not for want of a recommendation.
-	let said_no = "The policy said no to asking for room for";
-	// At least: the payer may retry a refused payment, and its next round is refused the same way.
-	assert!(logs.count(said_no) >= 2, "{:#?}", logs.lines());
+	// Each by the policy (none set), not for want of a recommendation (review of 53e1b78a, F2,
+	// F3). The log line names the payment hash.
+	for hash in [first, second] {
+		let hash_hex: String = hash.0.iter().map(|b| format!("{b:02x}")).collect();
+		let said_no = format!("The policy said no to asking for room for {hash_hex}");
+		assert!(logs.count(&said_no) >= 1, "{hash_hex}: {:#?}", logs.lines());
+	}
+	assert_eq!(s.customer.on_the_fly_refused_without_feerates(), 0);
 	assert_eq!(logs.count("no feerate recommended by our provider"), 0, "{:#?}", logs.lines());
+	// The payer back, so the refusals reach it.
+	s.provider.blip36_test_block_peer(s.payer.node_id(), false);
+	reconnect(&s.provider, &[&s.payer]).await;
 	// Either may be refused first (the rounds are in a map): wait for both failures in any order.
 	let mut failed = Vec::new();
 	while failed.len() < 2 {
