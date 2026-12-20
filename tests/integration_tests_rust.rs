@@ -20,6 +20,8 @@ use bitcoin::hashes::sha256::Hash as Sha256Hash;
 use bitcoin::hashes::Hash;
 use bitcoin::hex::DisplayHex;
 use bitcoin::{Address, Amount, FeeRate, ScriptBuf, Transaction, Txid};
+#[cfg(feature = "chain-electrum")]
+use common::electrum_309::{is_309, sync_wallets_309, ElectrumAnswerWatch, Seen};
 use common::logging::{
 	init_log_logger, validate_log_entry, CollectingLogWriter, MarkerLogWriter, MultiNodeLogger,
 	TestLogWriter,
@@ -1410,24 +1412,27 @@ impl SpikingElectrumProxy {
 	worker_threads = 1,
 	crate = "crate::common::no_wait_runtime"
 )]
-// Ignored until bitcoin-wallet#309 (electrum-client's lost wake-up) is fixed: it flakes on it.
-#[ignore = "bitcoin-wallet#309: electrum-client lost wake-up, flaky; re-enable when fixed"]
 async fn a_sweep_on_electrum_pays_the_mempool_rate_when_cores_estimate_has_spiked() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	// 50 sat/vB for 12 blocks, `OutputSpendingFee`'s target (and `ChannelFunding`'s; the anchor
 	// channel's own targets keep the server's answer, so the peers agree on its commitment fee).
 	let proxy = SpikingElectrumProxy::start(electrsd.electrum_url.clone(), 12, 0.0005);
+	// Fix (tests, bitcoin-wallet#309, route 2): each node reaches Electrum through a watch, and
+	// its syncs go through `sync_wallets_309`, so a sync that electrum-client's lost wake-up
+	// (#309) times out is synced once more instead of failing the test. Nothing else changes.
+	let watch_a = ElectrumAnswerWatch::start(proxy.url.trim_start_matches("tcp://"));
+	let watch_b = ElectrumAnswerWatch::start(&electrsd.electrum_url);
 
 	let config_a = random_config();
 	setup_builder!(builder_a, config_a.node_config);
 	let mut sync_config = ldk_node::config::ElectrumSyncConfig::default();
 	sync_config.background_sync_config = None;
-	builder_a.set_chain_source_electrum(proxy.url.clone(), Some(sync_config));
+	builder_a.set_chain_source_electrum(format!("tcp://{}", watch_a.address), Some(sync_config));
 	builder_a.set_log_facade_logger();
 	let store_a = TestSyncStore::new(config_a.node_config.storage_dir_path.clone().into());
 	let node_a = builder_a.build_with_store(config_a.node_entropy.into(), store_a).unwrap();
 	node_a.start().unwrap();
-	let node_b = setup_node(&TestChainSource::Electrum(&electrsd), random_config());
+	let node_b = setup_node(&TestChainSource::ElectrumWatched(&watch_b), random_config());
 
 	let address_a = node_a.onchain_payment().new_address().unwrap();
 	premine_and_distribute_funds(
@@ -1437,12 +1442,12 @@ async fn a_sweep_on_electrum_pays_the_mempool_rate_when_cores_estimate_has_spike
 		Amount::from_sat(5_000_000),
 	)
 	.await;
-	node_a.sync_wallets().unwrap();
+	sync_wallets_309(&node_a, Some(&watch_a)).unwrap();
 
 	let funding_txo = open_channel(&node_a, &node_b, 4_000_000, false, &electrsd).await;
 	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
-	node_a.sync_wallets().unwrap();
-	node_b.sync_wallets().unwrap();
+	sync_wallets_309(&node_a, Some(&watch_a)).unwrap();
+	sync_wallets_309(&node_b, Some(&watch_b)).unwrap();
 	expect_channel_ready_event!(node_a, node_b.node_id());
 	expect_channel_ready_event!(node_b, node_a.node_id());
 
@@ -1453,7 +1458,7 @@ async fn a_sweep_on_electrum_pays_the_mempool_rate_when_cores_estimate_has_spike
 	expect_event!(node_b, ChannelClosed);
 	wait_for_outpoint_spend(&electrsd.client, funding_txo).await;
 	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
-	node_a.sync_wallets().unwrap();
+	sync_wallets_309(&node_a, Some(&watch_a)).unwrap();
 	if let Some(ldk_node::LightningBalance::ClaimableAwaitingConfirmations {
 		confirmation_height,
 		..
@@ -1461,18 +1466,18 @@ async fn a_sweep_on_electrum_pays_the_mempool_rate_when_cores_estimate_has_spike
 	{
 		let blocks_to_go = confirmation_height - node_a.status().current_best_block.height;
 		generate_blocks_and_wait(&bitcoind.client, &electrsd.client, blocks_to_go as usize).await;
-		node_a.sync_wallets().unwrap();
+		sync_wallets_309(&node_a, Some(&watch_a)).unwrap();
 	}
 	for _ in 0..6 {
 		if node_a.list_balances().lightning_balances.is_empty() {
 			break;
 		}
 		generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
-		node_a.sync_wallets().unwrap();
+		sync_wallets_309(&node_a, Some(&watch_a)).unwrap();
 	}
 	let mut sweep_txid = None;
 	for _ in 0..20 {
-		node_a.sync_wallets().unwrap();
+		sync_wallets_309(&node_a, Some(&watch_a)).unwrap();
 		match node_a.list_balances().pending_balances_from_channel_closures.first() {
 			Some(ldk_node::PendingSweepBalance::BroadcastAwaitingConfirmation {
 				latest_spending_txid,
@@ -1511,6 +1516,123 @@ async fn a_sweep_on_electrum_pays_the_mempool_rate_when_cores_estimate_has_spike
 
 	node_a.stop().unwrap();
 	node_b.stop().unwrap();
+}
+
+/// A node on Electrum through `watch`, started, with background sync off, as the #309 proof tests
+/// below need: the socket's read timeout (`per_request_timeout_secs`) is 60 s, well past the fee
+/// estimates' 10 s, so a fee update kept from its answer always ends on the 10 s timeout, never on
+/// a read error and a reconnect.
+#[cfg(feature = "chain-electrum")]
+fn electrum_309_proof_node(watch: &ElectrumAnswerWatch) -> Node {
+	let config = random_config();
+	setup_builder!(builder, config.node_config);
+	let mut sync_config = ldk_node::config::ElectrumSyncConfig::default();
+	sync_config.background_sync_config = None;
+	sync_config.timeouts_config.per_request_timeout_secs = 60;
+	builder.set_chain_source_electrum(format!("tcp://{}", watch.address), Some(sync_config));
+	let store = TestSyncStore::new(config.node_config.storage_dir_path.clone().into());
+	let node = builder.build_with_store(config.node_entropy.into(), store).unwrap();
+	node.start().unwrap();
+	node
+}
+
+/// bitcoin-wallet#309, route 2 (tests/common/electrum_309.rs): a sync whose answer the server gave
+/// at once but the node read only after its call timed out fails on its own, and
+/// `sync_wallets_309` syncs it once more, which succeeds. The watch holds one fee estimate's
+/// answer back for 12 s, past the fee update's 10 s, as electrum-client's lost wake-up leaves one
+/// unread until the next call. `sync_wallets_309` waits for that late answer to be in before the
+/// second sync (see `delay_next_answer_to`), which so has its full 10 s. This proves the detection
+/// and the single retry, not #309 inside the client (see the module doc).
+#[cfg(feature = "chain-electrum")]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
+async fn electrum_309_a_sync_whose_answer_was_lost_is_synced_once_more() {
+	let (_bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let watch = ElectrumAnswerWatch::start(&electrsd.electrum_url);
+	let node = electrum_309_proof_node(&watch);
+	node.sync_wallets().unwrap();
+
+	// Without the containment: the sync fails, though the server answered everything promptly.
+	const LATE: Duration = Duration::from_secs(12);
+	watch.open_window();
+	watch.delay_next_answer_to("blockchain.estimatefee", LATE);
+	assert_eq!(node.sync_wallets(), Err(NodeError::FeerateEstimationUpdateTimeout));
+	let seen = watch.seen();
+	assert!(is_309(&NodeError::FeerateEstimationUpdateTimeout, &seen), "{seen:?}");
+
+	// With it: the same failure is synced once more, and that sync succeeds.
+	watch.delay_next_answer_to("blockchain.estimatefee", LATE);
+	sync_wallets_309(&node, Some(&watch)).unwrap();
+
+	node.stop().unwrap();
+}
+
+/// bitcoin-wallet#309, route 2: a sync that times out because the server never answered is not
+/// #309, and `sync_wallets_309` fails it as before, without syncing again.
+#[cfg(feature = "chain-electrum")]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
+async fn electrum_309_a_sync_the_server_never_answered_still_fails() {
+	let (_bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let watch = ElectrumAnswerWatch::start(&electrsd.electrum_url);
+	let node = electrum_309_proof_node(&watch);
+	node.sync_wallets().unwrap();
+
+	watch.silence_next_request_to("blockchain.estimatefee");
+	let started = std::time::Instant::now();
+	assert_eq!(
+		sync_wallets_309(&node, Some(&watch)),
+		Err(NodeError::FeerateEstimationUpdateTimeout)
+	);
+	assert_eq!(watch.seen().unanswered, 1);
+	// No second sync: it would have taken the fee update's 10 s again (its requests can't go out
+	// while the client's reader waits, with the socket's lock, for the answer that never comes).
+	let took = started.elapsed();
+	assert!(took < Duration::from_secs(19), "{took:?}: synced again");
+
+	node.stop().unwrap();
+}
+
+/// bitcoin-wallet#309, route 2: the signature needs an Electrum call timeout, at least one answer,
+/// every line followed, nothing unanswered, every answer prompt, and the node quiet before the
+/// timeout. No node.
+#[cfg(feature = "chain-electrum")]
+#[test]
+fn electrum_309_the_signature_is_narrow() {
+	let prompt = Seen {
+		unanswered: 0,
+		slowest_answer: Duration::from_millis(30),
+		answered: 9,
+		quiet_for: Duration::from_secs(9),
+		unrecognised: 0,
+	};
+	for timeout in [
+		NodeError::FeerateEstimationUpdateTimeout,
+		NodeError::TxSyncTimeout,
+		NodeError::WalletOperationTimeout,
+	] {
+		assert!(is_309(&timeout, &prompt));
+		assert!(!is_309(&timeout, &Seen { unanswered: 1, ..prompt }));
+		assert!(!is_309(&timeout, &Seen { slowest_answer: Duration::from_secs(5), ..prompt }));
+		// Nothing sent: a stall before the wire, not a lost answer.
+		assert!(!is_309(&timeout, &Seen { answered: 0, ..prompt }));
+		// Still sending until the timeout: a busy or looping sync.
+		assert!(!is_309(&timeout, &Seen { quiet_for: Duration::from_millis(20), ..prompt }));
+		assert!(!is_309(&timeout, &Seen { quiet_for: Duration::from_millis(1999), ..prompt }));
+		assert!(is_309(&timeout, &Seen { quiet_for: Duration::from_secs(2), ..prompt }));
+		// A line the watch could not follow (a batch array): its answer is not tracked.
+		assert!(!is_309(&timeout, &Seen { unrecognised: 1, ..prompt }));
+	}
+	assert!(!is_309(&NodeError::FeerateEstimationUpdateFailed, &prompt));
+	assert!(!is_309(&NodeError::TxSyncFailed, &prompt));
+	assert!(!is_309(&NodeError::WalletOperationFailed, &prompt));
+	assert!(!is_309(&NodeError::ConnectionFailed, &prompt));
 }
 
 #[tokio::test(

@@ -10,6 +10,8 @@ use proptest::proptest;
 use serde_json::json;
 
 use crate::common::close_channel_reasking;
+use crate::common::electrum_309::{sync_wallets_309, ElectrumAnswerWatch};
+use crate::common::{electrum_watch, watched_electrum};
 use crate::common::{
 	distribute_funds_unconfirmed, expect_event, exponential_backoff_poll, generate_blocks,
 	generate_blocks_and_wait, invalidate_blocks, open_channel, pause_electrs, poll_for_at_most,
@@ -404,13 +406,13 @@ async fn a_poll_that_never_answers_fails_after_its_bound() {
 }
 
 async fn wait_for_pending_sweep_balance<F>(
-	node: &ldk_node::Node, mut matches_balance: F,
+	node: &ldk_node::Node, watch: Option<&ElectrumAnswerWatch>, mut matches_balance: F,
 ) -> PendingSweepBalance
 where
 	F: FnMut(&PendingSweepBalance) -> bool,
 {
 	exponential_backoff_poll(|| {
-		node.sync_wallets().unwrap();
+		sync_wallets_309(node, watch).unwrap();
 		node.list_balances()
 			.pending_balances_from_channel_closures
 			.into_iter()
@@ -422,8 +424,6 @@ where
 proptest! {
 	#![proptest_config(proptest::test_runner::Config::with_cases(5))]
 	#[test]
-	// Ignored until bitcoin-wallet#309 (electrum-client's lost wake-up) is fixed: it flakes on it.
-	#[ignore = "bitcoin-wallet#309: electrum-client lost wake-up, flaky; re-enable when fixed"]
 	fn reorg_test(reorg_depth in 1..=6usize, force_close in prop::bool::ANY) {
 		// Fix (tests, blocknil/bitcoin-wallet#309): its nodes may sync over Electrum
 		// (`random_chain_source`), so the runtime is one that doesn't wait forever on a thread
@@ -435,9 +435,22 @@ proptest! {
 		rt.block_on(async {
 			let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 
-			let chain_source_a = random_chain_source(&bitcoind, &electrsd);
-			let chain_source_b = random_chain_source(&bitcoind, &electrsd);
-			let chain_source_c = random_chain_source(&bitcoind, &electrsd);
+			// Fix (tests, blocknil/bitcoin-wallet#309, route 2): a node that picks Electrum reaches
+			// it through a watch, and its syncs go through `sync_wallets_309`, so a sync that
+			// electrum-client's lost wake-up (#309) times out is synced once more instead of
+			// failing the test (common/electrum_309.rs). Nothing else changes.
+			let watches = [(); 3].map(|()| ElectrumAnswerWatch::start(&electrsd.electrum_url));
+			let chain_source_a =
+				watched_electrum(random_chain_source(&bitcoind, &electrsd), &watches[0]);
+			let chain_source_b =
+				watched_electrum(random_chain_source(&bitcoind, &electrsd), &watches[1]);
+			let chain_source_c =
+				watched_electrum(random_chain_source(&bitcoind, &electrsd), &watches[2]);
+			let node_watches = [
+				electrum_watch(&chain_source_a),
+				electrum_watch(&chain_source_b),
+				electrum_watch(&chain_source_c),
+			];
 
 			macro_rules! config_node {
 				($chain_source: expr) => {{
@@ -475,8 +488,8 @@ proptest! {
 
 			macro_rules! sync_wallets {
 				() => {
-					for node in &nodes {
-						node.sync_wallets().unwrap();
+					for (node, watch) in nodes.iter().zip(node_watches) {
+						sync_wallets_309(node, watch).unwrap();
 					}
 				};
 			}
@@ -614,7 +627,11 @@ proptest! {
 				// claimable outputs together, wait for every sweep to be broadcast, then mine
 				// until each is confirmed (`AwaitingThresholdConfirmations`).
 				for (node, _) in &claimable_nodes {
-					wait_for_pending_sweep_balance(node, |balance| {
+					let watch = nodes
+						.iter()
+						.position(|n| n.node_id() == node.node_id())
+						.and_then(|i| node_watches[i]);
+					wait_for_pending_sweep_balance(node, watch, |balance| {
 						matches!(
 							balance,
 							PendingSweepBalance::BroadcastAwaitingConfirmation { .. }

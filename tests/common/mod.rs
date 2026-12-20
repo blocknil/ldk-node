@@ -8,6 +8,7 @@
 #![cfg(any(test, cln_test, lnd_test, eclair_test, vss_test))]
 #![allow(dead_code)]
 
+pub(crate) mod electrum_309;
 pub(crate) mod external_node;
 pub(crate) mod logging;
 pub(crate) mod no_wait_runtime;
@@ -469,6 +470,46 @@ pub(crate) fn random_chain_source<'a>(
 	}
 }
 
+/// Fix (tests, blocknil/bitcoin-wallet#309, route 2): `chain_source`, with Electrum reached through
+/// `watch`, so `electrum_309::sync_wallets_309` can tell #309 from a server that didn't answer.
+/// Other sources are returned as they are.
+#[cfg(feature = "chain-electrum")]
+pub(crate) fn watched_electrum<'a>(
+	chain_source: TestChainSource<'a>, watch: &'a electrum_309::ElectrumAnswerWatch,
+) -> TestChainSource<'a> {
+	match chain_source {
+		TestChainSource::Electrum(_) => TestChainSource::ElectrumWatched(watch),
+		other => other,
+	}
+}
+
+/// Without Electrum, `chain_source` as it is.
+#[cfg(not(feature = "chain-electrum"))]
+pub(crate) fn watched_electrum<'a>(
+	chain_source: TestChainSource<'a>, _watch: &'a electrum_309::ElectrumAnswerWatch,
+) -> TestChainSource<'a> {
+	chain_source
+}
+
+/// The #309 answer watch `chain_source` reaches Electrum through, if it does (`watched_electrum`).
+#[cfg(feature = "chain-electrum")]
+pub(crate) fn electrum_watch<'a>(
+	chain_source: &TestChainSource<'a>,
+) -> Option<&'a electrum_309::ElectrumAnswerWatch> {
+	match chain_source {
+		TestChainSource::ElectrumWatched(watch) => Some(*watch),
+		_ => None,
+	}
+}
+
+/// Without Electrum, no source reaches it.
+#[cfg(not(feature = "chain-electrum"))]
+pub(crate) fn electrum_watch<'a>(
+	_chain_source: &TestChainSource<'a>,
+) -> Option<&'a electrum_309::ElectrumAnswerWatch> {
+	None
+}
+
 pub(crate) fn random_storage_path() -> PathBuf {
 	let mut temp_path = std::env::temp_dir();
 	let mut rng = rng();
@@ -715,6 +756,9 @@ pub(crate) enum TestChainSource<'a> {
 	Esplora(&'a ElectrsD),
 	#[cfg(feature = "chain-electrum")]
 	Electrum(&'a ElectrsD),
+	/// Electrum through a #309 answer watch in front of electrs (common/electrum_309.rs).
+	#[cfg(feature = "chain-electrum")]
+	ElectrumWatched(&'a electrum_309::ElectrumAnswerWatch),
 	#[cfg(feature = "chain-bitcoind")]
 	BitcoindRpcSync(&'a BitcoinD),
 	#[cfg(feature = "chain-bitcoind")]
@@ -809,8 +853,12 @@ pub(crate) fn configure_chain_source(
 			builder.set_chain_source_esplora(esplora_url.clone(), Some(sync_config));
 		},
 		#[cfg(feature = "chain-electrum")]
-		TestChainSource::Electrum(electrsd) => {
-			let electrum_url = format!("tcp://{}", electrsd.electrum_url);
+		TestChainSource::Electrum(_) | TestChainSource::ElectrumWatched(_) => {
+			let electrum_url = match chain_source {
+				TestChainSource::Electrum(electrsd) => format!("tcp://{}", electrsd.electrum_url),
+				TestChainSource::ElectrumWatched(watch) => format!("tcp://{}", watch.address),
+				_ => unreachable!(),
+			};
 			let mut sync_config = ElectrumSyncConfig::default();
 			sync_config.background_sync_config = None;
 			sync_config.force_wallet_full_scan = config.force_wallet_full_scan;
