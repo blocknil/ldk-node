@@ -2323,9 +2323,22 @@ async fn without_a_policy_the_wallet_refuses_the_offers_and_asks_nothing() {
 /// closed-app run, which stops soon after a refusal with nothing more asked, stopped before
 /// the payment it wanted was asked about (bitcoin-wallet I8, regtest
 /// `blip36_a_background_run_refusing_one_payment_still_receives_the_one_it_bought`).
+///
+/// The provider sells and recommends feerates, and the hold is let go only once the wallet has
+/// its recommendation, so each round reaches the policy (bitcoin-wallet#565). With no
+/// recommendation (bLIP-34 4/4), each round is instead refused at the first tick after its own
+/// `RECOMMENDATION_WAIT`, counted from its own hand-in, so a tick falling between the two rounds'
+/// marks made the second wait one tick: the test then timed the tick, not the freed provider.
+/// That refusal has its own test, `a_wallet_without_a_recommendation_is_refused_at_the_bound_not_before`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_round_lets_the_next_one_ask_at_once() {
-	let s = setup_wallet(false, Duration::from_secs(600)).await;
+	let logs = Arc::new(CollectingLogWriter::new());
+	let s = setup_rate(true, true, false, Some(Arc::clone(&logs)), None, Some(sale_rate())).await;
+	s.customer.set_fee_provider(Some(s.provider.node_id()));
+	s.customer.blip36_test_set_offer_deadline(Duration::from_secs(600));
+	s.customer.blip36_test_hold_asks(true);
+	until("the provider's recommendation", || !recommendations_received(&s.customer).is_empty())
+		.await;
 	let first = s.pay(150_000_000);
 	let second = s.pay(160_000_000);
 	until("both payments gathered complete", || {
@@ -2354,6 +2367,11 @@ async fn a_refused_round_lets_the_next_one_ask_at_once() {
 		"the second round waited {:?}, a tick, after the first was refused",
 		one_refused.elapsed()
 	);
+	// Both by the policy (none set), not for want of a recommendation.
+	let said_no = "The policy said no to asking for room for";
+	// At least: the payer may retry a refused payment, and its next round is refused the same way.
+	assert!(logs.count(said_no) >= 2, "{:#?}", logs.lines());
+	assert_eq!(logs.count("no feerate recommended by our provider"), 0, "{:#?}", logs.lines());
 	// Either may be refused first (the rounds are in a map): wait for both failures in any order.
 	let mut failed = Vec::new();
 	while failed.len() < 2 {
