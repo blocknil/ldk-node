@@ -8422,30 +8422,52 @@ async fn async_payment() {
 	};
 
 	// Wait for everyone to see all channels and node announcements.
-	while node_sender.network_graph().list_channels().len() < 1
-		|| node_sender_lsp.network_graph().list_channels().len() < 1
-		|| node_receiver_lsp.network_graph().list_channels().len() < 1
-		|| node_receiver.network_graph().list_channels().len() < 1
-		|| !has_node_announcements(&node_sender)
-		|| !has_node_announcements(&node_sender_lsp)
-		|| !has_node_announcements(&node_receiver_lsp)
-		|| !has_node_announcements(&node_receiver)
-	{
-		tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-	}
+	// Fix (tests, blocknil/bitcoin-wallet#619): bounded like `expect_payment_successful_event!`
+	// (`INTEROP_TIMEOUT_SECS`), so gossip that never arrives fails the test, naming this step,
+	// instead of hanging it.
+	tokio::time::timeout(Duration::from_secs(common::INTEROP_TIMEOUT_SECS), async {
+		while node_sender.network_graph().list_channels().len() < 1
+			|| node_sender_lsp.network_graph().list_channels().len() < 1
+			|| node_receiver_lsp.network_graph().list_channels().len() < 1
+			|| node_receiver.network_graph().list_channels().len() < 1
+			|| !has_node_announcements(&node_sender)
+			|| !has_node_announcements(&node_sender_lsp)
+			|| !has_node_announcements(&node_receiver_lsp)
+			|| !has_node_announcements(&node_receiver)
+		{
+			tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+		}
+	})
+	.await
+	.unwrap_or_else(|_| {
+		panic!(
+			"timed out after {}s waiting for all four nodes to see the channels and node announcements",
+			common::INTEROP_TIMEOUT_SECS
+		)
+	});
 
 	let recipient_id = vec![1, 2, 3];
 	let blinded_paths =
 		node_receiver_lsp.bolt12_payment().blinded_paths_for_async_recipient(recipient_id).unwrap();
 	node_receiver.bolt12_payment().set_paths_to_static_invoice_server(blinded_paths).unwrap();
 
-	let offer = loop {
-		if let Ok(offer) = node_receiver.bolt12_payment().receive_async() {
-			break offer;
-		}
+	// Fix (tests, blocknil/bitcoin-wallet#619): bounded like the gossip wait above.
+	let offer = tokio::time::timeout(Duration::from_secs(common::INTEROP_TIMEOUT_SECS), async {
+		loop {
+			if let Ok(offer) = node_receiver.bolt12_payment().receive_async() {
+				break offer;
+			}
 
-		tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-	};
+			tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+		}
+	})
+	.await
+	.unwrap_or_else(|_| {
+		panic!(
+			"timed out after {}s waiting for the receiver's async offer (receive_async)",
+			common::INTEROP_TIMEOUT_SECS
+		)
+	});
 
 	node_receiver.stop().unwrap();
 
