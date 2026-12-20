@@ -2337,9 +2337,6 @@ async fn without_a_policy_the_wallet_refuses_the_offers_and_asks_nothing() {
 /// (`blip36_test_block_peer`): a refused payment's failure doesn't reach the payer, whose retry
 /// would otherwise be handed in, wake the task and race the second round for the provider.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-// Ignored until bitcoin-wallet#565: 2 of 12 ldk-otf runs (12-17, 12-18) saw the second round wait one
-// tick (~5 s) after the first was refused, depending on where the tick falls (#565 diagnosis).
-#[ignore = "bitcoin-wallet#565: the next round sometimes waits a tick, flaky in the fork gate; re-enable when fixed"]
 async fn a_refused_round_lets_the_next_one_ask_at_once() {
 	let logs = Arc::new(CollectingLogWriter::new());
 	let s = setup_rate(true, true, false, Some(Arc::clone(&logs)), None, Some(sale_rate())).await;
