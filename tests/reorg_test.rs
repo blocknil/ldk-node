@@ -13,7 +13,7 @@ use crate::common::{
 	expect_event, exponential_backoff_poll, generate_blocks, generate_blocks_and_wait,
 	invalidate_blocks, open_channel, pause_electrs, premine_and_distribute_funds,
 	random_chain_source, random_config, setup_bitcoind_and_electrsd, setup_node, wait_for_block,
-	wait_for_outpoint_spend, NodePaymentExt, TestChainSource,
+	wait_for_outpoint_spend, NodePaymentExt, TestChainSource, ELECTRS_READ_TIMEOUT,
 };
 
 #[cfg(feature = "chain-bitcoind")]
@@ -73,6 +73,42 @@ fn bitcoind_rest_follows_valid_reorg() {
 		assert_eq!(
 			synced_tip.height, replacement_tip_height,
 			"REST-backed node did not follow Bitcoin Core's replacement chain"
+		);
+	})
+}
+
+/// Blocknil (bitcoin-wallet#502): a wait on an electrs that has stopped answering fails within
+/// about one `ELECTRS_READ_TIMEOUT` and names the call, instead of blocking the test thread
+/// forever. `reorg_test` waits on electrs after every block it mines; before the fix such a wait
+/// had no bound (electrsd's client reads with no timeout) and the gate's silence watchdog was all
+/// that stopped it. A stopped (`SIGSTOP`) electrs is exactly a silent one: it still accepts the
+/// connection's bytes but never answers.
+#[test]
+fn a_wait_on_a_silent_electrs_fails_instead_of_hanging() {
+	let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+	rt.block_on(async {
+		let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+		let target_height = generate_blocks(&bitcoind.client, 1);
+		let started = std::time::Instant::now();
+		let wait = tokio::spawn(async move {
+			let _electrs_pause = pause_electrs(&electrsd);
+			wait_for_block(&bitcoind.client, &electrsd.client, target_height).await;
+		});
+		let error = wait.await.expect_err("the wait on a stopped electrs returned");
+		let elapsed = started.elapsed();
+		let panic = error.into_panic();
+		let message = panic
+			.downcast_ref::<String>()
+			.map(String::as_str)
+			.or_else(|| panic.downcast_ref::<&str>().copied())
+			.unwrap_or("(not a string)");
+		assert!(
+			message.starts_with(&format!("electrs did not answer block_header({target_height})")),
+			"the wait failed, but not on electrs's silence: {message}"
+		);
+		assert!(
+			elapsed < ELECTRS_READ_TIMEOUT + std::time::Duration::from_secs(30),
+			"the wait took {elapsed:?} to fail"
 		);
 	})
 }
@@ -180,7 +216,26 @@ proptest! {
 				($node:expr, $expected:expr) => {{
 					let mut user_channels = HashMap::new();
 					for _ in 0..$expected {
-						match $node.next_event_async().await {
+						// Fix (tests, blocknil/bitcoin-wallet#502): bounded as `expect_event!` is.
+						// A ChannelReady that never comes (the reorg lost a channel) used to wait
+						// here forever, in silence.
+						let event = tokio::time::timeout(
+							std::time::Duration::from_secs(common::INTEROP_TIMEOUT_SECS),
+							$node.next_event_async(),
+						)
+						.await
+						.unwrap_or_else(|_| {
+							panic!(
+								"{} timed out after {}s waiting for ChannelReady {} of {}; it had \
+								 ChannelReady from {:?}",
+								$node.node_id(),
+								common::INTEROP_TIMEOUT_SECS,
+								user_channels.len() + 1,
+								$expected,
+								user_channels.keys().collect::<Vec<_>>()
+							)
+						});
+						match event {
 							Event::ChannelReady { user_channel_id, counterparty_node_id, .. } => {
 								$node.event_handled().unwrap();
 								user_channels.insert(counterparty_node_id, user_channel_id);
@@ -284,20 +339,42 @@ proptest! {
 				// mempool (review of R2, a flake: "Reached max tries" at depth 4 with a force
 				// close). The sweeper counts any confirmed spend of its output, so mine a block at
 				// a time until every sweep has confirmed.
+				// Fix (tests, blocknil/bitcoin-wallet#502): at most 6 blocks, and the failure names
+				// each node still waiting with its pending sweeps, so a stuck sweep says which.
 				let mut mined = 0;
 				loop {
 					generate_blocks_and_wait(bitcoind, electrs, 1).await;
 					mined += 1;
 					sync_wallets!();
-					let confirmed = claimable_nodes.iter().all(|(node, _)| {
-						node.list_balances().pending_balances_from_channel_closures.iter().any(|balance| {
-							matches!(balance, PendingSweepBalance::AwaitingThresholdConfirmations { .. })
+					let unconfirmed = claimable_nodes
+						.iter()
+						.filter(|(node, _)| {
+							!node.list_balances().pending_balances_from_channel_closures.iter().any(
+								|balance| {
+									matches!(
+										balance,
+										PendingSweepBalance::AwaitingThresholdConfirmations { .. }
+									)
+								},
+							)
 						})
-					});
-					if confirmed {
+						.map(|(node, _)| {
+							(node.node_id(), node.list_balances().pending_balances_from_channel_closures)
+						})
+						.collect::<Vec<_>>();
+					if unconfirmed.is_empty() {
 						break;
 					}
-					assert!(mined < 6, "a sweep not confirmed after {mined} blocks");
+					println!(
+						"Sweeps of {} nodes not confirmed after {mined} blocks",
+						unconfirmed.len()
+					);
+					assert!(
+						mined < 6,
+						"sweeps not confirmed after {mined} blocks at height {}: {:?}",
+						bitcoind.get_blockchain_info().expect("failed to get blockchain info").blocks,
+						unconfirmed
+					);
 				}
 			}
 

@@ -37,6 +37,7 @@ use bitcoin::{
 	Address, Amount, Network, OutPoint, ScriptBuf, Sequence, Transaction, Txid, Witness,
 };
 use electrsd::corepc_node::{Client as BitcoindClient, Node as BitcoinD};
+use electrsd::electrum_client;
 use electrsd::electrum_client::ElectrumApi;
 use electrsd::{corepc_node, ElectrsD};
 use ldk_node::bip39::{Mnemonic, WordCount};
@@ -397,9 +398,24 @@ pub(crate) fn setup_bitcoind_and_electrsd_with_args(bitcoind_args: &[&'static st
 	let mut electrsd_conf = electrsd::Conf::default();
 	electrsd_conf.http_enabled = true;
 	electrsd_conf.network = "regtest";
-	let electrsd = ElectrsD::with_conf(electrs_exe, &bitcoind, &electrsd_conf).unwrap();
+	let mut electrsd = ElectrsD::with_conf(electrs_exe, &bitcoind, &electrsd_conf).unwrap();
+	// Fix (tests, blocknil/bitcoin-wallet#502): electrsd connects its client with no read timeout
+	// (`RawClient::new(url, None)`), so a call to an electrs that stops answering blocks the test
+	// thread forever, with no output, until the gate's silence watchdog kills it. Replaced, as
+	// `start_bitcoind` replaces bitcoind's client, by one whose reads give up after
+	// ELECTRS_READ_TIMEOUT: the waits that use it then fail and say what they were waiting for.
+	electrsd.client = electrum_client::raw_client::RawClient::new(
+		electrsd.electrum_url.as_str(),
+		Some(ELECTRS_READ_TIMEOUT),
+	)
+	.expect("failed to connect the timed Electrum client to electrs");
 	(bitcoind, electrsd)
 }
+
+/// Blocknil (bitcoin-wallet#502): how long the tests' Electrum client waits for an answer from
+/// electrs before its call fails. A local electrs answers in milliseconds; 60 s is the bound the
+/// harness already gives bitcoind's RPC (corepc's client) and LDK events (`INTEROP_TIMEOUT_SECS`).
+pub(crate) const ELECTRS_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(crate) fn random_chain_source<'a>(
 	bitcoind: &'a BitcoinD, electrsd: &'a ElectrsD,
@@ -1124,33 +1140,78 @@ impl Drop for ElectrsPause {
 pub(crate) async fn wait_for_block<E: ElectrumApi>(
 	bitcoind: &BitcoindClient, electrs: &E, min_height: usize,
 ) {
-	let expected_block_hash = exponential_backoff_poll(|| {
-		let bitcoind_height =
-			bitcoind.get_blockchain_info().expect("failed to get blockchain info").blocks as usize;
-		if bitcoind_height < min_height {
-			return None;
-		}
-		bitcoind.get_block_hash(min_height as u64).ok()?.block_hash().ok()
-	})
+	// Fix (tests, blocknil/bitcoin-wallet#502): each wait says what it was waiting for when it runs
+	// out of tries, and an electrs that doesn't answer fails it at once (see `electrs_answer`).
+	// Shared by each poll and its failure message; atomic and a mutex so the future stays `Send`.
+	let bitcoind_height = std::sync::atomic::AtomicUsize::new(0);
+	let expected_block_hash = exponential_backoff_poll_for(
+		|| {
+			let height = bitcoind_height.load(Ordering::Relaxed);
+			format!("bitcoind to reach height {min_height} (it is at {height})")
+		},
+		|| {
+			bitcoind_height.store(
+				bitcoind.get_blockchain_info().expect("failed to get blockchain info").blocks
+					as usize,
+				Ordering::Relaxed,
+			);
+			if bitcoind_height.load(Ordering::Relaxed) < min_height {
+				return None;
+			}
+			bitcoind.get_block_hash(min_height as u64).ok()?.block_hash().ok()
+		},
+	)
 	.await;
 	// A height-only wait can return the old header during a same-height reorg. Require the
 	// replacement hash so callers cannot sync against the stale chain by mistake.
-	exponential_backoff_poll(|| {
-		let header = electrs.block_header(min_height).ok()?;
-		(header.block_hash() == expected_block_hash).then_some(())
-	})
+	let electrs_hash = std::sync::Mutex::new(None);
+	exponential_backoff_poll_for(
+		|| {
+			format!(
+				"electrs to index block {expected_block_hash} at height {min_height} (its block \
+				 there: {:?})",
+				*electrs_hash.lock().unwrap()
+			)
+		},
+		|| {
+			let header = electrs_answer(electrs.block_header(min_height), || {
+				format!("block_header({min_height})")
+			})?;
+			*electrs_hash.lock().unwrap() = Some(header.block_hash());
+			(header.block_hash() == expected_block_hash).then_some(())
+		},
+	)
 	.await;
 }
 
+/// Blocknil (bitcoin-wallet#502): the answer to one electrs call of a poll. `Some` with its
+/// result, `None` when electrs answered with an error (what it answers for a height or a
+/// transaction it hasn't indexed yet, so the poll tries again), and a panic naming the call when
+/// electrs didn't answer at all: a read that timed out (`ELECTRS_READ_TIMEOUT`) or a broken
+/// connection. Polling on would only repeat the timeout, silently, up to 20 times.
+fn electrs_answer<T>(
+	result: Result<T, electrum_client::Error>, call: impl FnOnce() -> String,
+) -> Option<T> {
+	match result {
+		Ok(answer) => Some(answer),
+		Err(electrum_client::Error::Protocol(_)) => None,
+		Err(e) => panic!("electrs did not answer {}: {e:?}", call()),
+	}
+}
+
 pub(crate) async fn wait_for_tx<E: ElectrumApi>(electrs: &E, txid: Txid) {
-	if electrs.transaction_get(&txid).is_ok() {
+	let transaction_get = || format!("transaction_get({txid})");
+	if electrs_answer(electrs.transaction_get(&txid), transaction_get).is_some() {
 		return;
 	}
 
-	exponential_backoff_poll(|| {
-		electrs.ping().unwrap();
-		electrs.transaction_get(&txid).ok()
-	})
+	exponential_backoff_poll_for(
+		|| format!("electrs to have transaction {txid}"),
+		|| {
+			electrs.ping().unwrap();
+			electrs_answer(electrs.transaction_get(&txid), transaction_get)
+		},
+	)
 	.await;
 }
 
@@ -1202,9 +1263,22 @@ pub(crate) async fn wait_for_channel_ready_to_send(
 	);
 }
 
-pub(crate) async fn exponential_backoff_poll<T, F>(mut poll: F) -> T
+pub(crate) async fn exponential_backoff_poll<T, F>(poll: F) -> T
 where
 	F: FnMut() -> Option<T>,
+{
+	exponential_backoff_poll_for(|| "a poll".to_string(), poll).await
+}
+
+/// [`exponential_backoff_poll`], whose failure names what it waited for: `waiting_for` is called
+/// once, after the last try, so it can report what the poll saw last.
+///
+/// Blocknil (bitcoin-wallet#502): the bare "Reached max tries." left a failed `reorg_test` with
+/// no clue which wait ran out (a block? which height? what electrs had instead?).
+pub(crate) async fn exponential_backoff_poll_for<T, F, W>(waiting_for: W, mut poll: F) -> T
+where
+	F: FnMut() -> Option<T>,
+	W: FnOnce() -> String,
 {
 	let mut delay = Duration::from_millis(64);
 	let mut tries = 0;
@@ -1217,7 +1291,9 @@ where
 
 			None => {},
 		}
-		assert!(tries < 20, "Reached max tries.");
+		if tries >= 20 {
+			panic!("Reached max tries waiting for {}.", waiting_for());
+		}
 		tries += 1;
 		tokio::time::sleep(delay).await;
 	}
