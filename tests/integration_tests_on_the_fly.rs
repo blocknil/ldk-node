@@ -4512,9 +4512,6 @@ async fn a_replayed_signing_step_signs_the_sale_again() {
 /// the purchase signed, the record in D with its part held (never failed, never forwarded
 /// plain). With the customer back the round completes, locks, and is relayed, paid.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-// Ignored until bitcoin-wallet#618: in the 12-18 release gate it failed with "Reached max tries",
-// waiting for electrs to catch up with bitcoind, not at a bitcoind start (#600).
-#[ignore = "bitcoin-wallet#618: electrs catch-up flake in the release fork gate; re-enable when fixed"]
 async fn a_restart_in_d_before_the_exchange_keeps_the_sale() {
 	let (s, amount_msat) = poor_selling_setup(false, sale_rate()).await;
 	let payment_hash = s.pay(amount_msat);

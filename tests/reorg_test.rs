@@ -11,10 +11,11 @@ use serde_json::json;
 
 use crate::common::close_channel_reasking;
 use crate::common::{
-	expect_event, exponential_backoff_poll, generate_blocks, generate_blocks_and_wait,
-	invalidate_blocks, open_channel, pause_electrs, premine_and_distribute_funds,
-	random_chain_source, random_config, setup_bitcoind_and_electrsd, setup_node, wait_for_block,
-	wait_for_outpoint_spend, NodePaymentExt, TestChainSource, ELECTRS_READ_TIMEOUT,
+	distribute_funds_unconfirmed, expect_event, exponential_backoff_poll, generate_blocks,
+	generate_blocks_and_wait, invalidate_blocks, open_channel, pause_electrs, poll_for_at_most,
+	premine_and_distribute_funds, premine_blocks, random_chain_source, random_config,
+	setup_bitcoind_and_electrsd, setup_node, wait_for_block, wait_for_outpoint_spend, wait_for_tx,
+	NodePaymentExt, TestChainSource, ELECTRS_READ_TIMEOUT,
 };
 
 #[cfg(feature = "chain-bitcoind")]
@@ -112,6 +113,294 @@ fn a_wait_on_a_silent_electrs_fails_instead_of_hanging() {
 			"the wait took {elapsed:?} to fail"
 		);
 	})
+}
+
+/// Blocknil (bitcoin-wallet#618): each wait on electrs (`wait_for_block`, `wait_for_tx`,
+/// `wait_for_outpoint_spend`) outlasts an electrs that catches up 15 s late. 15 s is three of the
+/// pinned electrs's 5 s looks at bitcoind and more than the waits' old budget, 20 tries of
+/// `exponential_backoff_poll` (about 10 s), which failed with "Reached max tries" under load
+/// (#609). Each wait runs against a real regtest electrs seen through [`LaggingElectrs`], which
+/// answers "not yet" about the one thing the wait is for until 15 s have passed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn the_waits_on_electrs_outlast_a_slow_catch_up() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let (bitcoind, electrs) = (&bitcoind.client, &electrsd.client);
+	premine_blocks(bitcoind, electrs).await;
+
+	let height = generate_blocks(bitcoind, 1);
+	let lagging = LaggingElectrs::new(electrs, Lag::Block);
+	wait_for_block(bitcoind, &lagging, height).await;
+	lagging.assert_waited_out("wait_for_block");
+
+	let address = bitcoind.new_address().expect("failed to get new address");
+	let txid =
+		distribute_funds_unconfirmed(bitcoind, electrs, vec![address], Amount::from_sat(100_000))
+			.await;
+	let lagging = LaggingElectrs::new(electrs, Lag::Transaction);
+	wait_for_tx(&lagging, txid).await;
+	lagging.assert_waited_out("wait_for_tx");
+
+	// The coin the transaction spent, seen spent by electrs once it is confirmed.
+	let spent = electrs.transaction_get(&txid).unwrap().input[0].previous_output;
+	generate_blocks_and_wait(bitcoind, electrs, 1).await;
+	let lagging = LaggingElectrs::new(electrs, Lag::Spend(spent));
+	wait_for_outpoint_spend(&lagging, spent).await;
+	lagging.assert_waited_out("wait_for_outpoint_spend");
+}
+
+/// What [`LaggingElectrs`] answers "not yet" about until it has caught up.
+enum Lag {
+	/// Every block header: an error, as electrs answers for a height it hasn't indexed.
+	Block,
+	/// Every transaction: an error, as electrs answers for one it hasn't seen.
+	Transaction,
+	/// This outpoint: still listed unspent.
+	Spend(bitcoin::OutPoint),
+}
+
+/// The tests' Electrum client (electrsd's electrum-client 0.24) to a real electrs, as if that
+/// electrs caught up [`LAG`] after this was made: until then it answers "not yet" about its
+/// [`Lag`], and everything else as electrs does. Counts the "not yet" answers, so a test can tell
+/// the wait really met the lag.
+struct LaggingElectrs<'a, E: ElectrumApi> {
+	inner: &'a E,
+	lag: Lag,
+	caught_up_at: std::time::Instant,
+	not_yet_answers: std::sync::atomic::AtomicUsize,
+}
+
+const LAG: std::time::Duration = std::time::Duration::from_secs(15);
+
+impl<'a, E: ElectrumApi> LaggingElectrs<'a, E> {
+	fn new(inner: &'a E, lag: Lag) -> Self {
+		let caught_up_at = std::time::Instant::now() + LAG;
+		Self { inner, lag, caught_up_at, not_yet_answers: Default::default() }
+	}
+
+	fn behind(&self) -> bool {
+		let behind = std::time::Instant::now() < self.caught_up_at;
+		if behind {
+			self.not_yet_answers.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+		}
+		behind
+	}
+
+	fn not_yet() -> ElectrumError {
+		ElectrumError::Protocol(json!({"code": 1, "message": "not indexed yet (LaggingElectrs)"}))
+	}
+
+	/// The wait returned only once the lag was over, and met it on the way.
+	fn assert_waited_out(&self, wait: &str) {
+		assert!(std::time::Instant::now() >= self.caught_up_at, "{wait} returned during the lag");
+		assert!(
+			self.not_yet_answers.load(std::sync::atomic::Ordering::Relaxed) > 0,
+			"{wait} never asked while electrs was behind"
+		);
+	}
+}
+
+use electrsd::electrum_client::{
+	Batch, ElectrumApi, Error as ElectrumError, GetBalanceRes, GetHeadersRes, GetHistoryRes,
+	GetMerkleRes, ListUnspentRes, Param, RawHeaderNotification, ScriptStatus, ServerFeaturesRes,
+	TxidFromPosRes,
+};
+use std::borrow::Borrow;
+
+impl<'a, E: ElectrumApi> ElectrumApi for LaggingElectrs<'a, E> {
+	fn block_header_raw(&self, height: usize) -> Result<Vec<u8>, ElectrumError> {
+		if matches!(self.lag, Lag::Block) && self.behind() {
+			return Err(Self::not_yet());
+		}
+		self.inner.block_header_raw(height)
+	}
+	fn transaction_get_raw(&self, txid: &bitcoin::Txid) -> Result<Vec<u8>, ElectrumError> {
+		if matches!(self.lag, Lag::Transaction) && self.behind() {
+			return Err(Self::not_yet());
+		}
+		self.inner.transaction_get_raw(txid)
+	}
+	fn script_list_unspent(
+		&self, script: &bitcoin::Script,
+	) -> Result<Vec<ListUnspentRes>, ElectrumError> {
+		let mut unspent = self.inner.script_list_unspent(script)?;
+		if let Lag::Spend(outpoint) = self.lag {
+			let listed = unspent
+				.iter()
+				.any(|u| u.tx_hash == outpoint.txid && u.tx_pos == outpoint.vout as usize);
+			if !listed && self.behind() {
+				unspent.push(ListUnspentRes {
+					height: 0,
+					tx_hash: outpoint.txid,
+					tx_pos: outpoint.vout as usize,
+					value: 0,
+				});
+			}
+		}
+		Ok(unspent)
+	}
+
+	// Everything else as electrs answers it.
+	fn raw_call(
+		&self, method_name: &str, params: impl IntoIterator<Item = Param>,
+	) -> Result<serde_json::Value, ElectrumError> {
+		self.inner.raw_call(method_name, params)
+	}
+	fn batch_call(&self, batch: &Batch) -> Result<Vec<serde_json::Value>, ElectrumError> {
+		self.inner.batch_call(batch)
+	}
+	fn block_headers_subscribe_raw(&self) -> Result<RawHeaderNotification, ElectrumError> {
+		self.inner.block_headers_subscribe_raw()
+	}
+	fn block_headers_pop_raw(&self) -> Result<Option<RawHeaderNotification>, ElectrumError> {
+		self.inner.block_headers_pop_raw()
+	}
+	fn block_headers(&self, start: usize, count: usize) -> Result<GetHeadersRes, ElectrumError> {
+		self.inner.block_headers(start, count)
+	}
+	fn estimate_fee(&self, number: usize) -> Result<f64, ElectrumError> {
+		self.inner.estimate_fee(number)
+	}
+	fn relay_fee(&self) -> Result<f64, ElectrumError> {
+		self.inner.relay_fee()
+	}
+	fn script_subscribe(
+		&self, script: &bitcoin::Script,
+	) -> Result<Option<ScriptStatus>, ElectrumError> {
+		self.inner.script_subscribe(script)
+	}
+	fn batch_script_subscribe<'s, I>(
+		&self, scripts: I,
+	) -> Result<Vec<Option<ScriptStatus>>, ElectrumError>
+	where
+		I: IntoIterator + Clone,
+		I::Item: Borrow<&'s bitcoin::Script>,
+	{
+		self.inner.batch_script_subscribe(scripts)
+	}
+	fn script_unsubscribe(&self, script: &bitcoin::Script) -> Result<bool, ElectrumError> {
+		self.inner.script_unsubscribe(script)
+	}
+	fn script_pop(&self, script: &bitcoin::Script) -> Result<Option<ScriptStatus>, ElectrumError> {
+		self.inner.script_pop(script)
+	}
+	fn script_get_balance(&self, script: &bitcoin::Script) -> Result<GetBalanceRes, ElectrumError> {
+		self.inner.script_get_balance(script)
+	}
+	fn batch_script_get_balance<'s, I>(
+		&self, scripts: I,
+	) -> Result<Vec<GetBalanceRes>, ElectrumError>
+	where
+		I: IntoIterator + Clone,
+		I::Item: Borrow<&'s bitcoin::Script>,
+	{
+		self.inner.batch_script_get_balance(scripts)
+	}
+	fn script_get_history(
+		&self, script: &bitcoin::Script,
+	) -> Result<Vec<GetHistoryRes>, ElectrumError> {
+		self.inner.script_get_history(script)
+	}
+	fn batch_script_get_history<'s, I>(
+		&self, scripts: I,
+	) -> Result<Vec<Vec<GetHistoryRes>>, ElectrumError>
+	where
+		I: IntoIterator + Clone,
+		I::Item: Borrow<&'s bitcoin::Script>,
+	{
+		self.inner.batch_script_get_history(scripts)
+	}
+	fn batch_script_list_unspent<'s, I>(
+		&self, scripts: I,
+	) -> Result<Vec<Vec<ListUnspentRes>>, ElectrumError>
+	where
+		I: IntoIterator + Clone,
+		I::Item: Borrow<&'s bitcoin::Script>,
+	{
+		self.inner.batch_script_list_unspent(scripts)
+	}
+	fn batch_transaction_get_raw<'t, I>(&self, txids: I) -> Result<Vec<Vec<u8>>, ElectrumError>
+	where
+		I: IntoIterator + Clone,
+		I::Item: Borrow<&'t bitcoin::Txid>,
+	{
+		self.inner.batch_transaction_get_raw(txids)
+	}
+	fn batch_block_header_raw<I>(&self, heights: I) -> Result<Vec<Vec<u8>>, ElectrumError>
+	where
+		I: IntoIterator + Clone,
+		I::Item: Borrow<u32>,
+	{
+		self.inner.batch_block_header_raw(heights)
+	}
+	fn batch_estimate_fee<I>(&self, numbers: I) -> Result<Vec<f64>, ElectrumError>
+	where
+		I: IntoIterator + Clone,
+		I::Item: Borrow<usize>,
+	{
+		self.inner.batch_estimate_fee(numbers)
+	}
+	fn transaction_broadcast_raw(&self, raw_tx: &[u8]) -> Result<bitcoin::Txid, ElectrumError> {
+		self.inner.transaction_broadcast_raw(raw_tx)
+	}
+	fn transaction_get_merkle(
+		&self, txid: &bitcoin::Txid, height: usize,
+	) -> Result<GetMerkleRes, ElectrumError> {
+		self.inner.transaction_get_merkle(txid, height)
+	}
+	fn batch_transaction_get_merkle<I>(
+		&self, txids_and_heights: I,
+	) -> Result<Vec<GetMerkleRes>, ElectrumError>
+	where
+		I: IntoIterator + Clone,
+		I::Item: Borrow<(bitcoin::Txid, usize)>,
+	{
+		self.inner.batch_transaction_get_merkle(txids_and_heights)
+	}
+	fn txid_from_pos(&self, height: usize, tx_pos: usize) -> Result<bitcoin::Txid, ElectrumError> {
+		self.inner.txid_from_pos(height, tx_pos)
+	}
+	fn txid_from_pos_with_merkle(
+		&self, height: usize, tx_pos: usize,
+	) -> Result<TxidFromPosRes, ElectrumError> {
+		self.inner.txid_from_pos_with_merkle(height, tx_pos)
+	}
+	fn server_features(&self) -> Result<ServerFeaturesRes, ElectrumError> {
+		self.inner.server_features()
+	}
+	fn ping(&self) -> Result<(), ElectrumError> {
+		self.inner.ping()
+	}
+}
+
+/// Blocknil (bitcoin-wallet#618): a time-bounded poll that never gets its answer fails once its
+/// bound has passed, naming what it waited for and how long, rather than waiting on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_poll_that_never_answers_fails_after_its_bound() {
+	let bound = std::time::Duration::from_secs(2);
+	let started = std::time::Instant::now();
+	let wait = tokio::spawn(poll_for_at_most(
+		bound,
+		|| "a block that never comes".to_string(),
+		|| None::<()>,
+	));
+	// The outer bound turns a poll that lost its own bound into a failure, not a hang.
+	let panic = tokio::time::timeout(bound * 10, wait)
+		.await
+		.expect("the poll did not fail within ten times its bound")
+		.expect_err("a poll that never answered returned")
+		.into_panic();
+	let waited = started.elapsed();
+	let message = panic
+		.downcast_ref::<String>()
+		.map(String::as_str)
+		.or_else(|| panic.downcast_ref::<&str>().copied())
+		.unwrap_or("(not a string)");
+	assert!(
+		message.starts_with("Gave up after ")
+			&& message.ends_with("(bound 2s) waiting for a block that never comes."),
+		"unexpected failure: {message}"
+	);
+	assert!(waited >= bound && waited < bound * 2, "failed after {waited:?}");
 }
 
 async fn wait_for_pending_sweep_balance<F>(

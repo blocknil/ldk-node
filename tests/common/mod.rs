@@ -1165,7 +1165,7 @@ pub(crate) async fn wait_for_block<E: ElectrumApi>(
 	// A height-only wait can return the old header during a same-height reorg. Require the
 	// replacement hash so callers cannot sync against the stale chain by mistake.
 	let electrs_hash = std::sync::Mutex::new(None);
-	exponential_backoff_poll_for(
+	electrs_catch_up_poll_for(
 		|| {
 			format!(
 				"electrs to index block {expected_block_hash} at height {min_height} (its block \
@@ -1205,7 +1205,7 @@ pub(crate) async fn wait_for_tx<E: ElectrumApi>(electrs: &E, txid: Txid) {
 		return;
 	}
 
-	exponential_backoff_poll_for(
+	electrs_catch_up_poll_for(
 		|| format!("electrs to have transaction {txid}"),
 		|| {
 			electrs.ping().unwrap();
@@ -1221,14 +1221,18 @@ pub(crate) async fn wait_for_outpoint_spend<E: ElectrumApi>(electrs: &E, outpoin
 
 	// Script history already contains the funding transaction itself, so wait until the exact
 	// funding outpoint leaves the unspent set instead of treating any history as a spend.
-	exponential_backoff_poll(|| {
-		electrs.ping().unwrap();
+	electrs_catch_up_poll_for(
+		|| format!("electrs to see {outpoint} spent"),
+		|| {
+			electrs.ping().unwrap();
 
-		let is_spent = !electrs.script_list_unspent(&txout_script).unwrap().iter().any(|output| {
-			output.tx_hash == outpoint.txid && output.tx_pos == outpoint.vout as usize
-		});
-		is_spent.then_some(())
-	})
+			let is_spent =
+				!electrs.script_list_unspent(&txout_script).unwrap().iter().any(|output| {
+					output.tx_hash == outpoint.txid && output.tx_pos == outpoint.vout as usize
+				});
+			is_spent.then_some(())
+		},
+	)
 	.await;
 }
 
@@ -1346,6 +1350,85 @@ where
 			panic!("Reached max tries waiting for {}.", waiting_for());
 		}
 		tries += 1;
+		tokio::time::sleep(delay).await;
+	}
+}
+
+/// Blocknil (bitcoin-wallet#618): how long a wait gives electrs to catch up with bitcoind.
+///
+/// The Esplora electrs the tests run (Blockstream `a33e97e1`, the fork gate's pin) looks at
+/// bitcoind once every 5 s: its main loop is `signal.wait(Duration::from_secs(5), true)`
+/// (`src/bin/electrs.rs:107`), with no option to shorten it. Each look then indexes the new blocks
+/// and updates its mempool, which takes seconds more on a busy machine. The waits on electrs had
+/// [`exponential_backoff_poll`]'s 20 tries, about 10 s of sleeps: two looks. Under load electrs
+/// sometimes had not caught up by then, and the wait failed with "Reached max tries" while electrs
+/// was still on its way. At r14 `c3664f05`, ten rounds of five test processes side by side
+/// (bitcoin-wallet#609) failed 10 of 120 runs of `channel_full_cycle`, `channel_full_cycle_0conf`
+/// (#609), `channel_full_cycle_0conf_0reserve` and `async_payment` this way, each with electrs
+/// still missing the block ("its block there: None"). `a_restart_in_d_before_the_exchange_keeps_
+/// the_sale` (#618) passed there; its 12-18 gate failure was a bare "Reached max tries" in
+/// `wait_for_block`, possibly this wait.
+///
+/// Now they give it 60 s, the bound the harness already gives bitcoind's RPC (corepc's client),
+/// electrs's answers ([`ELECTRS_READ_TIMEOUT`]) and LDK events (`INTEROP_TIMEOUT_SECS`), polled as
+/// often as before, so a wait that succeeds returns as soon as it did. An electrs that stops
+/// answering still fails at its first unanswered call (`electrs_answer`), and one that never
+/// catches up fails after this bound, naming what it waited for.
+///
+/// Not chosen: signalling electrs (`SIGUSR1`) after each mine, as rust-lightning's txsync tests do.
+/// This electrs, built with Rust 1.52.1, then fails its bitcoind reconnect ("Socket is already
+/// connected (os error 56)") and stalls (#618, arm c).
+pub(crate) const ELECTRS_CATCH_UP_WAIT: Duration = Duration::from_secs(60);
+
+/// [`exponential_backoff_poll_for`] for a wait on electrs: the same polls, until
+/// [`ELECTRS_CATCH_UP_WAIT`] has passed rather than for 20 tries.
+///
+/// A wait that needed more than the old budget ([`OLD_ELECTRS_BUDGET`]) says so on stderr, past
+/// libtest's capture (as `no_wait_runtime` does), so a gate log keeps a trace of electrs getting
+/// slower even while the tests pass.
+pub(crate) async fn electrs_catch_up_poll_for<T, F, W>(waiting_for: W, poll: F) -> T
+where
+	F: FnMut() -> Option<T>,
+	W: FnOnce() -> String,
+{
+	let started = std::time::Instant::now();
+	let answer = poll_for_at_most(ELECTRS_CATCH_UP_WAIT, waiting_for, poll).await;
+	let waited = started.elapsed();
+	if waited > OLD_ELECTRS_BUDGET {
+		use std::io::Write;
+		let note = format!(
+			"electrs catch-up (#618): {}: a wait on electrs took {waited:?}, more than the old \
+			 {OLD_ELECTRS_BUDGET:?} budget\n",
+			std::thread::current().name().unwrap_or("<unnamed thread>"),
+		);
+		let _ = std::io::stderr().write_all(note.as_bytes());
+	}
+	answer
+}
+
+/// About what [`exponential_backoff_poll`]'s 20 tries slept in all (9.6 s), the waits' budget on
+/// electrs before #618.
+const OLD_ELECTRS_BUDGET: Duration = Duration::from_secs(10);
+
+/// Polls with [`exponential_backoff_poll_for`]'s back-off (128 ms doubling to 512 ms, then every
+/// 512 ms) until `poll` answers, and fails once `bound` has passed since the first poll, naming
+/// what it waited for (`waiting_for`, called once, after the last poll) and for how long.
+pub(crate) async fn poll_for_at_most<T, F, W>(bound: Duration, waiting_for: W, mut poll: F) -> T
+where
+	F: FnMut() -> Option<T>,
+	W: FnOnce() -> String,
+{
+	let started = std::time::Instant::now();
+	let mut delay = Duration::from_millis(64);
+	loop {
+		if let Some(data) = poll() {
+			return data;
+		}
+		let waited = started.elapsed();
+		if waited >= bound {
+			panic!("Gave up after {waited:?} (bound {bound:?}) waiting for {}.", waiting_for());
+		}
+		delay = (delay * 2).min(Duration::from_millis(512));
 		tokio::time::sleep(delay).await;
 	}
 }
