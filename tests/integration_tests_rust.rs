@@ -310,11 +310,13 @@ struct SlowCleanupStore {
 }
 
 #[cfg(feature = "storage-sqlite")]
-const REMOVE_DELAY_MS: u64 = 10;
+const REMOVE_DELAY_MS: u64 = 2;
 
 #[cfg(feature = "storage-sqlite")]
 impl SlowCleanupStore {
-	/// How long each monitor-update remove waits, once released, before it reaches SQLite.
+	/// How long each monitor-update remove waits, once released, before it reaches SQLite: short,
+	/// so the cleanup ends well inside `Node::stop()`'s bound. Holding the removes until the stop
+	/// is what makes the test red without the fix: all 101 then land after it returns.
 	const REMOVE_DELAY: Duration = Duration::from_millis(REMOVE_DELAY_MS);
 
 	fn new(inner: Arc<ldk_node::io::sqlite_store::SqliteStore>) -> Self {
@@ -445,19 +447,45 @@ async fn stop_waits_for_the_monitor_cleanup_in_flight() {
 	expect_channel_ready_event!(node_b, node_a.node_id());
 
 	// Pay until node A's monitor reaches a full write (every 100th update) and its cleanup starts.
+	// The full write reports done only once its cleanup has, and the removes are held, so the
+	// payment that crosses it can't complete: stop waiting for it as soon as the cleanup starts
+	// and stop the node with that payment in flight (review of the first version, which waited for
+	// every payment and hung whenever the cleanup started just after its check).
 	let description =
 		Bolt11InvoiceDescription::Direct(Description::new(String::from("617")).unwrap());
 	let mut payments = 0;
-	while !store.cleanup_started() {
+	'pay: loop {
 		assert!(payments < 200, "no monitor cleanup started after {} payments", payments);
 		let invoice =
 			node_b.bolt11_payment().receive(1_000_000, &description.clone().into(), 3600).unwrap();
 		node_a.bolt11_payment().send(&invoice, None).unwrap();
-		expect_event!(node_a, PaymentSuccessful);
-		expect_event!(node_b, PaymentReceived);
 		payments += 1;
+		let deadline = std::time::Instant::now() + Duration::from_secs(common::INTEROP_TIMEOUT_SECS);
+		loop {
+			if store.cleanup_started() {
+				break 'pay;
+			}
+			while node_b.next_event().is_some() {
+				node_b.event_handled().unwrap();
+			}
+			if let Some(event) = node_a.next_event() {
+				node_a.event_handled().unwrap();
+				if matches!(event, Event::PaymentSuccessful { .. }) {
+					continue 'pay;
+				}
+				assert!(
+					!matches!(event, Event::PaymentFailed { .. }),
+					"payment {} failed: {:?}",
+					payments,
+					event
+				);
+				continue;
+			}
+			assert!(std::time::Instant::now() < deadline, "payment {} never completed", payments);
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
 	}
-	println!("#617: cleanup started after {} payments", payments);
+	println!("#617: cleanup started during payment {}", payments);
 
 	store.stopping.store(true, Ordering::Release);
 	let stop_started = std::time::Instant::now();

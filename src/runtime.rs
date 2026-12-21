@@ -260,9 +260,9 @@ impl Runtime {
 	/// timing out on "database is locked").
 	pub fn wait_on_monitor_persistence_tasks(&self, timeout: Duration) -> bool {
 		let tasks = &self.monitor_persistence_tasks;
-		// `wait` resolves only once the tracker is closed and empty. Closing it doesn't stop it
-		// tracking tasks spawned later; it is reopened below so a restarted node can be waited on
-		// again.
+		// `wait` resolves only once the tracker is closed and empty. A closed tracker still tracks
+		// tasks spawned later, and a later `wait` on it works too; it is reopened below only so
+		// it reads as open while the node runs again.
 		tasks.close();
 		let finished = self.block_on(async { tokio::time::timeout(timeout, tasks.wait()).await });
 		tasks.reopen();
@@ -543,6 +543,14 @@ mod tests {
 	/// bitcoin-wallet #617: `wait_on_monitor_persistence_tasks` waits for a monitor persistence
 	/// task to finish, returns once its bound passes if one doesn't, and can wait again afterwards
 	/// (a node may be started and stopped again).
+	/// bitcoin-wallet #617 (Esra, 2026-12-21): `Node::stop` waits for monitor persistence for
+	/// about 1–2 s at most, inside the time iOS gives a phone app in the background.
+	#[test]
+	fn the_monitor_persistence_bound_stays_short() {
+		assert!(crate::config::MONITOR_PERSISTENCE_SHUTDOWN_TIMEOUT <= Duration::from_secs(2));
+		assert!(crate::config::MONITOR_PERSISTENCE_SHUTDOWN_TIMEOUT >= Duration::from_secs(1));
+	}
+
 	#[test]
 	fn waiting_on_monitor_persistence_honours_its_bound() {
 		let runtime = test_runtime();
