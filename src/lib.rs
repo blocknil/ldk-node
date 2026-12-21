@@ -244,7 +244,10 @@ pub use types::{
 #[cfg(feature = "storage-vss")]
 pub use vss_client;
 
-use crate::config::{LIQUIDITY_DISCOVERY_RETRY_INITIAL_DELAY, LIQUIDITY_DISCOVERY_RETRY_MAX_DELAY};
+use crate::config::{
+	LIQUIDITY_DISCOVERY_RETRY_INITIAL_DELAY, LIQUIDITY_DISCOVERY_RETRY_MAX_DELAY,
+	MONITOR_PERSISTENCE_SHUTDOWN_TIMEOUT,
+};
 use crate::ffi::{maybe_deref, maybe_map_fee_rate_opt, maybe_wrap, FfiFeeRate};
 use crate::liquidity::Liquidity;
 use crate::scoring::setup_background_pathfinding_scores_sync;
@@ -1334,6 +1337,13 @@ impl Node {
 
 		// Finally, wait until background processing stopped, at least until a timeout is reached.
 		let background_processor_res = self.runtime.wait_on_background_processor_task();
+
+		// Blocknil patch (bitcoin-wallet #617): and until the `ChannelMonitor` persistence still in
+		// flight has finished, cleanup included, within a short bound. Its tasks outlive the stop
+		// by design (`MonitorPersistenceSpawner`), and without this a new node on the same store
+		// found them still writing. Nothing new is queued now: peers are gone and the background
+		// processor, which would complete further updates, has stopped.
+		self.runtime.wait_on_monitor_persistence_tasks(MONITOR_PERSISTENCE_SHUTDOWN_TIMEOUT);
 
 		#[cfg(tokio_unstable)]
 		self.runtime.log_metrics();

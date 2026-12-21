@@ -200,6 +200,13 @@ pub(crate) const LDK_EVENT_HANDLER_SHUTDOWN_TIMEOUT_SECS: u64 = 30;
 // The timeout after which we give up waiting on a background task to exit on shutdown.
 pub(crate) const BACKGROUND_TASK_SHUTDOWN_TIMEOUT_SECS: u64 = 5;
 
+// Blocknil patch (bitcoin-wallet #617): how long `Node::stop` waits for the `ChannelMonitor`
+// persistence still in flight (an update or full write, and the cleanup of updates after a full
+// write) before returning anyway. Short on purpose: a phone app stops its node within the time
+// iOS gives it in the background, and a process suspended holding the SQLite file is killed
+// (0xdead10cc, bitcoin-wallet #623). Hitting it is logged.
+pub(crate) const MONITOR_PERSISTENCE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
 // The maximum encoded size of an RGS snapshot we'll accept.
 // In practice the maximum we see is around 4MiB.
 pub(crate) const RGS_SNAPSHOT_MAX_SIZE: usize = 15 * 1024 * 1024;
