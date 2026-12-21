@@ -8594,6 +8594,85 @@ async fn test_node_announcement_propagation() {
 	assert_eq!(node_b_announcement_info.addresses, node_b_listening_addresses);
 }
 
+/// Blocknil patch (bitcoin-wallet#660): a node holds its node_announcement until its
+/// channel_announcement is in its own graph. Node B asks for one confirmation, so the announced
+/// channel is ready at depth 1, while its channel_announcement waits for the 6-confirmation
+/// announcement_signatures exchange: the window `async_payment` hit by chance (3 of 72 loaded
+/// runs), held open here. A node_announcement sent in it is dropped by every graph (BOLT 7), and
+/// before the fix the node recorded the broadcast anyway and waited an hour to send another.
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
+async fn a_node_announcement_waits_for_its_channel_announcement() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+
+	let node_a = setup_node(&chain_source, random_config());
+	let mut config_b = random_config();
+	config_b.node_config.inbound_channel_minimum_depth = Some(1);
+	let node_b = setup_node(&chain_source, config_b);
+
+	let address_a = node_a.onchain_payment().new_address().unwrap();
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![address_a],
+		Amount::from_sat(5_000_000),
+	)
+	.await;
+	node_a.sync_wallets().unwrap();
+
+	open_channel(&node_a, &node_b, 4_000_000, true, &electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
+
+	// The window: announced and ready, with no channel_announcement in either graph yet.
+	let channel = node_a.list_channels().into_iter().next().unwrap();
+	assert!(channel.is_announced && channel.is_channel_ready);
+	assert!(node_a.network_graph().list_channels().is_empty());
+	assert!(node_b.network_graph().list_channels().is_empty());
+
+	// The broadcast task looks every 30 s (the first look at start); wait past one more look.
+	tokio::time::sleep(Duration::from_secs(35)).await;
+	assert_eq!(node_a.status().latest_node_announcement_broadcast_timestamp, None);
+	assert_eq!(node_b.status().latest_node_announcement_broadcast_timestamp, None);
+
+	// At 6 confirmations the channel_announcement exists, and the next look sends each
+	// node_announcement, which the other node now keeps.
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 5).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	let has_node_announcement = |node: &ldk_node::Node, node_id: bitcoin::secp256k1::PublicKey| {
+		node.network_graph()
+			.node(&NodeId::from_pubkey(&node_id))
+			.map_or(false, |info| info.announcement_info.is_some())
+	};
+	tokio::time::timeout(Duration::from_secs(common::INTEROP_TIMEOUT_SECS), async {
+		while !has_node_announcement(&node_b, node_a.node_id())
+			|| !has_node_announcement(&node_a, node_b.node_id())
+		{
+			tokio::time::sleep(Duration::from_millis(100)).await;
+		}
+	})
+	.await
+	.unwrap_or_else(|_| {
+		panic!(
+			"timed out after {}s waiting for each node to keep the other's node_announcement",
+			common::INTEROP_TIMEOUT_SECS
+		)
+	});
+	assert!(node_a.status().latest_node_announcement_broadcast_timestamp.is_some());
+	assert!(node_b.status().latest_node_announcement_broadcast_timestamp.is_some());
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
 #[tokio::test(
 	flavor = "multi_thread",
 	worker_threads = 1,

@@ -788,6 +788,8 @@ impl Node {
 		let bcast_store = Arc::clone(&self.kv_store);
 		let bcast_logger = Arc::clone(&self.logger);
 		let bcast_node_metrics = Arc::clone(&self.node_metrics);
+		let bcast_graph = Arc::clone(&self.network_graph);
+		let bcast_p2p_gossip = !self.gossip_source.is_rgs();
 		let mut stop_bcast = self.stop_sender.subscribe();
 		let node_alias = self.config.node_alias.clone();
 		if may_announce_channel(&self.config).is_ok() {
@@ -825,6 +827,30 @@ impl Node {
 
 							if !bcast_cm.list_channels().iter().any(|chan| chan.is_announced && chan.is_channel_ready) {
 								// Skip if we don't have any public channels that are ready.
+								continue;
+							}
+
+							// Blocknil patch (bitcoin-wallet#660): also skip until one of those channels'
+							// channel_announcement is in our own graph. A channel is ready at its
+							// minimum depth, but its channel_announcement exists only once both sides
+							// have exchanged announcement_signatures (6 confirmations), often on the same
+							// sync. BOLT 7 has a node ignore a node_announcement whose node_id it hasn't
+							// seen in a channel_announcement, so one sent before then is dropped by every
+							// peer and by our own graph, and as we record the broadcast anyway, the next
+							// try came only after NODE_ANN_BCAST_INTERVAL (an hour unannounced). Now the
+							// next tick tries again. Upstream ldk-node has the same race.
+							// Only with P2P gossip: with rapid gossip sync our peer manager ignores
+							// gossip, so our graph learns our channel only from an RGS snapshot, maybe
+							// hours later; there we keep upstream's behaviour.
+							let announced_in_our_graph = !bcast_p2p_gossip || {
+								let graph = bcast_graph.read_only();
+								bcast_cm.list_channels().iter().any(|chan| {
+									chan.is_announced
+										&& chan.is_channel_ready
+										&& chan.short_channel_id.map_or(false, |scid| graph.channel(scid).is_some())
+								})
+							};
+							if !announced_in_our_graph {
 								continue;
 							}
 
