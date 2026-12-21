@@ -540,9 +540,6 @@ mod tests {
 		Runtime::new(Arc::new(Logger::new_log_facade())).unwrap()
 	}
 
-	/// bitcoin-wallet #617: `wait_on_monitor_persistence_tasks` waits for a monitor persistence
-	/// task to finish, returns once its bound passes if one doesn't, and can wait again afterwards
-	/// (a node may be started and stopped again).
 	/// bitcoin-wallet #617 (Esra, 2026-12-21): `Node::stop` waits for monitor persistence for
 	/// about 1–2 s at most, inside the time iOS gives a phone app in the background.
 	#[test]
@@ -551,6 +548,9 @@ mod tests {
 		assert!(crate::config::MONITOR_PERSISTENCE_SHUTDOWN_TIMEOUT >= Duration::from_secs(1));
 	}
 
+	/// bitcoin-wallet #617: `wait_on_monitor_persistence_tasks` waits for a monitor persistence
+	/// task to finish, returns once its bound passes if one doesn't, and can wait again afterwards
+	/// (a node may be started and stopped again).
 	#[test]
 	fn waiting_on_monitor_persistence_honours_its_bound() {
 		let runtime = test_runtime();
