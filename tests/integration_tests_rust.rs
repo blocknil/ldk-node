@@ -8597,8 +8597,8 @@ async fn test_node_announcement_propagation() {
 /// Blocknil patch (bitcoin-wallet#660): a node holds its node_announcement until its
 /// channel_announcement is in its own graph. Node B asks for one confirmation, so the announced
 /// channel is ready at depth 1, while its channel_announcement waits for the 6-confirmation
-/// announcement_signatures exchange: the window `async_payment` hit by chance (3 of 72 loaded
-/// runs), held open here. A node_announcement sent in it is dropped by every graph (BOLT 7), and
+/// announcement_signatures exchange: the window `async_payment` hit by chance (3 of 60 loaded
+/// runs), held open here. A node_announcement sent in it is ignored by every graph (BOLT 7), and
 /// before the fix the node recorded the broadcast anyway and waited an hour to send another.
 #[tokio::test(
 	flavor = "multi_thread",
@@ -8668,6 +8668,71 @@ async fn a_node_announcement_waits_for_its_channel_announcement() {
 	});
 	assert!(node_a.status().latest_node_announcement_broadcast_timestamp.is_some());
 	assert!(node_b.status().latest_node_announcement_broadcast_timestamp.is_some());
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+/// Blocknil patch (bitcoin-wallet#660): with rapid gossip sync the node keeps upstream's behaviour.
+/// Its peer manager ignores gossip, so its graph never holds its own channel_announcement (only an
+/// RGS snapshot would add it); waiting for it there would hold the node_announcement for hours.
+/// Node A (RGS) announces at its next look, inside the window where its channel is ready but not yet
+/// announced, as before the patch.
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
+async fn a_node_on_rapid_gossip_sync_announces_without_waiting_for_its_graph() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+
+	let config_a = random_config();
+	setup_builder!(builder_a, config_a.node_config);
+	builder_a.set_chain_source_esplora(
+		format!("http://{}", electrsd.esplora_url.as_ref().unwrap()),
+		None,
+	);
+	// Nothing listens on port 1: the graph gets no snapshot, as in the window on a real RGS node.
+	builder_a.set_gossip_source_rgs("http://127.0.0.1:1".to_string());
+	let store_a = TestSyncStore::new(config_a.node_config.storage_dir_path.clone().into());
+	let node_a = builder_a.build_with_store(config_a.node_entropy.into(), store_a).unwrap();
+	node_a.start().unwrap();
+	let mut config_b = random_config();
+	config_b.node_config.inbound_channel_minimum_depth = Some(1);
+	let node_b = setup_node(&TestChainSource::Esplora(&electrsd), config_b);
+
+	let address_a = node_a.onchain_payment().new_address().unwrap();
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![address_a],
+		Amount::from_sat(5_000_000),
+	)
+	.await;
+	node_a.sync_wallets().unwrap();
+
+	open_channel(&node_a, &node_b, 4_000_000, true, &electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
+	assert!(node_a.network_graph().list_channels().is_empty());
+
+	tokio::time::timeout(Duration::from_secs(common::INTEROP_TIMEOUT_SECS), async {
+		while node_a.status().latest_node_announcement_broadcast_timestamp.is_none() {
+			tokio::time::sleep(Duration::from_millis(100)).await;
+		}
+	})
+	.await
+	.unwrap_or_else(|_| {
+		panic!(
+			"timed out after {}s waiting for the RGS node to broadcast its node_announcement",
+			common::INTEROP_TIMEOUT_SECS
+		)
+	});
+	// Still in the window: the 6-confirmation channel_announcement can't exist yet.
+	assert!(node_a.network_graph().list_channels().is_empty());
 
 	node_a.stop().unwrap();
 	node_b.stop().unwrap();

@@ -825,33 +825,42 @@ impl Node {
 								continue;
 							}
 
-							if !bcast_cm.list_channels().iter().any(|chan| chan.is_announced && chan.is_channel_ready) {
+							let channels = bcast_cm.list_channels();
+							if !channels.iter().any(|chan| chan.is_announced && chan.is_channel_ready) {
 								// Skip if we don't have any public channels that are ready.
 								continue;
 							}
 
-							// Blocknil patch (bitcoin-wallet#660): also skip until one of those channels'
-							// channel_announcement is in our own graph. A channel is ready at its
-							// minimum depth, but its channel_announcement exists only once both sides
-							// have exchanged announcement_signatures (6 confirmations), often on the same
-							// sync. BOLT 7 has a node ignore a node_announcement whose node_id it hasn't
-							// seen in a channel_announcement, so one sent before then is dropped by every
-							// peer and by our own graph, and as we record the broadcast anyway, the next
-							// try came only after NODE_ANN_BCAST_INTERVAL (an hour unannounced). Now the
-							// next tick tries again. Upstream ldk-node has the same race.
-							// Only with P2P gossip: with rapid gossip sync our peer manager ignores
-							// gossip, so our graph learns our channel only from an RGS snapshot, maybe
-							// hours later; there we keep upstream's behaviour.
-							let announced_in_our_graph = !bcast_p2p_gossip || {
+							// Blocknil patch (bitcoin-wallet#660): our first node_announcement waits
+							// until one of those channels' channel_announcement is in our own graph. A
+							// channel is ready at its minimum depth, but its channel_announcement exists
+							// only once both sides have exchanged announcement_signatures (6
+							// confirmations), often on the same sync. BOLT 7 has a node ignore a
+							// node_announcement whose node_id no channel_announcement has shown, so one
+							// sent before then was ignored by our own graph and our peers, and as the
+							// broadcast was recorded anyway, the next try came only after
+							// NODE_ANN_BCAST_INTERVAL: a new node stayed unannounced for an hour. Now
+							// the next tick tries again. Only the first broadcast waits: later, our graph
+							// can lose our own channel (stale pruning, about 14 days without updates)
+							// while peers keep it, and the hourly re-announcement must go on. Only with
+							// P2P gossip: with rapid gossip sync our peer manager ignores gossip, so our
+							// graph learns our channel only from a snapshot, maybe hours later; there we
+							// keep upstream's behaviour. Upstream ldk-node has the same race.
+							let first_broadcast = bcast_node_metrics
+								.read()
+								.expect("lock")
+								.latest_node_announcement_broadcast_timestamp
+								.is_none();
+							if first_broadcast && bcast_p2p_gossip {
 								let graph = bcast_graph.read_only();
-								bcast_cm.list_channels().iter().any(|chan| {
+								let announced = channels.iter().any(|chan| {
 									chan.is_announced
 										&& chan.is_channel_ready
 										&& chan.short_channel_id.map_or(false, |scid| graph.channel(scid).is_some())
-								})
-							};
-							if !announced_in_our_graph {
-								continue;
+								});
+								if !announced {
+									continue;
+								}
 							}
 
 							if bcast_pm.list_peers().is_empty() {
