@@ -293,6 +293,196 @@ fn bitcoinds_started_together_each_get_a_wallet() {
 	}
 }
 
+/// bitcoin-wallet#617: a SQLite store whose monitor-update removes are held until the test begins
+/// stopping the node, and then each take a while, so the cleanup that follows a full
+/// `ChannelMonitor` write (`cleanup_in_range`, 101 removes) runs during `Node::stop()`. Counts those
+/// removes as they start and end.
+#[cfg(feature = "storage-sqlite")]
+#[derive(Clone)]
+struct SlowCleanupStore {
+	inner: Arc<ldk_node::io::sqlite_store::SqliteStore>,
+	/// Monitor-update removes started and not yet done.
+	in_flight: Arc<AtomicUsize>,
+	/// Monitor-update removes done.
+	removed: Arc<AtomicUsize>,
+	/// Set by the test as it calls `Node::stop()`: the held removes go on from then.
+	stopping: Arc<AtomicBool>,
+}
+
+#[cfg(feature = "storage-sqlite")]
+const REMOVE_DELAY_MS: u64 = 10;
+
+#[cfg(feature = "storage-sqlite")]
+impl SlowCleanupStore {
+	/// How long each monitor-update remove waits, once released, before it reaches SQLite.
+	const REMOVE_DELAY: Duration = Duration::from_millis(REMOVE_DELAY_MS);
+
+	fn new(inner: Arc<ldk_node::io::sqlite_store::SqliteStore>) -> Self {
+		Self {
+			inner,
+			in_flight: Arc::new(AtomicUsize::new(0)),
+			removed: Arc::new(AtomicUsize::new(0)),
+			stopping: Arc::new(AtomicBool::new(false)),
+		}
+	}
+
+	fn cleanup_started(&self) -> bool {
+		self.in_flight.load(Ordering::Acquire) > 0 || self.removed.load(Ordering::Acquire) > 0
+	}
+}
+
+#[cfg(feature = "storage-sqlite")]
+impl KVStore for SlowCleanupStore {
+	fn read(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
+	) -> impl Future<Output = Result<Vec<u8>, lightning::io::Error>> + 'static + Send {
+		KVStore::read(&*self.inner, primary_namespace, secondary_namespace, key)
+	}
+
+	fn write(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, buf: Vec<u8>,
+	) -> impl Future<Output = Result<(), lightning::io::Error>> + 'static + Send {
+		KVStore::write(&*self.inner, primary_namespace, secondary_namespace, key, buf)
+	}
+
+	fn remove(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, lazy: bool,
+	) -> impl Future<Output = Result<(), lightning::io::Error>> + 'static + Send {
+		let slow = primary_namespace
+			== lightning::util::persist::CHANNEL_MONITOR_UPDATE_PERSISTENCE_PRIMARY_NAMESPACE;
+		if slow {
+			self.in_flight.fetch_add(1, Ordering::AcqRel);
+		}
+		let inner = Arc::clone(&self.inner);
+		let in_flight = Arc::clone(&self.in_flight);
+		let removed = Arc::clone(&self.removed);
+		let stopping = Arc::clone(&self.stopping);
+		let primary_namespace = primary_namespace.to_string();
+		let secondary_namespace = secondary_namespace.to_string();
+		let key = key.to_string();
+		async move {
+			if slow {
+				while !stopping.load(Ordering::Acquire) {
+					tokio::time::sleep(Duration::from_millis(5)).await;
+				}
+				tokio::time::sleep(Self::REMOVE_DELAY).await;
+			}
+			let result =
+				KVStore::remove(&*inner, &primary_namespace, &secondary_namespace, &key, lazy)
+					.await;
+			if slow {
+				removed.fetch_add(1, Ordering::AcqRel);
+				in_flight.fetch_sub(1, Ordering::AcqRel);
+			}
+			result
+		}
+	}
+
+	fn list(
+		&self, primary_namespace: &str, secondary_namespace: &str,
+	) -> impl Future<Output = Result<Vec<String>, lightning::io::Error>> + 'static + Send {
+		KVStore::list(&*self.inner, primary_namespace, secondary_namespace)
+	}
+}
+
+#[cfg(feature = "storage-sqlite")]
+impl PaginatedKVStore for SlowCleanupStore {
+	fn list_paginated(
+		&self, primary_namespace: &str, secondary_namespace: &str, page_token: Option<PageToken>,
+	) -> impl Future<Output = Result<PaginatedListResponse, lightning::io::Error>> + 'static + Send
+	{
+		PaginatedKVStore::list_paginated(
+			&*self.inner,
+			primary_namespace,
+			secondary_namespace,
+			page_token,
+		)
+	}
+}
+
+/// bitcoin-wallet#617: `Node::stop()` returns only once the monitor persistence it started has
+/// finished, the cleanup after a full `ChannelMonitor` write included, so a new node can take the
+/// same SQLite store at once. Before, `stop()` returned with the cleanup still running: its removes
+/// kept landing on the store under the new node (in the wallet, a restart that timed out on
+/// "database is locked" and failed with `PersistenceFailed`, bitcoin-wallet#600).
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn stop_waits_for_the_monitor_cleanup_in_flight() {
+	use ldk_node::io::sqlite_store::{SqliteStore, KV_TABLE_NAME, SQLITE_DB_FILE_NAME};
+
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+
+	let mut config_a = random_config();
+	config_a.store_type = TestStoreType::Sqlite;
+	// The store `Builder::build` opens for a SQLite node, behind the slow removes.
+	let sqlite = SqliteStore::new(
+		config_a.node_config.storage_dir_path.clone().into(),
+		Some(SQLITE_DB_FILE_NAME.to_string()),
+		Some(KV_TABLE_NAME.to_string()),
+	)
+	.unwrap();
+	let store = SlowCleanupStore::new(Arc::new(sqlite));
+	let node_a = setup_node_with_store(&chain_source, config_a.clone(), store.clone());
+	let node_b = setup_node(&chain_source, random_config());
+
+	let addr_a = node_a.onchain_payment().new_address().unwrap();
+	let addr_b = node_b.onchain_payment().new_address().unwrap();
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![addr_a, addr_b],
+		Amount::from_sat(2_000_000),
+	)
+	.await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	open_channel(&node_a, &node_b, 1_000_000, true, &electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
+
+	// Pay until node A's monitor reaches a full write (every 100th update) and its cleanup starts.
+	let description =
+		Bolt11InvoiceDescription::Direct(Description::new(String::from("617")).unwrap());
+	let mut payments = 0;
+	while !store.cleanup_started() {
+		assert!(payments < 200, "no monitor cleanup started after {} payments", payments);
+		let invoice =
+			node_b.bolt11_payment().receive(1_000_000, &description.clone().into(), 3600).unwrap();
+		node_a.bolt11_payment().send(&invoice, None).unwrap();
+		expect_event!(node_a, PaymentSuccessful);
+		expect_event!(node_b, PaymentReceived);
+		payments += 1;
+	}
+	println!("#617: cleanup started after {} payments", payments);
+
+	store.stopping.store(true, Ordering::Release);
+	let stop_started = std::time::Instant::now();
+	node_a.stop().unwrap();
+	println!("#617: stop() took {:?}", stop_started.elapsed());
+	let in_flight_at_stop = store.in_flight.load(Ordering::Acquire);
+	let removed_at_stop = store.removed.load(Ordering::Acquire);
+
+	// A new node on the same SQLite store, as the wallet's next start makes, right away.
+	let restarted_a = setup_node(&chain_source, config_a);
+	// Room for the old node's removes to land, if any were still running.
+	tokio::time::sleep(Duration::from_secs(2)).await;
+	let removed_late = store.removed.load(Ordering::Acquire) - removed_at_stop;
+	println!(
+		"#617: at stop {} in flight, {} removed; {} removed after",
+		in_flight_at_stop, removed_at_stop, removed_late
+	);
+
+	assert_eq!(in_flight_at_stop, 0, "stop() returned with monitor-update removes still running");
+	assert_eq!(removed_late, 0, "the stopped node removed monitor updates under the new node");
+
+	restarted_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
 #[test]
 fn wallet_store_contention_does_not_stall_runtime() {
 	let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
