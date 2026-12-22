@@ -45,9 +45,18 @@
 //! later one, made it: a store never lets an earlier-called write land over a later one of the same
 //! node. So every update after it is still there.
 //!
-//! Not covered: a write that hangs through a whole session in between, and, after a full write at a
-//! 100th update, what LDK's own cleanup removes.
+//! Not covered (bitcoin-wallet #711 too):
+//! - a write that hangs through a whole session in between;
+//! - on VSS, an attempt at a write that the server applies late. Our client gives an attempt up
+//!   after a while and tries again, and its writes carry no version the server would check: when
+//!   the retry succeeds the client goes on, with no error, while the first attempt may still be
+//!   pending at the server. It can then land over later writes of the same node, so the order above
+//!   doesn't hold there, and one restart is enough;
+//! - after a full write at a 100th update, what LDK's own cleanup removes.
 //!
+//! Nor does the bound cover a new channel's first write (id 0) landing after a restart. It needs no
+//! cover: the channel can't be funded before that write completes.
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -147,7 +156,9 @@ impl KVStore for MonitorStore {
 		let read = self
 			.check_sweep()
 			.map(|()| KVStore::read(&self.store, primary_namespace, secondary_namespace, key));
-		// The persister's first read of a monitor is the one that loads it.
+		// The persister's first read of a monitor stored before this node was built is the one that
+		// loads it. (That of a channel opened since is its archiving; the sweep has taken its copy of
+		// the ids by then, or finds no monitor under the key.)
 		let loading = (self.sweep.is_none()
 			&& primary_namespace == CHANNEL_MONITOR_PERSISTENCE_PRIMARY_NAMESPACE)
 			.then(|| (Arc::clone(&self.cleanup), key.to_string()));
