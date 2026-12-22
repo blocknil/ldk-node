@@ -967,8 +967,10 @@ async fn a_stop_during_the_sweep_ends_it() {
 	node_a.stop().unwrap();
 	assert!(!logs.contains(BOUND_HIT), "stop() waited for a sweep that hadn't begun");
 
+	let started = tokio::time::Instant::now();
 	node_a.start().unwrap();
 	removes_begun(&controls, begun + 1).await;
+	assert!(started.elapsed() >= SWEEP_DELAY, "began after {:?}", started.elapsed());
 	let node_a = Arc::new(node_a);
 	let disconnected = "Disconnected all network peers.";
 	let stops = logs.count(disconnected);
