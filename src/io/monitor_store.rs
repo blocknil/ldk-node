@@ -19,7 +19,7 @@
 //! "Pruning stale channel updates"). So:
 //!
 //! 1. **From the start of `Node::stop`, a lazy remove of a monitor update is answered at once and
-//!    not made** ([`Runtime::pause_monitor_cleanup`]). Nothing else changes: monitor and update
+//!    not made** ([`MonitorCleanup::pause`]). Nothing else changes: monitor and update
 //!    writes and non-lazy removes go through, and the stop still waits for them.
 //! 2. **A little after a start, one sweep removes what is stale** (`Node::start`,
 //!    `MONITOR_SWEEP_DELAY`), so leftovers don't pile up: LDK's own `cleanup_stale_updates`, which
@@ -30,32 +30,72 @@
 //!      would queue behind them;
 //!    - its reads are refused once the node stops, which ends the sweep after the operation under
 //!      way. LDK would go on reading every channel's monitor;
-//!    - it lists only the monitors the node had when it started. A new channel has nothing to
-//!      sweep, and its first write may, in LDK, land over a newer one
-//!      (`spawn_async_persist_new_channel`).
+//!    - it removes only updates at or below the full monitor that was *stored when this node was
+//!      built*, of the monitors loaded then. What became stale since is left to LDK's cleanup, or to
+//!      the next start.
 //!
 //! While the node runs, the cleanup after each full write is LDK's, unchanged.
 //!
-//! **What the sweep relies on:** that the stored monitor's id doesn't go down once it is read. This
-//! node's writes to a monitor's key are ordered by the store. A full write the *last* node on the
-//! store left behind, past the stop's bound, is not: landing after a newer one of this node's it
-//! would take the stored monitor back. LDK's own cleanup after that newer write has the same
-//! premise. The delay makes it a write stalled for longer than that, not impossible.
+//! **Why that bound** (bitcoin-wallet #711). The last node on this store may have left a full write
+//! behind, past its stop's bound, which lands only now and takes the stored monitor back to its id.
+//! LDK removes updates only after its full write at every 100th update, but it also writes full
+//! monitors as blocks come, and removes nothing then. A sweep up to the monitor stored as it runs
+//! would remove the updates before such a write, which the late one needs. The late write can't be
+//! older than the monitor stored at the build, though, if the node that wrote that monitor, or a
+//! later one, made it: a store never lets an earlier-called write land over a later one of the same
+//! node. So every update after it is still there.
 //!
-//! [`Runtime::pause_monitor_cleanup`]: crate::runtime::Runtime::pause_monitor_cleanup
-
-use std::collections::HashSet;
+//! Not covered: a write that hangs through a whole session in between, and, after a full write at a
+//! 100th update, what LDK's own cleanup removes.
+//!
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use lightning::util::persist::{
 	KVStore, CHANNEL_MONITOR_PERSISTENCE_PRIMARY_NAMESPACE,
 	CHANNEL_MONITOR_UPDATE_PERSISTENCE_PRIMARY_NAMESPACE,
+	MONITOR_UPDATING_PERSISTER_PREPEND_SENTINEL,
 };
 
 use crate::types::DynStoreRef;
+
+/// What the node's views of the store share: whether it is stopping, and what it loaded.
+#[derive(Default)]
+pub(crate) struct MonitorCleanup {
+	/// Set from the start of a `Node::stop` until the next start.
+	paused: AtomicBool,
+	/// By monitor key, the update id of the full monitor the store held when this node read it to
+	/// load it: before the updates stored beside it were applied.
+	stored_at_load: Mutex<HashMap<String, u64>>,
+}
+
+impl MonitorCleanup {
+	/// From now on, no stale update is removed by the cleanup or the sweep.
+	pub(crate) fn pause(&self) {
+		self.paused.store(true, Ordering::Release);
+	}
+
+	/// Undoes [`Self::pause`], as the node starts.
+	pub(crate) fn resume(&self) {
+		self.paused.store(false, Ordering::Release);
+	}
+
+	pub(crate) fn is_paused(&self) -> bool {
+		self.paused.load(Ordering::Acquire)
+	}
+}
+
+/// The update id a stored full monitor is at: after the persister's sentinel and a version prefix
+/// (2 bytes), a big-endian u64 (`write_chanmon_internal`). `None` if it's too short: its updates are
+/// then not swept.
+fn stored_update_id(monitor: &[u8]) -> Option<u64> {
+	let monitor =
+		monitor.strip_prefix(MONITOR_UPDATING_PERSISTER_PREPEND_SENTINEL).unwrap_or(monitor);
+	Some(u64::from_be_bytes(monitor.get(2..10)?.try_into().ok()?))
+}
 
 type Remove = Pin<Box<dyn Future<Output = Result<(), lightning::io::Error>> + Send>>;
 
@@ -63,8 +103,7 @@ type Remove = Pin<Box<dyn Future<Output = Result<(), lightning::io::Error>> + Se
 #[derive(Clone)]
 pub(crate) struct MonitorStore {
 	store: DynStoreRef,
-	/// Set while the node is stopping or stopped.
-	paused: Arc<AtomicBool>,
+	cleanup: Arc<MonitorCleanup>,
 	/// The sweep's view only.
 	sweep: Option<Arc<Sweep>>,
 }
@@ -72,27 +111,26 @@ pub(crate) struct MonitorStore {
 struct Sweep {
 	/// Held for each remove, so one is made at a time.
 	turn: tokio::sync::Mutex<()>,
-	/// The keys of the monitors the node had when it started: the only ones it sweeps.
-	monitors: HashSet<String>,
+	/// [`MonitorCleanup::stored_at_load`] as the node started: up to where it sweeps, and which.
+	up_to: HashMap<String, u64>,
 }
 
 impl MonitorStore {
 	/// The view of the persister that writes and loads the monitors.
-	pub(crate) fn new(store: DynStoreRef, paused: Arc<AtomicBool>) -> Self {
-		Self { store, paused, sweep: None }
+	pub(crate) fn new(store: DynStoreRef, cleanup: Arc<MonitorCleanup>) -> Self {
+		Self { store, cleanup, sweep: None }
 	}
 
-	/// The view of the sweep after a start, of the monitors stored under the keys `monitors`.
-	pub(crate) fn for_sweep(
-		store: DynStoreRef, paused: Arc<AtomicBool>, monitors: HashSet<String>,
-	) -> Self {
-		let sweep = Sweep { turn: tokio::sync::Mutex::new(()), monitors };
-		Self { store, paused, sweep: Some(Arc::new(sweep)) }
+	/// The view of the sweep after a start.
+	pub(crate) fn for_sweep(store: DynStoreRef, cleanup: Arc<MonitorCleanup>) -> Self {
+		let up_to = cleanup.stored_at_load.lock().expect("lock").clone();
+		let sweep = Sweep { turn: tokio::sync::Mutex::new(()), up_to };
+		Self { store, cleanup, sweep: Some(Arc::new(sweep)) }
 	}
 
 	/// `Err` for a read of the sweep's once the node is stopping: it ends the sweep.
 	fn check_sweep(&self) -> Result<(), lightning::io::Error> {
-		if self.sweep.is_some() && self.paused.load(Ordering::Acquire) {
+		if self.sweep.is_some() && self.cleanup.is_paused() {
 			return Err(lightning::io::Error::new(
 				lightning::io::ErrorKind::Other,
 				"the node is stopping",
@@ -109,7 +147,19 @@ impl KVStore for MonitorStore {
 		let read = self
 			.check_sweep()
 			.map(|()| KVStore::read(&self.store, primary_namespace, secondary_namespace, key));
-		async move { read?.await }
+		// The persister's first read of a monitor is the one that loads it.
+		let loading = (self.sweep.is_none()
+			&& primary_namespace == CHANNEL_MONITOR_PERSISTENCE_PRIMARY_NAMESPACE)
+			.then(|| (Arc::clone(&self.cleanup), key.to_string()));
+		async move {
+			let value = read?.await?;
+			if let Some((cleanup, key)) = loading {
+				if let Some(id) = stored_update_id(&value) {
+					cleanup.stored_at_load.lock().expect("lock").entry(key).or_insert(id);
+				}
+			}
+			Ok(value)
+		}
 	}
 
 	fn write(
@@ -122,21 +172,26 @@ impl KVStore for MonitorStore {
 	fn remove(
 		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, lazy: bool,
 	) -> impl Future<Output = Result<(), lightning::io::Error>> + 'static + Send {
-		let cleanup =
+		let is_cleanup =
 			lazy && primary_namespace == CHANNEL_MONITOR_UPDATE_PERSISTENCE_PRIMARY_NAMESPACE;
-		let remove: Remove = match (cleanup, &self.sweep) {
+		let remove: Remove = match (is_cleanup, &self.sweep) {
 			// The sweep's: called only at its turn. No write of the same key can be overtaken by
 			// that: the update is at or below the stored full monitor, and LDK doesn't write such
 			// an id again.
 			(true, Some(sweep)) => {
-				let (store, paused, sweep) =
-					(self.store.clone(), Arc::clone(&self.paused), Arc::clone(sweep));
+				let (store, cleanup, sweep) =
+					(self.store.clone(), Arc::clone(&self.cleanup), Arc::clone(sweep));
+				let up_to = sweep.up_to.get(secondary_namespace).copied();
+				if !key.parse::<u64>().is_ok_and(|id| up_to.is_some_and(|up_to| id <= up_to)) {
+					// Stale only since this node was built: not the sweep's (module docs).
+					return Box::pin(std::future::ready(Ok(()))) as Remove;
+				}
 				let primary_namespace = primary_namespace.to_string();
 				let secondary_namespace = secondary_namespace.to_string();
 				let key = key.to_string();
 				Box::pin(async move {
 					let _turn = sweep.turn.lock().await;
-					if paused.load(Ordering::Acquire) {
+					if cleanup.is_paused() {
 						return Ok(());
 					}
 					// Not lazy: made once this returns, on every store, so its turn is over then.
@@ -144,9 +199,7 @@ impl KVStore for MonitorStore {
 						.await
 				})
 			},
-			(true, None) if self.paused.load(Ordering::Acquire) => {
-				Box::pin(std::future::ready(Ok(())))
-			},
+			(true, None) if self.cleanup.is_paused() => Box::pin(std::future::ready(Ok(()))),
 			// Called here, as `write`.
 			_ => Box::pin(KVStore::remove(
 				&self.store,
@@ -174,7 +227,7 @@ impl KVStore for MonitorStore {
 		async move {
 			let mut keys = list?.await?;
 			if let Some(sweep) = sweep {
-				keys.retain(|key| sweep.monitors.contains(key));
+				keys.retain(|key| sweep.up_to.contains_key(key));
 			}
 			Ok(keys)
 		}
@@ -203,6 +256,7 @@ mod tests {
 		calls: Mutex<Vec<String>>,
 		removing: Arc<AtomicUsize>,
 		most_removing: Arc<AtomicUsize>,
+		monitor_id: std::sync::atomic::AtomicU64,
 	}
 
 	fn store_ref(inner: &Arc<NotingStore>) -> DynStoreRef {
@@ -239,7 +293,11 @@ mod tests {
 	impl DynStoreTrait for NotingStore {
 		fn read_async(&self, primary: &str, _: &str, key: &str) -> Answer<Vec<u8>> {
 			self.note(format!("read {primary}/{key}"));
-			Box::pin(async { Ok(Vec::new()) })
+			// A full monitor at the id the test gave, as the persister writes it.
+			let mut monitor = vec![0xFF, 0xFF, 1, 1];
+			monitor.extend(self.monitor_id.load(Ordering::Acquire).to_be_bytes());
+			monitor.extend([0xAB; 8]);
+			Box::pin(async move { Ok(monitor) })
 		}
 
 		fn write_async(&self, primary: &str, _: &str, key: &str, _: Vec<u8>) -> Answer<()> {
@@ -289,8 +347,8 @@ mod tests {
 	#[tokio::test]
 	async fn only_the_lazy_cleanup_is_skipped_while_stopping() {
 		let inner = NotingStore::with_updates(1..=3);
-		let paused = Arc::new(AtomicBool::new(false));
-		let store = MonitorStore::new(store_ref(&inner), Arc::clone(&paused));
+		let cleanup = Arc::new(MonitorCleanup::default());
+		let store = MonitorStore::new(store_ref(&inner), Arc::clone(&cleanup));
 
 		KVStore::remove(&store, UPDATES, "chan", "1", true).await.unwrap();
 		assert_eq!(
@@ -299,7 +357,7 @@ mod tests {
 			"the cleanup of a running node was not made"
 		);
 
-		paused.store(true, Ordering::Release);
+		cleanup.pause();
 		inner.calls.lock().unwrap().clear();
 		KVStore::remove(&store, UPDATES, "chan", "2", true).await.unwrap();
 		assert_eq!(
@@ -326,7 +384,7 @@ mod tests {
 			]
 		);
 
-		paused.store(false, Ordering::Release);
+		cleanup.resume();
 		KVStore::remove(&store, UPDATES, "chan", "2", true).await.unwrap();
 		assert_eq!(
 			inner.updates_left_after_removes().await,
@@ -339,7 +397,7 @@ mod tests {
 	#[tokio::test]
 	async fn calls_reach_the_store_before_they_are_awaited() {
 		let inner = NotingStore::with_updates(1..=1);
-		let store = MonitorStore::new(store_ref(&inner), Arc::new(AtomicBool::new(false)));
+		let store = MonitorStore::new(store_ref(&inner), Arc::new(MonitorCleanup::default()));
 		let write = KVStore::write(&store, MONITORS, "", "chan", vec![1]);
 		let remove = KVStore::remove(&store, UPDATES, "chan", "1", true);
 		assert_eq!(inner.calls.lock().unwrap().len(), 2);
@@ -353,8 +411,11 @@ mod tests {
 	#[tokio::test]
 	async fn the_sweep_goes_one_remove_at_a_time_and_ends_at_a_stop() {
 		let inner = NotingStore::with_updates(1..=50);
-		let paused = Arc::new(AtomicBool::new(false));
-		let store = MonitorStore::for_sweep(store_ref(&inner), Arc::clone(&paused), HashSet::new());
+		let cleanup = Arc::new(MonitorCleanup::default());
+		inner.monitor_id.store(50, Ordering::Release);
+		let persister = MonitorStore::new(store_ref(&inner), Arc::clone(&cleanup));
+		KVStore::read(&persister, MONITORS, "", "chan").await.unwrap();
+		let store = MonitorStore::for_sweep(store_ref(&inner), Arc::clone(&cleanup));
 
 		let mut removes = tokio::task::JoinSet::new();
 		for id in 1..=50 {
@@ -363,7 +424,7 @@ mod tests {
 		while inner.updates_left() > 45 {
 			tokio::time::sleep(Duration::from_millis(1)).await;
 		}
-		paused.store(true, Ordering::Release);
+		cleanup.pause();
 		let left = inner.updates_left();
 		while let Some(res) = removes.join_next().await {
 			res.unwrap().unwrap();
@@ -376,19 +437,38 @@ mod tests {
 		assert!(KVStore::read(&store, MONITORS, "", "chan").await.is_err());
 	}
 
-	/// The sweep sees only the monitors the node had when it started, not a channel opened since.
+	/// bitcoin-wallet #711: the sweep goes by the full monitor that was stored when the node loaded
+	/// it, whatever has been stored since, and sees only the monitors loaded then.
 	#[tokio::test]
-	async fn the_sweep_lists_only_the_monitors_it_was_given() {
-		let inner = NotingStore::with_updates(1..=1);
-		for key in ["had", "new"] {
+	async fn the_sweep_goes_up_to_the_monitor_stored_at_load() {
+		let inner = NotingStore::with_updates(198..=206);
+		for key in ["chan", "new"] {
 			KVStore::write(&store_ref(&inner), MONITORS, "", key, vec![1]).await.unwrap();
 		}
-		let paused = Arc::new(AtomicBool::new(false));
-		let had = HashSet::from(["had".to_string()]);
-		let sweep = MonitorStore::for_sweep(store_ref(&inner), Arc::clone(&paused), had);
-		assert_eq!(KVStore::list(&sweep, MONITORS, "").await.unwrap(), vec!["had"]);
-		assert_eq!(KVStore::list(&sweep, UPDATES, "had").await.unwrap(), vec!["1"]);
-		let store = MonitorStore::new(store_ref(&inner), paused);
-		assert_eq!(KVStore::list(&store, MONITORS, "").await.unwrap(), vec!["had", "new"]);
+		let cleanup = Arc::new(MonitorCleanup::default());
+		let persister = MonitorStore::new(store_ref(&inner), Arc::clone(&cleanup));
+		inner.monitor_id.store(200, Ordering::Release);
+		KVStore::read(&persister, MONITORS, "", "chan").await.unwrap();
+		// A full write as a block came, and the persister reading it again (as an archive does).
+		inner.monitor_id.store(205, Ordering::Release);
+		KVStore::read(&persister, MONITORS, "", "chan").await.unwrap();
+
+		let sweep = MonitorStore::for_sweep(store_ref(&inner), cleanup);
+		assert_eq!(KVStore::list(&sweep, MONITORS, "").await.unwrap(), vec!["chan"]);
+		// LDK asks for every update at or below 205.
+		for id in 198..=205 {
+			KVStore::remove(&sweep, UPDATES, "chan", &id.to_string(), true).await.unwrap();
+		}
+		let left = KVStore::list(&sweep, UPDATES, "chan").await.unwrap();
+		assert_eq!(left, ["201", "202", "203", "204", "205", "206"]);
+		KVStore::remove(&sweep, UPDATES, "new", "201", true).await.unwrap();
+		assert_eq!(inner.updates_left(), 6, "swept a monitor that wasn't loaded");
+		assert_eq!(KVStore::list(&persister, MONITORS, "").await.unwrap(), vec!["chan", "new"]);
+	}
+
+	#[test]
+	fn a_monitor_too_short_to_read_has_no_id() {
+		assert_eq!(stored_update_id(&[0xFF, 0xFF, 1, 1, 0, 0, 0]), None);
+		assert_eq!(stored_update_id(&[1, 1, 0, 0, 0, 0, 0, 0, 1, 2, 9]), Some(258));
 	}
 }

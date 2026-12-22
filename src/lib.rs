@@ -126,7 +126,6 @@ mod types;
 mod util;
 mod wallet;
 
-use std::collections::HashSet;
 use std::default::Default;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -393,13 +392,8 @@ impl Node {
 		);
 
 		self.runtime.allow_cancellable_background_task_spawns();
-		// Blocknil patch (bitcoin-wallet #617): undoes `shutdown`'s `pause_monitor_cleanup`.
-		self.runtime.resume_monitor_cleanup();
-		// And the monitors its sweep below is for: those the node has before it can open another.
-		let monitors_at_start: HashSet<String> = (self.chain_monitor.list_monitors().into_iter())
-			.filter_map(|channel_id| self.chain_monitor.get_monitor(channel_id).ok())
-			.map(|monitor| monitor.persistence_key().to_string())
-			.collect();
+		// Blocknil patch (bitcoin-wallet #617): undoes `shutdown`'s pause.
+		self.runtime.monitor_cleanup().resume();
 		// Blocknil patch (bLIP-36 7/8): parts offered before the node stopped are failed before
 		// anything is served (design §10).
 		self.on_the_fly.start();
@@ -1275,7 +1269,7 @@ impl Node {
 		// little memory, and the sweep reads every monitor again. The next normal start sweeps what
 		// it leaves.
 		if !claim_only {
-			self.sweep_stale_monitor_updates(monitors_at_start);
+			self.sweep_stale_monitor_updates();
 		}
 
 		log_info!(self.logger, "Startup complete.");
@@ -1284,21 +1278,19 @@ impl Node {
 	}
 
 	/// Blocknil patch (bitcoin-wallet #617): removes, in the background and once, a little from now,
-	/// the stale `ChannelMonitor` updates the last stop (or a crash) left of the monitors stored under
-	/// the keys `monitors` (see `io::monitor_store`).
+	/// the stale `ChannelMonitor` updates the last stop (or a crash) left (see `io::monitor_store`).
 	///
 	/// LDK's own cleanup, through a persister made for it: the one that writes the monitors belongs
 	/// to the `ChainMonitor`, and the two share nothing but the store. It reads each stored monitor
-	/// and removes the updates at or below that monitor's update id. It is safe beside live
-	/// updates: those are newer, and this node's full writes only raise the id (for the last node's,
-	/// see `io::monitor_store`, "What the sweep relies on"). It is spawned as the persister's tasks
-	/// are, so `stop` waits for the operation it is in, and it ends there.
-	fn sweep_stale_monitor_updates(&self, monitors: HashSet<String>) {
+	/// and asks to remove the updates at or below that monitor's update id, and the store's view of the
+	/// sweep holds it to the id each had when this node loaded it. So it is safe beside live updates,
+	/// which are newer, and beside a full write the last node left behind. It is spawned as the
+	/// persister's tasks are, so `stop` waits for the operation it is in, and it ends there.
+	fn sweep_stale_monitor_updates(&self) {
 		let sweeper = AsyncPersister::new(
 			MonitorStore::for_sweep(
 				DynStoreRef(Arc::clone(&self.kv_store)),
-				self.runtime.monitor_cleanup_paused(),
-				monitors,
+				Arc::clone(self.runtime.monitor_cleanup()),
 			),
 			MonitorPersistenceSpawner::new(&self.runtime),
 			Arc::clone(&self.logger),
@@ -1308,7 +1300,7 @@ impl Node {
 			Arc::clone(&self.tx_broadcaster),
 			Arc::clone(&self.fee_estimator),
 		);
-		let paused = self.runtime.monitor_cleanup_paused();
+		let cleanup = Arc::clone(self.runtime.monitor_cleanup());
 		let logger = Arc::clone(&self.logger);
 		let mut stop = self.stop_sender.subscribe();
 		let _runs_free = MonitorPersistenceSpawner::new(&self.runtime).spawn(async move {
@@ -1317,7 +1309,7 @@ impl Node {
 				_ = tokio::time::sleep(MONITOR_SWEEP_DELAY) => {},
 			}
 			match sweeper.cleanup_stale_updates(true).await {
-				_ if paused.load(std::sync::atomic::Ordering::Acquire) => {
+				_ if cleanup.is_paused() => {
 					log_debug!(logger, "Stopped sweeping stale monitor updates with the node.")
 				},
 				Ok(()) => log_debug!(logger, "Swept the stale monitor updates."),
@@ -1362,7 +1354,7 @@ impl Node {
 	fn shutdown(&self) -> Result<(), Error> {
 		// Blocknil patch (bitcoin-wallet #617): from here on, stale `ChannelMonitor` updates are left
 		// for the next start's sweep, so the wait below is only for writes that matter.
-		self.runtime.pause_monitor_cleanup();
+		self.runtime.monitor_cleanup().pause();
 
 		// Blocknil patch (bitcoin-wallet #527): refuse every handshake that completes from now on,
 		// before `disconnect_all_peers` below. LDK completes a handshake (`peer_connected`) under
@@ -1407,7 +1399,7 @@ impl Node {
 
 		// Blocknil patch (bitcoin-wallet #617): and until the `ChannelMonitor` persistence still in
 		// flight has finished, within a short bound (the cleanup of stale updates is skipped since
-		// `pause_monitor_cleanup` above, but for a remove under way). Its tasks outlive the stop
+		// the pause above, but for a remove under way). Its tasks outlive the stop
 		// by design (`MonitorPersistenceSpawner`), and without this a new node on the same store
 		// found them still writing. Nothing new is queued now: peers are gone and the background
 		// processor, which would complete further updates, has stopped.
