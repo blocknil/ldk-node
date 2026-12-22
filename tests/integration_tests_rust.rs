@@ -408,7 +408,11 @@ impl PaginatedKVStore for SlowCleanupStore {
 /// kept landing on the store under the new node (in the wallet, a restart that timed out on
 /// "database is locked" and failed with `PersistenceFailed`, bitcoin-wallet#600).
 #[cfg(feature = "storage-sqlite")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
 async fn stop_waits_for_the_monitor_cleanup_in_flight() {
 	use ldk_node::io::sqlite_store::{SqliteStore, KV_TABLE_NAME, SQLITE_DB_FILE_NAME};
 
