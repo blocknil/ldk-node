@@ -73,6 +73,7 @@ use crate::gossip::GossipSource;
 use crate::held_payments::HeldPayments;
 #[cfg(feature = "storage-filesystem")]
 use crate::io::fs_store::open_or_migrate_fs_store;
+use crate::io::monitor_store::MonitorStore;
 #[cfg(feature = "storage-sqlite")]
 use crate::io::sqlite_store::SqliteStore;
 #[cfg(feature = "storage-sqlite")]
@@ -124,7 +125,7 @@ use crate::wallet::Wallet;
 use crate::{Node, NodeMetrics, PersistedNodeMetrics};
 
 const LSPS_HARDENED_CHILD_INDEX: u32 = 577;
-const PERSISTER_MAX_PENDING_UPDATES: u64 = 100;
+pub(crate) const PERSISTER_MAX_PENDING_UPDATES: u64 = 100;
 
 #[derive(Debug, Clone)]
 enum ChainDataSourceConfig {
@@ -2299,7 +2300,8 @@ fn build_with_store_internal(
 
 	let peer_storage_key = keys_manager.get_peer_storage_key();
 	let monitor_reader = Arc::new(AsyncPersister::new(
-		DynStoreRef(Arc::clone(&kv_store)),
+		// Blocknil patch (bitcoin-wallet #617): stops cleaning up once the node stops.
+		MonitorStore::new(DynStoreRef(Arc::clone(&kv_store)), runtime.monitor_cleanup_paused()),
 		MonitorPersistenceSpawner::new(&runtime),
 		Arc::clone(&logger),
 		PERSISTER_MAX_PENDING_UPDATES,

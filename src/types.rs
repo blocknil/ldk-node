@@ -41,6 +41,7 @@ use crate::config::{AnchorChannelsConfig, ChannelConfig};
 use crate::data_store::{DataStore, KeepAllEntries, KeepLeastRecentlyUsed, KeepNoEntries};
 use crate::fee_estimator::OnchainFeeEstimator;
 use crate::ffi::maybe_wrap;
+use crate::io::monitor_store::MonitorStore;
 use crate::liquidity::client::lsps2::router::LSPS2Router;
 use crate::logger::Logger;
 use crate::message_handler::NodeCustomMessageHandler;
@@ -211,7 +212,7 @@ impl<T: PaginatedKVStore + Send + Sync> DynStoreTrait for DynStoreWrapper<T> {
 }
 
 pub(crate) type AsyncPersister = MonitorUpdatingPersisterAsync<
-	DynStoreRef,
+	MonitorStore,
 	MonitorPersistenceSpawner,
 	Arc<Logger>,
 	Arc<KeysManager>,
@@ -227,7 +228,7 @@ pub(crate) type ChainMonitor = chainmonitor::ChainMonitor<
 	Arc<OnchainFeeEstimator>,
 	Arc<Logger>,
 	chainmonitor::AsyncPersister<
-		DynStoreRef,
+		MonitorStore,
 		MonitorPersistenceSpawner,
 		Arc<Logger>,
 		Arc<KeysManager>,

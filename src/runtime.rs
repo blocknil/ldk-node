@@ -7,7 +7,7 @@
 
 use std::future::Future;
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -34,6 +34,11 @@ pub(crate) struct Runtime {
 	///
 	/// [`Node::stop`]: crate::Node::stop
 	monitor_persistence_tasks: TaskTracker,
+	/// Blocknil patch (bitcoin-wallet #617): set from the start of a [`Node::stop`] until the next
+	/// start, for the cleanup of stale `ChannelMonitor` updates (see `io::monitor_store`).
+	///
+	/// [`Node::stop`]: crate::Node::stop
+	monitor_cleanup_paused: Arc<AtomicBool>,
 	logger: Arc<Logger>,
 }
 
@@ -87,6 +92,7 @@ impl Runtime {
 		let background_processor_task = Mutex::new(None);
 		let monitor_persistence_cancellation_token = CancellationToken::new();
 		let monitor_persistence_tasks = TaskTracker::new();
+		let monitor_cleanup_paused = Arc::new(AtomicBool::new(false));
 
 		Ok(Self {
 			mode,
@@ -95,6 +101,7 @@ impl Runtime {
 			background_processor_task,
 			monitor_persistence_cancellation_token,
 			monitor_persistence_tasks,
+			monitor_cleanup_paused,
 			logger,
 		})
 	}
@@ -106,6 +113,7 @@ impl Runtime {
 		let background_processor_task = Mutex::new(None);
 		let monitor_persistence_cancellation_token = CancellationToken::new();
 		let monitor_persistence_tasks = TaskTracker::new();
+		let monitor_cleanup_paused = Arc::new(AtomicBool::new(false));
 
 		Self {
 			mode,
@@ -114,6 +122,7 @@ impl Runtime {
 			background_processor_task,
 			monitor_persistence_cancellation_token,
 			monitor_persistence_tasks,
+			monitor_cleanup_paused,
 			logger,
 		}
 	}
@@ -250,10 +259,27 @@ impl Runtime {
 		})
 	}
 
+	/// Blocknil patch (bitcoin-wallet #617): from now on, no stale `ChannelMonitor` update is removed
+	/// by the cleanup or the sweep: what is left goes at the next start (see `io::monitor_store`).
+	pub(crate) fn pause_monitor_cleanup(&self) {
+		self.monitor_cleanup_paused.store(true, Ordering::Release);
+	}
+
+	/// Undoes [`Self::pause_monitor_cleanup`], as the node starts.
+	pub(crate) fn resume_monitor_cleanup(&self) {
+		self.monitor_cleanup_paused.store(false, Ordering::Release);
+	}
+
+	/// The flag the two above set, for the persister's view of the store.
+	pub(crate) fn monitor_cleanup_paused(&self) -> Arc<AtomicBool> {
+		Arc::clone(&self.monitor_cleanup_paused)
+	}
+
 	/// Blocknil patch (bitcoin-wallet #617): waits, for at most `timeout`, until no
 	/// [`MonitorPersistenceSpawner`] task is left running: every `ChannelMonitor` write the node
-	/// started, and the cleanup of stale updates that follows a full write. Returns whether they
-	/// all finished; if not, logs it and leaves them running, as before.
+	/// started, and the remove under way of a cleanup or sweep of stale updates (the rest of it is
+	/// skipped, see [`Self::pause_monitor_cleanup`]). Returns whether they all finished; if not,
+	/// logs it and leaves them running, as before.
 	///
 	/// Called by `Node::stop` once the background processor has stopped, so that a new node on
 	/// the same store doesn't find this one's writes still landing (with SQLite, its first write
