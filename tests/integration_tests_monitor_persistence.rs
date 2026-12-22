@@ -844,7 +844,9 @@ macro_rules! setup_sweep_test {
 	($bitcoind:ident, $electrsd:ident, $chain_source:ident, $config_a:ident, $store:ident, $node_a:ident, $logs:ident, $node_b:ident) => {
 		let ($bitcoind, $electrsd) = setup_bitcoind_and_electrsd();
 		let $chain_source = TestChainSource::Esplora(&$electrsd);
-		let $config_a = random_config();
+		let mut $config_a = random_config();
+		// As the wallet sets it for its own SQLite stores (`Builder::build` does so by itself).
+		$config_a.node_config.sweep_monitor_updates_at_start = true;
 		let $store = SweepStore::open(&$config_a.node_config.storage_dir_path, Default::default());
 		let ($node_a, $logs) = start_on(&$chain_source, &$config_a, &$store);
 		let $node_b = setup_node(&$chain_source, random_config());
@@ -1162,4 +1164,64 @@ async fn a_late_full_write_of_the_last_node_finds_its_updates_after_the_sweep() 
 	reconnect_and_pay(&node_a, &node_b).await;
 	node_a.stop().unwrap();
 	node_b.stop().unwrap();
+}
+
+/// Without `Config::sweep_monitor_updates_at_start`, its default, a node on a store of the
+/// application's own (our provider's, on VSS) cleans up as before: a stop in the middle leaves the
+/// removes running and they are all made, and the next start sweeps nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_node_on_another_store_cleans_up_as_before() {
+	setup_sweep_test!(bitcoind, electrsd, chain_source, config_a, store, node_a, _logs, node_b);
+	let controls = Arc::clone(&store.controls);
+	node_a.stop().unwrap();
+	drop(node_a);
+	let mut config = config_a.clone();
+	config.node_config.sweep_monitor_updates_at_start =
+		ldk_node::config::Config::default().sweep_monitor_updates_at_start;
+
+	let store = store.reopen();
+	let (node_a, logs) = start_on(&chain_source, &config, &store);
+	reconnect_and_pay(&node_a, &node_b).await;
+	controls.remove_delay_ms.store(50, Ordering::Release);
+	let before = controls.removes_begun.load(Ordering::Acquire);
+	pay_until(&node_a, &node_b, || controls.removes_begun.load(Ordering::Acquire) > before).await;
+	node_a.stop().unwrap();
+	assert!(logs.contains(BOUND_HIT), "the stop skipped the cleanup");
+	// The 101 of a full write at a 100th update.
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+	while controls.removes_done.load(Ordering::Acquire) < before + 101 {
+		assert!(tokio::time::Instant::now() < deadline, "the cleanup didn't go on after the stop");
+		tokio::time::sleep(Duration::from_millis(50)).await;
+	}
+	drop(node_a);
+
+	// One stale update, as a crash may leave: LDK never reads it.
+	let monitor_key = KVStore::list(&*store.inner, MONITORS, "").await.unwrap().pop().unwrap();
+	KVStore::write(&*store.inner, MONITOR_UPDATES, &monitor_key, "1", vec![1]).await.unwrap();
+	let begun = controls.removes_begun.load(Ordering::Acquire);
+	let store = store.reopen();
+	let (node_a, logs) = start_on(&chain_source, &config, &store);
+	tokio::time::sleep(SWEEP_DELAY + Duration::from_secs(5)).await;
+	assert!(!logs.contains(SWEPT));
+	assert_eq!(controls.removes_begun.load(Ordering::Acquire), begun, "the start swept");
+	assert!(store.updates().await.0.contains(&1));
+	reconnect_and_pay(&node_a, &node_b).await;
+	store.assert_nothing_lost();
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+/// `Builder::build`, whose store is SQLite, sweeps with nothing set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_node_built_on_sqlite_sweeps_by_itself() {
+	let (_bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::Esplora(&electrsd);
+	let logs = Arc::new(CollectingLogWriter::new());
+	let mut config = random_config();
+	config.store_type = common::TestStoreType::Sqlite;
+	config.log_writer = TestLogWriter::Custom(logs.clone());
+	assert!(!config.node_config.sweep_monitor_updates_at_start);
+	let node = setup_node(&chain_source, config);
+	assert!(swept(&logs).await);
+	node.stop().unwrap();
 }
