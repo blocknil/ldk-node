@@ -2301,7 +2301,7 @@ fn build_with_store_internal(
 	let peer_storage_key = keys_manager.get_peer_storage_key();
 	let monitor_reader = Arc::new(AsyncPersister::new(
 		// Blocknil patch (bitcoin-wallet #617): stops cleaning up once the node stops.
-		MonitorStore::new(DynStoreRef(Arc::clone(&kv_store)), runtime.monitor_cleanup_paused()),
+		MonitorStore::new(DynStoreRef(Arc::clone(&kv_store)), Arc::clone(runtime.monitor_cleanup())),
 		MonitorPersistenceSpawner::new(&runtime),
 		Arc::clone(&logger),
 		PERSISTER_MAX_PENDING_UPDATES,
