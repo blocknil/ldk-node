@@ -403,8 +403,9 @@ impl PaginatedKVStore for SlowCleanupStore {
 }
 
 /// bitcoin-wallet#617: `Node::stop()` returns only once the monitor persistence it started has
-/// finished, the cleanup after a full `ChannelMonitor` write included, so a new node can take the
-/// same SQLite store at once. Before, `stop()` returned with the cleanup still running: its removes
+/// finished, with no remove of the cleanup after a full `ChannelMonitor` write still to land (the
+/// one under way is waited for, the rest are left to the next start's sweep), so a new node can
+/// take the same SQLite store at once. Before, `stop()` returned with the cleanup still running: its removes
 /// kept landing on the store under the new node (in the wallet, a restart that timed out on
 /// "database is locked" and failed with `PersistenceFailed`, bitcoin-wallet#600).
 #[cfg(feature = "storage-sqlite")]

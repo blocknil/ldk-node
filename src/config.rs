@@ -207,6 +207,12 @@ pub(crate) const BACKGROUND_TASK_SHUTDOWN_TIMEOUT_SECS: u64 = 5;
 // (0xdead10cc, bitcoin-wallet #623). Hitting it is logged.
 pub(crate) const MONITOR_PERSISTENCE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
+// Blocknil patch (bitcoin-wallet #617): how long after a start the sweep of stale `ChannelMonitor`
+// updates begins (`io::monitor_store`). Nothing waits for it, so it keeps out of the way of the
+// start's own writes, and of a write the last node on this store left behind. Not much longer: a
+// wallet is often open only briefly, and one closed before this doesn't sweep.
+pub(crate) const MONITOR_SWEEP_DELAY: Duration = Duration::from_secs(30);
+
 // The maximum encoded size of an RGS snapshot we'll accept.
 // In practice the maximum we see is around 4MiB.
 pub(crate) const RGS_SNAPSHOT_MAX_SIZE: usize = 15 * 1024 * 1024;

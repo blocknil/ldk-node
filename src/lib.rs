@@ -126,6 +126,7 @@ mod types;
 mod util;
 mod wallet;
 
+use std::collections::HashSet;
 use std::default::Default;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -250,7 +251,7 @@ pub use vss_client;
 use crate::builder::PERSISTER_MAX_PENDING_UPDATES;
 use crate::config::{
 	LIQUIDITY_DISCOVERY_RETRY_INITIAL_DELAY, LIQUIDITY_DISCOVERY_RETRY_MAX_DELAY,
-	MONITOR_PERSISTENCE_SHUTDOWN_TIMEOUT,
+	MONITOR_PERSISTENCE_SHUTDOWN_TIMEOUT, MONITOR_SWEEP_DELAY,
 };
 use crate::ffi::{maybe_deref, maybe_map_fee_rate_opt, maybe_wrap, FfiFeeRate};
 use crate::liquidity::Liquidity;
@@ -394,6 +395,11 @@ impl Node {
 		self.runtime.allow_cancellable_background_task_spawns();
 		// Blocknil patch (bitcoin-wallet #617): undoes `shutdown`'s `pause_monitor_cleanup`.
 		self.runtime.resume_monitor_cleanup();
+		// And the monitors its sweep below is for: those the node has before it can open another.
+		let monitors_at_start: HashSet<String> = (self.chain_monitor.list_monitors().into_iter())
+			.filter_map(|channel_id| self.chain_monitor.get_monitor(channel_id).ok())
+			.map(|monitor| monitor.persistence_key().to_string())
+			.collect();
 		// Blocknil patch (bLIP-36 7/8): parts offered before the node stopped are failed before
 		// anything is served (design §10).
 		self.on_the_fly.start();
@@ -1269,7 +1275,7 @@ impl Node {
 		// little memory, and the sweep reads every monitor again. The next normal start sweeps what
 		// it leaves.
 		if !claim_only {
-			self.sweep_stale_monitor_updates();
+			self.sweep_stale_monitor_updates(monitors_at_start);
 		}
 
 		log_info!(self.logger, "Startup complete.");
@@ -1277,19 +1283,22 @@ impl Node {
 		Ok(())
 	}
 
-	/// Blocknil patch (bitcoin-wallet #617): removes, in the background and once, the stale
-	/// `ChannelMonitor` updates the last stop (or a crash) left (see `io::monitor_store`).
+	/// Blocknil patch (bitcoin-wallet #617): removes, in the background and once, a little from now,
+	/// the stale `ChannelMonitor` updates the last stop (or a crash) left of the monitors stored under
+	/// the keys `monitors` (see `io::monitor_store`).
 	///
 	/// LDK's own cleanup, through a persister made for it: the one that writes the monitors belongs
 	/// to the `ChainMonitor`, and the two share nothing but the store. It reads each stored monitor
 	/// and removes the updates at or below that monitor's update id. It is safe beside live
-	/// updates: those are newer, and a full write landing meanwhile only raises the id. It is spawned
-	/// as the persister's tasks are, so `stop` waits for the operation it is in, and it ends there.
-	fn sweep_stale_monitor_updates(&self) {
+	/// updates: those are newer, and this node's full writes only raise the id (for the last node's,
+	/// see `io::monitor_store`, "What the sweep relies on"). It is spawned as the persister's tasks
+	/// are, so `stop` waits for the operation it is in, and it ends there.
+	fn sweep_stale_monitor_updates(&self, monitors: HashSet<String>) {
 		let sweeper = AsyncPersister::new(
 			MonitorStore::for_sweep(
 				DynStoreRef(Arc::clone(&self.kv_store)),
 				self.runtime.monitor_cleanup_paused(),
+				monitors,
 			),
 			MonitorPersistenceSpawner::new(&self.runtime),
 			Arc::clone(&self.logger),
@@ -1301,7 +1310,12 @@ impl Node {
 		);
 		let paused = self.runtime.monitor_cleanup_paused();
 		let logger = Arc::clone(&self.logger);
+		let mut stop = self.stop_sender.subscribe();
 		let _runs_free = MonitorPersistenceSpawner::new(&self.runtime).spawn(async move {
+			tokio::select! {
+				_ = stop.changed() => return,
+				_ = tokio::time::sleep(MONITOR_SWEEP_DELAY) => {},
+			}
 			match sweeper.cleanup_stale_updates(true).await {
 				_ if paused.load(std::sync::atomic::Ordering::Acquire) => {
 					log_debug!(logger, "Stopped sweeping stale monitor updates with the node.")

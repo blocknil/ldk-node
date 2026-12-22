@@ -511,12 +511,14 @@ async fn a_close_reasked_through_a_monitor_update_in_flight_goes_through() {
 const MONITORS: &str = "monitors";
 const MONITOR_UPDATES: &str = "monitor_updates";
 const SWEPT: &str = "Swept the stale monitor updates.";
+/// How long after a start the sweep begins (`config.rs`, `MONITOR_SWEEP_DELAY`).
+const SWEEP_DELAY: Duration = Duration::from_secs(30);
 const BOUND_HIT: &str = "Stopping without waiting further";
 
 /// What the test sets and what it counts, across every opening of one [`SweepStore`].
 #[derive(Default)]
 struct SweepControls {
-	/// How long each lazy remove of a monitor update waits before it reaches SQLite.
+	/// How long each remove of a monitor update waits before it reaches SQLite.
 	remove_delay_ms: AtomicU64,
 	/// While set, those removes wait.
 	hold_removes: AtomicBool,
@@ -676,7 +678,8 @@ impl KVStore for SweepStore {
 		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, lazy: bool,
 	) -> impl Future<Output = Result<(), lightning::io::Error>> + 'static + Send {
 		let controls = Arc::clone(&self.controls);
-		let cleanup = primary_namespace == MONITOR_UPDATES && lazy;
+		// Lazy (LDK's cleanup) or not (the sweep's).
+		let cleanup = primary_namespace == MONITOR_UPDATES;
 		if cleanup {
 			controls.removes_begun.fetch_add(1, Ordering::AcqRel);
 		}
@@ -736,6 +739,21 @@ fn start_on(
 	(setup_node_with_store(chain_source, config, store.clone()), logs)
 }
 
+/// Waits for the sweep, which begins [`SWEEP_DELAY`] after the start: longer than one `wait_for`
+/// may leave it on a loaded machine.
+async fn swept(logs: &CollectingLogWriter) -> bool {
+	logs.wait_for(SWEPT).await || logs.wait_for(SWEPT).await
+}
+
+/// Waits until the node on `controls`' store has begun `count` removes.
+async fn removes_begun(controls: &SweepControls, count: usize) {
+	let deadline = tokio::time::Instant::now() + SWEEP_DELAY + Duration::from_secs(60);
+	while controls.removes_begun.load(Ordering::Acquire) < count {
+		assert!(tokio::time::Instant::now() < deadline, "no remove began");
+		tokio::time::sleep(Duration::from_millis(5)).await;
+	}
+}
+
 /// Has A pay B until `done`, which may come with a payment still under way.
 async fn pay_until(node_a: &TestNode, node_b: &TestNode, done: impl Fn() -> bool) {
 	for _ in 0..200 {
@@ -781,6 +799,14 @@ async fn stop_mid_cleanup(
 	node_a: TestNode, node_b: &TestNode, logs: &CollectingLogWriter, store: &SweepStore,
 ) {
 	let controls = &store.controls;
+	// An earlier cleanup is over first, so the one stopped below has all its removes to make.
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+	while controls.removes_done.load(Ordering::Acquire)
+		< controls.removes_begun.load(Ordering::Acquire)
+	{
+		assert!(tokio::time::Instant::now() < deadline, "an earlier cleanup never ended");
+		tokio::time::sleep(Duration::from_millis(20)).await;
+	}
 	controls.remove_delay_ms.store(50, Ordering::Release);
 	let before = controls.removes_begun.load(Ordering::Acquire);
 	pay_until(&node_a, node_b, || controls.removes_begun.load(Ordering::Acquire) > before).await;
@@ -840,7 +866,7 @@ async fn a_stop_mid_cleanup_leaves_it_to_the_next_start_and_leftovers_dont_grow(
 		store = store.reopen();
 		(node_a, logs) = start_on(&chain_source, &config_a, &store);
 		assert_eq!(node_a.list_channels().len(), 1, "round {}", round);
-		assert!(logs.wait_for(SWEPT).await, "round {}: no sweep after the start", round);
+		assert!(swept(&logs).await, "round {}: no sweep after the start", round);
 		assert_eq!(store.stale().await, 0, "round {}: stale updates after the sweep", round);
 		assert!(store.latest_id().await >= latest, "round {}: the store went back", round);
 		reconnect_and_pay(&node_a, &node_b).await;
@@ -876,7 +902,7 @@ async fn the_sweep_keeps_every_update_a_restart_needs() {
 	claim_only.node_config.claim_only = true;
 	let begun = controls.removes_begun.load(Ordering::Acquire);
 	let (extension, _) = start_on(&chain_source, &claim_only, &store);
-	tokio::time::sleep(Duration::from_secs(1)).await;
+	tokio::time::sleep(SWEEP_DELAY + Duration::from_secs(5)).await;
 	extension.stop().unwrap();
 	drop(extension);
 	assert_eq!(controls.removes_begun.load(Ordering::Acquire), begun, "a claim-only start swept");
@@ -885,6 +911,7 @@ async fn the_sweep_keeps_every_update_a_restart_needs() {
 	controls.hold_removes.store(true, Ordering::Release);
 	let store = store.reopen();
 	let (node_a, logs) = start_on(&chain_source, &config_a, &store);
+	removes_begun(&controls, begun + 1).await;
 	for _ in 0..3 {
 		reconnect_and_pay(&node_a, &node_b).await;
 	}
@@ -898,15 +925,15 @@ async fn the_sweep_keeps_every_update_a_restart_needs() {
 	assert!(store.stale().await >= left, "a held sweep removed updates");
 
 	controls.hold_removes.store(false, Ordering::Release);
-	assert!(logs.wait_for(SWEPT).await);
+	assert!(swept(&logs).await);
 	let (ids, _) = store.updates().await;
 	assert_eq!(ids, needed, "the sweep removed more, or less, than what was stale");
 	assert_eq!(store.latest_id().await, with_leftovers, "the sweep moved the latest update id");
 	store.assert_nothing_lost();
 	reconnect_and_pay(&node_a, &node_b).await;
 
-	// A stop during the sweep is as quick as one during a cleanup, then the copies are opened: with
-	// both nodes stopped for good, so no two nodes ever run on one channel's state at once.
+	// The copies are opened with both nodes stopped for good, so no two nodes ever run on one
+	// channel's state at once.
 	node_a.stop().unwrap();
 	node_b.stop().unwrap();
 	drop(node_a);
@@ -917,7 +944,7 @@ async fn the_sweep_keeps_every_update_a_restart_needs() {
 		let latest = copy.latest_id().await;
 		let (node, logs) = start_on(&chain_source, &config, &copy);
 		assert_eq!(node.list_channels().len(), 1, "a crash at {}", at);
-		assert!(logs.wait_for(SWEPT).await, "a crash at {}", at);
+		assert!(swept(&logs).await, "a crash at {}", at);
 		assert_eq!(copy.stale().await, 0, "a crash at {}", at);
 		assert!(copy.latest_id().await >= latest, "a crash at {}", at);
 		copy.assert_nothing_lost();
@@ -925,33 +952,44 @@ async fn the_sweep_keeps_every_update_a_restart_needs() {
 	}
 }
 
-/// A stop during the sweep ends it after the remove under way, and the next start finishes it.
+/// A stop before the sweep's time doesn't wait for it, one during it ends it after the remove under
+/// way, and the next start finishes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_stop_during_the_sweep_ends_it() {
 	setup_sweep_test!(chain_source, config_a, store, node_a, logs, node_b);
 	let controls = Arc::clone(&store.controls);
 	stop_mid_cleanup(node_a, &node_b, &logs, &store).await;
 
-	controls.remove_delay_ms.store(50, Ordering::Release);
+	controls.hold_removes.store(true, Ordering::Release);
 	let begun = controls.removes_begun.load(Ordering::Acquire);
 	let store = store.reopen();
 	let (node_a, logs) = start_on(&chain_source, &config_a, &store);
-	let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-	while controls.removes_begun.load(Ordering::Acquire) < begun + 3 {
-		assert!(tokio::time::Instant::now() < deadline, "the sweep never began");
-		tokio::time::sleep(Duration::from_millis(5)).await;
-	}
 	node_a.stop().unwrap();
+	assert!(!logs.contains(BOUND_HIT), "stop() waited for a sweep that hadn't begun");
+
+	node_a.start().unwrap();
+	removes_begun(&controls, begun + 1).await;
+	let node_a = Arc::new(node_a);
+	let disconnected = "Disconnected all network peers.";
+	let stops = logs.count(disconnected);
+	let stop = stop_in_thread(&node_a);
+	// The remove under way is let go only once the stop is on its way.
+	assert!(logs.wait_for_count(disconnected, stops + 1).await);
+	controls.hold_removes.store(false, Ordering::Release);
+	tokio::task::spawn_blocking(move || stop.join().unwrap()).await.unwrap();
 	assert!(!logs.contains(BOUND_HIT), "stop() waited for the sweep until its bound");
-	let begun = controls.removes_begun.load(Ordering::Acquire);
-	assert_eq!(controls.removes_done.load(Ordering::Acquire), begun, "a remove outlived stop()");
+	assert_eq!(
+		controls.removes_begun.load(Ordering::Acquire),
+		begun + 1,
+		"more than the one remove under way was made"
+	);
+	assert_eq!(controls.removes_done.load(Ordering::Acquire), begun + 1, "it outlived stop()");
 	assert!(!logs.contains(SWEPT));
 	assert!(store.stale().await > 0);
 
 	// The same `Node` started again sweeps again: the stop's pause ends with it.
-	controls.remove_delay_ms.store(0, Ordering::Release);
 	node_a.start().unwrap();
-	assert!(logs.wait_for(SWEPT).await);
+	assert!(swept(&logs).await);
 	assert_eq!(store.stale().await, 0);
 	reconnect_and_pay(&node_a, &node_b).await;
 	store.assert_nothing_lost();
@@ -985,7 +1023,7 @@ async fn a_stop_still_waits_for_a_full_monitor_write() {
 	controls.monitor_write_delay_ms.store(0, Ordering::Release);
 	let store = store.reopen();
 	let (node_a, logs) = start_on(&chain_source, &config_a, &store);
-	assert!(logs.wait_for(SWEPT).await);
+	assert!(swept(&logs).await);
 	reconnect_and_pay(&node_a, &node_b).await;
 	store.assert_nothing_lost();
 	node_a.stop().unwrap();
@@ -1010,7 +1048,7 @@ async fn the_sweep_keeps_the_updates_behind_a_failed_full_write() {
 	// Full writes still fail as this one starts, so nothing but the sweep could remove anything.
 	let store = store.reopen();
 	let (node_a, logs) = start_on(&chain_source, &config_a, &store);
-	assert!(logs.wait_for(SWEPT).await);
+	assert!(swept(&logs).await);
 	let (ids, still_stored) = store.updates().await;
 	assert_eq!(still_stored, stored);
 	for id in kept.iter().filter(|id| **id > stored) {
