@@ -598,8 +598,16 @@ impl SweepStore {
 	}
 
 	async fn stale(&self) -> usize {
-		let (ids, stored) = self.updates().await;
-		ids.into_iter().filter(|id| *id <= stored).count()
+		let (_, stored) = self.updates().await;
+		self.left_up_to(stored).await
+	}
+
+	/// How many updates are left at or below `id`. What a sweep is to remove is measured against the
+	/// full monitor stored before its node was built: the sync at the start, or a block, may bring a
+	/// newer one (LDK writes about one channel's in five at each height), and the updates that one
+	/// makes stale aren't the sweep's.
+	async fn left_up_to(&self, id: u64) -> usize {
+		self.updates().await.0.into_iter().filter(|update| *update <= id).count()
 	}
 
 	/// What the wallet orders its channel backups by, for the one channel: the latest update id
@@ -839,6 +847,22 @@ async fn stop_mid_cleanup(
 	store.assert_nothing_lost();
 }
 
+/// Mines and syncs `node` until its channel's stored full monitor is at `id` or later: LDK writes one
+/// at about every fifth height, and removes no update then.
+macro_rules! full_write_at_a_block {
+	($bitcoind:ident, $electrsd:ident, $node:expr, $store:expr, $id:expr) => {
+		for _ in 0..10 {
+			if $store.updates().await.1 >= $id {
+				break;
+			}
+			generate_blocks_and_wait(&$bitcoind.client, &$electrsd.client, 1).await;
+			$node.sync_wallets().unwrap();
+			tokio::time::sleep(Duration::from_millis(500)).await;
+		}
+		assert!($store.updates().await.1 >= $id, "no block brought a full monitor write");
+	};
+}
+
 /// bitcoind, electrs, and a channel from A, on a [`SweepStore`], to B.
 macro_rules! setup_sweep_test {
 	($bitcoind:ident, $electrsd:ident, $chain_source:ident, $config_a:ident, $store:ident, $node_a:ident, $logs:ident, $node_b:ident) => {
@@ -889,12 +913,13 @@ async fn a_stop_mid_cleanup_leaves_it_to_the_next_start_and_leftovers_dont_grow(
 	for round in 1..=3 {
 		stop_mid_cleanup(node_a, &node_b, &logs, &store).await;
 		let latest = store.latest_id().await;
+		let (_, at_build) = store.updates().await;
 
 		store = store.reopen();
 		(node_a, logs) = start_on(&chain_source, &config_a, &store);
 		assert_eq!(node_a.list_channels().len(), 1, "round {}", round);
 		assert!(swept(&logs).await, "round {}: no sweep after the start", round);
-		assert_eq!(store.stale().await, 0, "round {}: stale updates after the sweep", round);
+		assert_eq!(store.left_up_to(at_build).await, 0, "round {}: stale after the sweep", round);
 		assert!(store.latest_id().await >= latest, "round {}: the store went back", round);
 		reconnect_and_pay(&node_a, &node_b).await;
 		store.assert_nothing_lost();
@@ -944,21 +969,24 @@ async fn the_sweep_keeps_every_update_a_restart_needs() {
 	assert_eq!(controls.removes_begun.load(Ordering::Acquire), begun, "a claim-only start swept");
 
 	// The sweep's first remove is held while payments make new updates.
+	let (_, at_build) = store.updates().await;
 	controls.hold_removes.store(true, Ordering::Release);
 	let store = store.reopen();
 	let (node_a, logs) = start_on(&chain_source, &config_a, &store);
 	removes_begun(&controls, begun + 1).await;
-	for _ in 0..3 {
-		reconnect_and_pay(&node_a, &node_b).await;
-	}
+	// A full monitor written meanwhile, past the sweep's bound, with updates before and after it.
+	reconnect_and_pay(&node_a, &node_b).await;
+	full_write_at_a_block!(bitcoind, electrsd, node_a, store, at_build + 1);
+	reconnect_and_pay(&node_a, &node_b).await;
 	assert!(!logs.contains(SWEPT), "the sweep was over before the payments");
-	let (ids, stored) = store.settled_updates().await;
+	let (ids, _) = store.settled_updates().await;
 	store.copy_to(&crash_dir("sweeping"));
-	let needed: Vec<u64> = ids.into_iter().filter(|id| *id > stored).collect();
-	assert!(!needed.is_empty(), "no update landed during the sweep");
+	let (_, stored) = store.updates().await;
+	let needed: Vec<u64> = ids.into_iter().filter(|id| *id > at_build).collect();
+	assert!(needed.iter().any(|id| *id <= stored) && needed.iter().any(|id| *id > stored));
 	let with_leftovers = store.latest_id().await;
 	assert!(with_leftovers >= latest);
-	assert!(store.stale().await >= left, "a held sweep removed updates");
+	assert!(store.left_up_to(at_build).await >= left, "a held sweep removed updates");
 
 	controls.hold_removes.store(false, Ordering::Release);
 	assert!(swept(&logs).await);
@@ -978,10 +1006,11 @@ async fn the_sweep_keeps_every_update_a_restart_needs() {
 		config.node_config.storage_dir_path = crash_dir(at);
 		let copy = SweepStore::open(&crash_dir(at), Default::default());
 		let latest = copy.latest_id().await;
+		let (_, at_build) = copy.updates().await;
 		let (node, logs) = start_on(&chain_source, &config, &copy);
 		assert_eq!(node.list_channels().len(), 1, "a crash at {}", at);
 		assert!(swept(&logs).await, "a crash at {}", at);
-		assert_eq!(copy.stale().await, 0, "a crash at {}", at);
+		assert_eq!(copy.left_up_to(at_build).await, 0, "a crash at {}", at);
 		assert!(copy.latest_id().await >= latest, "a crash at {}", at);
 		copy.assert_nothing_lost();
 		node.stop().unwrap();
@@ -998,6 +1027,7 @@ async fn a_stop_during_the_sweep_ends_it() {
 
 	controls.hold_removes.store(true, Ordering::Release);
 	let begun = controls.removes_begun.load(Ordering::Acquire);
+	let (_, at_build) = store.updates().await;
 	let store = store.reopen();
 	let (node_a, logs) = start_on(&chain_source, &config_a, &store);
 	node_a.stop().unwrap();
@@ -1023,12 +1053,12 @@ async fn a_stop_during_the_sweep_ends_it() {
 	);
 	assert_eq!(controls.removes_done.load(Ordering::Acquire), begun + 1, "it outlived stop()");
 	assert!(!logs.contains(SWEPT));
-	assert!(store.stale().await > 0);
+	assert!(store.left_up_to(at_build).await > 0);
 
 	// The same `Node` started again sweeps again: the stop's pause ends with it.
 	node_a.start().unwrap();
 	assert!(swept(&logs).await);
-	assert_eq!(store.stale().await, 0);
+	assert_eq!(store.left_up_to(at_build).await, 0);
 	reconnect_and_pay(&node_a, &node_b).await;
 	store.assert_nothing_lost();
 	node_a.stop().unwrap();
@@ -1126,16 +1156,8 @@ async fn a_late_full_write_of_the_last_node_finds_its_updates_after_the_sweep() 
 	let (ids, _) = store.settled_updates().await;
 	let needed: Vec<u64> = ids.into_iter().filter(|id| *id > at_load).collect();
 	assert!(!needed.is_empty());
-	for _ in 0..10 {
-		if store.updates().await.1 >= *needed.last().unwrap() {
-			break;
-		}
-		generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
-		node_a.sync_wallets().unwrap();
-		tokio::time::sleep(Duration::from_millis(500)).await;
-	}
-	let (ids, stored) = store.updates().await;
-	assert!(stored >= *needed.last().unwrap(), "no block brought a full monitor write");
+	full_write_at_a_block!(bitcoind, electrsd, node_a, store, *needed.last().unwrap());
+	let (ids, _) = store.updates().await;
 	assert!(needed.iter().all(|id| ids.contains(id)), "LDK removed updates at a block");
 
 	controls.hold_monitor_lists.store(false, Ordering::Release);
