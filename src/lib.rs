@@ -1978,9 +1978,13 @@ impl Node {
 			Ok(_) => {
 				log_info!(
 					self.logger,
-					"Initiated {}channel creation with peer {}. ",
+					"Initiated {}channel creation with peer {}{}. ",
 					zero_reserve_string,
-					peer_info.node_id
+					peer_info.node_id,
+					// Blocknil patch (bitcoin-wallet#665).
+					announced_max_inbound_in_flight_percentage
+						.map(|p| format!(", at most {p}% of its value in flight towards us"))
+						.unwrap_or_default()
 				);
 				self.runtime.block_on(self.peer_store.add_peer(peer_info))?;
 				Ok(UserChannelId(user_channel_id))
@@ -2278,13 +2282,21 @@ impl Node {
 	/// towards us at once, in percent of the channel's value, instead of LDK's default for announced
 	/// channels (25%).
 	///
-	/// This is BOLT 2's `max_htlc_value_in_flight_msat`. It is sent in `open_channel` and nothing
-	/// can change it later: a splice keeps the amount this channel was opened with. All payments
-	/// pending towards us on the channel count against it together, so it also caps the largest one.
-	/// A higher limit puts more at risk if we are offline for longer than an HTLC's timeout. LDK
-	/// takes values below 1 as 1, and above 100 as 100.
+	/// This is BOLT 2's `max_htlc_value_in_flight_msat`, sent in `open_channel` and fixed from then
+	/// on. All payments pending towards us on the channel count against it together, so it also caps
+	/// the largest one. On an announced channel a splice doesn't raise it, whichever side adds the
+	/// funds, so open the channel at its final size. It covers what comes in only: the counterparty
+	/// sets the limit on what we send.
 	///
-	/// Blocknil patch (bitcoin-wallet#665).
+	/// A higher limit puts more at risk while we are offline. A forwarded payment is ours to claim
+	/// from the counterparty for [`ChannelConfig::cltv_expiry_delta`] blocks (that of the channel it
+	/// left through) after the outgoing HTLC expires. If we can't claim within that window, we can
+	/// lose it, up to this limit in all.
+	///
+	/// Fails with [`Error::ChannelCreationFailed`], before connecting, if the percentage isn't 1 to
+	/// 100: LDK would silently take the nearest of the two.
+	///
+	/// Blocknil patch (bitcoin-wallet#665). For our provider: not in the UniFFI bindings.
 	pub fn open_announced_channel_with_max_inbound_in_flight(
 		&self, node_id: PublicKey, address: SocketAddress, channel_amount_sats: u64,
 		push_to_counterparty_msat: Option<u64>, fee_rate: Option<FfiFeeRate>,
@@ -2292,6 +2304,15 @@ impl Node {
 	) -> Result<UserChannelId, Error> {
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
+		}
+
+		if !(1..=100).contains(&max_inbound_in_flight_percentage) {
+			log_error!(
+				self.logger,
+				"Failed to open announced channel: the most in flight towards us must be 1 to 100% of its value, not {}%",
+				max_inbound_in_flight_percentage
+			);
+			return Err(Error::ChannelCreationFailed);
 		}
 
 		if let Err(err) = may_announce_channel(&self.config) {

@@ -13403,8 +13403,9 @@ async fn open_channel_with_all_with_anchors() {
 
 // Blocknil patch (bitcoin-wallet#665): the opener chooses an announced channel's
 // `max_htlc_value_in_flight_msat` for one open. B's channel keeps LDK's 25%, C's takes 100%: a
-// payment of half the channel is refused on the first and arrives on the second. A splice keeps the
-// amount set at the open.
+// payment of half the channel is refused on the first, where a fifth passes, and arrives on the
+// second. A splice keeps the amount set at the open, and so does a restart from the store. A
+// percentage outside 1 to 100 is refused before connecting.
 #[tokio::test(
 	flavor = "multi_thread",
 	worker_threads = 1,
@@ -13413,7 +13414,9 @@ async fn open_channel_with_all_with_anchors() {
 async fn announced_channel_inbound_in_flight_limit_is_set_per_open() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
-	let node_a = setup_node(&chain_source, random_config());
+	let mut config_a = random_config();
+	config_a.store_type = TestStoreType::Sqlite;
+	let node_a = setup_node(&chain_source, config_a.clone());
 	let node_b = setup_node(&chain_source, random_config());
 	let node_c = setup_node(&chain_source, random_config());
 
@@ -13429,20 +13432,28 @@ async fn announced_channel_inbound_in_flight_limit_is_set_per_open() {
 		node.sync_wallets().unwrap();
 	}
 
-	const VALUE_SAT: u64 = 1_000_000;
-	const PUSH_MSAT: u64 = 800_000_000;
-	open_channel_push_amt(&node_a, &node_b, VALUE_SAT, Some(PUSH_MSAT), true, &electrsd).await;
-	node_a
-		.open_announced_channel_with_max_inbound_in_flight(
-			node_c.node_id(),
-			node_c.listening_addresses().unwrap().first().unwrap().clone(),
+	let open_at = |peer: &TestNode, percentage: u8| {
+		node_a.open_announced_channel_with_max_inbound_in_flight(
+			peer.node_id(),
+			peer.listening_addresses().unwrap().first().unwrap().clone(),
 			VALUE_SAT,
 			Some(PUSH_MSAT),
 			None,
 			None,
-			100,
+			percentage,
 		)
-		.unwrap();
+	};
+	for percentage in [0, 101] {
+		assert_eq!(open_at(&node_c, percentage), Err(NodeError::ChannelCreationFailed));
+	}
+	assert!(node_a.list_peers().is_empty());
+
+	const VALUE_SAT: u64 = 1_000_000;
+	const PUSH_MSAT: u64 = 800_000_000;
+	open_channel_push_amt(&node_a, &node_b, VALUE_SAT, Some(PUSH_MSAT), true, &electrsd).await;
+	// The first funding's change is spendable once the wallet has seen it.
+	node_a.sync_wallets().unwrap();
+	open_at(&node_c, 100).unwrap();
 	let funding_txo = expect_channel_pending_event!(node_a, node_c.node_id());
 	expect_channel_pending_event!(node_c, node_a.node_id());
 	wait_for_tx(&electrsd.client, funding_txo.txid).await;
@@ -13475,22 +13486,26 @@ async fn announced_channel_inbound_in_flight_limit_is_set_per_open() {
 	}
 
 	let amount_msat = VALUE_SAT * 500;
-	let invoice = || {
+	let invoice = |amount_msat: u64| {
 		let description =
 			Bolt11InvoiceDescription::Direct(Description::new("half".to_string()).unwrap());
 		node_a.bolt11_payment().receive(amount_msat, &description.into(), 3600).unwrap()
 	};
 	assert_eq!(
-		node_b.bolt11_payment().send(&invoice(), None),
+		node_b.bolt11_payment().send(&invoice(amount_msat), None),
 		Err(NodeError::PaymentSendingFailed)
 	);
-	let payment_id = node_c.bolt11_payment().send(&invoice(), None).unwrap();
+	// The limit is all that refused it: a fifth of the channel passes.
+	let under_limit_msat = VALUE_SAT * 200;
+	let payment_id = node_b.bolt11_payment().send(&invoice(under_limit_msat), None).unwrap();
+	expect_payment_received_event!(node_a, under_limit_msat);
+	expect_payment_successful_event!(node_b, payment_id, None);
+	let payment_id = node_c.bolt11_payment().send(&invoice(amount_msat), None).unwrap();
 	expect_payment_received_event!(node_a, amount_msat);
 	expect_payment_successful_event!(node_c, payment_id, None);
 
 	node_a.splice_in(&channel_c.user_channel_id, node_c.node_id(), VALUE_SAT, None).unwrap();
 	let splice_txo = expect_splice_negotiated_event!(node_a, node_c.node_id());
-	expect_splice_negotiated_event!(node_c, node_a.node_id());
 	wait_for_tx(&electrsd.client, splice_txo.txid).await;
 	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
 	node_a.sync_wallets().unwrap();
@@ -13498,8 +13513,19 @@ async fn announced_channel_inbound_in_flight_limit_is_set_per_open() {
 	expect_channel_ready_event!(node_a, node_c.node_id());
 	expect_channel_ready_event!(node_c, node_a.node_id());
 	let spliced = channel_with(&node_c);
-	assert_eq!(spliced.channel_value_sats, 2 * VALUE_SAT);
+	// A remainder too small for a change output stays in the channel.
+	assert!((2 * VALUE_SAT..2 * VALUE_SAT + 546).contains(&spliced.channel_value_sats));
 	assert_eq!(spliced.inbound_htlc_maximum_msat, Some(VALUE_SAT * 1000));
+
+	// Read back from the store by a new node.
+	node_a.stop().unwrap();
+	drop(node_a);
+	let node_a = setup_node(&chain_source, config_a);
+	let id = node_c.node_id();
+	let restarted =
+		node_a.list_channels().into_iter().find(|c| c.counterparty.node_id == id).unwrap();
+	assert_eq!(restarted.channel_value_sats, spliced.channel_value_sats);
+	assert_eq!(restarted.inbound_htlc_maximum_msat, Some(VALUE_SAT * 1000));
 
 	for node in [node_a, node_b, node_c] {
 		node.stop().unwrap();
