@@ -1831,6 +1831,7 @@ impl Node {
 		push_to_counterparty_msat: Option<u64>, fee_rate: Option<bitcoin::FeeRate>,
 		channel_config: Option<ChannelConfig>, announce_for_forwarding: bool,
 		disable_counterparty_reserve: bool, external_funding: bool,
+		announced_max_inbound_in_flight_percentage: Option<u8>,
 	) -> Result<UserChannelId, Error> {
 		let peer_info = PeerInfo { node_id, address };
 
@@ -1912,6 +1913,14 @@ impl Node {
 		user_config
 			.channel_config
 			.apply(&zero_conf_splice_depths(&self.config, self.trusts_peer_0conf(&node_id)));
+
+		// Blocknil patch (bitcoin-wallet#665): see
+		// `Node::open_announced_channel_with_max_inbound_in_flight`.
+		if let Some(percentage) = announced_max_inbound_in_flight_percentage {
+			user_config
+				.channel_handshake_config
+				.announced_channel_max_inbound_htlc_value_in_flight_percentage = percentage;
+		}
 
 		// Unannounced channels rely on LDK's default of 100% inbound HTLC value-in-flight
 		// to support large initial payments via LSPS2.
@@ -2165,6 +2174,7 @@ impl Node {
 			false,
 			false,
 			false,
+			None,
 		)
 	}
 
@@ -2205,6 +2215,7 @@ impl Node {
 			false,
 			false,
 			true,
+			None,
 		)
 	}
 
@@ -2259,6 +2270,47 @@ impl Node {
 			true,
 			false,
 			false,
+			None,
+		)
+	}
+
+	/// Like [`Node::open_announced_channel`], but sets how much the counterparty may have in flight
+	/// towards us at once, in percent of the channel's value, instead of LDK's default for announced
+	/// channels (25%).
+	///
+	/// This is BOLT 2's `max_htlc_value_in_flight_msat`. It is sent in `open_channel` and nothing
+	/// can change it later: a splice keeps the amount this channel was opened with. All payments
+	/// pending towards us on the channel count against it together, so it also caps the largest one.
+	/// A higher limit puts more at risk if we are offline for longer than an HTLC's timeout. LDK
+	/// takes values below 1 as 1, and above 100 as 100.
+	///
+	/// Blocknil patch (bitcoin-wallet#665).
+	pub fn open_announced_channel_with_max_inbound_in_flight(
+		&self, node_id: PublicKey, address: SocketAddress, channel_amount_sats: u64,
+		push_to_counterparty_msat: Option<u64>, fee_rate: Option<FfiFeeRate>,
+		channel_config: Option<ChannelConfig>, max_inbound_in_flight_percentage: u8,
+	) -> Result<UserChannelId, Error> {
+		if !*self.is_running.read().expect("lock") {
+			return Err(Error::NotRunning);
+		}
+
+		if let Err(err) = may_announce_channel(&self.config) {
+			log_error!(self.logger, "Failed to open announced channel as the node hasn't been sufficiently configured to act as a forwarding node: {}", err);
+			return Err(Error::ChannelCreationFailed);
+		}
+
+		let fee_rate_opt = maybe_map_fee_rate_opt(fee_rate);
+		self.open_channel_inner(
+			node_id,
+			address,
+			FundingAmount::Exact { amount_sats: channel_amount_sats },
+			push_to_counterparty_msat,
+			fee_rate_opt,
+			channel_config,
+			true,
+			false,
+			false,
+			Some(max_inbound_in_flight_percentage),
 		)
 	}
 
@@ -2298,6 +2350,7 @@ impl Node {
 			false,
 			false,
 			false,
+			None,
 		)
 	}
 
@@ -2346,6 +2399,7 @@ impl Node {
 			true,
 			false,
 			false,
+			None,
 		)
 	}
 
@@ -2393,6 +2447,7 @@ impl Node {
 			false,
 			true,
 			false,
+			None,
 		)
 	}
 
@@ -2432,6 +2487,7 @@ impl Node {
 			false,
 			true,
 			false,
+			None,
 		)
 	}
 

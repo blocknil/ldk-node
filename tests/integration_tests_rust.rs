@@ -13401,6 +13401,111 @@ async fn open_channel_with_all_with_anchors() {
 	node_b.stop().unwrap();
 }
 
+// Blocknil patch (bitcoin-wallet#665): the opener chooses an announced channel's
+// `max_htlc_value_in_flight_msat` for one open. B's channel keeps LDK's 25%, C's takes 100%: a
+// payment of half the channel is refused on the first and arrives on the second. A splice keeps the
+// amount set at the open.
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
+async fn announced_channel_inbound_in_flight_limit_is_set_per_open() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+	let node_a = setup_node(&chain_source, random_config());
+	let node_b = setup_node(&chain_source, random_config());
+	let node_c = setup_node(&chain_source, random_config());
+
+	let addresses = [&node_a, &node_b, &node_c].map(|n| n.onchain_payment().new_address().unwrap());
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		addresses.to_vec(),
+		Amount::from_sat(5_000_000),
+	)
+	.await;
+	for node in [&node_a, &node_b, &node_c] {
+		node.sync_wallets().unwrap();
+	}
+
+	const VALUE_SAT: u64 = 1_000_000;
+	const PUSH_MSAT: u64 = 800_000_000;
+	open_channel_push_amt(&node_a, &node_b, VALUE_SAT, Some(PUSH_MSAT), true, &electrsd).await;
+	node_a
+		.open_announced_channel_with_max_inbound_in_flight(
+			node_c.node_id(),
+			node_c.listening_addresses().unwrap().first().unwrap().clone(),
+			VALUE_SAT,
+			Some(PUSH_MSAT),
+			None,
+			None,
+			100,
+		)
+		.unwrap();
+	let funding_txo = expect_channel_pending_event!(node_a, node_c.node_id());
+	expect_channel_pending_event!(node_c, node_a.node_id());
+	wait_for_tx(&electrsd.client, funding_txo.txid).await;
+
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	for node in [&node_a, &node_b, &node_c] {
+		node.sync_wallets().unwrap();
+	}
+	expect_channel_ready_events!(node_a, node_b.node_id(), node_c.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
+	expect_channel_ready_event!(node_c, node_a.node_id());
+
+	// Both ends hold the same limit. At 100% only the two reserves are left out of it.
+	let channel_with = |peer: &TestNode| {
+		let id = peer.node_id();
+		node_a.list_channels().into_iter().find(|c| c.counterparty.node_id == id).unwrap()
+	};
+	let channel_c = channel_with(&node_c);
+	assert!(channel_c.is_announced);
+	let reserves_sat = channel_c.unspendable_punishment_reserve.unwrap()
+		+ channel_c.counterparty.unspendable_punishment_reserve;
+	for (node, limit_msat) in
+		[(&node_b, VALUE_SAT * 250), (&node_c, (VALUE_SAT - reserves_sat) * 1000)]
+	{
+		assert_eq!(channel_with(node).inbound_htlc_maximum_msat, Some(limit_msat));
+		assert_eq!(
+			node.list_channels()[0].counterparty.outbound_htlc_maximum_msat,
+			Some(limit_msat)
+		);
+	}
+
+	let amount_msat = VALUE_SAT * 500;
+	let invoice = || {
+		let description =
+			Bolt11InvoiceDescription::Direct(Description::new("half".to_string()).unwrap());
+		node_a.bolt11_payment().receive(amount_msat, &description.into(), 3600).unwrap()
+	};
+	assert_eq!(
+		node_b.bolt11_payment().send(&invoice(), None),
+		Err(NodeError::PaymentSendingFailed)
+	);
+	let payment_id = node_c.bolt11_payment().send(&invoice(), None).unwrap();
+	expect_payment_received_event!(node_a, amount_msat);
+	expect_payment_successful_event!(node_c, payment_id, None);
+
+	node_a.splice_in(&channel_c.user_channel_id, node_c.node_id(), VALUE_SAT, None).unwrap();
+	let splice_txo = expect_splice_negotiated_event!(node_a, node_c.node_id());
+	expect_splice_negotiated_event!(node_c, node_a.node_id());
+	wait_for_tx(&electrsd.client, splice_txo.txid).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_c.sync_wallets().unwrap();
+	expect_channel_ready_event!(node_a, node_c.node_id());
+	expect_channel_ready_event!(node_c, node_a.node_id());
+	let spliced = channel_with(&node_c);
+	assert_eq!(spliced.channel_value_sats, 2 * VALUE_SAT);
+	assert_eq!(spliced.inbound_htlc_maximum_msat, Some(VALUE_SAT * 1000));
+
+	for node in [node_a, node_b, node_c] {
+		node.stop().unwrap();
+	}
+}
+
 #[derive(Clone, Copy)]
 enum OpenChannelVariant {
 	Standard,
