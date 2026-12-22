@@ -799,13 +799,19 @@ async fn stop_mid_cleanup(
 	node_a: TestNode, node_b: &TestNode, logs: &CollectingLogWriter, store: &SweepStore,
 ) {
 	let controls = &store.controls;
-	// An earlier cleanup is over first, so the one stopped below has all its removes to make.
+	// An earlier cleanup is over first, so the one stopped below has all its removes to make. Its
+	// removes come one after another, so between two of them none is under way: it is over once
+	// none began for a second.
 	let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-	while controls.removes_done.load(Ordering::Acquire)
-		< controls.removes_begun.load(Ordering::Acquire)
-	{
+	loop {
+		let begun = controls.removes_begun.load(Ordering::Acquire);
+		tokio::time::sleep(Duration::from_secs(1)).await;
+		if controls.removes_begun.load(Ordering::Acquire) == begun
+			&& controls.removes_done.load(Ordering::Acquire) == begun
+		{
+			break;
+		}
 		assert!(tokio::time::Instant::now() < deadline, "an earlier cleanup never ended");
-		tokio::time::sleep(Duration::from_millis(20)).await;
 	}
 	controls.remove_delay_ms.store(50, Ordering::Release);
 	let before = controls.removes_begun.load(Ordering::Acquire);
