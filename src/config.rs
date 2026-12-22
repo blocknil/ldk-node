@@ -296,6 +296,7 @@ impl Default for ForwardedPaymentTrackingMode {
 /// | `one_channel_per_peer`                 | false                                |
 /// | `forwarding_fees`                      | None                                 |
 /// | `claim_only`                           | false                               |
+/// | `sweep_monitor_updates_at_start`       | false                               |
 /// | `route_messages_via_lsp`               | false                               |
 /// | `trust_own_splice_inputs_0conf`        | false                               |
 /// | `hold_private_forwards`                | false                               |
@@ -427,6 +428,22 @@ pub struct Config {
 	/// snapshots, so a claim-only node is built with the peer-to-peer gossip source, which then
 	/// learns nothing.
 	pub claim_only: bool,
+	/// Blocknil patch (bitcoin-wallet #617): a stop leaves the removal of stale `ChannelMonitor`
+	/// updates undone, and a sweep a little after the next start makes it. [`Builder::build`] turns
+	/// it on, whatever is set here. Set it for a store of your own that keeps its data in SQLite
+	/// ([`Builder::build_with_store`]), and for no other.
+	///
+	/// On SQLite, removes that outlive a stop hold the database's lock while the next node on it
+	/// starts, which can then fail with "database is locked". Without this the removes go on, as
+	/// upstream's do. It is off for every other store, a remote one (VSS) above all: they have no
+	/// such lock, and there the sweep could remove updates a restart needs, since a server may
+	/// apply an old write of the monitor after newer ones.
+	///
+	/// A [`Self::claim_only`] node leaves the removal too, but doesn't sweep.
+	///
+	/// [`Builder::build`]: crate::Builder::build
+	/// [`Builder::build_with_store`]: crate::Builder::build_with_store
+	pub sweep_monitor_updates_at_start: bool,
 	/// Blocknil patch: sends every onion message this node cannot hand to a connected peer through
 	/// its LSP (the first one configured with [`crate::NodeBuilder::add_liquidity_source`]), as a
 	/// single intermediate hop.
@@ -556,6 +573,7 @@ impl Default for Config {
 			one_channel_per_peer: false,
 			forwarding_fees: None,
 			claim_only: false,
+			sweep_monitor_updates_at_start: false,
 			route_messages_via_lsp: false,
 			trust_own_splice_inputs_0conf: false,
 			hold_private_forwards: false,

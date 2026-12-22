@@ -14,6 +14,11 @@
 //! up, and left the removes running under the next node on the same store, whose first write could
 //! then time out on "database is locked".
 //!
+//! **SQLite only** (Esra, 2026-12-22): everything below is on for a node on SQLite and off for
+//! every other (`Config::sweep_monitor_updates_at_start`). Off, [`MonitorStore`] passes every call
+//! through as it is, a stop skips nothing and nothing sweeps. The fault is SQLite's lock; and a
+//! sweep relies on the order in which writes land, which VSS doesn't promise (see "Not covered").
+//!
 //! The removes are `lazy`: `KVStore::remove` lets such a remove be lost, and a stale update is never
 //! read (only updates newer than the stored monitor are, see `MonitorUpdatingPersister`'s
 //! "Pruning stale channel updates"). So:
@@ -74,7 +79,10 @@ use crate::types::DynStoreRef;
 /// What the node's views of the store share: whether it is stopping, and what it loaded.
 #[derive(Default)]
 pub(crate) struct MonitorCleanup {
-	/// Set from the start of a `Node::stop` until the next start.
+	/// Whether a stop leaves the cleanup to a sweep at the next start at all: on SQLite only. Set
+	/// before the node is built, and never unset.
+	enabled: AtomicBool,
+	/// Set from the start of a `Node::stop` until the next start, if enabled.
 	paused: AtomicBool,
 	/// By monitor key, the update id of the full monitor the store held when this node read it to
 	/// load it: before the updates stored beside it were applied.
@@ -82,9 +90,22 @@ pub(crate) struct MonitorCleanup {
 }
 
 impl MonitorCleanup {
-	/// From now on, no stale update is removed by the cleanup or the sweep.
+	/// For a node on SQLite (`Config::sweep_monitor_updates_at_start`).
+	pub(crate) fn enable(&self) {
+		self.enabled.store(true, Ordering::Release);
+	}
+
+	pub(crate) fn is_enabled(&self) -> bool {
+		self.enabled.load(Ordering::Acquire)
+	}
+
+	/// From now on, no stale update is removed by the cleanup or the sweep, if [enabled].
+	///
+	/// [enabled]: Self::enable
 	pub(crate) fn pause(&self) {
-		self.paused.store(true, Ordering::Release);
+		if self.is_enabled() {
+			self.paused.store(true, Ordering::Release);
+		}
 	}
 
 	/// Undoes [`Self::pause`], as the node starts.
@@ -274,6 +295,12 @@ mod tests {
 		DynStoreRef(Arc::clone(inner) as Arc<DynStore>)
 	}
 
+	fn on_sqlite() -> Arc<MonitorCleanup> {
+		let cleanup = MonitorCleanup::default();
+		cleanup.enable();
+		Arc::new(cleanup)
+	}
+
 	impl NotingStore {
 		fn with_updates(ids: std::ops::RangeInclusive<u64>) -> Arc<Self> {
 			let store = Self::default();
@@ -358,7 +385,7 @@ mod tests {
 	#[tokio::test]
 	async fn only_the_lazy_cleanup_is_skipped_while_stopping() {
 		let inner = NotingStore::with_updates(1..=3);
-		let cleanup = Arc::new(MonitorCleanup::default());
+		let cleanup = on_sqlite();
 		let store = MonitorStore::new(store_ref(&inner), Arc::clone(&cleanup));
 
 		KVStore::remove(&store, UPDATES, "chan", "1", true).await.unwrap();
@@ -404,11 +431,30 @@ mod tests {
 		);
 	}
 
+	/// On any store but SQLite a stop changes nothing: the cleanup's removes reach the store, at once
+	/// and still lazy, which VSS answers before it makes them.
+	#[tokio::test]
+	async fn a_stop_skips_nothing_where_it_isnt_enabled() {
+		let inner = NotingStore::with_updates(1..=3);
+		let cleanup = Arc::new(MonitorCleanup::default());
+		let store = MonitorStore::new(store_ref(&inner), Arc::clone(&cleanup));
+		cleanup.pause();
+		assert!(!cleanup.is_paused());
+		for id in 1..=3 {
+			KVStore::remove(&store, UPDATES, "chan", &id.to_string(), true).await.unwrap();
+		}
+		assert_eq!(inner.updates_left(), 3, "a lazy remove was waited for");
+		assert_eq!(inner.updates_left_after_removes().await, 0);
+		let made: Vec<String> =
+			(1..=3).map(|id| format!("remove {UPDATES}/{id} lazy=true")).collect();
+		assert_eq!(*inner.calls.lock().unwrap(), made);
+	}
+
 	/// The store orders writes and removes by when they are called, not when they are awaited.
 	#[tokio::test]
 	async fn calls_reach_the_store_before_they_are_awaited() {
 		let inner = NotingStore::with_updates(1..=1);
-		let store = MonitorStore::new(store_ref(&inner), Arc::new(MonitorCleanup::default()));
+		let store = MonitorStore::new(store_ref(&inner), on_sqlite());
 		let write = KVStore::write(&store, MONITORS, "", "chan", vec![1]);
 		let remove = KVStore::remove(&store, UPDATES, "chan", "1", true);
 		assert_eq!(inner.calls.lock().unwrap().len(), 2);
@@ -422,7 +468,7 @@ mod tests {
 	#[tokio::test]
 	async fn the_sweep_goes_one_remove_at_a_time_and_ends_at_a_stop() {
 		let inner = NotingStore::with_updates(1..=50);
-		let cleanup = Arc::new(MonitorCleanup::default());
+		let cleanup = on_sqlite();
 		inner.monitor_id.store(50, Ordering::Release);
 		let persister = MonitorStore::new(store_ref(&inner), Arc::clone(&cleanup));
 		KVStore::read(&persister, MONITORS, "", "chan").await.unwrap();
@@ -456,7 +502,7 @@ mod tests {
 		for key in ["chan", "new"] {
 			KVStore::write(&store_ref(&inner), MONITORS, "", key, vec![1]).await.unwrap();
 		}
-		let cleanup = Arc::new(MonitorCleanup::default());
+		let cleanup = on_sqlite();
 		let persister = MonitorStore::new(store_ref(&inner), Arc::clone(&cleanup));
 		inner.monitor_id.store(200, Ordering::Release);
 		KVStore::read(&persister, MONITORS, "", "chan").await.unwrap();

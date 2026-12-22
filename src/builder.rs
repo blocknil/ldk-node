@@ -860,7 +860,11 @@ impl NodeBuilder {
 			log_error!(logger, "Failed to setup Sqlite store: {}", e);
 			BuildError::KVStoreSetupFailed
 		})?;
-		self.build_with_store_and_logger(node_entropy, kv_store, logger)
+		let runtime = self.setup_runtime(&logger)?;
+		// Blocknil patch (bitcoin-wallet #617): the store is SQLite
+		// (`Config::sweep_monitor_updates_at_start`).
+		runtime.monitor_cleanup().enable();
+		self.build_with_store_runtime_and_logger(node_entropy, kv_store, runtime, logger)
 	}
 
 	/// Builds a [`Node`] instance with a [PostgreSQL] backend and according to the options
@@ -2299,8 +2303,11 @@ fn build_with_store_internal(
 	));
 
 	let peer_storage_key = keys_manager.get_peer_storage_key();
+	if config.sweep_monitor_updates_at_start {
+		runtime.monitor_cleanup().enable();
+	}
 	let monitor_reader = Arc::new(AsyncPersister::new(
-		// Blocknil patch (bitcoin-wallet #617): stops cleaning up once the node stops.
+		// Blocknil patch (bitcoin-wallet #617): on SQLite, stops cleaning up once the node stops.
 		MonitorStore::new(DynStoreRef(Arc::clone(&kv_store)), Arc::clone(runtime.monitor_cleanup())),
 		MonitorPersistenceSpawner::new(&runtime),
 		Arc::clone(&logger),

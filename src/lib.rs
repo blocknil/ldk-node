@@ -1265,10 +1265,10 @@ impl Node {
 			}
 		});
 
-		// Blocknil patch (bitcoin-wallet #617): not on a claim-only start: it has a few seconds and
-		// little memory, and the sweep reads every monitor again. The next normal start sweeps what
-		// it leaves.
-		if !claim_only {
+		// Blocknil patch (bitcoin-wallet #617): on SQLite only (`io::monitor_store`), and not on a
+		// claim-only start: it has a few seconds and little memory, and the sweep reads every
+		// monitor again. The next normal start sweeps what it leaves.
+		if !claim_only && self.runtime.monitor_cleanup().is_enabled() {
 			self.sweep_stale_monitor_updates();
 		}
 
@@ -1352,8 +1352,9 @@ impl Node {
 	/// some of the background tasks below were never spawned and the shutdown signals accordingly
 	/// find no receivers.
 	fn shutdown(&self) -> Result<(), Error> {
-		// Blocknil patch (bitcoin-wallet #617): from here on, stale `ChannelMonitor` updates are left
-		// for the next start's sweep, so the wait below is only for writes that matter.
+		// Blocknil patch (bitcoin-wallet #617): from here on, a node on SQLite leaves stale
+		// `ChannelMonitor` updates for the next start's sweep, so the wait below is only for writes
+		// that matter.
 		self.runtime.monitor_cleanup().pause();
 
 		// Blocknil patch (bitcoin-wallet #527): refuse every handshake that completes from now on,
@@ -1398,8 +1399,8 @@ impl Node {
 		let background_processor_res = self.runtime.wait_on_background_processor_task();
 
 		// Blocknil patch (bitcoin-wallet #617): and until the `ChannelMonitor` persistence still in
-		// flight has finished, within a short bound (the cleanup of stale updates is skipped since
-		// the pause above, but for a remove under way). Its tasks outlive the stop
+		// flight has finished, within a short bound (on SQLite the cleanup of stale updates is
+		// skipped since the pause above, but for a remove under way). Its tasks outlive the stop
 		// by design (`MonitorPersistenceSpawner`), and without this a new node on the same store
 		// found them still writing. Nothing new is queued now: peers are gone and the background
 		// processor, which would complete further updates, has stopped.
