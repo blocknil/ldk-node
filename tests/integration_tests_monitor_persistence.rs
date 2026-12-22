@@ -522,6 +522,8 @@ struct SweepControls {
 	remove_delay_ms: AtomicU64,
 	/// While set, those removes wait.
 	hold_removes: AtomicBool,
+	/// While set, a listing of the stored monitors waits: the first thing a sweep does.
+	hold_monitor_lists: AtomicBool,
 	removes_begun: AtomicUsize,
 	removes_done: AtomicUsize,
 	/// How long each full monitor write waits before it reaches SQLite, and whether it fails.
@@ -711,7 +713,15 @@ impl KVStore for SweepStore {
 	fn list(
 		&self, primary_namespace: &str, secondary_namespace: &str,
 	) -> impl Future<Output = Result<Vec<String>, lightning::io::Error>> + 'static + Send {
-		KVStore::list(&*self.inner, primary_namespace, secondary_namespace)
+		let list = KVStore::list(&*self.inner, primary_namespace, secondary_namespace);
+		let held = primary_namespace == MONITORS;
+		let controls = Arc::clone(&self.controls);
+		async move {
+			while held && controls.hold_monitor_lists.load(Ordering::Acquire) {
+				tokio::time::sleep(Duration::from_millis(5)).await;
+			}
+			list.await
+		}
 	}
 }
 
@@ -831,25 +841,25 @@ async fn stop_mid_cleanup(
 
 /// bitcoind, electrs, and a channel from A, on a [`SweepStore`], to B.
 macro_rules! setup_sweep_test {
-	($chain_source:ident, $config_a:ident, $store:ident, $node_a:ident, $logs:ident, $node_b:ident) => {
-		let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
-		let $chain_source = TestChainSource::Esplora(&electrsd);
+	($bitcoind:ident, $electrsd:ident, $chain_source:ident, $config_a:ident, $store:ident, $node_a:ident, $logs:ident, $node_b:ident) => {
+		let ($bitcoind, $electrsd) = setup_bitcoind_and_electrsd();
+		let $chain_source = TestChainSource::Esplora(&$electrsd);
 		let $config_a = random_config();
 		let $store = SweepStore::open(&$config_a.node_config.storage_dir_path, Default::default());
 		let ($node_a, $logs) = start_on(&$chain_source, &$config_a, &$store);
 		let $node_b = setup_node(&$chain_source, random_config());
 		let address_a = $node_a.onchain_payment().new_address().unwrap();
 		premine_and_distribute_funds(
-			&bitcoind.client,
-			&electrsd.client,
+			&$bitcoind.client,
+			&$electrsd.client,
 			vec![address_a],
 			Amount::from_sat(5_000_000),
 		)
 		.await;
 		$node_a.sync_wallets().unwrap();
 		$node_b.sync_wallets().unwrap();
-		open_channel(&$node_a, &$node_b, 4_000_000, false, &electrsd).await;
-		generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+		open_channel(&$node_a, &$node_b, 4_000_000, false, &$electrsd).await;
+		generate_blocks_and_wait(&$bitcoind.client, &$electrsd.client, 6).await;
 		$node_a.sync_wallets().unwrap();
 		$node_b.sync_wallets().unwrap();
 		expect_channel_ready_event!($node_a, $node_b.node_id());
@@ -862,7 +872,16 @@ macro_rules! setup_sweep_test {
 /// once with the channel's state, and sweeps. Round after round the leftovers don't grow.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_stop_mid_cleanup_leaves_it_to_the_next_start_and_leftovers_dont_grow() {
-	setup_sweep_test!(chain_source, config_a, first_store, first_a, first_logs, node_b);
+	setup_sweep_test!(
+		bitcoind,
+		electrsd,
+		chain_source,
+		config_a,
+		first_store,
+		first_a,
+		first_logs,
+		node_b
+	);
 	let (mut store, mut node_a, mut logs) = (first_store, first_a, first_logs);
 
 	for round in 1..=3 {
@@ -889,7 +908,16 @@ async fn a_stop_mid_cleanup_leaves_it_to_the_next_start_and_leftovers_dont_grow(
 /// claim-only start (the notification extension's) doesn't sweep.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn the_sweep_keeps_every_update_a_restart_needs() {
-	setup_sweep_test!(chain_source, config_a, first_store, first_a, first_logs, node_b);
+	setup_sweep_test!(
+		bitcoind,
+		electrsd,
+		chain_source,
+		config_a,
+		first_store,
+		first_a,
+		first_logs,
+		node_b
+	);
 	let controls = Arc::clone(&first_store.controls);
 	let crash_dir = |at: &str| format!("{}-{}", config_a.node_config.storage_dir_path, at);
 
@@ -962,7 +990,7 @@ async fn the_sweep_keeps_every_update_a_restart_needs() {
 /// way, and the next start finishes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_stop_during_the_sweep_ends_it() {
-	setup_sweep_test!(chain_source, config_a, store, node_a, logs, node_b);
+	setup_sweep_test!(bitcoind, electrsd, chain_source, config_a, store, node_a, logs, node_b);
 	let controls = Arc::clone(&store.controls);
 	stop_mid_cleanup(node_a, &node_b, &logs, &store).await;
 
@@ -1009,7 +1037,7 @@ async fn a_stop_during_the_sweep_ends_it() {
 /// it is left out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_stop_still_waits_for_a_full_monitor_write() {
-	setup_sweep_test!(chain_source, config_a, store, node_a, logs, node_b);
+	setup_sweep_test!(bitcoind, electrsd, chain_source, config_a, store, node_a, logs, node_b);
 	let controls = Arc::clone(&store.controls);
 	let (_, stored) = store.updates().await;
 
@@ -1042,7 +1070,7 @@ async fn a_stop_still_waits_for_a_full_monitor_write() {
 /// has: the sweep goes by the full monitor in the store and keeps them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn the_sweep_keeps_the_updates_behind_a_failed_full_write() {
-	setup_sweep_test!(chain_source, config_a, store, node_a, logs, node_b);
+	setup_sweep_test!(bitcoind, electrsd, chain_source, config_a, store, node_a, logs, node_b);
 	let controls = Arc::clone(&store.controls);
 	controls.fail_monitor_writes.store(true, Ordering::Release);
 	pay_until(&node_a, &node_b, || controls.monitor_writes_failed.load(Ordering::Acquire) > 0)
@@ -1071,6 +1099,67 @@ async fn the_sweep_keeps_the_updates_behind_a_failed_full_write() {
 	let (node_a, _) = start_on(&chain_source, &config_a, &store);
 	reconnect_and_pay(&node_a, &node_b).await;
 	store.assert_nothing_lost();
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+/// bitcoin-wallet #711: a full monitor write the last node left behind lands after this node's
+/// sweep and takes the stored monitor back. The sweep has kept every update after that monitor,
+/// although a newer full monitor, written as blocks came, had made them stale, so the next start
+/// still has the channel's state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_late_full_write_of_the_last_node_finds_its_updates_after_the_sweep() {
+	setup_sweep_test!(bitcoind, electrsd, chain_source, config_a, store, node_a, logs, node_b);
+	let controls = Arc::clone(&store.controls);
+	stop_mid_cleanup(node_a, &node_b, &logs, &store).await;
+	let (_, at_load) = store.updates().await;
+	let monitor_key = KVStore::list(&*store.inner, MONITORS, "").await.unwrap().pop().unwrap();
+	let late_write = KVStore::read(&*store.inner, MONITORS, "", &monitor_key).await.unwrap();
+
+	// New updates, then blocks until a full monitor holds them, all before the sweep looks.
+	let store = store.reopen();
+	let (node_a, logs) = start_on(&chain_source, &config_a, &store);
+	controls.hold_monitor_lists.store(true, Ordering::Release);
+	reconnect_and_pay(&node_a, &node_b).await;
+	let (ids, _) = store.settled_updates().await;
+	let needed: Vec<u64> = ids.into_iter().filter(|id| *id > at_load).collect();
+	assert!(!needed.is_empty());
+	for _ in 0..10 {
+		if store.updates().await.1 >= *needed.last().unwrap() {
+			break;
+		}
+		generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+		node_a.sync_wallets().unwrap();
+		tokio::time::sleep(Duration::from_millis(500)).await;
+	}
+	let (ids, stored) = store.updates().await;
+	assert!(stored >= *needed.last().unwrap(), "no block brought a full monitor write");
+	assert!(needed.iter().all(|id| ids.contains(id)), "LDK removed updates at a block");
+
+	controls.hold_monitor_lists.store(false, Ordering::Release);
+	assert!(swept(&logs).await);
+	node_a.stop().unwrap();
+	drop(node_a);
+	let latest = store.latest_id().await;
+
+	// The late write lands.
+	KVStore::write(&*store.inner, MONITORS, "", &monitor_key, late_write).await.unwrap();
+	let (ids, stored) = store.updates().await;
+	assert_eq!(stored, at_load);
+	assert!(ids.iter().all(|id| *id > at_load), "stale updates after the sweep: {:?}", ids);
+	for id in &needed {
+		assert!(
+			ids.contains(id),
+			"update {} is gone, and only the monitor at {} is left",
+			id,
+			stored
+		);
+	}
+	assert_eq!(store.latest_id().await, latest, "the channel's latest state was lost");
+
+	let store = store.reopen();
+	let (node_a, _) = start_on(&chain_source, &config_a, &store);
+	reconnect_and_pay(&node_a, &node_b).await;
 	node_a.stop().unwrap();
 	node_b.stop().unwrap();
 }
