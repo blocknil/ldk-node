@@ -9,6 +9,7 @@
 
 #[cfg(feature = "storage-filesystem")]
 pub(crate) mod fs_store;
+pub(crate) mod monitor_store;
 #[cfg(feature = "storage-postgres")]
 pub mod postgres_store;
 #[cfg(feature = "storage-sqlite")]
