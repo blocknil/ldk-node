@@ -681,10 +681,8 @@ fn assert_all_nodes_have_onchain_tx_type<F: Fn(&TransactionType) -> bool + Copy>
 
 async fn settle_force_close_balance<E: ElectrumApi>(
 	node: &TestNode, counterparty_node_id: PublicKey, peer_node: &TestNode,
-	watches: [Option<&electrum_309::ElectrumAnswerWatch>; 2], bitcoind: &BitcoindClient,
-	electrsd: &E,
+	bitcoind: &BitcoindClient, electrsd: &E,
 ) {
-	let [watch, peer_watch] = watches;
 	let balances = node.list_balances();
 	if balances.lightning_balances.len() == 1 {
 		match balances.lightning_balances[0] {
@@ -697,8 +695,8 @@ async fn settle_force_close_balance<E: ElectrumApi>(
 				let cur_height = node.status().current_best_block.height;
 				let blocks_to_go = confirmation_height - cur_height;
 				generate_blocks_and_wait(bitcoind, electrsd, blocks_to_go as usize).await;
-				sync_wallets_309(node, watch).unwrap();
-				sync_wallets_309(peer_node, peer_watch).unwrap();
+				node.sync_wallets().unwrap();
+				peer_node.sync_wallets().unwrap();
 			},
 			_ => panic!("Unexpected balance state!"),
 		}
@@ -712,14 +710,14 @@ async fn settle_force_close_balance<E: ElectrumApi>(
 			break;
 		}
 		generate_blocks_and_wait(bitcoind, electrsd, 1).await;
-		sync_wallets_309(node, watch).unwrap();
-		sync_wallets_309(peer_node, peer_watch).unwrap();
+		node.sync_wallets().unwrap();
+		peer_node.sync_wallets().unwrap();
 	}
 
 	// The sweeper only tracks the output once the `SpendableOutputs` event was handled in the
 	// background, and only broadcasts the sweep on a subsequent sync.
 	exponential_backoff_poll(|| {
-		sync_wallets_309(node, watch).unwrap();
+		node.sync_wallets().unwrap();
 		let pending_balances = node.list_balances().pending_balances_from_channel_closures;
 		let is_broadcast = pending_balances
 			.iter()
@@ -734,8 +732,8 @@ async fn settle_force_close_balance<E: ElectrumApi>(
 	match balances.pending_balances_from_channel_closures[0] {
 		PendingSweepBalance::BroadcastAwaitingConfirmation { .. } => {
 			generate_blocks_and_wait(bitcoind, electrsd, 1).await;
-			sync_wallets_309(node, watch).unwrap();
-			sync_wallets_309(peer_node, peer_watch).unwrap();
+			node.sync_wallets().unwrap();
+			peer_node.sync_wallets().unwrap();
 
 			assert!(node.list_balances().lightning_balances.is_empty());
 			assert_eq!(node.list_balances().pending_balances_from_channel_closures.len(), 1);
@@ -749,8 +747,8 @@ async fn settle_force_close_balance<E: ElectrumApi>(
 	}
 
 	generate_blocks_and_wait(bitcoind, electrsd, 5).await;
-	sync_wallets_309(node, watch).unwrap();
-	sync_wallets_309(peer_node, peer_watch).unwrap();
+	node.sync_wallets().unwrap();
+	peer_node.sync_wallets().unwrap();
 }
 
 #[derive(Clone)]
@@ -1747,21 +1745,24 @@ pub(crate) async fn do_channel_full_cycle<E: ElectrumApi>(
 	.await
 }
 
-/// Fix (tests, blocknil/bitcoin-wallet#309, route 2): [`do_channel_full_cycle`] with two new nodes on
-/// `chain_source`. If that is Electrum, each node reaches it through a watch of its own and every sync
-/// goes through `electrum_309::sync_wallets_309`, so a sync that electrum-client's lost wake-up times
-/// out is synced once more instead of failing the test. Nothing else changes.
+/// Fix (tests, blocknil/bitcoin-wallet#309, route 2): [`do_channel_full_cycle`] with a cooperative
+/// close, on two new nodes on `chain_source`. If that is Electrum, each node reaches it through a
+/// watch of its own and every sync goes through `electrum_309::sync_wallets_309`, so a sync that
+/// electrum-client's lost wake-up times out is synced once more instead of failing the test. Nothing
+/// else changes.
 ///
-/// These tests meet #309 because a channel's close makes the node broadcast from inside its own
-/// sync: at each new block the monitor sends a held cooperative closing transaction again
-/// (bitcoin-wallet#526), over the Electrum client the sync is using.
+/// Only for the cooperative closes: after one, the monitor keeps the closing transaction and sends
+/// it again (bitcoin-wallet#526) until it sees a spend of the funding output in the chain: at each
+/// new block, so from inside the node's own sync, and from the periodic claim rebroadcast
+/// (`ChannelMonitor::rebroadcast_pending_claims`) as long as no block has sent it yet. Either can
+/// share the Electrum client with a running sync, which is what #309 needs. A force close keeps no
+/// closing transaction, and those tests sync plainly.
 ///
 /// The test picks the source itself (`random_chain_source`), so `no_wait_runtime_guard.rs`, which
 /// reads the tests' bodies, still sees that it can be Electrum.
 pub(crate) async fn do_channel_full_cycle_on(
 	bitcoind: &BitcoinD, electrsd: &ElectrsD, chain_source: TestChainSource<'_>, allow_0conf: bool,
-	anchors_trusted_no_reserve: bool, disable_node_b_reserve: bool, expect_anchor_channel: bool,
-	force_close: bool,
+	disable_node_b_reserve: bool,
 ) {
 	let watches =
 		[(); 2].map(|()| electrum_309::ElectrumAnswerWatch::start(&electrsd.electrum_url));
@@ -1771,7 +1772,7 @@ pub(crate) async fn do_channel_full_cycle_on(
 	let (node_a, node_b) = setup_two_nodes_on(
 		[&source_a, &source_b],
 		allow_0conf,
-		anchors_trusted_no_reserve,
+		false,
 		TestStoreType::TestSyncStore,
 	);
 	do_channel_full_cycle_309(
@@ -1782,8 +1783,8 @@ pub(crate) async fn do_channel_full_cycle_on(
 		&electrsd.client,
 		allow_0conf,
 		disable_node_b_reserve,
-		expect_anchor_channel,
-		force_close,
+		true,
+		false,
 	)
 	.await
 }
@@ -2370,27 +2371,11 @@ async fn do_channel_full_cycle_309<E: ElectrumApi>(
 	sync_wallets_309(&node_b, watch_b).unwrap();
 
 	if force_close {
-		settle_force_close_balance(
-			&node_b,
-			node_a.node_id(),
-			&node_a,
-			[watch_b, watch_a],
-			&bitcoind,
-			electrsd,
-		)
-		.await;
+		settle_force_close_balance(&node_b, node_a.node_id(), &node_a, &bitcoind, electrsd).await;
 		assert!(node_b.list_balances().lightning_balances.is_empty());
 		assert_eq!(node_b.list_balances().pending_balances_from_channel_closures.len(), 1);
 
-		settle_force_close_balance(
-			&node_a,
-			node_b.node_id(),
-			&node_b,
-			[watch_a, watch_b],
-			&bitcoind,
-			electrsd,
-		)
-		.await;
+		settle_force_close_balance(&node_a, node_b.node_id(), &node_b, &bitcoind, electrsd).await;
 	} else {
 		assert_eq!(node_a.list_balances().lightning_balances.len(), 1);
 		assert!(node_a.list_balances().pending_balances_from_channel_closures.is_empty());

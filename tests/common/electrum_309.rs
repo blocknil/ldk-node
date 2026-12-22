@@ -39,9 +39,10 @@
 //! [`QUIET_BEFORE_TIMEOUT`] before a timeout is not retried either, and still fails. There is no
 //! sleep and no longer timeout (the proof tests' late-answer knob alone waits for its answer
 //! before the second sync). It is used only by the two tests #309 had taken out of the fork gate
-//! (`a_sweep_on_electrum_…` and `reorg_test`) and by the five full-cycle tests on a random chain
-//! source (`do_channel_full_cycle_on`; `channel_full_cycle_0conf` failed on #309 in the gate of
-//! 2026-12-22), at their syncs; the fee update inside `Node::start` is not covered.
+//! (`a_sweep_on_electrum_…` and `reorg_test`) and by the three full-cycle tests that close
+//! cooperatively on a random chain source (`do_channel_full_cycle_on`; `channel_full_cycle_0conf`
+//! failed on #309 in the gate of 2026-12-22), at their syncs; the fee update inside `Node::start`
+//! is not covered.
 //!
 //! **What is proven, and how.** The proof tests show the detection and the single retry, with a
 //! knob that holds one answer back past its call's timeout, and that a server that never answers
