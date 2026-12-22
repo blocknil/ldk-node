@@ -509,12 +509,10 @@ async fn stop_waits_for_the_monitor_cleanup_in_flight() {
 		in_flight_at_stop, removed_at_stop, removed_late
 	);
 
-	// `stop()` waits for the cleanup until it ends or the bound passes
-	// (`MONITOR_PERSISTENCE_SHUTDOWN_TIMEOUT`, 2 s; `runtime.rs`'s tests pin the bound itself).
-	// The cleanup's 101 SQLite removes each sync the file: on a loaded machine they can take
-	// longer than the bound (seen once in ten runs, 2026-12-21). Then the bound was honoured and the
-	// rest lands late, as designed and logged. Without the fix `stop()` returns in milliseconds with
-	// all of them still to come.
+	// `stop()` waits for the remove under way and leaves the others to the next start
+	// (`io::monitor_store`), within its bound (`MONITOR_PERSISTENCE_SHUTDOWN_TIMEOUT`, 2 s;
+	// `runtime.rs`'s tests pin the bound itself), which only a stalled disk can still reach. Without
+	// #617's fixes `stop()` returns in milliseconds with all 101 still to come.
 	if stop_took >= Duration::from_secs(2) {
 		println!("#617: stop() hit its bound with {} removes still to land", removed_late);
 		assert!(stop_took < Duration::from_secs(5), "stop() overran its bound: {:?}", stop_took);

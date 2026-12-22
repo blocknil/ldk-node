@@ -9,23 +9,27 @@
 //! [`Node::stop`] runs still completes, so the channel makes progress once the same `Node` is
 //! started again.
 //!
+//! And (Blocknil, bitcoin-wallet #617) that a stop leaves the cleanup of stale `ChannelMonitor`
+//! updates to the next start, whose sweep never removes an update a restart needs.
+//!
 //! [`Node::stop`]: ldk_node::Node::stop
 
 mod common;
 
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bitcoin::Amount;
-use common::logging::{CollectingLogWriter, TestLogWriter};
 use common::close_channel_reasking;
+use common::logging::{CollectingLogWriter, TestLogWriter};
 use common::{
 	expect_channel_ready_event, generate_blocks_and_wait, open_channel, open_channel_push_amt,
 	premine_and_distribute_funds, random_config, setup_bitcoind_and_electrsd, setup_node,
-	setup_node_with_store, wait_for_channel_ready_to_send, TestChainSource, TestNode,
+	setup_node_with_store, wait_for_channel_ready_to_send, TestChainSource, TestConfig, TestNode,
 };
-use ldk_node::io::sqlite_store::SqliteStore;
+use ldk_node::io::sqlite_store::{SqliteStore, KV_TABLE_NAME, SQLITE_DB_FILE_NAME};
 use ldk_node::{ChannelShutdownState, Event, NodeError};
 use lightning::ln::channelmanager::PaymentId;
 use lightning::util::persist::{KVStore, PageToken, PaginatedKVStore, PaginatedListResponse};
@@ -498,6 +502,529 @@ async fn a_close_reasked_through_a_monitor_update_in_flight_goes_through() {
 		assert!(closed.is_ok(), "{}'s channel never closed", node.node_id());
 	}
 
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+// Blocknil (tests, bitcoin-wallet #617): the cleanup of stale monitor updates across stops.
+
+const MONITORS: &str = "monitors";
+const MONITOR_UPDATES: &str = "monitor_updates";
+const SWEPT: &str = "Swept the stale monitor updates.";
+const BOUND_HIT: &str = "Stopping without waiting further";
+
+/// What the test sets and what it counts, across every opening of one [`SweepStore`].
+#[derive(Default)]
+struct SweepControls {
+	/// How long each lazy remove of a monitor update waits before it reaches SQLite.
+	remove_delay_ms: AtomicU64,
+	/// While set, those removes wait.
+	hold_removes: AtomicBool,
+	removes_begun: AtomicUsize,
+	removes_done: AtomicUsize,
+	/// How long each full monitor write waits before it reaches SQLite, and whether it fails.
+	monitor_write_delay_ms: AtomicU64,
+	fail_monitor_writes: AtomicBool,
+	monitor_writes_begun: AtomicUsize,
+	monitor_writes_done: AtomicUsize,
+	monitor_writes_failed: AtomicUsize,
+	/// Every remove of an update newer than the full monitor stored at that moment, which would
+	/// lose channel state. Must stay empty, whoever asked for it.
+	lost_updates: Mutex<Vec<String>>,
+}
+
+/// The [`SqliteStore`] ldk-node itself would open, behind [`SweepControls`].
+#[derive(Clone)]
+struct SweepStore {
+	inner: Arc<SqliteStore>,
+	dir: String,
+	controls: Arc<SweepControls>,
+}
+
+impl SweepStore {
+	fn open(dir: &str, controls: Arc<SweepControls>) -> Self {
+		let inner = SqliteStore::new(
+			dir.into(),
+			Some(SQLITE_DB_FILE_NAME.to_string()),
+			Some(KV_TABLE_NAME.to_string()),
+		)
+		.unwrap();
+		Self { inner: Arc::new(inner), dir: dir.to_string(), controls }
+	}
+
+	/// The same file through a connection of its own, as the next process or node opens it.
+	fn reopen(&self) -> Self {
+		Self::open(&self.dir, Arc::clone(&self.controls))
+	}
+
+	/// A copy of the file as it is now, as a crash at this moment would leave it.
+	fn copy_to(&self, dir: &str) {
+		std::fs::create_dir_all(dir).unwrap();
+		let from = std::path::Path::new(&self.dir).join(SQLITE_DB_FILE_NAME);
+		let to = std::path::Path::new(dir).join(SQLITE_DB_FILE_NAME);
+		rusqlite::Connection::open(from)
+			.unwrap()
+			.execute("VACUUM INTO ?1", [to.to_str().unwrap()])
+			.unwrap();
+	}
+
+	/// The one channel's stored updates, by id, and the id of its stored full monitor.
+	async fn updates(&self) -> (Vec<u64>, u64) {
+		let monitors = KVStore::list(&*self.inner, MONITORS, "").await.unwrap();
+		assert_eq!(monitors.len(), 1, "one channel");
+		let stored = stored_monitor_id(&self.inner, &monitors[0]).await;
+		let updates = KVStore::list(&*self.inner, MONITOR_UPDATES, &monitors[0]).await.unwrap();
+		let mut ids: Vec<u64> = updates.iter().map(|id| id.parse().unwrap()).collect();
+		ids.sort_unstable();
+		(ids, stored)
+	}
+
+	/// [`Self::updates`] once they stopped changing: a payment's last updates land after its event.
+	async fn settled_updates(&self) -> (Vec<u64>, u64) {
+		let mut last = self.updates().await;
+		for _ in 0..60 {
+			tokio::time::sleep(Duration::from_secs(1)).await;
+			let now = self.updates().await;
+			if now == last {
+				return now;
+			}
+			last = now;
+		}
+		panic!("the updates never settled");
+	}
+
+	async fn stale(&self) -> usize {
+		let (ids, stored) = self.updates().await;
+		ids.into_iter().filter(|id| *id <= stored).count()
+	}
+
+	/// What the wallet orders its channel backups by, for the one channel: the latest update id
+	/// the store holds (bitcoin-wallet `core/src/backup.rs`, `sequence`).
+	async fn latest_id(&self) -> u64 {
+		let (ids, stored) = self.updates().await;
+		ids.last().copied().unwrap_or(0).max(stored)
+	}
+
+	fn assert_nothing_lost(&self) {
+		let lost = self.controls.lost_updates.lock().unwrap();
+		assert!(lost.is_empty(), "updates newer than the stored monitor removed: {:?}", lost);
+	}
+}
+
+/// The update id a stored full monitor is at: its value is the persister's sentinel (2 bytes), a
+/// version prefix (2 bytes), then the id, big-endian (as the wallet's `backup.rs` reads it).
+async fn stored_monitor_id(store: &SqliteStore, monitor_key: &str) -> u64 {
+	let value = KVStore::read(store, MONITORS, "", monitor_key).await.unwrap();
+	assert_eq!(value[..2], [0xFF, 0xFF], "the persister's sentinel");
+	u64::from_be_bytes(value[4..12].try_into().unwrap())
+}
+
+impl KVStore for SweepStore {
+	fn read(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
+	) -> impl Future<Output = Result<Vec<u8>, lightning::io::Error>> + 'static + Send {
+		KVStore::read(&*self.inner, primary_namespace, secondary_namespace, key)
+	}
+
+	fn write(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, buf: Vec<u8>,
+	) -> impl Future<Output = Result<(), lightning::io::Error>> + 'static + Send {
+		let controls = Arc::clone(&self.controls);
+		let full_monitor = primary_namespace == MONITORS;
+		let fails = full_monitor && controls.fail_monitor_writes.load(Ordering::Acquire);
+		let delay = controls.monitor_write_delay_ms.load(Ordering::Acquire);
+		if full_monitor {
+			controls.monitor_writes_begun.fetch_add(1, Ordering::AcqRel);
+		}
+		// Issued when asked, as `SqliteStore` does, unless this write is one the test slows down.
+		let slowed = full_monitor && (fails || delay > 0);
+		let (issued, unissued) = if slowed {
+			(None, Some(buf))
+		} else {
+			let issued =
+				KVStore::write(&*self.inner, primary_namespace, secondary_namespace, key, buf);
+			(Some(issued), None)
+		};
+		let inner = Arc::clone(&self.inner);
+		let (primary_namespace, secondary_namespace, key) =
+			(primary_namespace.to_string(), secondary_namespace.to_string(), key.to_string());
+		async move {
+			if fails {
+				controls.monitor_writes_failed.fetch_add(1, Ordering::AcqRel);
+				return Err(lightning::io::Error::new(
+					lightning::io::ErrorKind::Other,
+					"the test fails this monitor write",
+				));
+			}
+			let written = match (issued, unissued) {
+				(Some(issued), _) => issued.await,
+				(None, Some(buf)) => {
+					tokio::time::sleep(Duration::from_millis(delay)).await;
+					KVStore::write(&*inner, &primary_namespace, &secondary_namespace, &key, buf)
+						.await
+				},
+				(None, None) => unreachable!(),
+			};
+			if full_monitor {
+				controls.monitor_writes_done.fetch_add(1, Ordering::AcqRel);
+			}
+			written
+		}
+	}
+
+	fn remove(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, lazy: bool,
+	) -> impl Future<Output = Result<(), lightning::io::Error>> + 'static + Send {
+		let controls = Arc::clone(&self.controls);
+		let cleanup = primary_namespace == MONITOR_UPDATES && lazy;
+		if cleanup {
+			controls.removes_begun.fetch_add(1, Ordering::AcqRel);
+		}
+		let inner = Arc::clone(&self.inner);
+		let (primary_namespace, secondary_namespace, key) =
+			(primary_namespace.to_string(), secondary_namespace.to_string(), key.to_string());
+		async move {
+			if cleanup {
+				let stored = stored_monitor_id(&inner, &secondary_namespace).await;
+				if key.parse::<u64>().unwrap() > stored {
+					controls.lost_updates.lock().unwrap().push(format!("{} > {}", key, stored));
+				}
+				while controls.hold_removes.load(Ordering::Acquire) {
+					tokio::time::sleep(Duration::from_millis(5)).await;
+				}
+				let delay = controls.remove_delay_ms.load(Ordering::Acquire);
+				tokio::time::sleep(Duration::from_millis(delay)).await;
+			}
+			let removed =
+				KVStore::remove(&*inner, &primary_namespace, &secondary_namespace, &key, lazy)
+					.await;
+			if cleanup {
+				controls.removes_done.fetch_add(1, Ordering::AcqRel);
+			}
+			removed
+		}
+	}
+
+	fn list(
+		&self, primary_namespace: &str, secondary_namespace: &str,
+	) -> impl Future<Output = Result<Vec<String>, lightning::io::Error>> + 'static + Send {
+		KVStore::list(&*self.inner, primary_namespace, secondary_namespace)
+	}
+}
+
+impl PaginatedKVStore for SweepStore {
+	fn list_paginated(
+		&self, primary_namespace: &str, secondary_namespace: &str, page_token: Option<PageToken>,
+	) -> impl Future<Output = Result<PaginatedListResponse, lightning::io::Error>> + 'static + Send
+	{
+		PaginatedKVStore::list_paginated(
+			&*self.inner,
+			primary_namespace,
+			secondary_namespace,
+			page_token,
+		)
+	}
+}
+
+/// A node on `store`, with a log of its own.
+fn start_on(
+	chain_source: &TestChainSource, config: &TestConfig, store: &SweepStore,
+) -> (TestNode, Arc<CollectingLogWriter>) {
+	let logs = Arc::new(CollectingLogWriter::new());
+	let mut config = config.clone();
+	config.log_writer = TestLogWriter::Custom(logs.clone());
+	(setup_node_with_store(chain_source, config, store.clone()), logs)
+}
+
+/// Has A pay B until `done`, which may come with a payment still under way.
+async fn pay_until(node_a: &TestNode, node_b: &TestNode, done: impl Fn() -> bool) {
+	for _ in 0..200 {
+		let payment_id = send_payment(node_a, node_b, 1_000_000);
+		let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+		loop {
+			if done() {
+				return;
+			}
+			while node_b.next_event().is_some() {
+				node_b.event_handled().unwrap();
+			}
+			let Some(event) = node_a.next_event() else {
+				assert!(tokio::time::Instant::now() < deadline, "a payment never completed");
+				tokio::time::sleep(Duration::from_millis(5)).await;
+				continue;
+			};
+			node_a.event_handled().unwrap();
+			match event {
+				Event::PaymentSuccessful { payment_id: id, .. } if id == payment_id => break,
+				Event::PaymentFailed { payment_id: id, .. } if id == payment_id => {
+					panic!("a payment failed: {:?}", event)
+				},
+				_ => {},
+			}
+		}
+	}
+	panic!("200 payments and not there yet");
+}
+
+/// Connects A to B again after a restart and pays once, so the channel is known to work.
+async fn reconnect_and_pay(node_a: &TestNode, node_b: &TestNode) {
+	let addr_b = node_b.listening_addresses().unwrap().first().unwrap().clone();
+	let _ = node_a.connect(node_b.node_id(), addr_b, true);
+	wait_for_channel_ready_to_send(node_a, node_b, 2_000_000).await;
+	let payment_id = send_payment(node_a, node_b, 1_000_000);
+	assert!(payment_succeeds(node_a, payment_id).await, "a payment after the restart");
+}
+
+/// Stops A in the middle of a cleanup of about 100 updates that would take 5 s, and checks that the
+/// stop didn't wait for it and left nothing running. Returns with the leftovers in the store.
+async fn stop_mid_cleanup(
+	node_a: TestNode, node_b: &TestNode, logs: &CollectingLogWriter, store: &SweepStore,
+) {
+	let controls = &store.controls;
+	controls.remove_delay_ms.store(50, Ordering::Release);
+	let before = controls.removes_begun.load(Ordering::Acquire);
+	pay_until(&node_a, node_b, || controls.removes_begun.load(Ordering::Acquire) > before).await;
+
+	node_a.stop().unwrap();
+	assert!(!logs.contains(BOUND_HIT), "stop() waited for the cleanup until its bound");
+	let begun = controls.removes_begun.load(Ordering::Acquire);
+	assert_eq!(controls.removes_done.load(Ordering::Acquire), begun, "a remove outlived stop()");
+	drop(node_a);
+	tokio::time::sleep(Duration::from_millis(500)).await;
+	assert_eq!(controls.removes_begun.load(Ordering::Acquire), begun, "removes after stop()");
+	controls.remove_delay_ms.store(0, Ordering::Release);
+	assert!(store.stale().await > 50, "the stop left no cleanup to the next start");
+	store.assert_nothing_lost();
+}
+
+/// bitcoind, electrs, and a channel from A, on a [`SweepStore`], to B.
+macro_rules! setup_sweep_test {
+	($chain_source:ident, $config_a:ident, $store:ident, $node_a:ident, $logs:ident, $node_b:ident) => {
+		let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+		let $chain_source = TestChainSource::Esplora(&electrsd);
+		let $config_a = random_config();
+		let $store = SweepStore::open(&$config_a.node_config.storage_dir_path, Default::default());
+		let ($node_a, $logs) = start_on(&$chain_source, &$config_a, &$store);
+		let $node_b = setup_node(&$chain_source, random_config());
+		let address_a = $node_a.onchain_payment().new_address().unwrap();
+		premine_and_distribute_funds(
+			&bitcoind.client,
+			&electrsd.client,
+			vec![address_a],
+			Amount::from_sat(5_000_000),
+		)
+		.await;
+		$node_a.sync_wallets().unwrap();
+		$node_b.sync_wallets().unwrap();
+		open_channel(&$node_a, &$node_b, 4_000_000, false, &electrsd).await;
+		generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+		$node_a.sync_wallets().unwrap();
+		$node_b.sync_wallets().unwrap();
+		expect_channel_ready_event!($node_a, $node_b.node_id());
+		expect_channel_ready_event!($node_b, $node_a.node_id());
+		wait_for_channel_ready_to_send(&$node_a, &$node_b, 2_000_000).await;
+	};
+}
+
+/// A stop in the middle of a cleanup leaves it to the next start, which opens on the same file at
+/// once with the channel's state, and sweeps. Round after round the leftovers don't grow.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_stop_mid_cleanup_leaves_it_to_the_next_start_and_leftovers_dont_grow() {
+	setup_sweep_test!(chain_source, config_a, first_store, first_a, first_logs, node_b);
+	let (mut store, mut node_a, mut logs) = (first_store, first_a, first_logs);
+
+	for round in 1..=3 {
+		stop_mid_cleanup(node_a, &node_b, &logs, &store).await;
+		let latest = store.latest_id().await;
+
+		store = store.reopen();
+		(node_a, logs) = start_on(&chain_source, &config_a, &store);
+		assert_eq!(node_a.list_channels().len(), 1, "round {}", round);
+		assert!(logs.wait_for(SWEPT).await, "round {}: no sweep after the start", round);
+		assert_eq!(store.stale().await, 0, "round {}: stale updates after the sweep", round);
+		assert!(store.latest_id().await >= latest, "round {}: the store went back", round);
+		reconnect_and_pay(&node_a, &node_b).await;
+		store.assert_nothing_lost();
+	}
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+/// The sweep removes only what is stale, with updates landing while it runs; the latest update id
+/// (what the wallet orders its backups by) is the same with the leftovers and without them; and a
+/// copy of the store taken at any of these moments, as a crash would leave it, still loads. A
+/// claim-only start (the notification extension's) doesn't sweep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn the_sweep_keeps_every_update_a_restart_needs() {
+	setup_sweep_test!(chain_source, config_a, first_store, first_a, first_logs, node_b);
+	let controls = Arc::clone(&first_store.controls);
+	let crash_dir = |at: &str| format!("{}-{}", config_a.node_config.storage_dir_path, at);
+
+	// A crash in the middle of a running node's cleanup.
+	controls.hold_removes.store(true, Ordering::Release);
+	pay_until(&first_a, &node_b, || controls.removes_begun.load(Ordering::Acquire) > 0).await;
+	first_store.copy_to(&crash_dir("cleanup"));
+	controls.hold_removes.store(false, Ordering::Release);
+	stop_mid_cleanup(first_a, &node_b, &first_logs, &first_store).await;
+	first_store.copy_to(&crash_dir("stopped"));
+
+	let left = first_store.stale().await;
+	let latest = first_store.latest_id().await;
+	let store = first_store.reopen();
+	let mut claim_only = config_a.clone();
+	claim_only.node_config.claim_only = true;
+	let begun = controls.removes_begun.load(Ordering::Acquire);
+	let (extension, _) = start_on(&chain_source, &claim_only, &store);
+	tokio::time::sleep(Duration::from_secs(1)).await;
+	extension.stop().unwrap();
+	drop(extension);
+	assert_eq!(controls.removes_begun.load(Ordering::Acquire), begun, "a claim-only start swept");
+
+	// The sweep's first remove is held while payments make new updates.
+	controls.hold_removes.store(true, Ordering::Release);
+	let store = store.reopen();
+	let (node_a, logs) = start_on(&chain_source, &config_a, &store);
+	for _ in 0..3 {
+		reconnect_and_pay(&node_a, &node_b).await;
+	}
+	assert!(!logs.contains(SWEPT), "the sweep was over before the payments");
+	let (ids, stored) = store.settled_updates().await;
+	store.copy_to(&crash_dir("sweeping"));
+	let needed: Vec<u64> = ids.into_iter().filter(|id| *id > stored).collect();
+	assert!(!needed.is_empty(), "no update landed during the sweep");
+	let with_leftovers = store.latest_id().await;
+	assert!(with_leftovers >= latest);
+	assert!(store.stale().await >= left, "a held sweep removed updates");
+
+	controls.hold_removes.store(false, Ordering::Release);
+	assert!(logs.wait_for(SWEPT).await);
+	let (ids, _) = store.updates().await;
+	assert_eq!(ids, needed, "the sweep removed more, or less, than what was stale");
+	assert_eq!(store.latest_id().await, with_leftovers, "the sweep moved the latest update id");
+	store.assert_nothing_lost();
+	reconnect_and_pay(&node_a, &node_b).await;
+
+	// A stop during the sweep is as quick as one during a cleanup, then the copies are opened: with
+	// both nodes stopped for good, so no two nodes ever run on one channel's state at once.
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+	drop(node_a);
+	for at in ["cleanup", "stopped", "sweeping"] {
+		let mut config = config_a.clone();
+		config.node_config.storage_dir_path = crash_dir(at);
+		let copy = SweepStore::open(&crash_dir(at), Default::default());
+		let latest = copy.latest_id().await;
+		let (node, logs) = start_on(&chain_source, &config, &copy);
+		assert_eq!(node.list_channels().len(), 1, "a crash at {}", at);
+		assert!(logs.wait_for(SWEPT).await, "a crash at {}", at);
+		assert_eq!(copy.stale().await, 0, "a crash at {}", at);
+		assert!(copy.latest_id().await >= latest, "a crash at {}", at);
+		copy.assert_nothing_lost();
+		node.stop().unwrap();
+	}
+}
+
+/// A stop during the sweep ends it after the remove under way, and the next start finishes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_stop_during_the_sweep_ends_it() {
+	setup_sweep_test!(chain_source, config_a, store, node_a, logs, node_b);
+	let controls = Arc::clone(&store.controls);
+	stop_mid_cleanup(node_a, &node_b, &logs, &store).await;
+
+	controls.remove_delay_ms.store(50, Ordering::Release);
+	let begun = controls.removes_begun.load(Ordering::Acquire);
+	let store = store.reopen();
+	let (node_a, logs) = start_on(&chain_source, &config_a, &store);
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+	while controls.removes_begun.load(Ordering::Acquire) < begun + 3 {
+		assert!(tokio::time::Instant::now() < deadline, "the sweep never began");
+		tokio::time::sleep(Duration::from_millis(5)).await;
+	}
+	node_a.stop().unwrap();
+	assert!(!logs.contains(BOUND_HIT), "stop() waited for the sweep until its bound");
+	let begun = controls.removes_begun.load(Ordering::Acquire);
+	assert_eq!(controls.removes_done.load(Ordering::Acquire), begun, "a remove outlived stop()");
+	assert!(!logs.contains(SWEPT));
+	assert!(store.stale().await > 0);
+
+	// The same `Node` started again sweeps again: the stop's pause ends with it.
+	controls.remove_delay_ms.store(0, Ordering::Release);
+	node_a.start().unwrap();
+	assert!(logs.wait_for(SWEPT).await);
+	assert_eq!(store.stale().await, 0);
+	reconnect_and_pay(&node_a, &node_b).await;
+	store.assert_nothing_lost();
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+/// A full monitor write under way when the node stops is still waited for: only the cleanup after
+/// it is left out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_stop_still_waits_for_a_full_monitor_write() {
+	setup_sweep_test!(chain_source, config_a, store, node_a, logs, node_b);
+	let controls = Arc::clone(&store.controls);
+	let (_, stored) = store.updates().await;
+
+	controls.monitor_write_delay_ms.store(1_000, Ordering::Release);
+	let before = controls.monitor_writes_begun.load(Ordering::Acquire);
+	pay_until(&node_a, &node_b, || controls.monitor_writes_begun.load(Ordering::Acquire) > before)
+		.await;
+	assert_eq!(controls.monitor_writes_done.load(Ordering::Acquire), before, "not under way");
+	node_a.stop().unwrap();
+	assert!(!logs.contains(BOUND_HIT));
+	assert_eq!(
+		controls.monitor_writes_done.load(Ordering::Acquire),
+		controls.monitor_writes_begun.load(Ordering::Acquire),
+		"stop() returned with a full monitor write under way"
+	);
+	assert!(store.updates().await.1 > stored, "the full write is in the store");
+	drop(node_a);
+
+	controls.monitor_write_delay_ms.store(0, Ordering::Release);
+	let store = store.reopen();
+	let (node_a, logs) = start_on(&chain_source, &config_a, &store);
+	assert!(logs.wait_for(SWEPT).await);
+	reconnect_and_pay(&node_a, &node_b).await;
+	store.assert_nothing_lost();
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+/// After a full monitor write that failed, the updates it would have made stale are all a restart
+/// has: the sweep goes by the full monitor in the store and keeps them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn the_sweep_keeps_the_updates_behind_a_failed_full_write() {
+	setup_sweep_test!(chain_source, config_a, store, node_a, logs, node_b);
+	let controls = Arc::clone(&store.controls);
+	controls.fail_monitor_writes.store(true, Ordering::Release);
+	pay_until(&node_a, &node_b, || controls.monitor_writes_failed.load(Ordering::Acquire) > 0)
+		.await;
+	node_a.stop().unwrap();
+	assert!(!logs.contains(BOUND_HIT));
+	drop(node_a);
+	let (kept, stored) = store.updates().await;
+	assert!(kept.iter().filter(|id| **id > stored).count() > 50, "{:?} over {}", kept, stored);
+
+	// Full writes still fail as this one starts, so nothing but the sweep could remove anything.
+	let store = store.reopen();
+	let (node_a, logs) = start_on(&chain_source, &config_a, &store);
+	assert!(logs.wait_for(SWEPT).await);
+	let (ids, still_stored) = store.updates().await;
+	assert_eq!(still_stored, stored);
+	for id in kept.iter().filter(|id| **id > stored) {
+		assert!(ids.contains(id), "update {} of {} was removed", id, stored);
+	}
+	node_a.stop().unwrap();
+	drop(node_a);
+
+	// And with a store that works again, the channel goes on from them.
+	controls.fail_monitor_writes.store(false, Ordering::Release);
+	let store = store.reopen();
+	let (node_a, _) = start_on(&chain_source, &config_a, &store);
+	reconnect_and_pay(&node_a, &node_b).await;
+	store.assert_nothing_lost();
 	node_a.stop().unwrap();
 	node_b.stop().unwrap();
 }
