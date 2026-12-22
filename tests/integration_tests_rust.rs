@@ -26,6 +26,7 @@ use common::logging::{
 	init_log_logger, validate_log_entry, CollectingLogWriter, MarkerLogWriter, MultiNodeLogger,
 	TestLogWriter,
 };
+use common::do_channel_full_cycle_on;
 use common::{close_channel_reasking, close_channel_to_reasking};
 use common::{
 	bitcoind_conf, bump_fee_and_broadcast, configure_chain_source, distribute_funds_unconfirmed,
@@ -1099,18 +1100,8 @@ async fn channel_details_pending_htlcs() {
 async fn channel_full_cycle_force_close() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
-	let (node_a, node_b) = setup_two_nodes(&chain_source, false, false);
-	do_channel_full_cycle(
-		node_a,
-		node_b,
-		&bitcoind.client,
-		&electrsd.client,
-		false,
-		false,
-		true,
-		true,
-	)
-	.await;
+	do_channel_full_cycle_on(&bitcoind, &electrsd, chain_source, false, false, false, true, true)
+		.await;
 }
 
 #[tokio::test(
@@ -1121,18 +1112,8 @@ async fn channel_full_cycle_force_close() {
 async fn channel_full_cycle_force_close_trusted_no_reserve() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
-	let (node_a, node_b) = setup_two_nodes(&chain_source, false, true);
-	do_channel_full_cycle(
-		node_a,
-		node_b,
-		&bitcoind.client,
-		&electrsd.client,
-		false,
-		false,
-		true,
-		true,
-	)
-	.await;
+	do_channel_full_cycle_on(&bitcoind, &electrsd, chain_source, false, true, false, true, true)
+		.await;
 }
 
 /// A node that trusts its peer with no anchor reserve force-closes after that peer has gone (a
@@ -1876,18 +1857,8 @@ fn electrum_309_the_signature_is_narrow() {
 async fn channel_full_cycle_0conf() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
-	let (node_a, node_b) = setup_two_nodes(&chain_source, true, false);
-	do_channel_full_cycle(
-		node_a,
-		node_b,
-		&bitcoind.client,
-		&electrsd.client,
-		true,
-		false,
-		true,
-		false,
-	)
-	.await;
+	do_channel_full_cycle_on(&bitcoind, &electrsd, chain_source, true, false, false, true, false)
+		.await;
 }
 
 #[tokio::test(
@@ -1898,18 +1869,8 @@ async fn channel_full_cycle_0conf() {
 async fn channel_full_cycle_0reserve() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
-	let (node_a, node_b) = setup_two_nodes(&chain_source, false, false);
-	do_channel_full_cycle(
-		node_a,
-		node_b,
-		&bitcoind.client,
-		&electrsd.client,
-		false,
-		true,
-		true,
-		false,
-	)
-	.await;
+	do_channel_full_cycle_on(&bitcoind, &electrsd, chain_source, false, false, true, true, false)
+		.await;
 }
 
 #[tokio::test(
@@ -1920,18 +1881,8 @@ async fn channel_full_cycle_0reserve() {
 async fn channel_full_cycle_0conf_0reserve() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
-	let (node_a, node_b) = setup_two_nodes(&chain_source, true, false);
-	do_channel_full_cycle(
-		node_a,
-		node_b,
-		&bitcoind.client,
-		&electrsd.client,
-		true,
-		true,
-		true,
-		false,
-	)
-	.await;
+	do_channel_full_cycle_on(&bitcoind, &electrsd, chain_source, true, false, true, true, false)
+		.await;
 }
 
 #[tokio::test(
