@@ -20,6 +20,7 @@ use bitcoin::hashes::sha256::Hash as Sha256Hash;
 use bitcoin::hashes::Hash;
 use bitcoin::hex::DisplayHex;
 use bitcoin::{Address, Amount, FeeRate, ScriptBuf, Transaction, Txid};
+use common::do_channel_full_cycle_on;
 #[cfg(feature = "chain-electrum")]
 use common::electrum_309::{is_309, sync_wallets_309, ElectrumAnswerWatch, Seen};
 use common::logging::{
@@ -1876,18 +1877,7 @@ fn electrum_309_the_signature_is_narrow() {
 async fn channel_full_cycle_0conf() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
-	let (node_a, node_b) = setup_two_nodes(&chain_source, true, false);
-	do_channel_full_cycle(
-		node_a,
-		node_b,
-		&bitcoind.client,
-		&electrsd.client,
-		true,
-		false,
-		true,
-		false,
-	)
-	.await;
+	do_channel_full_cycle_on(&bitcoind, &electrsd, chain_source, true, false).await;
 }
 
 #[tokio::test(
@@ -1898,18 +1888,7 @@ async fn channel_full_cycle_0conf() {
 async fn channel_full_cycle_0reserve() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
-	let (node_a, node_b) = setup_two_nodes(&chain_source, false, false);
-	do_channel_full_cycle(
-		node_a,
-		node_b,
-		&bitcoind.client,
-		&electrsd.client,
-		false,
-		true,
-		true,
-		false,
-	)
-	.await;
+	do_channel_full_cycle_on(&bitcoind, &electrsd, chain_source, false, true).await;
 }
 
 #[tokio::test(
@@ -1920,18 +1899,7 @@ async fn channel_full_cycle_0reserve() {
 async fn channel_full_cycle_0conf_0reserve() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
-	let (node_a, node_b) = setup_two_nodes(&chain_source, true, false);
-	do_channel_full_cycle(
-		node_a,
-		node_b,
-		&bitcoind.client,
-		&electrsd.client,
-		true,
-		true,
-		true,
-		false,
-	)
-	.await;
+	do_channel_full_cycle_on(&bitcoind, &electrsd, chain_source, true, true).await;
 }
 
 #[tokio::test(
