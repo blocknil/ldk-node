@@ -39,6 +39,7 @@ use crate::ffi::{maybe_deref, maybe_wrap};
 use crate::liquidity::client::lsps2::state::LeaseCacheTargetId;
 use crate::liquidity::LiquiditySource;
 use crate::logger::{log_error, log_info, LdkLogger, Logger};
+use crate::payment::outbound::{send_recorded, Refused};
 use crate::payment::store::{PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus};
 use crate::runtime::Runtime;
 use crate::types::{ChannelManager, KeysManager, PaymentStore};
@@ -139,12 +140,8 @@ impl Bolt12Payment {
 		&self, offer: &Offer, amount_msat: u64, quantity: Option<u64>, payer_note: Option<String>,
 		route_parameters: Option<RouteParametersConfig>, hrn: Option<HumanReadableName>,
 	) -> Result<PaymentId, Error> {
-		let offer = maybe_deref(offer);
-
 		let payment_id = PaymentId(self.keys_manager.get_secure_random_bytes());
-		let retry_strategy = Retry::Timeout(LDK_PAYMENT_RETRY_TIMEOUT);
-		let route_parameters =
-			route_parameters.or(self.config.route_parameters).unwrap_or_default();
+		let offer = maybe_deref(offer);
 
 		let offer_amount_msat = match offer.amount() {
 			Some(Amount::Bitcoin { amount_msats }) => amount_msats,
@@ -162,87 +159,108 @@ impl Bolt12Payment {
 			return Err(Error::InvalidAmount);
 		}
 
+		self.send_internal(
+			payment_id,
+			&offer,
+			Some(amount_msat),
+			amount_msat,
+			quantity,
+			payer_note,
+			route_parameters,
+			hrn,
+			Error::PaymentSendingFailed,
+		)
+	}
+
+	/// Asks LDK to pay `offer`, once the payment of `payment_amount_msat` is stored under
+	/// `payment_id`. `amount_msat` is what LDK is told: `None` for the offer's own amount. `refused`
+	/// is the error for a refusal that has none of its own.
+	fn send_internal(
+		&self, payment_id: PaymentId, offer: &LdkOffer, amount_msat: Option<u64>,
+		payment_amount_msat: u64, quantity: Option<u64>, payer_note: Option<String>,
+		route_parameters: Option<RouteParametersConfig>, hrn: Option<HumanReadableName>,
+		refused: Error,
+	) -> Result<PaymentId, Error> {
 		let params = OptionalOfferPaymentParams {
 			payer_note: payer_note.clone(),
-			retry_strategy,
-			route_params_config: route_parameters,
+			retry_strategy: Retry::Timeout(LDK_PAYMENT_RETRY_TIMEOUT),
+			route_params_config: route_parameters
+				.or(self.config.route_parameters)
+				.unwrap_or_default(),
 		};
-		let res = if let Some(hrn) = hrn {
-			let hrn = maybe_deref(&hrn);
-			let offer = OfferFromHrn { offer: offer.clone(), hrn: *hrn };
-			self.channel_manager.pay_for_offer_from_hrn(&offer, amount_msat, payment_id, params)
-		} else if let Some(quantity) = quantity {
-			self.channel_manager.pay_for_offer_with_quantity(
-				&offer,
-				Some(amount_msat),
-				payment_id,
-				params,
+		let payment = PaymentDetails::new(
+			payment_id,
+			PaymentKind::Bolt12Offer {
+				hash: None,
+				preimage: None,
+				secret: None,
+				counterparty_skimmed_fee_msat: None,
+				offer_id: offer.id(),
+				payer_note: payer_note.map(UntrustedString),
 				quantity,
-			)
-		} else {
-			self.channel_manager.pay_for_offer(&offer, Some(amount_msat), payment_id, params)
-		};
+			},
+			Some(payment_amount_msat),
+			None,
+			PaymentDirection::Outbound,
+			PaymentStatus::Pending,
+		);
 
-		match res {
+		// Blocknil patch: the payment is stored before LDK is asked to send it.
+		let sent = send_recorded(
+			&self.is_running,
+			&self.runtime,
+			&self.payment_store,
+			&self.channel_manager,
+			&self.logger,
+			payment,
+			|e| match e {
+				Bolt12SemanticError::DuplicatePaymentId => Refused::Duplicate,
+				Bolt12SemanticError::InvalidQuantity
+				| Bolt12SemanticError::MissingQuantity
+				| Bolt12SemanticError::UnexpectedQuantity => Refused::Invalid,
+				_ => Refused::Failed,
+			},
+			|| match (hrn, quantity) {
+				(Some(hrn), _) => {
+					let offer = OfferFromHrn { offer: offer.clone(), hrn: *maybe_deref(&hrn) };
+					self.channel_manager.pay_for_offer_from_hrn(
+						&offer,
+						payment_amount_msat,
+						payment_id,
+						params,
+					)
+				},
+				(None, Some(quantity)) => self.channel_manager.pay_for_offer_with_quantity(
+					offer,
+					amount_msat,
+					payment_id,
+					params,
+					quantity,
+				),
+				(None, None) => {
+					self.channel_manager.pay_for_offer(offer, amount_msat, payment_id, params)
+				},
+			},
+		)?;
+		match sent {
 			Ok(()) => {
-				let payee_pubkey = offer.issuer_signing_pubkey();
 				log_info!(
 					self.logger,
 					"Initiated sending {}msat to {:?}",
-					amount_msat,
-					payee_pubkey
+					payment_amount_msat,
+					offer.issuer_signing_pubkey()
 				);
-
-				let kind = PaymentKind::Bolt12Offer {
-					hash: None,
-					preimage: None,
-					secret: None,
-					counterparty_skimmed_fee_msat: None,
-					offer_id: offer.id(),
-					payer_note: payer_note.map(UntrustedString),
-					quantity,
-				};
-				let payment = PaymentDetails::new(
-					payment_id,
-					kind,
-					Some(amount_msat),
-					None,
-					PaymentDirection::Outbound,
-					PaymentStatus::Pending,
-				);
-				self.runtime.block_on(self.payment_store.insert(payment))?;
-
 				Ok(payment_id)
 			},
 			Err(e) => {
 				log_error!(self.logger, "Failed to send payment: {:?}", e);
-				match e {
-					Bolt12SemanticError::DuplicatePaymentId => Err(Error::DuplicatePayment),
+				Err(match e {
+					Bolt12SemanticError::DuplicatePaymentId => Error::DuplicatePayment,
 					Bolt12SemanticError::InvalidQuantity
 					| Bolt12SemanticError::MissingQuantity
-					| Bolt12SemanticError::UnexpectedQuantity => Err(Error::InvalidQuantity),
-					_ => {
-						let kind = PaymentKind::Bolt12Offer {
-							hash: None,
-							preimage: None,
-							secret: None,
-							counterparty_skimmed_fee_msat: None,
-							offer_id: offer.id(),
-							payer_note: payer_note.map(UntrustedString),
-							quantity,
-						};
-						let payment = PaymentDetails::new(
-							payment_id,
-							kind,
-							Some(amount_msat),
-							None,
-							PaymentDirection::Outbound,
-							PaymentStatus::Failed,
-						);
-						self.runtime.block_on(self.payment_store.insert(payment))?;
-						Err(Error::PaymentSendingFailed)
-					},
-				}
+					| Bolt12SemanticError::UnexpectedQuantity => Error::InvalidQuantity,
+					_ => refused,
+				})
 			},
 		}
 	}
@@ -354,10 +372,6 @@ impl Bolt12Payment {
 		let offer = maybe_deref(offer);
 
 		let payment_id = PaymentId(self.keys_manager.get_secure_random_bytes());
-		let retry_strategy = Retry::Timeout(LDK_PAYMENT_RETRY_TIMEOUT);
-		let route_parameters =
-			route_parameters.or(self.config.route_parameters).unwrap_or_default();
-
 		let offer_amount_msat = match offer.amount() {
 			Some(Amount::Bitcoin { amount_msats }) => amount_msats,
 			Some(_) => {
@@ -383,80 +397,17 @@ impl Bolt12Payment {
 			None => offer_amount_msat,
 		};
 
-		let params = OptionalOfferPaymentParams {
-			payer_note: payer_note.clone(),
-			retry_strategy,
-			route_params_config: route_parameters,
-		};
-		let res = if let Some(quantity) = quantity {
-			self.channel_manager
-				.pay_for_offer_with_quantity(&offer, None, payment_id, params, quantity)
-		} else {
-			self.channel_manager.pay_for_offer(&offer, None, payment_id, params)
-		};
-
-		match res {
-			Ok(()) => {
-				let payee_pubkey = offer.issuer_signing_pubkey();
-				log_info!(
-					self.logger,
-					"Initiated sending {}msat to {:?}",
-					payment_amount_msat,
-					payee_pubkey
-				);
-
-				let kind = PaymentKind::Bolt12Offer {
-					hash: None,
-					preimage: None,
-					secret: None,
-					counterparty_skimmed_fee_msat: None,
-					offer_id: offer.id(),
-					payer_note: payer_note.map(UntrustedString),
-					quantity,
-				};
-				let payment = PaymentDetails::new(
-					payment_id,
-					kind,
-					Some(payment_amount_msat),
-					None,
-					PaymentDirection::Outbound,
-					PaymentStatus::Pending,
-				);
-				self.runtime.block_on(self.payment_store.insert(payment))?;
-
-				Ok(payment_id)
-			},
-			Err(e) => {
-				log_error!(self.logger, "Failed to send invoice request: {:?}", e);
-				match e {
-					Bolt12SemanticError::DuplicatePaymentId => Err(Error::DuplicatePayment),
-					Bolt12SemanticError::InvalidQuantity
-					| Bolt12SemanticError::MissingQuantity
-					| Bolt12SemanticError::UnexpectedQuantity => Err(Error::InvalidQuantity),
-					_ => {
-						let kind = PaymentKind::Bolt12Offer {
-							hash: None,
-							preimage: None,
-							secret: None,
-							counterparty_skimmed_fee_msat: None,
-							offer_id: offer.id(),
-							payer_note: payer_note.map(UntrustedString),
-							quantity,
-						};
-						let payment = PaymentDetails::new(
-							payment_id,
-							kind,
-							Some(payment_amount_msat),
-							None,
-							PaymentDirection::Outbound,
-							PaymentStatus::Failed,
-						);
-						self.runtime.block_on(self.payment_store.insert(payment))?;
-						Err(Error::InvoiceRequestCreationFailed)
-					},
-				}
-			},
-		}
+		self.send_internal(
+			payment_id,
+			&offer,
+			None,
+			payment_amount_msat,
+			quantity,
+			payer_note,
+			route_parameters,
+			None,
+			Error::InvoiceRequestCreationFailed,
+		)
 	}
 
 	/// Send a payment given an offer and an amount in millisatoshi.

@@ -35,6 +35,7 @@ use crate::error::Error;
 use crate::ffi::{maybe_deref, maybe_try_convert_enum, maybe_wrap};
 use crate::liquidity::LiquiditySource;
 use crate::logger::{log_error, log_info, LdkLogger, Logger};
+use crate::payment::outbound::{send_recorded, Refused};
 use crate::payment::store::{
 	LSPS2Parameters, PaymentDetails, PaymentDetailsUpdate, PaymentDirection, PaymentKind,
 	PaymentStatus,
@@ -278,14 +279,6 @@ impl Bolt11Payment {
 	) -> Result<PaymentId, Error> {
 		let payment_hash = invoice.payment_hash();
 		let payment_id = PaymentId(invoice.payment_hash().0);
-		if let Some(payment) = self.runtime.block_on(self.payment_store.get(&payment_id))? {
-			if payment.status == PaymentStatus::Pending
-				|| payment.status == PaymentStatus::Succeeded
-			{
-				log_error!(self.logger, "Payment error: an invoice must not be paid twice.");
-				return Err(Error::DuplicatePayment);
-			}
-		}
 
 		let route_params_config =
 			route_parameters.or(self.config.route_parameters).unwrap_or_default();
@@ -305,12 +298,47 @@ impl Bolt11Payment {
 			declared_total_mpp_value_msat_override,
 			..Default::default()
 		};
-		match self.channel_manager.pay_for_bolt11_invoice(
-			invoice,
+		let payment = PaymentDetails::new(
 			payment_id,
-			amount_msat,
-			optional_params,
-		) {
+			PaymentKind::Bolt11 {
+				hash: payment_hash,
+				preimage: None,
+				secret: payment_secret,
+				counterparty_skimmed_fee_msat: None,
+			},
+			Some(payment_amount_msat),
+			None,
+			PaymentDirection::Outbound,
+			PaymentStatus::Pending,
+		);
+
+		// Blocknil patch: the payment is stored before LDK is asked to send it.
+		let sent = send_recorded(
+			&self.is_running,
+			&self.runtime,
+			&self.payment_store,
+			&self.channel_manager,
+			&self.logger,
+			payment,
+			|e| match e {
+				Bolt11PaymentError::SendingFailed(RetryableSendFailure::DuplicatePayment) => {
+					Refused::Duplicate
+				},
+				Bolt11PaymentError::SendingFailed(_) => Refused::Failed,
+				Bolt11PaymentError::InvalidAmount | Bolt11PaymentError::UnsupportedChain => {
+					Refused::Invalid
+				},
+			},
+			|| {
+				self.channel_manager.pay_for_bolt11_invoice(
+					invoice,
+					payment_id,
+					amount_msat,
+					optional_params,
+				)
+			},
+		)?;
+		match sent {
 			Ok(()) => {
 				let payee_pubkey = invoice.recover_payee_pub_key();
 				log_info!(
@@ -319,29 +347,11 @@ impl Bolt11Payment {
 					payment_amount_msat,
 					payee_pubkey
 				);
-
-				let kind = PaymentKind::Bolt11 {
-					hash: payment_hash,
-					preimage: None,
-					secret: payment_secret,
-					counterparty_skimmed_fee_msat: None,
-				};
-				let payment = PaymentDetails::new(
-					payment_id,
-					kind,
-					Some(payment_amount_msat),
-					None,
-					PaymentDirection::Outbound,
-					PaymentStatus::Pending,
-				);
-
-				self.runtime.block_on(self.payment_store.insert(payment))?;
-
 				Ok(payment_id)
 			},
 			Err(Bolt11PaymentError::InvalidAmount) => {
 				log_error!(self.logger, "{}", invalid_amount_log);
-				return Err(Error::InvalidInvoice);
+				Err(Error::InvalidInvoice)
 			},
 			// rust-lightning 0.3 refuses an invoice for another network before sending anything.
 			Err(Bolt11PaymentError::UnsupportedChain) => {
@@ -349,31 +359,13 @@ impl Bolt11Payment {
 					self.logger,
 					"Failed to send payment: the invoice is for another network."
 				);
-				return Err(Error::InvalidNetwork);
+				Err(Error::InvalidNetwork)
 			},
 			Err(Bolt11PaymentError::SendingFailed(e)) => {
 				log_error!(self.logger, "Failed to send payment: {:?}", e);
 				match e {
 					RetryableSendFailure::DuplicatePayment => Err(Error::DuplicatePayment),
-					_ => {
-						let kind = PaymentKind::Bolt11 {
-							hash: payment_hash,
-							preimage: None,
-							secret: payment_secret,
-							counterparty_skimmed_fee_msat: None,
-						};
-						let payment = PaymentDetails::new(
-							payment_id,
-							kind,
-							Some(payment_amount_msat),
-							None,
-							PaymentDirection::Outbound,
-							PaymentStatus::Failed,
-						);
-
-						self.runtime.block_on(self.payment_store.insert(payment))?;
-						Err(Error::PaymentSendingFailed)
-					},
+					_ => Err(Error::PaymentSendingFailed),
 				}
 			},
 		}
