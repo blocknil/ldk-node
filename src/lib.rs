@@ -4139,6 +4139,18 @@ impl Node {
 		self.liquidity_source.lsps2_service().set_opening_policy(policy);
 	}
 
+	/// The largest just-in-time channel this LSPS2 service could open now, in sats: its spendable
+	/// on-chain funds less the anchor reserves, the new channel's included, and the fee of a funding
+	/// transaction that spends every coin. What the checks before an open go by, so an
+	/// [`LSPS2OpeningPolicy`] can keep its offers within it. 0 while the coins are all in use.
+	///
+	/// Blocknil patch (bitcoin-wallet #721), read-only.
+	///
+	/// [`LSPS2OpeningPolicy`]: crate::liquidity::LSPS2OpeningPolicy
+	pub fn max_lsps2_channel_sats(&self) -> u64 {
+		self.liquidity_source.lsps2_service().max_channel_sats()
+	}
+
 	/// Test hook (bitcoin-wallet #347): `hook` is called each time this LSPS2 service has answered a
 	/// `get_info` with a menu, on the node's event handling, so a test can pause new sales between
 	/// a client's `get_info` and its `buy`. `None` removes it. Only with the `lsps2-test-hooks`

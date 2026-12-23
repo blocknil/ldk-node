@@ -720,6 +720,26 @@ where
 		*self.opening_policy.lock().expect("lock") = Some(policy);
 	}
 
+	/// Blocknil patch (bitcoin-wallet #721): the largest channel the checks before an open would let
+	/// through now. See [`crate::Node::max_lsps2_channel_sats`].
+	pub(crate) fn max_channel_sats(&self) -> u64 {
+		// As the `OpenChannel` arm takes them: the open channels' reserves, and the new one's (every
+		// client of ours takes anchors).
+		let open_reserve_sats =
+			total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
+		let new_reserve_sats = self.config.anchor_channels_config.per_channel_reserve_sats;
+		let spendable_sats = self.wallet.get_spendable_amount_sats(open_reserve_sats).unwrap_or(0);
+		let left_sats = spendable_sats.saturating_sub(new_reserve_sats);
+		if left_sats == 0 {
+			// Not an error here, as `get_max_funding_amount` would log it: the coins are in use.
+			return 0;
+		}
+		let fee_rate = self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding);
+		self.wallet
+			.get_max_funding_amount(open_reserve_sats.saturating_add(new_reserve_sats), fee_rate)
+			.map_or(0, |max_sats| max_sats.min(left_sats))
+	}
+
 	/// Notes a payment part intercepted for `intercept_scid`, and forgets those LDK no longer holds.
 	fn note_part(&self, intercept_scid: u64, intercept_id: InterceptId) {
 		let mut parts = self.intercepted_parts.lock().expect("lock");

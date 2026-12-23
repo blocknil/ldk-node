@@ -11208,6 +11208,79 @@ async fn lsps2_an_opening_policy_sets_the_offers_and_the_channel_sizes_live() {
 	assert!(policy.asked.lock().unwrap().is_empty(), "paused, the policy isn't asked");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn lsps2_a_first_payment_in_many_parts_gets_a_channel_large_enough_for_all_of_them() {
+	// Blocknil patch (bitcoin-wallet #721): each payment part takes 172 WU more in the channel's
+	// commitment transaction, whose fee we pay. With a policy that names no size, the channel is the
+	// least one the payment fits in, so it shows whether the parts held were counted; LDK forwarding
+	// them all shows it is enough.
+	use ldk_node::bitcoin::secp256k1::PublicKey;
+	use ldk_node::liquidity::{LSPS2OpeningPolicy, LSPS2OpeningTerms};
+
+	struct NoSize;
+	impl LSPS2OpeningPolicy for NoSize {
+		fn terms(&self, _client: &PublicKey) -> Vec<LSPS2OpeningTerms> {
+			vec![LSPS2OpeningTerms {
+				min_fee_msat: 0,
+				proportional_ppm: 0,
+				min_payment_size_msat: 1_000,
+				max_payment_size_msat: 8_000_000_000,
+			}]
+		}
+		fn channel_size_sats(&self, _amount_msat: u64) -> u64 {
+			0
+		}
+	}
+
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let service_store = TestSyncStore::new(random_config().node_config.storage_dir_path.into());
+	let (service_node, client_node, payer_node) =
+		setup_lsps2_nodes(&bitcoind, &electrsd, service_store, 10_000_000, true).await;
+	service_node.set_lsps2_opening_policy(Arc::new(NoSize));
+	assert!(
+		(9_900_000..10_000_000).contains(&service_node.max_lsps2_channel_sats()),
+		"its coins, less the reserves and a fee: {}",
+		service_node.max_lsps2_channel_sats()
+	);
+
+	// Beside its 5,000,000-sat channel, the payer opens three of 1,000,000: 7,000,000 sats fit in no
+	// three of the four, so the payment comes in at least four parts, one on each channel.
+	for _ in 0..3 {
+		open_channel(&payer_node, &service_node, 1_000_000, false, &electrsd).await;
+		generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+		service_node.sync_wallets().unwrap();
+		payer_node.sync_wallets().unwrap();
+		expect_channel_ready_event!(payer_node, service_node.node_id());
+		expect_channel_ready_event!(service_node, payer_node.node_id());
+	}
+	let amount_msat = 7_000_000_000;
+	let description = Bolt11InvoiceDescription::Direct(Description::new("parts".into()).unwrap());
+	let invoice = client_node
+		.bolt11_payment()
+		.receive_via_jit_channel(amount_msat, &description.into(), 1024)
+		.unwrap();
+	let payment_id = payer_node.bolt11_payment().send(&invoice, None).unwrap();
+	expect_channel_pending_event!(client_node, service_node.node_id());
+	expect_channel_ready_event!(client_node, service_node.node_id());
+	expect_payment_received_event!(client_node, amount_msat);
+	expect_payment_successful_event!(payer_node, payment_id, None);
+
+	// The payment, both anchors, the fee with the parts and one more in it, and our 1% of the
+	// channel; 253 sat/kWU is the floor the estimates sit at here.
+	let least = |parts: u64| {
+		let fee = (253 * (1_124 + 172 * (parts + 1u64))).div_ceil(1_000);
+		((7_000_000 + 660 + fee) * 100).div_ceil(99)
+	};
+	let channel_sats = client_node.list_channels()[0].channel_value_sats;
+	let parts = (4..=20).find(|parts| least(*parts) == channel_sats);
+	assert!(
+		parts.is_some(),
+		"a channel for four parts or more, not for one: {channel_sats} sats, against {} for one and {} for four",
+		least(1),
+		least(4)
+	);
+}
+
 // Only with the `lsps2-test-hooks` feature (its hook is never in a release build):
 // `cargo test --features lsps2-test-hooks --test integration_tests_rust lsps2_a_menu`.
 #[cfg(feature = "lsps2-test-hooks")]
