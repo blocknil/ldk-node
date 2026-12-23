@@ -363,15 +363,15 @@ impl MessageRouter {
 		Self { inner, network_graph, via, direct_paths, entropy_source }
 	}
 
-	/// Whether a message to `destination` goes through `via`: yes, unless its first node is `sender`,
-	/// `via` or one of `peers`. A first node named by a channel is replaced by its node id from
-	/// `network_graph`; an error if the graph doesn't hold the channel.
-	fn goes_via(
+	/// The path to `destination` through `via`; `None` if its first node is `sender`, `via` or one of
+	/// `peers`, which LDK's router reaches itself. A first node named by a channel is replaced by its
+	/// node id from `network_graph`; an error if the graph doesn't hold the channel.
+	fn path_via(
 		network_graph: &Graph, via: PublicKey, sender: PublicKey, peers: &[PublicKey],
 		destination: &mut lightning::onion_message::messenger::Destination,
-	) -> Result<bool, ()> {
+	) -> Result<Option<lightning::onion_message::messenger::OnionMessagePath>, ()> {
 		use lightning::blinded_path::IntroductionNode;
-		use lightning::onion_message::messenger::Destination;
+		use lightning::onion_message::messenger::{Destination, OnionMessagePath};
 
 		destination.resolve(&network_graph.read_only());
 		let first = match destination {
@@ -381,7 +381,14 @@ impl MessageRouter {
 				IntroductionNode::DirectedShortChannelId(..) => return Err(()),
 			},
 		};
-		Ok(first != sender && first != via && !peers.contains(&first))
+		if first == sender || first == via || peers.contains(&first) {
+			return Ok(None);
+		}
+		Ok(Some(OnionMessagePath {
+			intermediate_nodes: vec![via],
+			destination: destination.clone(),
+			first_node_addresses: vec![],
+		}))
 	}
 }
 
@@ -390,15 +397,10 @@ impl lightning::onion_message::messenger::MessageRouter for MessageRouter {
 		&self, sender: PublicKey, peers: Vec<PublicKey>,
 		mut destination: lightning::onion_message::messenger::Destination,
 	) -> Result<lightning::onion_message::messenger::OnionMessagePath, ()> {
-		use lightning::onion_message::messenger::OnionMessagePath;
-
 		if let Some(via) = self.via {
-			if Self::goes_via(&self.network_graph, via, sender, &peers, &mut destination)? {
-				return Ok(OnionMessagePath {
-					intermediate_nodes: vec![via],
-					destination,
-					first_node_addresses: vec![],
-				});
+			let path = Self::path_via(&self.network_graph, via, sender, &peers, &mut destination)?;
+			if let Some(path) = path {
+				return Ok(path);
 			}
 		}
 		self.inner.find_path(sender, peers, destination)
@@ -899,12 +901,15 @@ mod tests {
 	use lightning::blinded_path::message::{BlindedMessagePath, MessageContext};
 	use lightning::blinded_path::IntroductionNode;
 	use lightning::ln::msgs::UnsignedChannelUpdate;
-	use lightning::onion_message::messenger::Destination;
+	use lightning::onion_message::messenger::{Destination, OnionMessagePath};
 	use lightning::routing::gossip::NodeId;
 	use lightning::sign::{RandomBytes, ReceiveAuthKey};
 	use lightning::types::features::ChannelFeatures;
 
 	use super::*;
+
+	const US: u8 = 1;
+	const LSP: u8 = 2;
 
 	fn key(byte: u8) -> PublicKey {
 		PublicKey::from_secret_key(&Secp256k1::new(), &SecretKey::from_slice(&[byte; 32]).unwrap())
@@ -965,19 +970,29 @@ mod tests {
 		)
 	}
 
-	fn starts_at(destination: &Destination, node: PublicKey) -> bool {
-		match destination {
+	/// The path our router gives itself, `None` where it leaves the message to LDK's.
+	fn path_via(
+		graph: &Graph, peers: &[PublicKey], mut destination: Destination,
+	) -> Result<Option<OnionMessagePath>, ()> {
+		MessageRouter::path_via(graph, key(LSP), key(US), peers, &mut destination)
+	}
+
+	/// `path` is one hop, the LSP, and then the blinded path from the node id of `first`.
+	fn assert_via_lsp(path: Option<OnionMessagePath>, first: PublicKey) {
+		let path = path.expect("goes through the LSP");
+		assert_eq!(path.intermediate_nodes, [key(LSP)]);
+		assert!(path.first_node_addresses.is_empty());
+		match path.destination {
 			Destination::BlindedPath(path) => {
-				*path.introduction_node() == IntroductionNode::NodeId(node)
+				assert_eq!(*path.introduction_node(), IntroductionNode::NodeId(first))
 			},
-			Destination::Node(_) => false,
+			Destination::Node(node_id) => assert_eq!(node_id, first),
 		}
 	}
 
 	// BOLT 4: a blinded path's first node is a node id or a channel and a direction.
 	#[test]
 	fn a_first_node_named_by_a_channel_is_looked_up() {
-		let (us, lsp, other) = (key(1), key(2), key(3));
 		// Both ends of the channel, so both directions.
 		for first in [key(4), key(5)] {
 			let graph = graph_with_channel(key(4), key(5));
@@ -987,40 +1002,38 @@ mod tests {
 				path.introduction_node(),
 				IntroductionNode::DirectedShortChannelId(..)
 			));
+			let destination = Destination::BlindedPath(path);
 
-			let mut destination = Destination::BlindedPath(path.clone());
-			let via = MessageRouter::goes_via(&graph, lsp, us, &[lsp, other], &mut destination);
-			assert_eq!(via, Ok(true));
-			assert!(starts_at(&destination, first), "the message is built for a node id");
+			// The message is built for a node id.
+			let via_lsp = path_via(&graph, &[key(LSP), key(3)], destination.clone()).unwrap();
+			assert_via_lsp(via_lsp, first);
 
-			// Looked up before it is compared: a connected peer is reached directly.
-			let mut destination = Destination::BlindedPath(path.clone());
-			let via = MessageRouter::goes_via(&graph, lsp, us, &[lsp, first], &mut destination);
-			assert_eq!(via, Ok(false));
+			// Looked up before it is compared: a connected peer is reached directly, by its node id.
+			let mut looked_up = destination.clone();
+			let peers = [key(LSP), first];
+			let path =
+				MessageRouter::path_via(&graph, key(LSP), key(US), &peers, &mut looked_up).unwrap();
+			assert!(path.is_none());
+			assert_eq!(looked_up, Destination::BlindedPath(path_from(first)));
 
 			// A graph without the channel can't say which node it is.
-			let mut destination = Destination::BlindedPath(path);
-			let peers = [lsp, first];
-			let via = MessageRouter::goes_via(&empty_graph(), lsp, us, &peers, &mut destination);
-			assert_eq!(via, Err(()));
+			assert!(path_via(&empty_graph(), &peers, destination).is_err());
 		}
 	}
 
 	#[test]
 	fn a_first_node_named_by_its_id_needs_no_graph() {
-		let (us, lsp, peer, other) = (key(1), key(2), key(3), key(4));
-		for (first, via) in [(us, false), (lsp, false), (peer, false), (other, true)] {
-			for mut destination in
+		let peer = key(3);
+		for first in [key(US), key(LSP), peer, key(4)] {
+			for destination in
 				[Destination::Node(first), Destination::BlindedPath(path_from(first))]
 			{
-				let goes_via = MessageRouter::goes_via(
-					&empty_graph(),
-					lsp,
-					us,
-					&[lsp, peer],
-					&mut destination,
-				);
-				assert_eq!(goes_via, Ok(via));
+				let path = path_via(&empty_graph(), &[key(LSP), peer], destination).unwrap();
+				if first == key(4) {
+					assert_via_lsp(path, first);
+				} else {
+					assert!(path.is_none());
+				}
 			}
 		}
 	}
