@@ -332,6 +332,11 @@ pub(crate) type DefaultMessageRouter = lightning::onion_message::messenger::Defa
 /// payer's LSP that never opens. Such a node instead hands every message it cannot give a
 /// connected peer to its LSP, one hop, and the LSP forwards it. The phone dials no third party.
 ///
+/// BOLT 4 lets a blinded path name its first node by a channel instead of a node id
+/// (`sciddir_or_pubkey`). The node that builds the message has to tell which node that is, since the
+/// hop before it, here the LSP, is told a node id: it is looked up in the network graph. A channel
+/// the graph doesn't hold fails the send, as it does in LDK's router.
+///
 /// An async-payments server (the provider every customer reaches directly) starts the blinded
 /// paths it creates at itself. LDK would start an unannounced node's paths at its peers: with one
 /// peer, that peer, often the very customer whose app is about to close, and with several peers
@@ -340,6 +345,7 @@ pub(crate) type DefaultMessageRouter = lightning::onion_message::messenger::Defa
 /// [`Config::route_messages_via_lsp`]: crate::config::Config::route_messages_via_lsp
 pub(crate) struct MessageRouter {
 	inner: DefaultMessageRouter,
+	network_graph: Arc<Graph>,
 	/// The LSP every message goes through that no connected peer can take.
 	via: Option<PublicKey>,
 	/// Whether blinded paths start at this node (an async-payments server).
@@ -352,32 +358,42 @@ impl MessageRouter {
 		network_graph: Arc<Graph>, entropy_source: Arc<KeysManager>, via: Option<PublicKey>,
 		direct_paths: bool,
 	) -> Self {
-		let inner = DefaultMessageRouter::new(network_graph, Arc::clone(&entropy_source));
-		Self { inner, via, direct_paths, entropy_source }
+		let inner =
+			DefaultMessageRouter::new(Arc::clone(&network_graph), Arc::clone(&entropy_source));
+		Self { inner, network_graph, via, direct_paths, entropy_source }
+	}
+
+	/// Whether a message to `destination` goes through `via`: yes, unless its first node is `sender`,
+	/// `via` or one of `peers`. A first node named by a channel is replaced by its node id from
+	/// `network_graph`; an error if the graph doesn't hold the channel.
+	fn goes_via(
+		network_graph: &Graph, via: PublicKey, sender: PublicKey, peers: &[PublicKey],
+		destination: &mut lightning::onion_message::messenger::Destination,
+	) -> Result<bool, ()> {
+		use lightning::blinded_path::IntroductionNode;
+		use lightning::onion_message::messenger::Destination;
+
+		destination.resolve(&network_graph.read_only());
+		let first = match destination {
+			Destination::Node(node_id) => *node_id,
+			Destination::BlindedPath(path) => match path.introduction_node() {
+				IntroductionNode::NodeId(node_id) => *node_id,
+				IntroductionNode::DirectedShortChannelId(..) => return Err(()),
+			},
+		};
+		Ok(first != sender && first != via && !peers.contains(&first))
 	}
 }
 
 impl lightning::onion_message::messenger::MessageRouter for MessageRouter {
 	fn find_path(
 		&self, sender: PublicKey, peers: Vec<PublicKey>,
-		destination: lightning::onion_message::messenger::Destination,
+		mut destination: lightning::onion_message::messenger::Destination,
 	) -> Result<lightning::onion_message::messenger::OnionMessagePath, ()> {
-		use lightning::blinded_path::IntroductionNode;
-		use lightning::onion_message::messenger::{Destination, OnionMessagePath};
+		use lightning::onion_message::messenger::OnionMessagePath;
 
 		if let Some(via) = self.via {
-			// The node the message goes to first. A short-channel-id introduction can't be told
-			// without the graph, which this node may not have: the LSP resolves it.
-			let first_node = match &destination {
-				Destination::Node(node_id) => Some(*node_id),
-				Destination::BlindedPath(path) => match path.introduction_node() {
-					IntroductionNode::NodeId(node_id) => Some(*node_id),
-					IntroductionNode::DirectedShortChannelId(..) => None,
-				},
-			};
-			let direct = first_node
-				.map_or(false, |first| first == sender || first == via || peers.contains(&first));
-			if !direct {
+			if Self::goes_via(&self.network_graph, via, sender, &peers, &mut destination)? {
 				return Ok(OnionMessagePath {
 					intermediate_nodes: vec![via],
 					destination,
@@ -872,3 +888,140 @@ impl From<&(u64, Vec<u8>)> for CustomTlvRecord {
 }
 
 pub(crate) type PendingPaymentStore = DataStore<PendingPaymentDetails, Arc<Logger>, KeepAllEntries>;
+
+#[cfg(test)]
+mod tests {
+	use std::time::{SystemTime, UNIX_EPOCH};
+
+	use bitcoin::constants::ChainHash;
+	use bitcoin::secp256k1::{Secp256k1, SecretKey};
+	use bitcoin::Network;
+	use lightning::blinded_path::message::{BlindedMessagePath, MessageContext};
+	use lightning::blinded_path::IntroductionNode;
+	use lightning::ln::msgs::UnsignedChannelUpdate;
+	use lightning::onion_message::messenger::Destination;
+	use lightning::routing::gossip::NodeId;
+	use lightning::sign::{RandomBytes, ReceiveAuthKey};
+	use lightning::types::features::ChannelFeatures;
+
+	use super::*;
+
+	fn key(byte: u8) -> PublicKey {
+		PublicKey::from_secret_key(&Secp256k1::new(), &SecretKey::from_slice(&[byte; 32]).unwrap())
+	}
+
+	fn empty_graph() -> Graph {
+		Graph::new(Network::Regtest, Arc::new(Logger::new_log_facade()))
+	}
+
+	/// A graph with one channel between `a` and `b`, enabled both ways.
+	fn graph_with_channel(a: PublicKey, b: PublicKey) -> Graph {
+		const SCID: u64 = 42 << 40;
+		let graph = empty_graph();
+		let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+		let (mut one, mut two) = (NodeId::from_pubkey(&a), NodeId::from_pubkey(&b));
+		if one > two {
+			std::mem::swap(&mut one, &mut two);
+		}
+		graph
+			.add_channel_from_partial_announcement(
+				SCID,
+				None,
+				now,
+				ChannelFeatures::empty(),
+				one,
+				two,
+			)
+			.unwrap();
+		for channel_flags in [0, 1] {
+			graph
+				.update_channel_unsigned(&UnsignedChannelUpdate {
+					chain_hash: ChainHash::using_genesis_block(Network::Regtest),
+					short_channel_id: SCID,
+					timestamp: now as u32,
+					message_flags: 1,
+					channel_flags,
+					cltv_expiry_delta: 40,
+					htlc_minimum_msat: 1,
+					htlc_maximum_msat: 1_000_000,
+					fee_base_msat: 0,
+					fee_proportional_millionths: 0,
+					excess_data: Vec::new(),
+				})
+				.unwrap();
+		}
+		graph
+	}
+
+	/// A blinded path that starts at `first`, named by its node id.
+	fn path_from(first: PublicKey) -> BlindedMessagePath {
+		BlindedMessagePath::one_hop(
+			first,
+			ReceiveAuthKey([41; 32]),
+			MessageContext::Custom(Vec::new()),
+			true,
+			&RandomBytes::new([42; 32]),
+			&Secp256k1::new(),
+		)
+	}
+
+	fn starts_at(destination: &Destination, node: PublicKey) -> bool {
+		match destination {
+			Destination::BlindedPath(path) => {
+				*path.introduction_node() == IntroductionNode::NodeId(node)
+			},
+			Destination::Node(_) => false,
+		}
+	}
+
+	// BOLT 4: a blinded path's first node is a node id or a channel and a direction.
+	#[test]
+	fn a_first_node_named_by_a_channel_is_looked_up() {
+		let (us, lsp, other) = (key(1), key(2), key(3));
+		// Both ends of the channel, so both directions.
+		for first in [key(4), key(5)] {
+			let graph = graph_with_channel(key(4), key(5));
+			let mut path = path_from(first);
+			path.use_compact_introduction_node(&graph.read_only());
+			assert!(matches!(
+				path.introduction_node(),
+				IntroductionNode::DirectedShortChannelId(..)
+			));
+
+			let mut destination = Destination::BlindedPath(path.clone());
+			let via = MessageRouter::goes_via(&graph, lsp, us, &[lsp, other], &mut destination);
+			assert_eq!(via, Ok(true));
+			assert!(starts_at(&destination, first), "the message is built for a node id");
+
+			// Looked up before it is compared: a connected peer is reached directly.
+			let mut destination = Destination::BlindedPath(path.clone());
+			let via = MessageRouter::goes_via(&graph, lsp, us, &[lsp, first], &mut destination);
+			assert_eq!(via, Ok(false));
+
+			// A graph without the channel can't say which node it is.
+			let mut destination = Destination::BlindedPath(path);
+			let peers = [lsp, first];
+			let via = MessageRouter::goes_via(&empty_graph(), lsp, us, &peers, &mut destination);
+			assert_eq!(via, Err(()));
+		}
+	}
+
+	#[test]
+	fn a_first_node_named_by_its_id_needs_no_graph() {
+		let (us, lsp, peer, other) = (key(1), key(2), key(3), key(4));
+		for (first, via) in [(us, false), (lsp, false), (peer, false), (other, true)] {
+			for mut destination in
+				[Destination::Node(first), Destination::BlindedPath(path_from(first))]
+			{
+				let goes_via = MessageRouter::goes_via(
+					&empty_graph(),
+					lsp,
+					us,
+					&[lsp, peer],
+					&mut destination,
+				);
+				assert_eq!(goes_via, Ok(via));
+			}
+		}
+	}
+}
