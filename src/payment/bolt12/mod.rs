@@ -141,6 +141,22 @@ impl Bolt12Payment {
 		route_parameters: Option<RouteParametersConfig>, hrn: Option<HumanReadableName>,
 	) -> Result<PaymentId, Error> {
 		let payment_id = PaymentId(self.keys_manager.get_secure_random_bytes());
+		self.send_using_amount_with_id(
+			payment_id,
+			offer,
+			amount_msat,
+			quantity,
+			payer_note,
+			route_parameters,
+			hrn,
+		)
+	}
+
+	fn send_using_amount_with_id(
+		&self, payment_id: PaymentId, offer: &Offer, amount_msat: u64, quantity: Option<u64>,
+		payer_note: Option<String>, route_parameters: Option<RouteParametersConfig>,
+		hrn: Option<HumanReadableName>,
+	) -> Result<PaymentId, Error> {
 		let offer = maybe_deref(offer);
 
 		let offer_amount_msat = match offer.amount() {
@@ -473,6 +489,40 @@ impl Bolt12Payment {
 			payer_note,
 			route_parameters,
 			Some(hrn),
+		)
+	}
+
+	/// Blocknil patch: sends a payment to an offer under an id the caller chose (ldk-node #1075).
+	///
+	/// A payment to an offer has no payment hash until its invoice arrives, and the other methods pick a
+	/// random id that is lost with an error, or if the process ends before it returns. With an id of its
+	/// own a caller can store what it is about to do first, and find the payment again afterwards.
+	///
+	/// The id is also what makes a retry safe: it is refused with [`Error::DuplicatePayment`] while a
+	/// payment with this id is pending and for good once one has succeeded. After a failure the same id
+	/// may be used again, for the same offer and amount. It has to be unique among all payments, so take
+	/// 32 random bytes; the id of a BOLT 11 payment is its payment hash.
+	///
+	/// `hrn` is the [BIP 353] name the offer was found under, as for [`Self::send_from_hrn`].
+	/// `amount_msat` must be at least the offer's own amount, if it names one.
+	///
+	/// [BIP 353]: https://github.com/bitcoin/bips/blob/master/bip-0353.mediawiki
+	pub fn send_with_payment_id(
+		&self, payment_id: PaymentId, offer: &Offer, amount_msat: u64,
+		hrn: Option<HumanReadableName>, route_parameters: Option<RouteParametersConfig>,
+	) -> Result<PaymentId, Error> {
+		if !*self.is_running.read().expect("lock") {
+			return Err(Error::NotRunning);
+		}
+
+		self.send_using_amount_with_id(
+			payment_id,
+			offer,
+			amount_msat,
+			None,
+			None,
+			route_parameters,
+			hrn,
 		)
 	}
 
