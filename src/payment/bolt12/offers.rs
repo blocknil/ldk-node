@@ -497,7 +497,11 @@ impl OffersMessageHandler for NodeOffersMessageHandler {
 		let logger = Arc::clone(&self.logger);
 		dependencies.runtime.spawn_cancellable_background_task(async move {
 			let response = Arc::clone(&lsps2_client)
-				.prepare_invoice_response(jit_request, Arc::clone(&connection_manager))
+				.prepare_invoice_response(
+					invoice_request_id,
+					jit_request,
+					Arc::clone(&connection_manager),
+				)
 				.await;
 			let (message, reply_context) = match response {
 				Ok(jit_metadata) => {

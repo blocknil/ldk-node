@@ -11,13 +11,14 @@
 //! obtaining an intercept SCID for accepted opening fee parameters. See the [`state`] module for
 //! how leases are tracked.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::hash::Hash;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
+use bitcoin::hashes::sha256;
 use bitcoin::secp256k1::{PublicKey, Secp256k1};
 use lightning::ln::channelmanager::MIN_FINAL_CLTV_EXPIRY_DELTA;
 use lightning::log_warn;
@@ -74,6 +75,8 @@ where
 
 const DEFAULT_BOLT12_INVOICE_EXPIRY_SECS: u32 = 2 * 60 * 60;
 const LEASE_NEGOTIATION_MAX_ATTEMPTS: usize = 3;
+/// See `LSPS2Client::told_unoffered`. Blocknil patch.
+const MAX_TOLD_UNOFFERED: usize = 64;
 
 #[derive(Debug, PartialEq, Eq)]
 enum LeaseNegotiationError {
@@ -91,6 +94,10 @@ enum LeaseNegotiationError {
 		/// How many seconds from now an offer had to stay valid.
 		required_secs: u64,
 	},
+	/// Blocknil patch: LSPs answered, and none offers a channel for the payment's amount. Handled
+	/// everywhere as the `LiquidityRequestFailed` it was before, asked again included; kept apart
+	/// for [`UnofferedJitPayment`].
+	AmountNotOffered(UnofferedJitPayment),
 }
 
 impl LeaseNegotiationError {
@@ -100,6 +107,7 @@ impl LeaseNegotiationError {
 			// bLIP-52: INVALID_OPENING_FEE_PARAMS. Fetch fresh parameters before buying again.
 			Self::Rejected(error) => error.code == 201,
 			Self::OffersExpireTooSoon { .. } => false,
+			Self::AmountNotOffered(_) => true,
 		}
 	}
 }
@@ -116,6 +124,7 @@ impl From<LeaseNegotiationError> for Error {
 			LeaseNegotiationError::Local(error) => error,
 			LeaseNegotiationError::Rejected(_) => Self::LiquidityRequestFailed,
 			LeaseNegotiationError::OffersExpireTooSoon { .. } => Self::LiquidityRequestFailed,
+			LeaseNegotiationError::AmountNotOffered(_) => Self::LiquidityRequestFailed,
 		}
 	}
 }
@@ -138,6 +147,8 @@ impl std::fmt::Display for LeaseNegotiationError {
 					lsps
 				)
 			},
+			// As before: the caller logs the offers it skipped.
+			Self::AmountNotOffered(_) => Error::LiquidityRequestFailed.fmt(f),
 		}
 	}
 }
@@ -223,6 +234,26 @@ fn check_offers_outlive(
 	})
 }
 
+/// Why no candidate was left for a payment of `amount_msat`: [`LeaseNegotiationError::AmountNotOffered`]
+/// when LSPs answered and no offer that lives long enough covers the amount, the plain failure
+/// otherwise. Blocknil patch.
+fn no_candidate_error(
+	menus: &[LSPS2OpeningFeeParams], any_answer: bool, amount_msat: u64, min_remaining_secs: u64,
+) -> LeaseNegotiationError {
+	let offers = || menus.iter().filter(|p| opening_fee_params_valid_for(p, min_remaining_secs));
+	let covers = |p: &LSPS2OpeningFeeParams| {
+		(p.min_payment_size_msat..=p.max_payment_size_msat).contains(&amount_msat)
+	};
+	if !any_answer || offers().any(covers) {
+		return Error::LiquidityRequestFailed.into();
+	}
+	LeaseNegotiationError::AmountNotOffered(UnofferedJitPayment {
+		amount_msat,
+		smallest_msat: offers().map(|p| p.min_payment_size_msat).min(),
+		largest_msat: offers().map(|p| p.max_payment_size_msat).max(),
+	})
+}
+
 async fn try_lease_candidates<T, K, R, KF, AF, Fut>(
 	candidates: Vec<T>, candidate_key: KF, mut attempt: AF,
 ) -> Result<R, LeaseNegotiationError>
@@ -303,6 +334,11 @@ where
 	// Refill tasks are runtime-owned; keeping this weak avoids extending the runtime's lifetime.
 	pub(crate) runtime: Weak<Runtime>,
 	pub(crate) config: Arc<Config>,
+	/// Blocknil patch: see [`crate::Node::set_unoffered_jit_payment_handler`].
+	pub(crate) on_unoffered_payment: Mutex<Option<OnUnofferedJitPayment>>,
+	/// The last invoice requests it was told about: a payer sends the same one over several paths, and
+	/// again until it is answered.
+	pub(crate) told_unoffered: Mutex<VecDeque<sha256::Hash>>,
 	pub(crate) logger: L,
 }
 
@@ -407,18 +443,44 @@ where
 		self.schedule_lease_refill(target_id, connection_manager);
 	}
 
+	/// Blocknil patch: tells the application, once for each `request_id`, when `error` ended that
+	/// invoice request because no LSP offers a channel for its amount.
+	fn tell_unoffered(&self, request_id: sha256::Hash, error: LeaseNegotiationError) -> Error {
+		if let LeaseNegotiationError::AmountNotOffered(payment) = &error {
+			let handler = self.on_unoffered_payment.lock().expect("lock").clone();
+			if let Some(handler) = handler {
+				let first = {
+					let mut told = self.told_unoffered.lock().expect("lock");
+					let first = !told.contains(&request_id);
+					if first {
+						told.push_back(request_id);
+						if told.len() > MAX_TOLD_UNOFFERED {
+							told.pop_front();
+						}
+					}
+					first
+				};
+				if first {
+					handler(*payment);
+				}
+			}
+		}
+		error.into()
+	}
+
 	pub(crate) async fn prepare_invoice_response(
-		self: Arc<Self>, request: JitInvoiceRequest, connection_manager: Arc<ConnectionManager<L>>,
+		self: Arc<Self>, request_id: sha256::Hash, request: JitInvoiceRequest,
+		connection_manager: Arc<ConnectionManager<L>>,
 	) -> Result<BTreeMap<u64, Vec<u8>>, Error> {
 		let (lease, total_fee_msat, _, _) = match request {
-			JitInvoiceRequest::Fixed { amount_msat, .. } => {
-				self.acquire_fixed_lease(
+			JitInvoiceRequest::Fixed { amount_msat, .. } => self
+				.acquire_fixed_lease(
 					amount_msat,
 					DEFAULT_BOLT12_INVOICE_EXPIRY_SECS as u64,
 					&connection_manager,
 				)
-				.await?
-			},
+				.await
+				.map_err(|error| self.tell_unoffered(request_id, error))?,
 			JitInvoiceRequest::Variable { amount_msat, .. } => {
 				// A BOLT12 invoice request has already resolved the payment amount. Use it to avoid
 				// consuming a cached variable lease outside its advertised range or with a fee
@@ -428,7 +490,8 @@ where
 					DEFAULT_BOLT12_INVOICE_EXPIRY_SECS as u64,
 					&connection_manager,
 				)
-				.await?
+				.await
+				.map_err(|error| self.tell_unoffered(request_id, error))?
 			},
 		};
 		let fee_parameters = match request {
@@ -529,7 +592,7 @@ where
 	async fn acquire_fixed_lease(
 		self: &Arc<Self>, amount_msat: u64, invoice_expiry_secs: u64,
 		connection_manager: &Arc<ConnectionManager<L>>,
-	) -> Result<(PaymentLease, u64, LspConfig, bool), Error> {
+	) -> Result<(PaymentLease, u64, LspConfig, bool), LeaseNegotiationError> {
 		let min_remaining_secs = min_lease_validity_secs(invoice_expiry_secs);
 		if let Some((lease, total_fee_msat, lsp)) =
 			self.take_cached_fixed_lease(amount_msat, min_remaining_secs).await?
@@ -594,6 +657,11 @@ where
 			}
 			error
 		})?;
+		let any_answer = !all_offers.is_empty();
+		let menus = all_offers
+			.iter()
+			.flat_map(|(_, resp)| resp.opening_fee_params_menu.clone())
+			.collect::<Vec<_>>();
 		let mut candidates = all_offers
 			.into_iter()
 			.flat_map(|(lsp, resp)| {
@@ -630,7 +698,7 @@ where
 		candidates.sort_unstable_by_key(|(_, fee, _)| *fee);
 		let min_total_fee_msat = candidates.first().map(|(_, fee, _)| *fee).ok_or_else(|| {
 			log_error!(self.logger, "Failed to handle response from liquidity service",);
-			Error::LiquidityRequestFailed
+			no_candidate_error(&menus, any_answer, amount_msat, min_remaining_secs)
 		})?;
 
 		let max_total_lsp_fee_limit_msat = self.max_fixed_amount_fee_msat(amount_msat);
@@ -684,7 +752,7 @@ where
 	async fn acquire_variable_lease(
 		self: &Arc<Self>, amount_msat: Option<u64>, invoice_expiry_secs: u64,
 		connection_manager: &Arc<ConnectionManager<L>>,
-	) -> Result<(PaymentLease, u64, LspConfig, bool), Error> {
+	) -> Result<(PaymentLease, u64, LspConfig, bool), LeaseNegotiationError> {
 		let min_remaining_secs = min_lease_validity_secs(invoice_expiry_secs);
 		if let Some((lease, fee, lsp)) =
 			self.take_cached_variable_lease(amount_msat, min_remaining_secs).await?
@@ -750,6 +818,11 @@ where
 			error
 		})?;
 		let mut rejected_for_fee = false;
+		let any_answer = !all_offers.is_empty();
+		let menus = all_offers
+			.iter()
+			.flat_map(|(_, resp)| resp.opening_fee_params_menu.clone())
+			.collect::<Vec<_>>();
 		let mut candidates = all_offers
 			.into_iter()
 			.flat_map(|(lsp, resp)| {
@@ -783,7 +856,10 @@ where
 				Error::LiquidityFeeTooHigh.into()
 			} else {
 				log_error!(self.logger, "Failed to handle response from liquidity service",);
-				Error::LiquidityRequestFailed.into()
+				amount_msat.map_or_else(
+					|| Error::LiquidityRequestFailed.into(),
+					|amount| no_candidate_error(&menus, any_answer, amount, min_remaining_secs),
+				)
 			});
 		}
 
@@ -1501,6 +1577,24 @@ pub struct Lsps2FeeTerms {
 	pub max_payment_size_msat: u64,
 }
 
+/// A payment to one of this node's BOLT 12 offers that got an error instead of an invoice: it
+/// needed a just-in-time channel, and no LSP offers one for its amount. See
+/// [`crate::Node::set_unoffered_jit_payment_handler`]. Blocknil patch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnofferedJitPayment {
+	/// The amount the payer's invoice request asked for, in msat. Nothing says a payment would
+	/// have followed.
+	pub amount_msat: u64,
+	/// The smallest payment any LSP that answered opens a channel for, in msat; `None` when they
+	/// offer no channel at all now.
+	pub smallest_msat: Option<u64>,
+	/// The largest, in msat. Several offers may leave a gap between the two.
+	pub largest_msat: Option<u64>,
+}
+
+/// Told about each [`UnofferedJitPayment`]. Blocknil patch.
+pub type OnUnofferedJitPayment = Arc<dyn Fn(UnofferedJitPayment) + Send + Sync>;
+
 #[derive(Debug, Clone)]
 pub(crate) struct LSPS2FeeResponse {
 	opening_fee_params_menu: Vec<LSPS2OpeningFeeParams>,
@@ -1657,6 +1751,7 @@ mod tests {
 							client
 								.acquire_fixed_lease(1_000, invoice_expiry_secs, connection_manager)
 								.await
+								.map_err(Error::from)
 						} else {
 							client
 								.acquire_variable_lease(
@@ -1665,6 +1760,7 @@ mod tests {
 									connection_manager,
 								)
 								.await
+								.map_err(Error::from)
 						}
 					};
 					let responses = async {
@@ -2093,7 +2189,9 @@ mod tests {
 			})
 			.await
 			.expect("the negotiation finishes");
-			assert_eq!(result.map(|_| ()), Err(Error::LiquidityRequestFailed.into()));
+			let error = result.map(|_| ()).unwrap_err();
+			assert!(matches!(error, LeaseNegotiationError::AmountNotOffered(_)), "{error:?}");
+			assert_eq!(Error::from(error), Error::LiquidityRequestFailed, "to its callers, as before");
 			assert_eq!(fee_queries, LEASE_NEGOTIATION_MAX_ATTEMPTS);
 		});
 	}
@@ -2532,10 +2630,11 @@ mod tests {
 		let request = JitInvoiceRequest::Variable { amount_msat: 100_000, absolute_expiry: None };
 		let metadata = node
 			.runtime
-			.block_on(
-				Arc::clone(&client)
-					.prepare_invoice_response(request, Arc::clone(&node.connection_manager)),
-			)
+			.block_on(Arc::clone(&client).prepare_invoice_response(
+				bitcoin::hashes::Hash::from_byte_array([1; 32]),
+				request,
+				Arc::clone(&node.connection_manager),
+			))
 			.unwrap();
 		let fee_parameters = PaymentMetadata::decode_from_bolt12_payment_metadata(&metadata)
 			.and_then(|metadata| metadata.lsps2_parameters)

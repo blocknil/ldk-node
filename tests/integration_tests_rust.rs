@@ -11255,6 +11255,101 @@ async fn lsps2_an_opening_policy_sets_the_offers_and_the_channel_sizes_live() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn lsps2_a_payment_no_offer_covers_is_told_to_the_receiver_too() {
+	// Blocknil patch (bitcoin-wallet #746): the payer of a BOLT 12 offer gets an error when no
+	// just-in-time channel is offered for its amount; the receiver's application now hears of it, with
+	// the amount and the limits, once per request. An amount that is offered tells it nothing and is
+	// paid, and neither does the application's own failed invoice.
+	use ldk_node::bitcoin::secp256k1::PublicKey;
+	use ldk_node::liquidity::{LSPS2OpeningPolicy, LSPS2OpeningTerms, UnofferedJitPayment};
+
+	struct Policy(std::sync::Mutex<Vec<LSPS2OpeningTerms>>);
+	impl LSPS2OpeningPolicy for Policy {
+		fn terms(&self, _client: &PublicKey) -> Vec<LSPS2OpeningTerms> {
+			self.0.lock().unwrap().clone()
+		}
+		fn channel_size_sats(&self, amount_msat: u64) -> u64 {
+			amount_msat / 1_000 + 30_000
+		}
+	}
+
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let service_store = TestSyncStore::new(random_config().node_config.storage_dir_path.into());
+	let (service_node, client_node, payer_node) =
+		setup_lsps2_nodes(&bitcoind, &electrsd, service_store, 10_000_000, true).await;
+	// Two offers, one after the other.
+	let small = LSPS2OpeningTerms {
+		min_fee_msat: 522_000,
+		proportional_ppm: 0,
+		min_payment_size_msat: 1_522_000,
+		max_payment_size_msat: 100_000_000,
+	};
+	let large = LSPS2OpeningTerms {
+		proportional_ppm: 5_000,
+		min_payment_size_msat: 100_000_001,
+		max_payment_size_msat: 200_000_000,
+		..small
+	};
+	let policy = Arc::new(Policy(std::sync::Mutex::new(vec![small, large])));
+	service_node.set_lsps2_opening_policy(Arc::clone(&policy) as Arc<dyn LSPS2OpeningPolicy>);
+	let told = Arc::new(std::sync::Mutex::new(Vec::new()));
+	let telling = Arc::clone(&told);
+	client_node.set_unoffered_jit_payment_handler(Arc::new(move |payment| {
+		telling.lock().unwrap().push(payment)
+	}));
+
+	let any = client_node.bolt12_payment().receive_variable_amount("any", None).unwrap();
+	let limits = (Some(1_522_000), Some(200_000_000));
+	let fixed_msat = 1_000_000;
+	let fixed = client_node.bolt12_payment().receive(fixed_msat, "fixed", None, None).unwrap();
+	let send = |amount_msat: u64| {
+		payer_node.bolt12_payment().send_using_amount(&any, amount_msat, None, None, None).unwrap()
+	};
+	let mut expected = Vec::new();
+	for (amount_msat, by_fixed_offer, (smallest_msat, largest_msat)) in [
+		(1_521_999, false, limits),
+		(200_000_001, false, limits),
+		(fixed_msat, true, limits),
+		// Above the variable lease the client bought ahead for its offer, at the first entry's terms: that
+		// one is honoured whatever is offered now.
+		(150_000_000, false, (None, None)),
+	] {
+		if smallest_msat.is_none() {
+			policy.0.lock().unwrap().clear();
+		}
+		let payment_id = if by_fixed_offer {
+			payer_node.bolt12_payment().send(&fixed, None, None, None).unwrap()
+		} else {
+			send(amount_msat)
+		};
+		expect_event!(payer_node, PaymentFailed);
+		assert_eq!(payer_node.payment(&payment_id).unwrap().unwrap().status, PaymentStatus::Failed);
+		expected.push(UnofferedJitPayment { amount_msat, smallest_msat, largest_msat });
+		assert_eq!(*told.lock().unwrap(), expected);
+	}
+
+	// The application's own invoice, asked for while nothing is offered: it gets the error itself.
+	let description = Bolt11InvoiceDescription::Direct(Description::new("own".into()).unwrap());
+	client_node
+		.bolt11_payment()
+		.receive_via_jit_channel(1_000_000, &description.into(), 1024)
+		.expect_err("nothing is offered");
+	assert_eq!(*told.lock().unwrap(), expected);
+
+	// The smallest amount offered is paid, and tells nothing.
+	*policy.0.lock().unwrap() = vec![small, large];
+	let payment_id = send(1_522_000);
+	expect_channel_pending_event!(service_node, client_node.node_id());
+	expect_channel_ready_event!(service_node, client_node.node_id());
+	expect_event!(service_node, PaymentForwarded);
+	expect_channel_pending_event!(client_node, service_node.node_id());
+	expect_channel_ready_event!(client_node, service_node.node_id());
+	expect_payment_successful_event!(payer_node, payment_id, None);
+	expect_payment_received_event!(client_node, 1_000_000);
+	assert_eq!(*told.lock().unwrap(), expected);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn lsps2_a_first_payment_in_many_parts_gets_a_channel_large_enough_for_all_of_them() {
 	// Blocknil patch (bitcoin-wallet #721): each payment part takes 172 WU more in the channel's
 	// commitment transaction, whose fee we pay. With a policy that names no size, the channel is the
