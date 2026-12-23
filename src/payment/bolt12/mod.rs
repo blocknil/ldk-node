@@ -503,7 +503,8 @@ impl Bolt12Payment {
 	///
 	/// The id is also what makes a retry safe: it is refused with [`Error::DuplicatePayment`] while a
 	/// payment with this id is pending and for good once one has succeeded. After a failure the same id
-	/// may be used again, for the same offer and amount. It has to be unique among all payments, so take
+	/// may be used again, for the same offer and amount; with others it is refused with
+	/// [`Error::InvalidPaymentId`]. It has to be unique among all payments, so take
 	/// 32 random bytes; the id of a BOLT 11 payment is its payment hash.
 	///
 	/// `hrn` is the [BIP 353] name the offer was found under, as for [`Self::send_from_hrn`].

@@ -14,7 +14,7 @@ use crate::data_store::UpdatableObject;
 use crate::error::Error;
 use crate::logger::{log_error, LdkLogger, Logger};
 use crate::payment::store::{
-	PaymentDetails, PaymentDetailsUpdate, PaymentDirection, PaymentStatus,
+	PaymentDetails, PaymentDetailsUpdate, PaymentDirection, PaymentKind, PaymentStatus,
 };
 use crate::runtime::Runtime;
 use crate::types::{ChannelManager, PaymentStore};
@@ -42,7 +42,8 @@ pub(crate) enum Refused {
 ///
 /// The outer error means LDK was never asked: [`Error::DuplicatePayment`] if a payment with this id is
 /// pending or succeeded, or [`Error::PersistenceFailed`] if the record couldn't be stored. A failed
-/// payment may be tried again under its id.
+/// payment may be tried again under its id. An offer's payment only for the same offer and amount
+/// ([`Error::InvalidPaymentId`]): its id is the caller's, who else could take one payment for the other.
 ///
 /// The inner error is LDK's refusal, for the caller to translate; `refused` says what it means for the
 /// record. If the record can't be changed accordingly, the refusal is still what the caller gets, and the
@@ -60,17 +61,22 @@ pub(crate) fn send_recorded<E>(
 	let _handing_over = runtime.block_on(hand_over_lock.read());
 
 	let mut previous = None;
+	let mut refused_as = Error::DuplicatePayment;
 	let recorded =
 		runtime.block_on(payment_store.mutate(&payment_id, |current| match current {
 			Some(current) if current.status != PaymentStatus::Failed => None,
+			Some(current) if !is_retry_of(&payment, current) => {
+				refused_as = Error::InvalidPaymentId;
+				None
+			},
 			_ => {
 				previous = current.cloned();
 				Some(payment)
 			},
 		}))?;
 	if recorded.is_none() {
-		log_error!(logger, "Payment error: payment {} must not be sent twice.", payment_id);
-		return Err(Error::DuplicatePayment);
+		log_error!(logger, "Payment error: payment {} is not sent: {}", payment_id, refused_as);
+		return Err(refused_as);
 	}
 
 	let refusal = match hand_over() {
@@ -93,6 +99,19 @@ pub(crate) fn send_recorded<E>(
 		log_error!(logger, "Failed to update refused payment {}: {}", payment_id, e);
 	}
 	Ok(Err(refusal))
+}
+
+/// Whether `payment` may take the place of `failed`, which has its id. The id of an invoice's payment is
+/// its payment hash, so there it always is a retry.
+fn is_retry_of(payment: &PaymentDetails, failed: &PaymentDetails) -> bool {
+	match (&payment.kind, &failed.kind) {
+		(
+			PaymentKind::Bolt12Offer { offer_id, .. },
+			PaymentKind::Bolt12Offer { offer_id: failed_offer_id, .. },
+		) => offer_id == failed_offer_id && payment.amount_msat == failed.amount_msat,
+		(PaymentKind::Bolt12Offer { .. }, _) => false,
+		_ => true,
+	}
 }
 
 /// Ends the payment's record as failed if it is an outbound Lightning payment still pending and LDK
@@ -177,7 +196,6 @@ mod tests {
 	use crate::config::Config;
 	use crate::entropy::NodeEntropy;
 	use crate::io::test_utils::InMemoryStore;
-	use crate::payment::store::PaymentKind;
 	use crate::Node;
 
 	/// A node that never starts: its `ChannelManager` knows no payment.
@@ -274,6 +292,34 @@ mod tests {
 		let sent = send(&node, &lock, outbound(1, PaymentStatus::Pending), || Ok(()));
 		assert_eq!(sent, Ok(Ok(())));
 		assert_eq!(status(&node, 1), Some(PaymentStatus::Pending));
+	}
+
+	/// The id of an offer's payment is the caller's: under another offer or amount it is no retry.
+	#[test]
+	fn an_offers_failed_payment_is_only_retried_for_the_same_offer_and_amount() {
+		let node = test_node();
+		let lock = HandOverLock::default();
+		let offer = |status| payment(1, true, PaymentDirection::Outbound, status);
+		let mut other_offer = offer(PaymentStatus::Pending);
+		if let PaymentKind::Bolt12Offer { ref mut offer_id, .. } = other_offer.kind {
+			*offer_id = OfferId([2; 32]);
+		}
+		let mut other_amount = offer(PaymentStatus::Pending);
+		other_amount.amount_msat = Some(2_000);
+
+		let failed = offer(PaymentStatus::Failed);
+		insert(&node, failed.clone());
+		for not_a_retry in [other_offer, other_amount] {
+			let sent = send(&node, &lock, not_a_retry, || panic!("handed over"));
+			assert_eq!(sent, Err(Error::InvalidPaymentId));
+			assert_eq!(node.payment(&PaymentId([1; 32])).unwrap(), Some(failed.clone()));
+		}
+		assert_eq!(send(&node, &lock, offer(PaymentStatus::Pending), || Ok(())), Ok(Ok(())));
+
+		// Nor is it one of a payment to something else.
+		insert(&node, outbound(1, PaymentStatus::Failed));
+		let sent = send(&node, &lock, offer(PaymentStatus::Pending), || panic!("handed over"));
+		assert_eq!(sent, Err(Error::InvalidPaymentId));
 	}
 
 	#[test]
