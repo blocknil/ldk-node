@@ -16,7 +16,7 @@ pub(crate) mod forwarding_store;
 mod hrn;
 mod metadata;
 mod onchain;
-mod outbound;
+pub(crate) mod outbound;
 pub(crate) mod pending_payment_store;
 mod spontaneous;
 pub(crate) mod store;
