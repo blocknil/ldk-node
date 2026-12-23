@@ -4133,6 +4133,20 @@ impl Node {
 		self.liquidity_source.lsps2_service().set_sales_paused(paused);
 	}
 
+	/// The application's own terms and channel sizes for the just-in-time channels it sells as an
+	/// LSPS2 service, asked live: `policy` is asked for each `lsps2.get_info` and for each channel
+	/// about to be opened. Without one, [`LSPS2ServiceConfig`] decides both, as before.
+	///
+	/// While sales are paused ([`Node::set_lsps2_sales_paused`]) the menu is empty and the policy isn't
+	/// asked for terms. Set it before [`Node::start`], so that no request comes before it.
+	///
+	/// Blocknil patch (bitcoin-wallet #721).
+	///
+	/// [`LSPS2ServiceConfig`]: crate::liquidity::LSPS2ServiceConfig
+	pub fn set_lsps2_opening_policy(&self, policy: Arc<dyn liquidity::LSPS2OpeningPolicy>) {
+		self.liquidity_source.lsps2_service().set_opening_policy(policy);
+	}
+
 	/// Test hook (bitcoin-wallet #347): `hook` is called each time this LSPS2 service has answered a
 	/// `get_info` with a menu, on the node's event handling, so a test can pause new sales between
 	/// a client's `get_info` and its `buy`. `None` removes it. Only with the `lsps2-test-hooks`
