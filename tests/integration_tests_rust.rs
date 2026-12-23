@@ -11240,7 +11240,10 @@ async fn lsps2_an_opening_policy_sets_the_offers_and_the_channel_sizes_live() {
 		expect_payment_successful_event!(payer_node, payment_id, None);
 		expect_payment_received_event!(client_node, amount_msat);
 		assert!(
-			client_node.list_channels().iter().any(|c| channel_sats.contains(&c.channel_value_sats)),
+			client_node
+				.list_channels()
+				.iter()
+				.any(|c| channel_sats.contains(&c.channel_value_sats)),
 			"a channel of {channel_sats:?} sats for {amount_msat} msat: {:?}",
 			client_node.list_channels().iter().map(|c| c.channel_value_sats).collect::<Vec<_>>()
 		);
