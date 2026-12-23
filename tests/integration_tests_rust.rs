@@ -1996,6 +1996,84 @@ async fn one_channel_per_peer_refuses_a_second_inbound_channel() {
 	node_b.stop().unwrap();
 }
 
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
+async fn an_inbound_channel_policy_decides_who_opens() {
+	// Blocknil patch (bitcoin-wallet #356): with a policy set, a peer it turns down gets an error
+	// and leaves nothing behind; one it allows opens as without a policy.
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+	let stranger = setup_node(&chain_source, random_config());
+	let allowed = setup_node(&chain_source, random_config());
+	let node = setup_node(&chain_source, random_config());
+
+	let addresses =
+		[&stranger, &allowed, &node].map(|n| n.onchain_payment().new_address().unwrap()).to_vec();
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		addresses,
+		Amount::from_sat(1_000_000),
+	)
+	.await;
+	for n in [&stranger, &allowed, &node] {
+		n.sync_wallets().unwrap();
+	}
+	let before = format!("{:?}", node.list_balances());
+
+	let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+	let (asked_in, allowed_id) = (Arc::clone(&asked), allowed.node_id());
+	node.set_inbound_channel_policy(Arc::new(move |peer| {
+		asked_in.lock().unwrap().push(*peer);
+		*peer == allowed_id
+	}));
+
+	// Refused, private or announced: the opener is told, and the node has no channel, no event and
+	// no coin set aside.
+	let address = node.listening_addresses().unwrap().first().unwrap().clone();
+	for announced in [false, true] {
+		let (id, to) = (node.node_id(), address.clone());
+		if announced {
+			stranger.open_announced_channel(id, to, 200_000, None, None, None).unwrap();
+		} else {
+			stranger.open_channel(id, to, 200_000, None, None, None).unwrap();
+		}
+		match tokio::time::timeout(Duration::from_secs(30), stranger.next_event_async())
+			.await
+			.unwrap()
+		{
+			Event::ChannelClosed {
+				reason: Some(lightning::events::ClosureReason::CounterpartyForceClosed { peer_msg }),
+				..
+			} => assert_eq!(peer_msg.0, "Channel request rejected"),
+			e => panic!("expected the channel to be refused, got {e:?}"),
+		}
+		stranger.event_handled().unwrap();
+	}
+	assert!(stranger.list_channels().is_empty() && node.list_channels().is_empty());
+	assert_eq!(node.next_event(), None);
+	assert_eq!(format!("{:?}", node.list_balances()), before);
+	{
+		let asked = asked.lock().unwrap();
+		assert!(asked.len() >= 2 && asked.iter().all(|peer| *peer == stranger.node_id()));
+	}
+	assert!(
+		node.list_peers().iter().any(|p| p.node_id == stranger.node_id() && p.is_connected),
+		"a refusal keeps the connection"
+	);
+
+	// Allowed: opens as ever, right after the refusals.
+	open_channel(&allowed, &node, 200_000, false, &electrsd).await;
+	assert_eq!(node.list_channels().len(), 1);
+
+	for n in [stranger, allowed, node] {
+		n.stop().unwrap();
+	}
+}
+
 // The handler answers a failed write of a channel's facts two ways. The funding this node
 // generates is withheld from LDK until its facts are on record, since nothing may broadcast a
 // transaction this node could not classify: the event is replayed. Every other report accompanies

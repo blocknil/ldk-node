@@ -3110,6 +3110,7 @@ fn build_with_store_internal(
 		provider_fees,
 		app_messages,
 		on_the_fly,
+		inbound_channel_policy: Arc::new(Mutex::new(None)),
 		#[cfg(feature = "unified-payments")]
 		hrn_resolver,
 		prober,

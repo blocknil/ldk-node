@@ -80,8 +80,8 @@ use crate::wallet::{
 	closed_channel_tracked_rounds, funding_candidates, tracked_splice_rounds, SignedFundingRecord,
 };
 use crate::{
-	hex_utils, BumpTransactionEventHandler, ChannelManager, Error, Graph, PeerInfo, PeerStore,
-	UserChannelId,
+	hex_utils, BumpTransactionEventHandler, ChannelManager, Error, Graph, InboundChannelPolicy,
+	PeerInfo, PeerStore, UserChannelId,
 };
 
 /// Identifies the channel and counterparty that a HTLC was processed with.
@@ -829,6 +829,9 @@ where
 	provider_fees: Arc<ProviderFees>,
 	/// Blocknil patch (bLIP-36 7/8): the restart rule for parts offered with `will_add_htlc`.
 	on_the_fly: Arc<OnTheFly>,
+	/// Blocknil patch (bitcoin-wallet #356): who may open a channel to us (see
+	/// [`InboundChannelPolicy`]).
+	inbound_channel_policy: Arc<Mutex<Option<InboundChannelPolicy>>>,
 }
 
 impl<L: Deref + Clone + Sync + Send + 'static> EventHandler<L>
@@ -850,6 +853,7 @@ where
 		pending_funding_fee_rates: Arc<Mutex<HashMap<u128, FeeRate>>>,
 		external_funding: Arc<ExternalFunding>, held_payments: Arc<HeldPayments>,
 		provider_fees: Arc<ProviderFees>, on_the_fly: Arc<OnTheFly>,
+		inbound_channel_policy: Arc<Mutex<Option<InboundChannelPolicy>>>,
 	) -> Self {
 		Self {
 			event_queue,
@@ -878,6 +882,7 @@ where
 			held_payments,
 			provider_fees,
 			on_the_fly,
+			inbound_channel_policy,
 		}
 	}
 
@@ -2577,6 +2582,39 @@ where
 				is_announced,
 				params: _,
 			} => {
+				// Blocknil patch (bitcoin-wallet #356): the application's own rule for who may open a
+				// channel to us, before anything else looks at the request. No policy, no rule.
+				//
+				// BOLT 2: a channel opens only by the receiver's `accept_channel`, which "indicates
+				// its acceptance of the new channel". Its list of reasons the receiver MAY fail the
+				// channel doesn't name the peer itself, but nothing requires accepting. BOLT 1 has the
+				// fundee's `error` before `funding_signed` carry the `temporary_channel_id`, as LDK
+				// sends it here.
+				let policy = self.inbound_channel_policy.lock().expect("lock").clone();
+				if policy.map_or(false, |allows| !allows(&counterparty_node_id)) {
+					// LDK holds only the request so far: no channel, key or coin of ours is set aside.
+					match self.channel_manager.force_close_broadcasting_latest_txn(
+						&temporary_channel_id,
+						&counterparty_node_id,
+						"Channel request rejected".to_string(),
+					) {
+						Ok(()) => log_info!(
+							self.logger,
+							"Refused a channel of {}sats from peer {}: it may not open one to us",
+							funding_satoshis,
+							counterparty_node_id,
+						),
+						// The peer withdrew it or disconnected, and LDK dropped the request with it.
+						Err(e) => log_debug!(
+							self.logger,
+							"A channel request from peer {} was gone before it was refused: {:?}",
+							counterparty_node_id,
+							e,
+						),
+					}
+					return Ok(());
+				}
+
 				if is_announced {
 					if let Err(err) = may_announce_channel(&*self.config) {
 						log_error!(self.logger, "Rejecting inbound announced channel from peer {} due to missing configuration: {}", counterparty_node_id, err);
@@ -4320,6 +4358,7 @@ mod tests {
 			Arc::clone(&node.held_payments),
 			Arc::clone(&node.provider_fees),
 			Arc::clone(&node.on_the_fly),
+			Arc::clone(&node.inbound_channel_policy),
 		);
 		(node, event_handler)
 	}

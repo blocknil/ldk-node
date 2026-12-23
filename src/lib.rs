@@ -348,12 +348,19 @@ pub struct Node {
 	app_messages: Arc<message_handler::AppMessages>,
 	/// Blocknil patch (bLIP-36 2/8): bLIP-36 on-the-fly funding (see `on_the_fly`).
 	on_the_fly: Arc<on_the_fly::OnTheFly>,
+	/// Blocknil patch (bitcoin-wallet #356): see [`Node::set_inbound_channel_policy`].
+	inbound_channel_policy: Arc<Mutex<Option<InboundChannelPolicy>>>,
 	#[cfg(feature = "unified-payments")]
 	hrn_resolver: HRNResolver,
 	prober: Option<Arc<Prober>>,
 	#[cfg(cycle_tests)]
 	_leak_checker: LeakChecker,
 }
+
+/// Blocknil patch (bitcoin-wallet #356): whether this peer may open a channel to us (see
+/// [`Node::set_inbound_channel_policy`]). Called on the node's event handling with no LDK lock held,
+/// so it may ask the [`Node`], but it must not block.
+pub type InboundChannelPolicy = Arc<dyn Fn(&PublicKey) -> bool + Send + Sync>;
 
 impl Node {
 	/// Starts the necessary background tasks, such as handling events coming from user input,
@@ -979,6 +986,7 @@ impl Node {
 			Arc::clone(&self.held_payments),
 			Arc::clone(&self.provider_fees),
 			Arc::clone(&self.on_the_fly),
+			Arc::clone(&self.inbound_channel_policy),
 		));
 
 		if let Some(prober) = self.prober.clone() {
@@ -5023,6 +5031,14 @@ impl Node {
 	/// customer. It runs on the node's event handling, so it must not block.
 	pub fn set_on_the_fly_funding_seller_policy(&self, policy: SellerPolicy) {
 		self.on_the_fly.set_seller_policy(policy);
+	}
+
+	/// Blocknil patch (bitcoin-wallet #356): who may open a channel to us. `policy` is asked for each
+	/// inbound channel request, before any other check; `false` refuses it with an `error` to the
+	/// peer. With none set, every request goes on to the other checks, as upstream. Set it before
+	/// [`Node::start`], so that no request comes before it.
+	pub fn set_inbound_channel_policy(&self, policy: InboundChannelPolicy) {
+		*self.inbound_channel_policy.lock().expect("lock") = Some(policy);
 	}
 
 	/// Splice on arrival: room is being added for this held payment (a splice of our own funds
