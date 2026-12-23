@@ -21,6 +21,8 @@ pub use client::lsps1::LSPS1Liquidity;
 pub use client::LSPS1OrderStatus;
 // Blocknil patch: `Node::lsps2_opening_fee_params`.
 pub use client::lsps2::Lsps2FeeTerms;
+// Blocknil patch: `Node::set_unoffered_jit_payment_handler`.
+pub use client::lsps2::{OnUnofferedJitPayment, UnofferedJitPayment};
 use lightning::ln::msgs::SocketAddress;
 use lightning_liquidity::events::LiquidityEvent;
 use lightning_liquidity::lsps0::event::LSPS0ClientEvent;
@@ -490,6 +492,8 @@ where
 				liquidity_manager: Arc::clone(&liquidity_manager),
 				runtime: self.runtime,
 				config: self.config.clone(),
+				on_unoffered_payment: Mutex::new(None),
+				told_unoffered: Mutex::new(Default::default()),
 				logger: self.logger.clone(),
 			}),
 			lsps2_service: Arc::new(LSPS2ServiceLiquiditySource {

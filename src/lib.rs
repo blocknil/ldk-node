@@ -5039,6 +5039,19 @@ impl Node {
 		self.liquidity_source.lsps2_service().jit_waits.set_on_waiting(on_held);
 	}
 
+	/// Called when a payer's invoice request for one of this node's BOLT 12 offers is answered with
+	/// an error because the payment needs a just-in-time channel and no LSP offers one for its
+	/// amount: under every minimum, over every maximum, or nothing offered at all. Read-only: the
+	/// payer's answer and the retries are the same with or without a handler. Called once per
+	/// request, on the node's runtime, so it must not block. Anyone who has the offer can cause it,
+	/// so the application limits what it shows. Set it before [`Node::start`].
+	///
+	/// Blocknil patch (bitcoin-wallet #746).
+	pub fn set_unoffered_jit_payment_handler(&self, handler: liquidity::OnUnofferedJitPayment) {
+		let client = self.liquidity_source.lsps2_client();
+		*client.on_unoffered_payment.lock().expect("lock") = Some(handler);
+	}
+
 	/// Splice on arrival: called once for each held payment whose client is online but whose
 	/// channel is too small for it. Answer with [`Node::set_held_payment_fee`] or
 	/// [`Node::refuse_held_payment`]; until then it stays held, under its usual deadline. The
