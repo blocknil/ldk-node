@@ -34,7 +34,7 @@ use lightning_liquidity::{LiquidityClientConfig, LiquidityServiceConfig};
 pub use service::jit_wait::OnJitWaiting;
 pub use service::lsps2::LSPS2ServiceConfig;
 // Blocknil patch: an LSPS2 offer priced from the fee rate.
-pub use service::lsps2::JitOpeningCost;
+pub use service::lsps2::{JitOpeningCost, LSPS2OpeningPolicy, LSPS2OpeningTerms};
 // Blocknil patch: LSPS5.
 pub use client::lsps5::{OnWebhookResult, WebhookResult};
 pub use service::lsps5::{LSPS5ServiceConfig, OnWebhook, WebhookPost};
@@ -506,6 +506,8 @@ where
 				jit_waits_due: tokio::sync::Notify::new(),
 				stuck_channel_opens_failed: Mutex::new(None),
 				sales_paused: std::sync::atomic::AtomicBool::new(false),
+				opening_policy: Mutex::new(None),
+				intercepted_parts: Mutex::new(HashMap::new()),
 				#[cfg(feature = "lsps2-test-hooks")]
 				after_get_info_test_hook: Mutex::new(None),
 			}),
