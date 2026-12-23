@@ -332,6 +332,8 @@ pub struct Node {
 	forwarded_payment_aggregation_retention_secs: u64,
 	lnurl_auth: Arc<LnurlAuth>,
 	is_running: Arc<RwLock<bool>>,
+	/// Blocknil patch (ldk-node #969): see [`payment::outbound::HandOverLock`].
+	hand_over_lock: Arc<payment::outbound::HandOverLock>,
 	/// Blocknil patch (bitcoin-wallet #526): F2's wallet budgets, by claim (see `coop_close`).
 	cpfp_budgets: Arc<coop_close::CpfpBudgets>,
 	node_metrics: Arc<PersistedNodeMetrics>,
@@ -1552,6 +1554,7 @@ impl Node {
 			Arc::clone(&self.peer_store),
 			Arc::clone(&self.config),
 			Arc::clone(&self.is_running),
+			Arc::clone(&self.hand_over_lock),
 			Arc::clone(&self.logger),
 			Arc::clone(&self.keys_manager),
 		)
@@ -1571,6 +1574,7 @@ impl Node {
 			Arc::clone(&self.peer_store),
 			Arc::clone(&self.config),
 			Arc::clone(&self.is_running),
+			Arc::clone(&self.hand_over_lock),
 			Arc::clone(&self.logger),
 			Arc::clone(&self.keys_manager),
 		))
@@ -1590,6 +1594,7 @@ impl Node {
 			Arc::clone(&self.payment_store),
 			Arc::clone(&self.config),
 			Arc::clone(&self.is_running),
+			Arc::clone(&self.hand_over_lock),
 			Arc::clone(&self.logger),
 			self.async_payments_role,
 		)
@@ -1609,6 +1614,7 @@ impl Node {
 			Arc::clone(&self.payment_store),
 			Arc::clone(&self.config),
 			Arc::clone(&self.is_running),
+			Arc::clone(&self.hand_over_lock),
 			Arc::clone(&self.logger),
 			self.async_payments_role,
 		))
@@ -3762,6 +3768,36 @@ impl Node {
 	/// if the payment could not be retrieved from the store.
 	pub fn payment(&self, payment_id: &PaymentId) -> Result<Option<PaymentDetails>, Error> {
 		self.runtime.block_on(self.payment_store.get(payment_id))
+	}
+
+	/// Blocknil patch: ends a payment of ours that LDK never had (ldk-node #969).
+	///
+	/// An outbound payment is stored before LDK is asked to send it. If the process ends before LDK's own
+	/// state is persisted, the record stays pending and no event will ever end it. This marks it failed,
+	/// if it is an outbound Lightning payment, still pending, and LDK doesn't have it. Returns whether it
+	/// did; a payment LDK has, one that already ended, an inbound one and an unknown id are left as they
+	/// are.
+	///
+	/// A payment ended this way was never sent, so it may be tried again. **Only call this if the stored
+	/// payments and LDK's state belong together.** If either was restored from a copy, LDK may not have a
+	/// payment that is under way, and trying it again could pay twice. For that reason nothing calls this
+	/// by itself. It may be called before [`Node::start`].
+	pub fn fail_payment_unknown_to_ldk(&self, payment_id: &PaymentId) -> Result<bool, Error> {
+		let ended = payment::outbound::fail_unknown_to_ldk(
+			&self.hand_over_lock,
+			&self.runtime,
+			&self.payment_store,
+			&self.channel_manager,
+			payment_id,
+		)?;
+		if ended {
+			log_info!(
+				self.logger,
+				"Payment {} was never handed to LDK and is ended as failed.",
+				payment_id
+			);
+		}
+		Ok(ended)
 	}
 
 	/// Remove the payment with the given id from the store.
