@@ -1243,6 +1243,45 @@ impl OnTheFly {
 		(min >= floor && min <= max).then_some((min, max))
 	}
 
+	/// What [`Self::ask`] would find for a payment of `amount_msat` now, with the same rates, feerate
+	/// and channel, and nothing asked, saved or sent. `None` where it would refuse before the
+	/// policy. Blocknil patch (bitcoin-wallet#724).
+	pub(crate) fn cost(&self, amount_msat: u64) -> Option<purchase::OnTheFlyCost> {
+		let cm = &self.context.get()?.channel_manager;
+		let provider = self.fee_provider.get().and_then(|p| *p.read().expect("lock"))?;
+		let channel = cm
+			.list_channels_with_counterparty(&provider)
+			.into_iter()
+			.filter(|c| c.is_usable)
+			.max_by_key(|c| c.channel_value_satoshis)?;
+		let recommended = self.provider_recommendation(&provider);
+		let feerate_per_kw =
+			match purchase::recommended_bid(recommended, Duration::ZERO, Duration::ZERO) {
+				purchase::RecommendedBid::Bid(bid) => bid,
+				_ => return None,
+			};
+		let their_reserve_ppm =
+			if channel.counterparty.unspendable_punishment_reserve == 0 { 0 } else { 10_000 };
+		let rates = cm.peer_will_fund_rates(&provider);
+		let ask = purchase::plan(
+			rates.as_ref(),
+			amount_msat,
+			channel.inbound_capacity_msat,
+			their_reserve_ppm,
+			feerate_per_kw,
+		)
+		.ok()?;
+		// As the contribution: our share when our balance pays it and keeps the dust limit, nothing
+		// otherwise.
+		let share_sat = seller::initiator_fee_share_sats(feerate_per_kw);
+		let balance_sat = channel.outbound_capacity_msat / 1000;
+		let pays = share_sat.saturating_add(DUST_LIMIT_SATS) <= balance_sat;
+		Some(purchase::OnTheFlyCost {
+			fee_msat: ask.fee_msat,
+			onchain_share_sat: if pays { share_sat } else { 0 },
+		})
+	}
+
 	/// bLIP-34 4/4: payments refused because our provider recommended no feerate in time.
 	pub(crate) fn refused_without_feerates(&self) -> u64 {
 		self.refused_without_feerates.load(std::sync::atomic::Ordering::Acquire)

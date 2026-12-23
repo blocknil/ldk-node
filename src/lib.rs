@@ -191,7 +191,7 @@ pub use message_handler::{
 	AppMessageHandler, APP_MESSAGES_FEATURE_BIT, APP_MESSAGE_TYPE, MAX_APP_MESSAGE_LEN,
 };
 pub use on_the_fly::owed::{OnTheFlyFeeRecord, OnTheFlyFeeState};
-pub use on_the_fly::purchase::{OnTheFlyFundingPolicy, OnTheFlyFundingRequest};
+pub use on_the_fly::purchase::{OnTheFlyCost, OnTheFlyFundingPolicy, OnTheFlyFundingRequest};
 pub use on_the_fly::purchases::{
 	OnTheFlyPartEnd, OnTheFlyPurchase, OnTheFlyPurchasePart, PurchaseState as OnTheFlyPurchaseState,
 };
@@ -3027,6 +3027,18 @@ impl Node {
 	/// unusable one), so the application can say why. Cheap: an atomic read, for polling.
 	pub fn on_the_fly_refused_without_feerates(&self) -> u64 {
 		self.on_the_fly.refused_without_feerates()
+	}
+
+	/// What receiving a payment of `amount_msat` would cost now if our channel had no room for it, so
+	/// that an application can say it before: at our provider's (`set_fee_provider`) rates and the
+	/// feerate it recommends now, computed as the purchase itself is. Whether the payment fits is
+	/// not looked at. `None` when no room could be asked for: no usable channel with the
+	/// provider, no rates or recommendation from it, or no rate for this amount. Read-only: nothing
+	/// is asked of the provider, and a purchase later is at the figures of that moment.
+	///
+	/// Blocknil patch (bitcoin-wallet #724).
+	pub fn on_the_fly_cost(&self, amount_msat: u64) -> Option<OnTheFlyCost> {
+		self.on_the_fly.cost(amount_msat)
 	}
 
 	/// Blocknil patch (bLIP-34, #447 B3): the funding feerate range, (min, max) in sat/kw, our
