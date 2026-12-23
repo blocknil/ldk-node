@@ -15,7 +15,9 @@ use lightning::ln::channelmanager::{PaymentId, RecentPaymentDetails};
 use crate::data_store::UpdatableObject;
 use crate::error::Error;
 use crate::logger::{log_error, LdkLogger, Logger};
-use crate::payment::store::{PaymentDetails, PaymentDetailsUpdate, PaymentStatus};
+use crate::payment::store::{
+	PaymentDetails, PaymentDetailsUpdate, PaymentDirection, PaymentStatus,
+};
 use crate::runtime::Runtime;
 use crate::types::{ChannelManager, PaymentStore};
 
@@ -40,7 +42,8 @@ pub(crate) enum Refused {
 /// record. If the record can't be changed accordingly, the refusal is still what the caller gets, and the
 /// record stays pending.
 ///
-/// `is_running` is held until LDK has the payment.
+/// `is_running` is held until LDK has the payment: [`fail_unknown_to_ldk`] takes it too, so it never sees
+/// a payment that is stored but not handed over yet.
 pub(crate) fn send_recorded<E>(
 	is_running: &RwLock<bool>, runtime: &Runtime, payment_store: &PaymentStore,
 	channel_manager: &ChannelManager, logger: &Logger, payment: PaymentDetails,
@@ -90,6 +93,38 @@ pub(crate) fn send_recorded<E>(
 	Ok(Err(refusal))
 }
 
+/// Ends the payment's record as failed if it is an outbound Lightning payment still pending and LDK
+/// doesn't have it. Returns whether it did.
+///
+/// Such a payment was stored, and the process ended before LDK's own state was: LDK never sent it, and
+/// never will. That is sound because a payment's HTLCs leave only once the `ChannelManager` that has the
+/// payment is persisted (the `ChainMonitor` is built with deferred writes), LDK adds what a
+/// `ChannelMonitor` has and its `ChannelManager` lacks when it reads them, and LDK keeps a payment that
+/// succeeded until its event was handled, which ends our record.
+pub(crate) fn fail_unknown_to_ldk(
+	is_running: &RwLock<bool>, runtime: &Runtime, payment_store: &PaymentStore,
+	channel_manager: &ChannelManager, payment_id: &PaymentId,
+) -> Result<bool, Error> {
+	// No send is between its record and LDK, see `send_recorded`.
+	let _no_sends = is_running.write().expect("lock");
+	let is_ours = runtime.block_on(payment_store.get(payment_id))?.is_some_and(|payment| {
+		payment.direction == PaymentDirection::Outbound && payment.kind.is_lightning_payment()
+	});
+	if !is_ours || is_known_to_ldk(channel_manager, payment_id) {
+		return Ok(false);
+	}
+	end_pending(runtime, payment_store, payment_id, PaymentStatus::Failed)
+}
+
+fn is_known_to_ldk(channel_manager: &ChannelManager, payment_id: &PaymentId) -> bool {
+	channel_manager.list_recent_payments().iter().any(|p| match p {
+		RecentPaymentDetails::AwaitingInvoice { payment_id: id }
+		| RecentPaymentDetails::Pending { payment_id: id, .. }
+		| RecentPaymentDetails::Fulfilled { payment_id: id, .. }
+		| RecentPaymentDetails::Abandoned { payment_id: id, .. } => id == payment_id,
+	})
+}
+
 fn is_fulfilled(channel_manager: &ChannelManager, payment_id: &PaymentId) -> bool {
 	channel_manager.list_recent_payments().iter().any(
 		|p| matches!(p, RecentPaymentDetails::Fulfilled { payment_id: id, .. } if id == payment_id),
@@ -129,6 +164,10 @@ fn end_pending(
 
 #[cfg(test)]
 mod tests {
+	use std::sync::atomic::{AtomicBool, Ordering};
+	use std::sync::Barrier;
+	use std::time::Duration;
+
 	use lightning::offers::offer::OfferId;
 	use lightning_types::payment::{PaymentHash, PaymentSecret};
 
@@ -137,7 +176,7 @@ mod tests {
 	use crate::config::Config;
 	use crate::entropy::NodeEntropy;
 	use crate::io::test_utils::InMemoryStore;
-	use crate::payment::store::{PaymentDirection, PaymentKind};
+	use crate::payment::store::PaymentKind;
 	use crate::Node;
 
 	/// A node that never starts: its `ChannelManager` knows no payment.
@@ -294,5 +333,77 @@ mod tests {
 		});
 		assert_eq!(sent, Err(Error::NotRunning));
 		assert_eq!(status(&node, 1), None);
+	}
+
+	#[test]
+	fn only_an_outbound_pending_lightning_payment_is_ended_as_unknown_to_ldk() {
+		use PaymentDirection::{Inbound, Outbound};
+		use PaymentStatus::{Failed, Pending, Succeeded};
+
+		let node = test_node();
+		let id = PaymentId([1; 32]);
+		assert_eq!(node.fail_payment_unknown_to_ldk(&id), Ok(false));
+		assert_eq!(status(&node, 1), None);
+
+		for offer in [false, true] {
+			for direction in [Inbound, Outbound] {
+				for stored in [Pending, Succeeded, Failed] {
+					insert(&node, payment(1, offer, direction, stored));
+					let ends = direction == Outbound && stored == Pending;
+					assert_eq!(node.fail_payment_unknown_to_ldk(&id), Ok(ends));
+					let expected = if ends { Failed } else { stored };
+					assert_eq!(status(&node, 1), Some(expected), "{direction:?} {stored:?}");
+				}
+			}
+		}
+
+		let onchain = PaymentDetails::new(
+			id,
+			PaymentKind::Onchain {
+				txid: bitcoin::Txid::from_raw_hash(bitcoin::hashes::Hash::all_zeros()),
+				status: crate::payment::ConfirmationStatus::Unconfirmed,
+				tx_type: None,
+			},
+			Some(1_000),
+			None,
+			Outbound,
+			Pending,
+		);
+		insert(&node, onchain);
+		assert_eq!(node.fail_payment_unknown_to_ldk(&id), Ok(false));
+		assert_eq!(status(&node, 1), Some(Pending));
+	}
+
+	/// A payment that is stored and not yet with LDK looks like one LDK never had. Ending it then would
+	/// have LDK send a payment recorded as failed.
+	#[test]
+	fn a_payment_being_handed_over_is_not_judged() {
+		let node = test_node();
+		let is_running = RwLock::new(true);
+		let handed_over = AtomicBool::new(false);
+		let stored = Barrier::new(2);
+		std::thread::scope(|scope| {
+			let check = scope.spawn(|| {
+				stored.wait();
+				fail_unknown_to_ldk(
+					&is_running,
+					&node.runtime,
+					&node.payment_store,
+					&node.channel_manager,
+					&PaymentId([1; 32]),
+				)
+				.unwrap();
+				assert!(handed_over.load(Ordering::Acquire), "judged before it was handed over");
+			});
+			let sent = send(&node, &is_running, outbound(1, PaymentStatus::Pending), || {
+				stored.wait();
+				std::thread::sleep(Duration::from_millis(500));
+				assert_eq!(status(&node, 1), Some(PaymentStatus::Pending));
+				handed_over.store(true, Ordering::Release);
+				Ok(())
+			});
+			assert_eq!(sent, Ok(Ok(())));
+			check.join().unwrap();
+		});
 	}
 }
