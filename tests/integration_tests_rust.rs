@@ -11121,6 +11121,139 @@ async fn lsps2_sales_paused_offer_nothing_new_but_open_the_leases_already_sold()
 		.expect("a new lease once resumed");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn lsps2_an_opening_policy_sets_the_offers_and_the_channel_sizes_live() {
+	// Blocknil patch (bitcoin-wallet #721): with a policy, each `get_info` gets the application's
+	// terms at that moment and each channel its size, without a restart. The service's static terms
+	// (1%, a channel 10% over the payment) must not show anywhere.
+	use ldk_node::bitcoin::secp256k1::PublicKey;
+	use ldk_node::liquidity::{LSPS2OpeningPolicy, LSPS2OpeningTerms};
+
+	struct Policy {
+		terms: std::sync::Mutex<Vec<LSPS2OpeningTerms>>,
+		asked: std::sync::Mutex<Vec<PublicKey>>,
+	}
+	impl LSPS2OpeningPolicy for Policy {
+		fn terms(&self, client: &PublicKey) -> Vec<LSPS2OpeningTerms> {
+			self.asked.lock().unwrap().push(*client);
+			self.terms.lock().unwrap().clone()
+		}
+		// The payment plus 30,000 sats, and nothing at all for 1 and 100,000 sats: the service's own
+		// lower bounds have to step in.
+		fn channel_size_sats(&self, amount_msat: u64) -> u64 {
+			if amount_msat <= 100_000_000 {
+				0
+			} else {
+				amount_msat / 1000 + 30_000
+			}
+		}
+	}
+
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let service_store = TestSyncStore::new(random_config().node_config.storage_dir_path.into());
+	let (service_node, client_node, payer_node) =
+		setup_lsps2_nodes(&bitcoind, &electrsd, service_store, 10_000_000, true).await;
+
+	let free = LSPS2OpeningTerms {
+		min_fee_msat: 0,
+		proportional_ppm: 0,
+		min_payment_size_msat: 1_000,
+		max_payment_size_msat: 500_000_000,
+	};
+	let policy = Arc::new(Policy {
+		terms: std::sync::Mutex::new(vec![free]),
+		asked: std::sync::Mutex::new(Vec::new()),
+	});
+	service_node.set_lsps2_opening_policy(Arc::clone(&policy) as Arc<dyn LSPS2OpeningPolicy>);
+
+	let offers = client_node.lsps2_opening_fee_params().unwrap();
+	assert_eq!(offers.len(), 1);
+	assert_eq!((offers[0].min_fee_msat, offers[0].proportional_ppm), (0, 0));
+	assert_eq!(
+		(offers[0].min_payment_size_msat, offers[0].max_payment_size_msat),
+		(1_000, 500_000_000)
+	);
+	assert_eq!(*policy.asked.lock().unwrap(), vec![client_node.node_id()], "asked for this client");
+
+	let description =
+		|text: &str| Bolt11InvoiceDescription::Direct(Description::new(text.to_string()).unwrap());
+	let invoice = |amount_msat: u64, text: &str| {
+		client_node.bolt11_payment().receive_via_jit_channel(
+			amount_msat,
+			&description(text).into(),
+			1024,
+		)
+	};
+	// Both sold free, before the policy changes its mind.
+	let large = invoice(200_000_000, "large").expect("a free lease");
+	let small = invoice(1_000, "small").expect("a free lease of 1 sat");
+	let tight = invoice(100_000_000, "tight").expect("a free lease of 100,000 sats");
+
+	// The next `get_info` gets the new terms; no offer is an empty menu, and so are terms no payment
+	// fits in (bLIP-52: the minimum at or under the maximum).
+	let priced =
+		LSPS2OpeningTerms { min_fee_msat: 522_000, min_payment_size_msat: 1_522_000, ..free };
+	*policy.terms.lock().unwrap() = vec![priced];
+	let offers = client_node.lsps2_opening_fee_params().unwrap();
+	assert_eq!((offers[0].min_fee_msat, offers[0].min_payment_size_msat), (522_000, 1_522_000));
+	// A price by size: two entries, and a payment buys at the cheapest one it fits in.
+	let free_up_to_100 = LSPS2OpeningTerms { max_payment_size_msat: 100_000_000, ..free };
+	let above = LSPS2OpeningTerms { proportional_ppm: 5_000, ..free };
+	*policy.terms.lock().unwrap() = vec![free_up_to_100, above];
+	assert_eq!(client_node.lsps2_opening_fee_params().unwrap().len(), 2);
+	let fee = |amount_msat: u64| {
+		client_node
+			.bolt11_payment()
+			.receive_via_jit_channel_with_fee_limits(amount_msat, &description("size").into(), 1024)
+			.unwrap()
+			.1
+			.max_total_opening_fee_msat
+	};
+	assert_eq!(fee(100_000_000), Some(0), "the largest free payment");
+	assert_eq!(fee(100_001_000), Some(500_005), "0.5% above it");
+	*policy.terms.lock().unwrap() = vec![LSPS2OpeningTerms { max_payment_size_msat: 999, ..free }];
+	assert_eq!(client_node.lsps2_opening_fee_params().unwrap().len(), 0, "no payment fits");
+	policy.terms.lock().unwrap().clear();
+	assert_eq!(client_node.lsps2_opening_fee_params().unwrap().len(), 0, "no offer");
+	assert!(invoice(200_000_000, "new").is_err(), "no new lease without an offer");
+
+	// The leases sold before are honoured at their own terms (§4), in channels of the policy's size:
+	// the whole payment arrives, with nothing kept.
+	// 1 sat gets the smallest channel; 100,000 gets the least one it can be forwarded in, which LDK
+	// itself confirms by forwarding it: the payment, 1% of the channel, the anchors and the fee.
+	let least = (100_000 + 660 + 253 * (1_124 + 2 * 172) / 1_000 + 1) * 100 / 99 + 1;
+	for (jit_invoice, amount_msat, channel_sats) in [
+		(large, 200_000_000, 230_000..=230_000),
+		(small, 1_000, 25_000..=25_000),
+		(tight, 100_000_000, least - 5..=least),
+	] {
+		// The service has one coin: the change of the open before counts from its next sync
+		// (bitcoin-wallet #420).
+		generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+		service_node.sync_wallets().unwrap();
+		let payment_id = payer_node.bolt11_payment().send(&jit_invoice, None).unwrap();
+		expect_channel_pending_event!(service_node, client_node.node_id());
+		expect_channel_ready_event!(service_node, client_node.node_id());
+		expect_event!(service_node, PaymentForwarded);
+		expect_channel_pending_event!(client_node, service_node.node_id());
+		expect_channel_ready_event!(client_node, service_node.node_id());
+		expect_payment_successful_event!(payer_node, payment_id, None);
+		expect_payment_received_event!(client_node, amount_msat);
+		assert!(
+			client_node.list_channels().iter().any(|c| channel_sats.contains(&c.channel_value_sats)),
+			"a channel of {channel_sats:?} sats for {amount_msat} msat: {:?}",
+			client_node.list_channels().iter().map(|c| c.channel_value_sats).collect::<Vec<_>>()
+		);
+	}
+
+	// The operator's pause comes before the policy, which isn't even asked.
+	*policy.terms.lock().unwrap() = vec![free];
+	service_node.set_lsps2_sales_paused(true);
+	policy.asked.lock().unwrap().clear();
+	assert_eq!(client_node.lsps2_opening_fee_params().unwrap().len(), 0, "paused");
+	assert!(policy.asked.lock().unwrap().is_empty(), "paused, the policy isn't asked");
+}
+
 // Only with the `lsps2-test-hooks` feature (its hook is never in a release build):
 // `cargo test --features lsps2-test-hooks --test integration_tests_rust lsps2_a_menu`.
 #[cfg(feature = "lsps2-test-hooks")]

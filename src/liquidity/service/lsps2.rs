@@ -5,6 +5,7 @@
 // http://opensource.org/licenses/MIT>, at your option. You may not use this file except in
 // accordance with one or both of these licenses.
 
+use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::{Arc, RwLock, Weak};
 use std::time::{Duration, Instant};
@@ -12,6 +13,7 @@ use std::time::{Duration, Instant};
 use bitcoin::secp256k1::PublicKey;
 use bitcoin::{FeeRate, Transaction};
 use chrono::Utc;
+use lightning::chain::chaininterface::ConfirmationTarget as LdkConfirmationTarget;
 use lightning::events::{HTLCHandlingFailureType, InboundHTLCLocator};
 use lightning::ln::channelmanager::InterceptId;
 use lightning::ln::onion_utils::LocalHTLCFailureReason;
@@ -66,6 +68,13 @@ where
 	/// Blocknil patch (bitcoin-wallet #347): new sales paused by the operator, for an incident. See
 	/// [`crate::Node::set_lsps2_sales_paused`].
 	pub(crate) sales_paused: std::sync::atomic::AtomicBool,
+	/// Blocknil patch (bitcoin-wallet #721): the application's own terms and channel sizes. See
+	/// [`crate::Node::set_lsps2_opening_policy`].
+	pub(crate) opening_policy: std::sync::Mutex<Option<Arc<dyn LSPS2OpeningPolicy>>>,
+	/// Blocknil patch (bitcoin-wallet #721): the payment parts intercepted for each intercept SCID,
+	/// so a channel is made large enough for all of them (`least_channel_sats`). Those LDK no longer
+	/// holds are dropped as others come. Not saved: a part held since before a restart isn't counted.
+	pub(crate) intercepted_parts: std::sync::Mutex<HashMap<u64, Vec<InterceptId>>>,
 	/// Blocknil test hook (bitcoin-wallet #347): called after a `get_info` is answered with a
 	/// menu, so a test can pause between a client's `get_info` and its `buy`. Only with the
 	/// `lsps2-test-hooks` feature, which no release build has.
@@ -155,6 +164,45 @@ pub struct LSPS2ServiceConfig {
 	pub opening_cost: Option<JitOpeningCost>,
 }
 
+/// The terms of one offer to open a just-in-time channel: the fields of bLIP-52's
+/// `opening_fee_params` that an [`LSPS2OpeningPolicy`] chooses. Blocknil patch (bitcoin-wallet #721).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LSPS2OpeningTerms {
+	/// `min_fee_msat`: the smallest opening fee. 0 with a `proportional_ppm` of 0 is a free channel,
+	/// which bLIP-52 allows: it sets no lower bound, and wants the fee under the payment.
+	pub min_fee_msat: u64,
+	/// `proportional`: the share of the payment, in parts per million.
+	pub proportional_ppm: u32,
+	/// `min_payment_size_msat`: the smallest payment, inclusive.
+	pub min_payment_size_msat: u64,
+	/// `max_payment_size_msat`: the largest payment, inclusive.
+	pub max_payment_size_msat: u64,
+}
+
+/// The application's own rules for the just-in-time channels it sells as an LSPS2 service, asked
+/// live, where [`LSPS2ServiceConfig`] is fixed when the node is built. Set with
+/// [`Node::set_lsps2_opening_policy`]. Blocknil patch (bitcoin-wallet #721).
+///
+/// Both are called on the node's event handling with no LDK lock held, so they may ask the node,
+/// but must not block.
+///
+/// [`Node::set_lsps2_opening_policy`]: crate::Node::set_lsps2_opening_policy
+pub trait LSPS2OpeningPolicy: Send + Sync {
+	/// The menu offered to `client`'s `lsps2.get_info` now; empty when "the client currently cannot use
+	/// JIT Channels with this LSP". It replaces [`LSPS2ServiceConfig`]'s fees and payment limits.
+	/// bLIP-52 wants each entry dearer than the one before (a larger minimum fee, share or both,
+	/// neither smaller), and an LDK Node client takes the cheapest one its payment fits in. An entry
+	/// out of order, or that no payment fits in, is left out. Terms already given out are not asked
+	/// about again: the client's lease is honoured until it lapses (bLIP-52 §4).
+	fn terms(&self, client: &PublicKey) -> Vec<LSPS2OpeningTerms>;
+
+	/// The size, in sats, of the channel to open for a payment that forwards `amount_msat` to the
+	/// client: replaces [`LSPS2ServiceConfig::channel_over_provisioning_ppm`]. Never smaller than
+	/// the service's own smallest channel, nor than what bLIP-52 §5 asks for: "large enough to
+	/// transmit" that amount, "plus any reserve needed on the LSP side" (`least_channel_sats`).
+	fn channel_size_sats(&self, amount_msat: u64) -> u64;
+}
+
 /// What a just-in-time channel costs its LSP on chain, from which its minimum opening fee and
 /// minimum payment follow the fee rate. Blocknil patch: see [`LSPS2ServiceConfig::opening_cost`].
 ///
@@ -220,6 +268,46 @@ fn offered_minimums(
 		None => (static_min_fee_msat, static_min_payment_msat),
 	};
 	(min_payment_msat <= max_payment_msat).then_some((min_fee_msat, min_payment_msat))
+}
+
+/// The entries of an [`LSPS2OpeningPolicy`]'s menu that bLIP-52 allows, in their order. As in
+/// `offered_minimums`, the smallest payment must be at or under the largest. And "each succeeding item
+/// MUST, compared to the previous item", have a larger minimum fee, a larger share, or both, the other
+/// one at least equal. Blocknil patch (bitcoin-wallet #721).
+fn valid_menu(terms: Vec<LSPS2OpeningTerms>) -> Vec<LSPS2OpeningTerms> {
+	let mut menu: Vec<LSPS2OpeningTerms> = Vec::with_capacity(terms.len());
+	for next in terms {
+		let dearer = menu.last().map_or(true, |last| {
+			next.min_fee_msat >= last.min_fee_msat
+				&& next.proportional_ppm >= last.proportional_ppm
+				&& (next.min_fee_msat, next.proportional_ppm)
+					!= (last.min_fee_msat, last.proportional_ppm)
+		});
+		if dearer && next.min_payment_size_msat <= next.max_payment_size_msat {
+			menu.push(next);
+		}
+	}
+	menu
+}
+
+/// The smallest channel, in sats, that can forward `amount_msat` to the client in `parts` payment
+/// parts, for bLIP-52 §5. As the channel's funder we also keep in it:
+/// - our reserve, which an LDK client sets to 1% of the channel and at least 1,000 sats;
+/// - both anchors, 330 sats each;
+/// - the commitment transaction's fee at `feerate`: 1,124 WU, and 172 WU for each part, and for one
+///   more payment, which LDK keeps room for.
+///
+/// `parts` 0 (none known, after a restart) counts as one. Blocknil patch (bitcoin-wallet #721).
+fn least_channel_sats(amount_msat: u64, parts: u64, feerate: FeeRate) -> u64 {
+	let commitment_weight =
+		parts.max(1).saturating_add(1).saturating_mul(172).saturating_add(1_124);
+	let commitment_fee_sats =
+		feerate.to_sat_per_kwu().saturating_mul(commitment_weight).div_ceil(1_000);
+	let before_reserve =
+		amount_msat.div_ceil(1_000).saturating_add(2 * 330).saturating_add(commitment_fee_sats);
+	// `channel - 1% of channel >= before_reserve`, and `channel - 1,000 >= before_reserve`.
+	let with_share = before_reserve.saturating_mul(100).div_ceil(99);
+	with_share.max(before_reserve.saturating_add(1_000))
 }
 
 /// Upstream's lifetime of the opening fee parameters we offer: 48 hours. Long enough for an LDK
@@ -346,6 +434,7 @@ where
 		payment_hash: PaymentHash, inbound_amount_msat: u64,
 	) {
 		if let Some(lsps2_service_handler) = self.liquidity_manager.lsps2_service_handler() {
+			self.note_part(intercept_scid, intercept_id);
 			if let Err(e) = lsps2_service_handler
 				.htlc_intercepted(
 					intercept_scid,
@@ -626,6 +715,36 @@ where
 		self.sales_paused.load(std::sync::atomic::Ordering::SeqCst)
 	}
 
+	/// Blocknil patch (bitcoin-wallet #721): the application's terms and channel sizes from now on.
+	pub(crate) fn set_opening_policy(&self, policy: Arc<dyn LSPS2OpeningPolicy>) {
+		*self.opening_policy.lock().expect("lock") = Some(policy);
+	}
+
+	/// Notes a payment part intercepted for `intercept_scid`, and forgets those LDK no longer holds.
+	fn note_part(&self, intercept_scid: u64, intercept_id: InterceptId) {
+		let mut parts = self.intercepted_parts.lock().expect("lock");
+		parts.retain(|_, ids| {
+			ids.retain(|id| self.channel_manager.is_intercepted_htlc_pending(*id));
+			!ids.is_empty()
+		});
+		let ids = parts.entry(intercept_scid).or_default();
+		if !ids.contains(&intercept_id) {
+			ids.push(intercept_id);
+		}
+	}
+
+	/// How many payment parts LDK holds for `intercept_scid` (see `intercepted_parts`).
+	fn held_parts(&self, intercept_scid: u64) -> u64 {
+		self.intercepted_parts.lock().expect("lock").get(&intercept_scid).map_or(0, |ids| {
+			ids.iter().filter(|id| self.channel_manager.is_intercepted_htlc_pending(**id)).count()
+		}) as u64
+	}
+
+	/// The policy, cloned out of its lock, so a policy that is being asked can be replaced.
+	fn opening_policy(&self) -> Option<Arc<dyn LSPS2OpeningPolicy>> {
+		self.opening_policy.lock().expect("lock").clone()
+	}
+
 	/// Blocknil patch: how many HTLCs `fail_stuck_channel_opens_at_first_start` failed back.
 	pub(crate) fn stuck_channel_opens_failed(&self) -> usize {
 		self.stuck_channel_opens_failed.lock().expect("lock").unwrap_or(0)
@@ -699,39 +818,61 @@ where
 						Duration::from_secs(service_config.opening_fee_params_lifetime_secs);
 					let valid_until = LSPSDateTime(Utc::now() + lifetime);
 					// Blocknil patch: with an opening cost, the minimums follow today's fee rate.
-					let fee_rate = service_config.opening_cost.map(|_| {
-						self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding)
-					});
-					// An empty menu when no payment could pay for the open (see `offered_minimums`).
-					let opening_fee_params_menu = match offered_minimums(
-						service_config.opening_cost,
-						service_config.min_channel_opening_fee_msat,
-						service_config.min_payment_size_msat,
-						service_config.max_payment_size_msat,
-						fee_rate.unwrap_or(FeeRate::ZERO),
-					) {
-						Some((min_fee_msat, min_payment_size_msat)) => {
-							vec![LSPS2RawOpeningFeeParams {
-								min_fee_msat,
-								proportional: service_config.channel_opening_fee_ppm,
-								valid_until,
-								min_lifetime: service_config.min_channel_lifetime,
-								max_client_to_self_delay: service_config.max_client_to_self_delay,
-								min_payment_size_msat,
-								max_payment_size_msat: service_config.max_payment_size_msat,
-							}]
+					let fee_rate =
+						self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding);
+					// Blocknil patch (bitcoin-wallet #721): the application's terms, when it has a policy.
+					let menu = match self.opening_policy() {
+						Some(policy) => {
+							let terms = policy.terms(&counterparty_node_id);
+							let given = terms.len();
+							let menu = valid_menu(terms);
+							if menu.len() < given {
+								log_error!(
+									self.logger,
+									"Left out {} of the opening policy's {} JIT offers: no payment fits in them, or they are out of bLIP-52's order",
+									given - menu.len(),
+									given,
+								);
+							}
+							menu
 						},
-						None => {
-							log_warn!(
-								self.logger,
-								"Offering no JIT channel to {}: at {} sat/kWU the minimum payment would be over the maximum of {} msat",
-								counterparty_node_id,
-								fee_rate.map_or(0, |rate| rate.to_sat_per_kwu()),
-								service_config.max_payment_size_msat,
-							);
-							Vec::new()
-						},
+						// An empty menu when no payment could pay for the open (see `offered_minimums`).
+						None => offered_minimums(
+							service_config.opening_cost,
+							service_config.min_channel_opening_fee_msat,
+							service_config.min_payment_size_msat,
+							service_config.max_payment_size_msat,
+							fee_rate,
+						)
+						.map(|(min_fee_msat, min_payment_size_msat)| LSPS2OpeningTerms {
+							min_fee_msat,
+							proportional_ppm: service_config.channel_opening_fee_ppm,
+							min_payment_size_msat,
+							max_payment_size_msat: service_config.max_payment_size_msat,
+						})
+						.into_iter()
+						.collect(),
 					};
+					if menu.is_empty() {
+						log_warn!(
+							self.logger,
+							"Offering no JIT channel to {}: no payment could open one now, at {} sat/kWU",
+							counterparty_node_id,
+							fee_rate.to_sat_per_kwu(),
+						);
+					}
+					let opening_fee_params_menu = menu
+						.into_iter()
+						.map(|terms| LSPS2RawOpeningFeeParams {
+							min_fee_msat: terms.min_fee_msat,
+							proportional: terms.proportional_ppm,
+							valid_until,
+							min_lifetime: service_config.min_channel_lifetime,
+							max_client_to_self_delay: service_config.max_client_to_self_delay,
+							min_payment_size_msat: terms.min_payment_size_msat,
+							max_payment_size_msat: terms.max_payment_size_msat,
+						})
+						.collect();
 
 					if let Err(e) = lsps2_service_handler.opening_fee_params_generated(
 						&counterparty_node_id,
@@ -909,13 +1050,28 @@ where
 				let init_features = peer.init_features;
 
 				// Fail if we have insufficient onchain funds available.
-				let over_provisioning_msat = amt_to_forward_msat
-					.saturating_mul(service_config.channel_over_provisioning_ppm as u64)
-					/ 1_000_000;
-				// Blocknil patch: never smaller than `MIN_JIT_CHANNEL_SATS`.
-				let channel_amount_sats =
-					(amt_to_forward_msat.saturating_add(over_provisioning_msat) / 1000)
-						.max(MIN_JIT_CHANNEL_SATS);
+				// Blocknil patch: the application's size when it has a policy (bitcoin-wallet #721), never
+				// smaller than `MIN_JIT_CHANNEL_SATS`.
+				let channel_amount_sats = match self.opening_policy() {
+					Some(policy) => {
+						// LDK opens at this estimate, and forwards the payment as soon as it can.
+						let commitment_feerate = self.fee_estimator.estimate_fee_rate(
+							ConfirmationTarget::Lightning(LdkConfirmationTarget::AnchorChannelFee),
+						);
+						policy.channel_size_sats(amt_to_forward_msat).max(least_channel_sats(
+							amt_to_forward_msat,
+							self.held_parts(intercept_scid),
+							commitment_feerate,
+						))
+					},
+					None => {
+						let over_provisioning_msat = amt_to_forward_msat
+							.saturating_mul(service_config.channel_over_provisioning_ppm as u64)
+							/ 1_000_000;
+						amt_to_forward_msat.saturating_add(over_provisioning_msat) / 1000
+					},
+				}
+				.max(MIN_JIT_CHANNEL_SATS);
 				let cur_anchor_reserve_sats =
 					total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
 				let spendable_amount_sats =
@@ -1186,5 +1342,64 @@ mod opening_cost_tests {
 		};
 		assert_eq!(huge.min_fee_msat(FeeRate::from_sat_per_kwu(u64::MAX)), u64::MAX);
 		assert_eq!(huge.min_payment_size_msat(FeeRate::from_sat_per_kwu(u64::MAX)), u64::MAX);
+	}
+}
+
+#[cfg(test)]
+mod opening_policy_tests {
+	use bitcoin::FeeRate;
+
+	use super::{least_channel_sats, valid_menu, LSPS2OpeningTerms};
+
+	fn terms(min_fee_msat: u64, proportional_ppm: u32) -> LSPS2OpeningTerms {
+		LSPS2OpeningTerms {
+			min_fee_msat,
+			proportional_ppm,
+			min_payment_size_msat: 1_000,
+			max_payment_size_msat: 100_000_000,
+		}
+	}
+
+	#[test]
+	fn a_menu_keeps_blip_52s_order_and_only_entries_a_payment_fits_in() {
+		let free = terms(0, 0);
+		// Each way an entry may follow another.
+		for next in [terms(1, 0), terms(0, 1), terms(1, 1)] {
+			assert_eq!(valid_menu(vec![free, next]), vec![free, next], "{next:?}");
+		}
+		// The same again, or cheaper in either way: left out, and the rest is kept.
+		let base = terms(5, 5);
+		for wrong in [base, terms(4, 6), terms(6, 4), free] {
+			let last = terms(7, 7);
+			assert_eq!(valid_menu(vec![base, wrong, last]), vec![base, last], "{wrong:?}");
+		}
+		let edge = LSPS2OpeningTerms { min_payment_size_msat: 100_000_000, ..free };
+		assert_eq!(valid_menu(vec![edge]), vec![edge], "one payment size fits");
+		let empty = LSPS2OpeningTerms { min_payment_size_msat: 100_000_001, ..free };
+		assert!(valid_menu(vec![empty]).is_empty());
+		assert_eq!(valid_menu(vec![empty, free]), vec![free], "a dropped entry orders nothing");
+	}
+
+	#[test]
+	fn the_least_channel_covers_the_payment_our_reserve_the_anchors_and_every_part() {
+		for sat_per_kwu in [253, 2_500, 12_500] {
+			let feerate = FeeRate::from_sat_per_kwu(sat_per_kwu);
+			for parts in [0, 1, 2, 10, 50] {
+				for amount_msat in [1, 1_000, 1_001, 24_000_000, 200_000_000, 5_000_000_000] {
+					let fits = |channel: u64| {
+						let fee = sat_per_kwu * (1_124 + 172 * (u64::max(parts, 1) + 1)) / 1_000;
+						channel.saturating_sub(u64::max(channel / 100, 1_000) + 660 + fee) * 1_000
+							>= amount_msat
+					};
+					let least = least_channel_sats(amount_msat, parts, feerate);
+					let what = format!("{amount_msat} msat, {parts} parts, {sat_per_kwu} sat/kWU");
+					assert!(fits(least), "{what}: {least}");
+					// Rounding may cost a few sats, never more.
+					assert!(!fits(least - 5), "{what}: {least} is more than it needs");
+				}
+			}
+		}
+		let huge = least_channel_sats(u64::MAX, u64::MAX, FeeRate::MAX);
+		assert!(huge > u64::MAX / 1_000, "saturates rather than wrapping: {huge}");
 	}
 }
