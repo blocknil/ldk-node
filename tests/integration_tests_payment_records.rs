@@ -540,6 +540,42 @@ async fn a_payment_under_way_is_never_ended_as_unknown_to_ldk() {
 	node_b.stop().unwrap();
 }
 
+/// LDK keeps a payment that succeeded until its event was handled, which ends our record. If the node stops in
+/// between, the record is still pending and the payment is LDK's: it is left alone, and the event ends it after
+/// the next start.
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 2,
+	crate = "crate::common::no_wait_runtime"
+)]
+async fn a_payment_that_succeeded_is_not_ended_before_its_event_is_handled() {
+	setup_payer_and_payee!(bitcoind, electrsd, chain_source, config_a, store, node_a, node_b);
+	let invoice = node_b.bolt11_payment().receive(1_000_000, &description().into(), 3600).unwrap();
+	// The record is written, and its end can't be: the event stays unhandled.
+	store.fail_payments_after(Some(1));
+	let id = node_a.bolt11_payment().send(&invoice, None).unwrap();
+	wait_until("the payment arrived", || times_paid(&node_b, 1_000_000) == 1).await;
+	wait_until("node A has the payee's proof", || {
+		node_a.list_channels().iter().all(|c| c.pending_outbound_htlcs.is_empty())
+	})
+	.await;
+	assert_eq!(status(&node_a, &id), Some(PaymentStatus::Pending));
+	let _ = node_a.stop();
+	drop(node_a);
+
+	let node_a = build_node(&chain_source, &config_a, store.restarted());
+	assert_eq!(status(&node_a, &id), Some(PaymentStatus::Pending));
+	assert_eq!(node_a.fail_payment_unknown_to_ldk(&id), Ok(false));
+	node_a.start().unwrap();
+	wait_until("the payment's end", || status(&node_a, &id) != Some(PaymentStatus::Pending)).await;
+	assert_eq!(status(&node_a, &id), Some(PaymentStatus::Succeeded));
+	assert_eq!(node_a.bolt11_payment().send(&invoice, None), Err(NodeError::DuplicatePayment));
+	assert_eq!(times_paid(&node_b, 1_000_000), 1);
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
 /// `stop` doesn't wait for a send whose record isn't written yet. LDK, which has lost its peers by then,
 /// refuses that payment, and it can be paid after the next start.
 #[tokio::test(
