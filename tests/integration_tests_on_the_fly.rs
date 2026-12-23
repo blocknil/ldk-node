@@ -3509,6 +3509,61 @@ async fn a_130_sale_is_signed_owing_nothing_from_the_parts_and_delivered() {
 	s.stop();
 }
 
+/// bitcoin-wallet#724: the cost an application is told before is what the purchase then costs, fee
+/// and on-chain share: as the policy is shown it, and as it leaves the balance. Asked at amounts
+/// that need the requested sats alone, and more than those (a channel without room, and the reserve on
+/// what is added). Nothing is told without a provider, or for more than it sells at once; and asking
+/// asks nothing of the provider.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_cost_told_before_is_what_the_purchase_costs() {
+	let logs = Arc::new(CollectingLogWriter::new());
+	let (s, sold, asked) = wallet_and_seller(true, logs).await;
+	assert_eq!(s.payer.on_the_fly_cost(150_000_000), None, "no provider");
+	let most_msat = sale_rate().max_funding_amount_sat as u64 * 1_000;
+	assert_eq!(s.customer.on_the_fly_cost(most_msat + 1), None, "over what it sells");
+
+	let mut told_before = Vec::new();
+	for (n, amount_msat) in [150_000_000, 210_000_000].into_iter().enumerate() {
+		let told = s.customer.on_the_fly_cost(amount_msat).expect("a cost");
+		assert_eq!((asked.lock().unwrap().len(), sold.lock().unwrap().len()), (n, n), "only told");
+		assert!(told.fee_msat > 0 && told.onchain_share_sat > 0, "{told:?}");
+		let balance_before = customer_balance_sat(&s);
+		let payment_hash = s.pay(amount_msat);
+		until("the purchase signed", || {
+			s.provider.blip36_test_purchases().iter().any(|p| p.3 == "Signed")
+		})
+		.await;
+		let (_, txid, _, _) =
+			s.provider.blip36_test_purchases().into_iter().find(|p| p.3 == "Signed").unwrap();
+		common::wait_for_tx(&s.electrsd.client, txid).await;
+		lock_purchase(&s, &s.provider, txid).await;
+		wait_for(
+			&s.payer,
+			"the payment to succeed",
+			|e| matches!(e, Event::PaymentSuccessful { payment_hash: h, .. } if *h == payment_hash),
+		)
+		.await;
+		until("the wallet's record paid", || {
+			let paid = ldk_node::OnTheFlyFeeState::Paid;
+			fee_records(&s, payment_hash).iter().any(|r| r.state == paid)
+		})
+		.await;
+		let shown = asked.lock().unwrap()[n].clone();
+		let costs = (told.fee_msat, told.onchain_share_sat);
+		assert_eq!(costs, (shown.fee_msat, shown.onchain_share_sat));
+		let record = fee_records(&s, payment_hash).remove(0);
+		assert_eq!(
+			(told.fee_msat, Some(told.onchain_share_sat)),
+			(record.fee_msat, record.onchain_share_sat)
+		);
+		onchain_share_reconciles(&s, &record, balance_before);
+		until("the purchase delivered", || purchase_state(&s.provider, txid) == "Delivered").await;
+		told_before.push(told);
+	}
+	assert!(told_before[0].fee_msat < told_before[1].fee_msat, "{told_before:?}");
+	s.stop();
+}
+
 /// The customer's balance in its channel with the provider, in sats, as its monitor counts it
 /// (the provider opened the channel, so it pays the commitment fee: none of it is here).
 fn customer_balance_sat(s: &Setup) -> u64 {

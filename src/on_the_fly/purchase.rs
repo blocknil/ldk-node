@@ -177,6 +177,18 @@ pub(crate) fn invoice_lasts(expiry_secs: Option<u64>, now_secs: u64) -> bool {
 	expiry_secs.map_or(true, |expiry| expiry >= now_secs.saturating_add(MIN_INVOICE_TIME_LEFT_SECS))
 }
 
+/// What receiving a payment would cost if our channel had no room for it, so that room had to be
+/// bought (bLIP-36): see [`crate::Node::on_the_fly_cost`]. Blocknil patch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OnTheFlyCost {
+	/// The provider's liquidity fee, in msat ([`OnTheFlyFundingRequest::fee_msat`]).
+	pub fee_msat: u64,
+	/// Our share of the splice's on-chain fee, in sats
+	/// ([`OnTheFlyFundingRequest::onchain_share_sat`]). Like the fee it is paid from our balance or
+	/// the payment, never on top by the payer.
+	pub onchain_share_sat: u64,
+}
+
 /// Why the signing step won't sign a purchase for its fee (see [`purchase_fee`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FeeNo {
