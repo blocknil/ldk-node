@@ -35,7 +35,7 @@ use crate::error::Error;
 use crate::ffi::{maybe_deref, maybe_try_convert_enum, maybe_wrap};
 use crate::liquidity::LiquiditySource;
 use crate::logger::{log_error, log_info, LdkLogger, Logger};
-use crate::payment::outbound::{send_recorded, Refused};
+use crate::payment::outbound::{send_recorded, HandOverLock, Refused};
 use crate::payment::store::{
 	LSPS2Parameters, PaymentDetails, PaymentDetailsUpdate, PaymentDirection, PaymentKind,
 	PaymentStatus,
@@ -74,6 +74,7 @@ pub struct Bolt11Payment {
 	peer_store: Arc<PeerStore<Arc<Logger>>>,
 	config: Arc<Config>,
 	is_running: Arc<RwLock<bool>>,
+	hand_over_lock: Arc<HandOverLock>,
 	logger: Arc<Logger>,
 	/// Blocknil patch: signs invoices with a route hint of our own (`receive_via_hold_scid`).
 	keys_manager: Arc<KeysManager>,
@@ -85,7 +86,8 @@ impl Bolt11Payment {
 		connection_manager: Arc<ConnectionManager<Arc<Logger>>>,
 		liquidity_source: Arc<LiquiditySource<Arc<Logger>>>, payment_store: Arc<PaymentStore>,
 		peer_store: Arc<PeerStore<Arc<Logger>>>, config: Arc<Config>,
-		is_running: Arc<RwLock<bool>>, logger: Arc<Logger>, keys_manager: Arc<KeysManager>,
+		is_running: Arc<RwLock<bool>>, hand_over_lock: Arc<HandOverLock>, logger: Arc<Logger>,
+		keys_manager: Arc<KeysManager>,
 	) -> Self {
 		Self {
 			runtime,
@@ -96,6 +98,7 @@ impl Bolt11Payment {
 			peer_store,
 			config,
 			is_running,
+			hand_over_lock,
 			logger,
 			keys_manager,
 		}
@@ -314,7 +317,7 @@ impl Bolt11Payment {
 
 		// Blocknil patch: the payment is stored before LDK is asked to send it.
 		let sent = send_recorded(
-			&self.is_running,
+			&self.hand_over_lock,
 			&self.runtime,
 			&self.payment_store,
 			&self.channel_manager,

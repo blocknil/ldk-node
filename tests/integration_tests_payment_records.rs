@@ -45,6 +45,8 @@ struct StoreState {
 	died_at: Option<(String, String)>,
 	/// The process is gone: what still waits for a write is let go, with nothing written.
 	released: bool,
+	/// Writes of payments wait while this is set, and are then made.
+	payments_held: bool,
 	/// Lets this many more writes of a payment through, and fails the ones after it.
 	payments_fail_after: Option<usize>,
 }
@@ -94,6 +96,10 @@ impl TestStore {
 
 	fn fail_payments_after(&self, writes: Option<usize>) {
 		self.state.lock().unwrap().payments_fail_after = writes;
+	}
+
+	fn hold_payments(&self, hold: bool) {
+		self.state.lock().unwrap().payments_held = hold;
 	}
 
 	fn fate(&self, primary_namespace: &str, key: &str) -> Fate {
@@ -150,16 +156,30 @@ impl KVStore for TestStore {
 	fn write(
 		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, buf: Vec<u8>,
 	) -> impl Future<Output = Result<(), io::Error>> + 'static + Send {
+		let held = primary_namespace == PAYMENTS && self.state.lock().unwrap().payments_held;
+		let held_write = held.then(|| {
+			let (store, state) = (Arc::clone(&self.inner), Arc::clone(&self.state));
+			let (primary, secondary) =
+				(primary_namespace.to_owned(), secondary_namespace.to_owned());
+			let (key, buf) = (key.to_owned(), buf.clone());
+			async move {
+				while state.lock().unwrap().payments_held {
+					tokio::time::sleep(Duration::from_millis(10)).await;
+				}
+				KVStore::write(&*store, &primary, &secondary, &key, buf).await
+			}
+		});
 		// The inner store writes as soon as it is asked, not when its future is polled.
-		let fate = self.fate(primary_namespace, key);
+		let fate = if held { Fate::Fails } else { self.fate(primary_namespace, key) };
 		let write = matches!(fate, Fate::Written).then(|| {
 			KVStore::write(&*self.inner, primary_namespace, secondary_namespace, key, buf)
 		});
 		let not_made = self.not_made(fate, primary_namespace);
 		async move {
-			match write {
-				Some(write) => write.await,
-				None => not_made.await,
+			match (held_write, write) {
+				(Some(held_write), _) => held_write.await,
+				(None, Some(write)) => write.await,
+				(None, None) => not_made.await,
 			}
 		}
 	}
@@ -217,7 +237,10 @@ macro_rules! setup_payer_and_payee {
 		let $store = TestStore::new();
 		let $node_a = Arc::new(build_node(&$chain_source, &$config_a, $store.clone()));
 		$node_a.start().unwrap();
-		let $node_b = setup_node(&$chain_source, random_config());
+		// A payment for a hash only the test knows the preimage of is handed to it, not refused.
+		let mut config_b = random_config();
+		config_b.node_config.manually_handle_unknown_bolt11_payments = true;
+		let $node_b = setup_node(&$chain_source, config_b);
 		let address = $node_a.onchain_payment().new_address().unwrap();
 		premine_and_distribute_funds(
 			&$bitcoind.client,
@@ -512,6 +535,49 @@ async fn a_payment_under_way_is_never_ended_as_unknown_to_ldk() {
 	wait_until("the payment's end", || status(&node_a, &id) != Some(PaymentStatus::Pending)).await;
 	assert_eq!(status(&node_a, &id), Some(PaymentStatus::Succeeded));
 	assert_eq!(node_a.fail_payment_unknown_to_ldk(&id), Ok(false));
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+/// `stop` doesn't wait for a send whose record isn't written yet. LDK, which has lost its peers by then,
+/// refuses that payment, and it can be paid after the next start.
+#[tokio::test(
+	flavor = "multi_thread",
+	worker_threads = 1,
+	crate = "crate::common::no_wait_runtime"
+)]
+async fn a_send_that_waits_for_its_record_does_not_hold_up_stop() {
+	setup_payer_and_payee!(bitcoind, electrsd, chain_source, config_a, store, node_a, node_b);
+	let invoice = node_b.bolt11_payment().receive(1_000_000, &description().into(), 3600).unwrap();
+	let id = PaymentId(invoice.payment_hash().0);
+
+	store.hold_payments(true);
+	let sending = {
+		let (node_a, invoice) = (Arc::clone(&node_a), invoice.clone());
+		std::thread::spawn(move || node_a.bolt11_payment().send(&invoice, None))
+	};
+	// Long enough for the send to reach its record.
+	tokio::time::sleep(Duration::from_millis(500)).await;
+	let stopping = std::time::Instant::now();
+	node_a.stop().unwrap();
+	assert!(stopping.elapsed() < Duration::from_secs(10), "stop took {:?}", stopping.elapsed());
+	assert!(!sending.is_finished(), "the send never waited for its record");
+	store.hold_payments(false);
+	let sent = tokio::task::spawn_blocking(move || sending.join().unwrap()).await.unwrap();
+	assert_eq!(sent, Err(NodeError::PaymentSendingFailed));
+	assert_eq!(status(&node_a, &id), Some(PaymentStatus::Failed));
+	drop(node_a);
+
+	let node_a = build_node(&chain_source, &config_a, store.restarted());
+	node_a.start().unwrap();
+	let address_b = node_b.listening_addresses().unwrap().first().unwrap().clone();
+	let _ = node_a.connect(node_b.node_id(), address_b, false);
+	wait_for_channel_ready_to_send(&node_a, &node_b, 1_000_000).await;
+	assert_eq!(node_a.bolt11_payment().send(&invoice, None), Ok(id));
+	wait_until("the payment's end", || status(&node_a, &id) != Some(PaymentStatus::Pending)).await;
+	assert_eq!(status(&node_a, &id), Some(PaymentStatus::Succeeded));
+	assert_eq!(times_paid(&node_b, 1_000_000), 1);
 
 	node_a.stop().unwrap();
 	node_b.stop().unwrap();

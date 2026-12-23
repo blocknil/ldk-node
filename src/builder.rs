@@ -3100,6 +3100,7 @@ fn build_with_store_internal(
 		forwarded_payment_aggregation_retention_secs,
 		lnurl_auth,
 		is_running,
+		hand_over_lock: Default::default(),
 		cpfp_budgets: Arc::new(crate::coop_close::CpfpBudgets::default()),
 		node_metrics,
 		om_mailbox,

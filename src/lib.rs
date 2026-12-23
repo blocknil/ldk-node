@@ -332,6 +332,8 @@ pub struct Node {
 	forwarded_payment_aggregation_retention_secs: u64,
 	lnurl_auth: Arc<LnurlAuth>,
 	is_running: Arc<RwLock<bool>>,
+	/// Blocknil patch (ldk-node #969): see [`payment::outbound::HandOverLock`].
+	hand_over_lock: Arc<payment::outbound::HandOverLock>,
 	/// Blocknil patch (bitcoin-wallet #526): F2's wallet budgets, by claim (see `coop_close`).
 	cpfp_budgets: Arc<coop_close::CpfpBudgets>,
 	node_metrics: Arc<PersistedNodeMetrics>,
@@ -1552,6 +1554,7 @@ impl Node {
 			Arc::clone(&self.peer_store),
 			Arc::clone(&self.config),
 			Arc::clone(&self.is_running),
+			Arc::clone(&self.hand_over_lock),
 			Arc::clone(&self.logger),
 			Arc::clone(&self.keys_manager),
 		)
@@ -1571,6 +1574,7 @@ impl Node {
 			Arc::clone(&self.peer_store),
 			Arc::clone(&self.config),
 			Arc::clone(&self.is_running),
+			Arc::clone(&self.hand_over_lock),
 			Arc::clone(&self.logger),
 			Arc::clone(&self.keys_manager),
 		))
@@ -1590,6 +1594,7 @@ impl Node {
 			Arc::clone(&self.payment_store),
 			Arc::clone(&self.config),
 			Arc::clone(&self.is_running),
+			Arc::clone(&self.hand_over_lock),
 			Arc::clone(&self.logger),
 			self.async_payments_role,
 		)
@@ -1609,6 +1614,7 @@ impl Node {
 			Arc::clone(&self.payment_store),
 			Arc::clone(&self.config),
 			Arc::clone(&self.is_running),
+			Arc::clone(&self.hand_over_lock),
 			Arc::clone(&self.logger),
 			self.async_payments_role,
 		))
@@ -3778,7 +3784,7 @@ impl Node {
 	/// by itself. It may be called before [`Node::start`].
 	pub fn fail_payment_unknown_to_ldk(&self, payment_id: &PaymentId) -> Result<bool, Error> {
 		let ended = payment::outbound::fail_unknown_to_ldk(
-			&self.is_running,
+			&self.hand_over_lock,
 			&self.runtime,
 			&self.payment_store,
 			&self.channel_manager,

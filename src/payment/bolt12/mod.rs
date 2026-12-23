@@ -39,7 +39,7 @@ use crate::ffi::{maybe_deref, maybe_wrap};
 use crate::liquidity::client::lsps2::state::LeaseCacheTargetId;
 use crate::liquidity::LiquiditySource;
 use crate::logger::{log_error, log_info, LdkLogger, Logger};
-use crate::payment::outbound::{send_recorded, Refused};
+use crate::payment::outbound::{send_recorded, HandOverLock, Refused};
 use crate::payment::store::{PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus};
 use crate::runtime::Runtime;
 use crate::types::{ChannelManager, KeysManager, PaymentStore};
@@ -110,6 +110,7 @@ pub struct Bolt12Payment {
 	payment_store: Arc<PaymentStore>,
 	config: Arc<Config>,
 	is_running: Arc<RwLock<bool>>,
+	hand_over_lock: Arc<HandOverLock>,
 	logger: Arc<Logger>,
 	async_payments_role: Option<AsyncPaymentsRole>,
 }
@@ -120,7 +121,8 @@ impl Bolt12Payment {
 		liquidity_source: Arc<LiquiditySource<Arc<Logger>>>,
 		connection_manager: Arc<ConnectionManager<Arc<Logger>>>, keys_manager: Arc<KeysManager>,
 		payment_store: Arc<PaymentStore>, config: Arc<Config>, is_running: Arc<RwLock<bool>>,
-		logger: Arc<Logger>, async_payments_role: Option<AsyncPaymentsRole>,
+		hand_over_lock: Arc<HandOverLock>, logger: Arc<Logger>,
+		async_payments_role: Option<AsyncPaymentsRole>,
 	) -> Self {
 		Self {
 			runtime,
@@ -131,6 +133,7 @@ impl Bolt12Payment {
 			payment_store,
 			config,
 			is_running,
+			hand_over_lock,
 			logger,
 			async_payments_role,
 		}
@@ -223,7 +226,7 @@ impl Bolt12Payment {
 
 		// Blocknil patch: the payment is stored before LDK is asked to send it.
 		let sent = send_recorded(
-			&self.is_running,
+			&self.hand_over_lock,
 			&self.runtime,
 			&self.payment_store,
 			&self.channel_manager,

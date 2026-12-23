@@ -8,8 +8,6 @@
 //! Keeps our record of an outbound Lightning payment ahead of LDK's: it is stored before LDK is asked
 //! to send (ldk-node #1075, #1083), so no payment is ever under way without a record.
 
-use std::sync::RwLock;
-
 use lightning::ln::channelmanager::{PaymentId, RecentPaymentDetails};
 
 use crate::data_store::UpdatableObject;
@@ -20,6 +18,14 @@ use crate::payment::store::{
 };
 use crate::runtime::Runtime;
 use crate::types::{ChannelManager, PaymentStore};
+
+/// Held for reading from before a payment is stored until LDK has it, and for writing by
+/// [`fail_unknown_to_ldk`], which so never sees a payment that is stored but not handed over yet.
+///
+/// It is its own lock, and not `is_running`, so that [`crate::Node::stop`] never waits for a send. Nothing
+/// that runs under it takes it again. It is waited for in [`Runtime::block_on`], so a wait doesn't keep a
+/// runtime worker from the tasks the other side may need.
+pub(crate) type HandOverLock = tokio::sync::RwLock<()>;
 
 /// What LDK's refusal of a payment means for its record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,20 +48,16 @@ pub(crate) enum Refused {
 /// record. If the record can't be changed accordingly, the refusal is still what the caller gets, and the
 /// record stays pending.
 ///
-/// `is_running` is held until LDK has the payment: [`fail_unknown_to_ldk`] takes it too, so it never sees
-/// a payment that is stored but not handed over yet.
+/// `hand_over_lock` is held until LDK has the payment, see [`HandOverLock`].
 pub(crate) fn send_recorded<E>(
-	is_running: &RwLock<bool>, runtime: &Runtime, payment_store: &PaymentStore,
+	hand_over_lock: &HandOverLock, runtime: &Runtime, payment_store: &PaymentStore,
 	channel_manager: &ChannelManager, logger: &Logger, payment: PaymentDetails,
 	refused: impl FnOnce(&E) -> Refused, hand_over: impl FnOnce() -> Result<(), E>,
 ) -> Result<Result<(), E>, Error> {
 	debug_assert_eq!(payment.status, PaymentStatus::Pending);
 	let payment_id = payment.id;
 
-	let is_running = is_running.read().expect("lock");
-	if !*is_running {
-		return Err(Error::NotRunning);
-	}
+	let _handing_over = runtime.block_on(hand_over_lock.read());
 
 	let mut previous = None;
 	let recorded =
@@ -102,11 +104,10 @@ pub(crate) fn send_recorded<E>(
 /// `ChannelMonitor` has and its `ChannelManager` lacks when it reads them, and LDK keeps a payment that
 /// succeeded until its event was handled, which ends our record.
 pub(crate) fn fail_unknown_to_ldk(
-	is_running: &RwLock<bool>, runtime: &Runtime, payment_store: &PaymentStore,
+	hand_over_lock: &HandOverLock, runtime: &Runtime, payment_store: &PaymentStore,
 	channel_manager: &ChannelManager, payment_id: &PaymentId,
 ) -> Result<bool, Error> {
-	// No send is between its record and LDK, see `send_recorded`.
-	let _no_sends = is_running.write().expect("lock");
+	let _no_sends = runtime.block_on(hand_over_lock.write());
 	let is_ours = runtime.block_on(payment_store.get(payment_id))?.is_some_and(|payment| {
 		payment.direction == PaymentDirection::Outbound && payment.kind.is_lightning_payment()
 	});
@@ -219,11 +220,11 @@ mod tests {
 	}
 
 	fn send(
-		node: &Node, is_running: &RwLock<bool>, payment: PaymentDetails,
+		node: &Node, hand_over_lock: &HandOverLock, payment: PaymentDetails,
 		hand_over: impl FnOnce() -> Result<(), Refused>,
 	) -> Result<Result<(), Refused>, Error> {
 		send_recorded(
-			is_running,
+			hand_over_lock,
 			&node.runtime,
 			&node.payment_store,
 			&node.channel_manager,
@@ -245,10 +246,11 @@ mod tests {
 	#[test]
 	fn a_payment_is_stored_as_pending_before_it_is_handed_over() {
 		let node = test_node();
-		let sent = send(&node, &RwLock::new(true), outbound(1, PaymentStatus::Pending), || {
-			assert_eq!(status(&node, 1), Some(PaymentStatus::Pending));
-			Ok(())
-		});
+		let sent =
+			send(&node, &HandOverLock::default(), outbound(1, PaymentStatus::Pending), || {
+				assert_eq!(status(&node, 1), Some(PaymentStatus::Pending));
+				Ok(())
+			});
 		assert_eq!(sent, Ok(Ok(())));
 		assert_eq!(status(&node, 1), Some(PaymentStatus::Pending));
 	}
@@ -258,10 +260,10 @@ mod tests {
 	#[test]
 	fn an_id_is_refused_while_pending_and_after_success_and_allowed_after_a_failure() {
 		let node = test_node();
-		let is_running = RwLock::new(true);
+		let lock = HandOverLock::default();
 		for stored in [PaymentStatus::Pending, PaymentStatus::Succeeded] {
 			insert(&node, outbound(1, stored));
-			let sent = send(&node, &is_running, outbound(1, PaymentStatus::Pending), || {
+			let sent = send(&node, &lock, outbound(1, PaymentStatus::Pending), || {
 				panic!("handed over with a {stored:?} record")
 			});
 			assert_eq!(sent, Err(Error::DuplicatePayment));
@@ -269,7 +271,7 @@ mod tests {
 		}
 
 		insert(&node, outbound(1, PaymentStatus::Failed));
-		let sent = send(&node, &is_running, outbound(1, PaymentStatus::Pending), || Ok(()));
+		let sent = send(&node, &lock, outbound(1, PaymentStatus::Pending), || Ok(()));
 		assert_eq!(sent, Ok(Ok(())));
 		assert_eq!(status(&node, 1), Some(PaymentStatus::Pending));
 	}
@@ -277,19 +279,18 @@ mod tests {
 	#[test]
 	fn a_refusal_ends_the_record_unless_ldk_has_the_payment_or_it_ended_meanwhile() {
 		let node = test_node();
-		let is_running = RwLock::new(true);
+		let lock = HandOverLock::default();
 		let refused =
-			send(&node, &is_running, outbound(1, PaymentStatus::Pending), || Err(Refused::Failed));
+			send(&node, &lock, outbound(1, PaymentStatus::Pending), || Err(Refused::Failed));
 		assert_eq!(refused, Ok(Err(Refused::Failed)));
 		assert_eq!(status(&node, 1), Some(PaymentStatus::Failed));
 
-		let refused = send(&node, &is_running, outbound(2, PaymentStatus::Pending), || {
-			Err(Refused::Duplicate)
-		});
+		let refused =
+			send(&node, &lock, outbound(2, PaymentStatus::Pending), || Err(Refused::Duplicate));
 		assert_eq!(refused, Ok(Err(Refused::Duplicate)));
 		assert_eq!(status(&node, 2), Some(PaymentStatus::Pending));
 
-		let refused = send(&node, &is_running, outbound(3, PaymentStatus::Pending), || {
+		let refused = send(&node, &lock, outbound(3, PaymentStatus::Pending), || {
 			insert(&node, outbound(3, PaymentStatus::Succeeded));
 			Err(Refused::Failed)
 		});
@@ -302,11 +303,11 @@ mod tests {
 	#[test]
 	fn an_invalid_payment_leaves_the_records_as_they_were() {
 		let node = test_node();
-		let is_running = RwLock::new(true);
+		let lock = HandOverLock::default();
 		let try_to_send = |amount_msat| {
 			let mut payment = outbound(1, PaymentStatus::Pending);
 			payment.amount_msat = Some(amount_msat);
-			let refused = send(&node, &is_running, payment, || Err(Refused::Invalid));
+			let refused = send(&node, &lock, payment, || Err(Refused::Invalid));
 			assert_eq!(refused, Ok(Err(Refused::Invalid)));
 		};
 		try_to_send(5_000);
@@ -317,22 +318,12 @@ mod tests {
 		try_to_send(5_000);
 		assert_eq!(node.payment(&PaymentId([1; 32])).unwrap(), Some(failed));
 
-		let refused = send(&node, &is_running, outbound(2, PaymentStatus::Pending), || {
+		let refused = send(&node, &lock, outbound(2, PaymentStatus::Pending), || {
 			insert(&node, outbound(2, PaymentStatus::Succeeded));
 			Err(Refused::Invalid)
 		});
 		assert_eq!(refused, Ok(Err(Refused::Invalid)));
 		assert_eq!(status(&node, 2), Some(PaymentStatus::Succeeded));
-	}
-
-	#[test]
-	fn nothing_is_stored_or_sent_on_a_stopped_node() {
-		let node = test_node();
-		let sent = send(&node, &RwLock::new(false), outbound(1, PaymentStatus::Pending), || {
-			panic!("handed over on a stopped node")
-		});
-		assert_eq!(sent, Err(Error::NotRunning));
-		assert_eq!(status(&node, 1), None);
 	}
 
 	#[test]
@@ -379,14 +370,14 @@ mod tests {
 	#[test]
 	fn a_payment_being_handed_over_is_not_judged() {
 		let node = test_node();
-		let is_running = RwLock::new(true);
+		let lock = HandOverLock::default();
 		let handed_over = AtomicBool::new(false);
 		let stored = Barrier::new(2);
 		std::thread::scope(|scope| {
 			let check = scope.spawn(|| {
 				stored.wait();
 				fail_unknown_to_ldk(
-					&is_running,
+					&lock,
 					&node.runtime,
 					&node.payment_store,
 					&node.channel_manager,
@@ -395,7 +386,7 @@ mod tests {
 				.unwrap();
 				assert!(handed_over.load(Ordering::Acquire), "judged before it was handed over");
 			});
-			let sent = send(&node, &is_running, outbound(1, PaymentStatus::Pending), || {
+			let sent = send(&node, &lock, outbound(1, PaymentStatus::Pending), || {
 				stored.wait();
 				std::thread::sleep(Duration::from_millis(500));
 				assert_eq!(status(&node, 1), Some(PaymentStatus::Pending));
