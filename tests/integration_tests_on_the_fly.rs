@@ -1909,6 +1909,377 @@ async fn a_payment_in_three_parts_is_complete_once() {
 	s.stop();
 }
 
+/// Whether `node` gave its payment up, by its own record: unlike [`has_failed`], this takes no events, so more
+/// than one payment can be asked about.
+fn gave_up(node: &TestNode, payment_hash: PaymentHash) -> bool {
+	let id = lightning::ln::channelmanager::PaymentId(payment_hash.0);
+	let payment = node.payment(&id).unwrap();
+	payment.is_some_and(|p| p.status == ldk_node::payment::PaymentStatus::Failed)
+}
+
+/// A payer with `parts` channels of `sats` to the provider, `pushed_msat` of each on its side: a payment larger than one of them can send comes
+/// in several parts.
+async fn payer_in_parts(s: &Setup, parts: usize, sats: u64, pushed_msat: Option<u64>) -> TestNode {
+	let split_payer = setup_node(&TestChainSource::Esplora(&s.electrsd), random_config());
+	common::distribute_funds_unconfirmed(
+		&s._bitcoind.client,
+		&s.electrsd.client,
+		// One coin per channel: an open spends its coin, and its change is unconfirmed.
+		(0..parts).map(|_| split_payer.onchain_payment().new_address().unwrap()).collect(),
+		Amount::from_sat(300_000),
+	)
+	.await;
+	generate_blocks_and_wait(&s._bitcoind.client, &s.electrsd.client, 1).await;
+	split_payer.sync_wallets().unwrap();
+	let address = s.provider.listening_addresses().unwrap().first().unwrap().clone();
+	for n in 1..=parts {
+		split_payer
+			.open_channel(s.provider.node_id(), address.clone(), sats, pushed_msat, None, None)
+			.unwrap();
+		let pending = |e: &Event| matches!(e, Event::ChannelPending { .. });
+		let txid = match wait_for(&split_payer, "the channel pending", pending).await {
+			Event::ChannelPending { funding_txo, .. } => funding_txo.txid,
+			_ => unreachable!(),
+		};
+		wait_for(&s.provider, "its channel pending", pending).await;
+		common::wait_for_tx(&s.electrsd.client, txid).await;
+		// rust-lightning takes only a few unconfirmed channels from one peer.
+		if n % 3 == 0 {
+			generate_blocks_and_wait(&s._bitcoind.client, &s.electrsd.client, 1).await;
+			split_payer.sync_wallets().unwrap();
+			s.provider.sync_wallets().unwrap();
+		}
+	}
+	generate_blocks_and_wait(&s._bitcoind.client, &s.electrsd.client, 6).await;
+	split_payer.sync_wallets().unwrap();
+	s.provider.sync_wallets().unwrap();
+	until("the split payer's channels usable", || {
+		split_payer.list_channels().iter().filter(|c| c.is_usable).count() == parts
+	})
+	.await;
+	split_payer
+}
+
+/// What the provider can still send the customer, in msat.
+fn room_msat(s: &Setup) -> u64 {
+	let channels = s.provider.list_channels();
+	let customers = channels.iter().filter(|c| c.counterparty.node_id == s.customer.node_id());
+	customers.map(|c| c.next_outbound_htlc_limit_msat).max().unwrap()
+}
+
+/// Two parts of one payment, each of which fits the customer's channel, but not both: held while the
+/// customer is away, they are decided on together when it is back. One goes out as an HTLC and the
+/// other is offered with `will_add_htlc` (bLIP-36's examples, lines 471 and 517), so the payment is
+/// complete. Red while each was checked alone: both went out, and one failed back for want of room.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn of_two_parts_that_fit_alone_but_not_together_one_is_offered() {
+	let s = setup_wallet(false, Duration::from_secs(600)).await;
+	let split_payer = payer_in_parts(&s, 2, 40_000, None).await;
+	let room = room_msat(&s);
+	assert!((40_000_000..70_000_000).contains(&room), "{room}");
+	let invoice = s.invoice(70_000_000);
+	let payment_hash = invoice.payment_hash();
+	s.customer.stop().unwrap();
+	split_payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("both parts held", || s.provider.blip36_test_held(payment_hash).len() == 2).await;
+	s.customer.start().unwrap();
+	reconnect(&s.provider, &[&s.customer]).await;
+
+	until("the payment complete", || !s.customer.blip36_test_offers_complete().is_empty()).await;
+	assert_eq!(s.customer.blip36_test_offers_complete(), vec![payment_hash]);
+	let offers = s.offers_received();
+	assert_eq!(offers.len(), 1, "{offers:?}");
+	assert!(offers[0].amount_msat < room, "it would have fitted alone: {offers:?}, {room}");
+	assert!(!gave_up(&split_payer, payment_hash));
+	let _ = split_payer.stop();
+	s.stop();
+}
+
+/// The same with two payments, to show that the parts needn't be of one: the one that no longer fits is
+/// offered, not failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn of_two_payments_that_fit_alone_but_not_together_one_is_offered() {
+	let s = setup(true, true).await;
+	assert!((30_000_000..60_000_000).contains(&room_msat(&s)), "{}", room_msat(&s));
+	let invoices = [s.invoice(30_000_000), s.invoice(30_001_000)];
+	s.customer.stop().unwrap();
+	for invoice in &invoices {
+		s.payer.bolt11_payment().send(invoice, None).unwrap();
+		until("held", || s.provider.blip36_test_held(invoice.payment_hash()).len() == 1).await;
+	}
+	s.customer.start().unwrap();
+	reconnect(&s.provider, &[&s.customer]).await;
+
+	wait_for(&s.customer, "one of them", |e| matches!(e, Event::PaymentReceived { .. })).await;
+	until("the other offered", || s.offers_received().len() == 1).await;
+	assert!(invoices.iter().all(|i| !gave_up(&s.payer, i.payment_hash())), "one failed");
+	s.stop();
+}
+
+/// Two parts that come in while the customer is there and fit together: the second only waits for the first
+/// to be added, which is no hold, so nobody is woken and no hold is recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_part_judged_after_another_is_not_a_held_one() {
+	let s = setup(true, true).await;
+	let split_payer = payer_in_parts(&s, 2, 40_000, None).await;
+	let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+	let count = Arc::clone(&woken);
+	s.provider.set_payment_held_handler(Arc::new(move |_| {
+		count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+	}));
+	let before = s.provider.recent_held_payments().len();
+	let invoice = s.invoice(45_000_000);
+	split_payer.bolt11_payment().send(&invoice, None).unwrap();
+	wait_for(&s.customer, "all of it", is_received_amount(45_000_000)).await;
+	assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 0, "woken");
+	assert_eq!(s.provider.recent_held_payments().len(), before, "a hold recorded");
+	assert!(s.offers_received().is_empty());
+	let _ = split_payer.stop();
+	s.stop();
+}
+
+/// A payment in ten parts, which are let out one after the other, arrives well within a payer's patience: with
+/// the customer there, and when all of it waited for the customer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ten_parts_arrive_in_time() {
+	let s = setup(true, true).await;
+	for away in [false, true] {
+		// Each channel can send a little over a tenth of it.
+		let split_payer = payer_in_parts(&s, 10, 20_000, Some(15_600_000)).await;
+		let can_send: u64 =
+			split_payer.list_channels().iter().map(|c| c.next_outbound_htlc_limit_msat).sum();
+		let amount_msat = can_send / 100 * 95;
+		assert!(amount_msat < room_msat(&s), "{amount_msat}");
+		let invoice = s.invoice(amount_msat);
+		let parts = || s.provider.blip36_test_held(invoice.payment_hash()).len();
+		if away {
+			s.customer.stop().unwrap();
+		}
+		let mut since = tokio::time::Instant::now();
+		split_payer.bolt11_payment().send(&invoice, None).unwrap();
+		if away {
+			let mut seen = 0;
+			until("every part held", || parts() > 1).await;
+			while seen != parts() {
+				seen = parts();
+				tokio::time::sleep(Duration::from_secs(2)).await;
+			}
+			println!("{} parts wait", parts());
+			assert_eq!(parts(), 10);
+			s.customer.start().unwrap();
+			reconnect(&s.provider, &[&s.customer]).await;
+			since = tokio::time::Instant::now();
+		}
+		wait_for(&s.customer, "all of it", is_received_amount(amount_msat)).await;
+		println!("customer away: {away}, {amount_msat} msat arrived after {:?}", since.elapsed());
+		assert!(since.elapsed() < Duration::from_secs(10), "{:?}", since.elapsed());
+		let _ = split_payer.stop();
+	}
+	assert!(s.offers_received().is_empty());
+	s.stop();
+}
+
+/// Two customers back at the same moment, each with payments that waited: one's payments, of which only one
+/// fits, neither keep back the other's nor count against its channel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_customers_payments_do_not_count_against_anothers() {
+	let s = setup(true, true).await;
+	let mut config = random_config();
+	config.node_config.trusted_peers_0conf.push(s.provider.node_id());
+	let other = setup_node(&TestChainSource::Esplora(&s.electrsd), config);
+	let address = other.listening_addresses().unwrap().first().unwrap().clone();
+	s.provider.open_channel(other.node_id(), address, 100_000, None, None, None).unwrap();
+	let ready = |e: &Event| matches!(e, Event::ChannelReady { .. });
+	wait_for(&other, "the other customer's channel", ready).await;
+	until("it usable", || other.list_channels().iter().any(|c| c.is_usable)).await;
+
+	let description =
+		Bolt11InvoiceDescription::Direct(Description::new("other".to_string()).unwrap());
+	let others = other.bolt11_payment().receive(60_000_000, &description, 3600).unwrap();
+	let invoices = [s.invoice(30_000_000), s.invoice(30_001_000), others];
+	s.customer.stop().unwrap();
+	other.stop().unwrap();
+	for invoice in &invoices {
+		s.payer.bolt11_payment().send(invoice, None).unwrap();
+		until("held", || s.provider.blip36_test_held(invoice.payment_hash()).len() == 1).await;
+	}
+	s.customer.start().unwrap();
+	other.start().unwrap();
+	reconnect(&s.provider, &[&s.customer, &other]).await;
+	wait_for(&other, "the other customer's payment", is_received_amount(60_000_000)).await;
+	wait_for(&s.customer, "one of the two", |e| matches!(e, Event::PaymentReceived { .. })).await;
+	until("the second offered", || s.offers_received().len() == 1).await;
+	assert!(invoices.iter().all(|i| !gave_up(&s.payer, i.payment_hash())), "one failed");
+	let _ = other.stop();
+	s.stop();
+}
+
+/// A payment let out that then fails gives its room back: the next one that needs it goes out at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_payment_that_failed_after_it_was_let_out_frees_its_room() {
+	let s = setup(true, true).await;
+	let payment_hash = PaymentHash(sha256::Hash::hash(&[9; 32]).to_byte_array());
+	let description =
+		Bolt11InvoiceDescription::Direct(Description::new("failed".to_string()).unwrap());
+	let first = s.customer.bolt11_payment();
+	let first = first.receive_for_hash(30_000_000, &description, 3600, payment_hash).unwrap();
+	s.payer.bolt11_payment().send(&first, None).unwrap();
+	let claimable = |e: &Event| matches!(e, Event::PaymentClaimable { .. });
+	let payment_id = match wait_for(&s.customer, "the first, unclaimed", claimable).await {
+		Event::PaymentClaimable { payment_id, .. } => payment_id,
+		_ => unreachable!(),
+	};
+	assert!(room_msat(&s) < 30_000_000, "it takes the room of the next: {}", room_msat(&s));
+	s.customer.bolt11_payment().fail_for_id(payment_id).unwrap();
+	until("the first failed", || gave_up(&s.payer, payment_hash)).await;
+	s.pay(30_000_000);
+	wait_for(&s.customer, "the next", is_received_amount(30_000_000)).await;
+	assert!(s.offers_received().is_empty());
+	s.stop();
+}
+
+/// A purchase's part, just handed off, counts for the payment that waited behind it: that one fitted before,
+/// and no longer does, as the larger channel keeps a larger reserve. Offered, not failed. (Seen right before
+/// parts were judged one by one, too: the look that would come too early is rare here.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_payment_behind_a_relayed_purchase_is_judged_with_it_added() {
+	let s = selling_setup(false, sale_rate()).await;
+	let payment_hash = s.pay(150_000_000);
+	until("the part offered", || s.parts(payment_hash).len() == 1).await;
+	let (txid, fee_msat) = buy_with(&s, payment_hash, 150_000, true).await;
+	owe(&s, payment_hash, txid, fee_msat);
+	let other_msat = room_msat(&s) - 500_000;
+	let other = s.pay(other_msat);
+	until("the other payment held", || s.provider.blip36_test_held(other).len() == 1).await;
+
+	lock_purchase(&s, &s.provider, txid).await;
+	// Each small payment has what waits looked at again at once: one comes right after the purchase's part is
+	// handed off.
+	let since = tokio::time::Instant::now();
+	while s.parts(other).is_empty() && !gave_up(&s.payer, other) {
+		assert!(since.elapsed() < Duration::from_secs(30), "neither offered nor failed");
+		s.pay(1_000);
+		tokio::time::sleep(Duration::from_millis(5)).await;
+	}
+	println!("{} sats left for {}", room_msat(&s) / 1000, other_msat / 1000);
+	assert!(!gave_up(&s.payer, other), "let out into room the purchase had taken");
+	s.stop();
+}
+
+/// The same over and over, with other payments keeping the provider's background processor busy: how often a
+/// payment still fails back because the two were let out together. rust-lightning runs one forwarding pass
+/// at a time, so ours can be turned away while the processor is in its own. Each round, both payments are held
+/// until the customer is back, or come in with it online (`LIVE=1`). 8 of 8 rounds before, 0 of 30 since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn payments_let_out_together_do_not_fail_back_under_load() {
+	let rounds: usize = std::env::var("ROUNDS").ok().and_then(|r| r.parse().ok()).unwrap_or(5);
+	let held = std::env::var("LIVE").is_err();
+	let s = setup_with(true, true, true, None).await;
+	let second_payer = s.second_payer.as_ref().unwrap();
+	let to_provider = |node: &TestNode, amount_msat: u64| {
+		let description =
+			Bolt11InvoiceDescription::Direct(Description::new("load".to_string()).unwrap());
+		let receive = s.provider.bolt11_payment();
+		let invoice = receive.receive(amount_msat, &description, 3600).unwrap();
+		let _ = node.bolt11_payment().send(&invoice, None);
+	};
+	let mut bounced = 0;
+	for round in 0..rounds {
+		let half = room_msat(&s) * 6 / 10;
+		let invoices = [s.invoice(half), s.invoice(half + 1_000)];
+		let offered = s.offers_received().len();
+		if held {
+			s.customer.disconnect(s.provider.node_id()).unwrap();
+			until("the customer gone", || {
+				let peers = s.provider.list_peers();
+				!peers.iter().any(|p| p.node_id == s.customer.node_id() && p.is_connected)
+			})
+			.await;
+		}
+		let payers = [&s.payer, second_payer];
+		for (payer, invoice) in payers.iter().zip(&invoices) {
+			payer.bolt11_payment().send(invoice, None).unwrap();
+		}
+		if held {
+			for invoice in &invoices {
+				until("held", || s.provider.blip36_test_held(invoice.payment_hash()).len() == 1)
+					.await;
+			}
+			for _ in 0..10 {
+				to_provider(second_payer, 1_000);
+			}
+			reconnect(&s.provider, &[&s.customer]).await;
+		} else {
+			for _ in 0..10 {
+				to_provider(second_payer, 1_000);
+			}
+		}
+		let received = |e: &Event| matches!(e, Event::PaymentReceived { .. });
+		wait_for(&s.customer, "one of the two", received).await;
+		let of_round = |s: &Setup| {
+			let bounced = payers.iter().zip(&invoices).any(|(p, i)| gave_up(p, i.payment_hash()));
+			(s.offers_received().len() > offered, bounced)
+		};
+		until("the other offered or failed", || of_round(&s) != (false, false)).await;
+		let (was_offered, failed) = of_round(&s);
+		if !was_offered {
+			assert!(failed);
+			bounced += 1;
+			println!("round {round}: a payment failed back, not offered");
+		}
+		// The offered one is refused, and the received one goes back, for the next round's room.
+		let mut refused = std::collections::HashSet::new();
+		let one_failed = || payers.iter().zip(&invoices).any(|(p, i)| gave_up(p, i.payment_hash()));
+		let since = tokio::time::Instant::now();
+		while !one_failed() {
+			assert!(since.elapsed() < Duration::from_secs(60), "the other never over");
+			for hash in invoices.iter().map(|i| i.payment_hash()) {
+				for (id, _, state) in s.parts(hash) {
+					if state == "Offered" && refused.insert(id) {
+						refuse(&s, hash, id);
+					}
+				}
+			}
+			tokio::time::sleep(Duration::from_millis(50)).await;
+		}
+		// Each payer has enough for every round.
+		to_provider(&s.customer, half);
+		until("nothing pending", || {
+			let channels = s.customer.list_channels();
+			channels
+				.iter()
+				.all(|c| c.pending_inbound_htlcs.is_empty() && c.pending_outbound_htlcs.is_empty())
+				&& room_msat(&s) > 40_000_000
+		})
+		.await;
+	}
+	println!("{bounced} of {rounds} rounds failed one back (held: {held})");
+	assert_eq!(bounced, 0);
+	s.stop();
+}
+
+/// Two parts that do fit together go out at once, neither waiting for the other nor offered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_parts_that_fit_together_both_go_out() {
+	let s = setup(true, true).await;
+	let split_payer = payer_in_parts(&s, 2, 40_000, None).await;
+	assert!(room_msat(&s) > 46_000_000, "{}", room_msat(&s));
+	let invoice = s.invoice(45_000_000);
+	s.customer.stop().unwrap();
+	split_payer.bolt11_payment().send(&invoice, None).unwrap();
+	until("both parts held", || s.provider.blip36_test_held(invoice.payment_hash()).len() == 2)
+		.await;
+	s.customer.start().unwrap();
+	reconnect(&s.provider, &[&s.customer]).await;
+	wait_for(&s.customer, "all of it", |e| {
+		matches!(e, Event::PaymentReceived { amount_msat: 45_000_000, .. })
+	})
+	.await;
+	assert!(s.offers_received().is_empty(), "{:?}", s.offers_received());
+	let _ = split_payer.stop();
+	s.stop();
+}
+
 /// bLIP-36 F8: the provider's rate in the funding tests: 0.5 % of the amount, plus 668 weight
 /// units at the round's feerate.
 fn sale_rate() -> ldk_node::config::LiquidityAdsRate {

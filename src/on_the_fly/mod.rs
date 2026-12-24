@@ -279,6 +279,11 @@ fn contribution_ended(
 
 /// Blocknil patch: the provider's bLIP-36 state (see the module's doc).
 pub(crate) struct OnTheFly {
+	/// One caller at a time decides what goes out to customers by their channels' limits
+	/// (`held_payments::add_queued_forwards`): rust-lightning runs one forwarding pass at a time and turns a
+	/// second caller away, who would then read an old limit. Taken before `held_payments`' own lock, and
+	/// never kept while a handler is called.
+	pub(crate) forwarding: Mutex<()>,
 	/// `Config::on_the_fly_funding`.
 	enabled: bool,
 	/// One lock over the peers and the queue: a check and the queueing it allows happen under it
@@ -559,6 +564,7 @@ impl OnTheFly {
 			purchases,
 			sales_check: tokio::sync::Mutex::new(()),
 			lock_unsaved: Mutex::new(std::collections::HashSet::new()),
+			forwarding: Mutex::new(()),
 			fails_unsaved: Mutex::new(std::collections::HashMap::new()),
 			run: Run::random(),
 			context: OnceLock::new(),

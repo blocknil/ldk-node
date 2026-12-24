@@ -566,6 +566,28 @@ impl ForwardLedger {
 	}
 }
 
+/// Blocknil patch: has rust-lightning add the HTLCs forwarded before to their channels now, rather than on
+/// its next batched pass, so that a channel's limit read after this counts them.
+/// `forward_intercepted_htlc` only queues an HTLC; until it is in the channel, `list_channels` shows the
+/// room it is about to take as free, and a second one let through on that reading fails back.
+///
+/// Does nothing with an empty queue. Not a guarantee: while the background processor is in a pass of its own,
+/// rust-lightning returns at once, and an HTLC may be out of the queue but not yet in its channel.
+///
+/// Locks: called under `OnTheFly::forwarding` and no other of ours. The order is `forwarding`, `held`, the
+/// ledger's `forwarded`, rust-lightning's own. It signs commitments and raises events, but handles none, and
+/// monitor updates are only queued (the chain monitor is in deferred mode), so nothing is written here.
+///
+/// What it gives up: rust-lightning recommends running this pass at irregular, random intervals, which hides
+/// from the outside which HTLC left for which that came. Whatever else is queued goes out with ours, so its
+/// delay is shorter than drawn. Only when a client's part is judged while something is queued: a payment in
+/// one part keeps its delay.
+pub(crate) fn add_queued_forwards(channel_manager: &ChannelManager) {
+	if channel_manager.needs_pending_htlc_processing() {
+		channel_manager.process_pending_htlc_forwards();
+	}
+}
+
 impl HeldPayments {
 	pub(crate) fn new(
 		channel_manager: Arc<ChannelManager>, kv_store: Arc<DynStore>, on_the_fly: Arc<OnTheFly>,
@@ -999,11 +1021,31 @@ impl HeldPayments {
 		let mut announce = Vec::new();
 		let mut short_of_room = Vec::new();
 		let mut offers = Vec::new();
-		{
+		// Blocknil patch: each part is judged by the limit its client's channel has with the parts before
+		// it already added (`add_queued_forwards`). So of one client's parts a round lets at most one out,
+		// and the others are looked at in the next round, which follows at once: this loop ends only after a
+		// round that put none off. A part never waits for the timer because of this. One that comes in while
+		// another task is in here is looked at by its own call, once that task is done; and a pass that
+		// rust-lightning turns away leaves an old limit to judge by, not a part without judgement.
+		let forwarding = self.on_the_fly.forwarding.lock().expect("lock");
+		let mut round: Option<HashSet<PublicKey>> = only.map(|peer| HashSet::from([peer]));
+		loop {
+			let mut went_out = HashSet::new();
+			let mut next_round = HashSet::new();
+			let in_round = |peer: &PublicKey| round.as_ref().map_or(true, |r| r.contains(peer));
+			if !self.held.lock().expect("lock").iter().any(|h| in_round(&h.customer)) {
+				break;
+			}
+			add_queued_forwards(&self.channel_manager);
 			let mut held = self.held.lock().expect("lock");
 			let mut keep = Vec::with_capacity(held.len());
 			for mut h in held.drain(..) {
-				if only.is_some_and(|peer| h.customer != peer) {
+				if !in_round(&h.customer) {
+					keep.push(h);
+					continue;
+				}
+				if went_out.contains(&h.customer) {
+					next_round.insert(h.customer);
 					keep.push(h);
 					continue;
 				}
@@ -1048,6 +1090,7 @@ impl HeldPayments {
 									String::new()
 								}
 							);
+							went_out.insert(h.customer);
 							continue;
 						},
 						Err(e) => {
@@ -1162,7 +1205,13 @@ impl HeldPayments {
 				keep.push(h);
 			}
 			*held = keep;
+			drop(held);
+			if next_round.is_empty() {
+				break;
+			}
+			round = Some(next_round);
 		}
+		drop(forwarding);
 		// Blocknil patch (bLIP-36 4/8): outside the lock (the next hop is read and the record saved).
 		for (intercept_id, payment_hash, customer, amount_msat, phase_a, held_since) in offers {
 			self.on_the_fly.offer(

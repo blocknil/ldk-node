@@ -43,7 +43,7 @@ use lightning::ln::types::ChannelId;
 use super::funding_fee::FundingFee;
 use super::store::{near_its_expiry, Funding, Key, Outcome, Part, Relay, Resolved};
 use super::{Context, OnTheFly};
-use crate::held_payments::now_secs;
+use crate::held_payments::{add_queued_forwards, now_secs};
 use crate::logger::{log_debug, log_error, log_info, log_warn, LdkLogger};
 
 /// The intercept id rust-lightning gave the HTLC `htlc_id` it received on `channel_id` from
@@ -188,6 +188,11 @@ impl OnTheFly {
 		}
 		if self.connection(customer).is_none() {
 			return Check::Wait(Wait::Offline);
+		}
+		// The limits read below count what was forwarded to the customer before this purchase held the room.
+		{
+			let _forwarding = self.forwarding.lock().expect("lock");
+			add_queued_forwards(cm);
 		}
 		let channels = cm.list_channels_with_counterparty(customer);
 		let Some(channel) =
