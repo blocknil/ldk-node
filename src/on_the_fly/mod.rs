@@ -1243,9 +1243,10 @@ impl OnTheFly {
 		(min >= floor && min <= max).then_some((min, max))
 	}
 
-	/// What [`Self::ask`] would find for a payment of `amount_msat` now, with the same rates, feerate
-	/// and channel, and nothing asked, saved or sent. `None` where it would refuse before the
-	/// policy. Blocknil patch (bitcoin-wallet#724).
+	/// The price [`Self::ask`] would show the policy for a payment of `amount_msat` now, from the same
+	/// rates, feerate and channel, with nothing asked, saved or sent. A price only, not that room can be
+	/// bought: `ask` also refuses for reasons not looked at here (see
+	/// [`crate::Node::on_the_fly_cost`]). Blocknil patch (bitcoin-wallet#724).
 	pub(crate) fn cost(&self, amount_msat: u64) -> Option<purchase::OnTheFlyCost> {
 		let cm = &self.context.get()?.channel_manager;
 		let provider = self.fee_provider.get().and_then(|p| *p.read().expect("lock"))?;
