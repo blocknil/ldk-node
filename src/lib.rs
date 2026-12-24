@@ -1076,6 +1076,7 @@ impl Node {
 		}
 
 		if self.config.hold_private_forwards {
+			self.held_payments.starting();
 			// Blocknil patch: held payments go out as soon as their client is back (a reconnect,
 			// then retries while the channel is reestablished, which LDK signals with no event) or
 			// their channel is ready or bigger (`ChannelReady`, also for a splice that locked). The

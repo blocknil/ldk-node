@@ -282,8 +282,9 @@ pub(crate) struct OnTheFly {
 	/// One caller at a time decides what goes out to customers by their channels' limits
 	/// (`held_payments::add_queued_forwards`): rust-lightning runs one forwarding pass at a time and turns a
 	/// second caller away, who would then read an old limit. Taken before `held_payments`' own lock, and
-	/// never kept while a handler is called.
-	pub(crate) forwarding: Mutex<()>,
+	/// never kept while a handler is called. Its value: until when rust-lightning's queue is taken for the one
+	/// saved before the last stop, `None` once it no longer is.
+	pub(crate) forwarding: Mutex<Option<Instant>>,
 	/// `Config::on_the_fly_funding`.
 	enabled: bool,
 	/// One lock over the peers and the queue: a check and the queueing it allows happen under it
@@ -564,7 +565,7 @@ impl OnTheFly {
 			purchases,
 			sales_check: tokio::sync::Mutex::new(()),
 			lock_unsaved: Mutex::new(std::collections::HashSet::new()),
-			forwarding: Mutex::new(()),
+			forwarding: Mutex::new(None),
 			fails_unsaved: Mutex::new(std::collections::HashMap::new()),
 			run: Run::random(),
 			context: OnceLock::new(),

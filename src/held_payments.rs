@@ -94,6 +94,10 @@ pub(crate) const FALLBACK_TICK: Duration = Duration::from_secs(5);
 pub(crate) const RELEASE_RETRY_EVERY: Duration = Duration::from_millis(100);
 pub(crate) const RELEASE_RETRIES: u32 = 20;
 
+/// How long after a start the queue rust-lightning saved before the last stop is left to its own first pass, which
+/// it makes after two seconds (`fwd_batch.rs`, `INIT_FWD_DELAY`): see `add_queued_forwards`.
+const SAVED_QUEUE_LEFT: Duration = Duration::from_secs(3);
+
 /// How many finished holds are kept for the admin console.
 const RECENT: usize = 50;
 
@@ -578,14 +582,33 @@ impl ForwardLedger {
 /// ledger's `forwarded`, rust-lightning's own. It signs commitments and raises events, but handles none, and
 /// monitor updates are only queued (the chain monitor is in deferred mode), so nothing is written here.
 ///
-/// What it gives up: rust-lightning recommends running this pass at irregular, random intervals, which hides
-/// from the outside which HTLC left for which that came. Whatever else is queued goes out with ours, so its
-/// delay is shorter than drawn. Only when a client's part is judged while something is queued: a payment in
-/// one part keeps its delay.
-pub(crate) fn add_queued_forwards(channel_manager: &ChannelManager) {
-	if channel_manager.needs_pending_htlc_processing() {
+/// `saved_queue_until`, `OnTheFly::forwarding`'s value: set after a start while the queue can still be the one
+/// saved before the last stop. That one is left to rust-lightning's own first pass, two seconds after the start:
+/// earlier, the clients its HTLCs are for are not back yet, and the pass would fail them. Over once the queue
+/// has been empty, and after [`SAVED_QUEUE_LEFT`] at the latest: every pass takes the whole queue, also what is
+/// for a client still away (it fails), so by then nothing saved is in it. Until then a part is judged as if
+/// nothing were queued, and one too many can fail back.
+///
+/// What it gives up: rust-lightning recommends running this pass at irregular, random intervals, so that the
+/// time an HTLC leaves tells less about which it was that came. Here it runs whenever a client's part is
+/// looked at while anything is queued, and it takes the whole queue. For a node that mostly forwards to its
+/// clients that is most of the time, so the random delay is mostly gone, for every HTLC it forwards. Their
+/// order stays.
+pub(crate) fn add_queued_forwards(
+	channel_manager: &ChannelManager, saved_queue_until: &mut Option<Instant>,
+) {
+	let queued = channel_manager.needs_pending_htlc_processing();
+	if adds_queued_now(queued, saved_queue_until, Instant::now()) {
 		channel_manager.process_pending_htlc_forwards();
 	}
+}
+
+/// Whether [`add_queued_forwards`] runs the pass at `now`. Forgets the saved queue once that is over.
+fn adds_queued_now(queued: bool, saved_queue_until: &mut Option<Instant>, now: Instant) -> bool {
+	if !queued || saved_queue_until.is_some_and(|until| now >= until) {
+		*saved_queue_until = None;
+	}
+	queued && saved_queue_until.is_none()
 }
 
 impl HeldPayments {
@@ -971,6 +994,14 @@ impl HeldPayments {
 		self.ledger.forwards_failed_offline()
 	}
 
+	/// The node starts, with nothing let out yet: what rust-lightning has queued is from before the last stop
+	/// (see `add_queued_forwards`).
+	pub(crate) fn starting(&self) {
+		let saved = self.channel_manager.needs_pending_htlc_processing();
+		*self.on_the_fly.forwarding.lock().expect("lock") =
+			saved.then(|| Instant::now() + SAVED_QUEUE_LEFT);
+	}
+
 	/// Whether anything is still held for this client.
 	pub(crate) fn has_held(&self, peer: &PublicKey) -> bool {
 		self.held.lock().expect("lock").iter().any(|h| &h.customer == peer)
@@ -1027,7 +1058,7 @@ impl HeldPayments {
 		// round that put none off. A part never waits for the timer because of this. One that comes in while
 		// another task is in here is looked at by its own call, once that task is done; and a pass that
 		// rust-lightning turns away leaves an old limit to judge by, not a part without judgement.
-		let forwarding = self.on_the_fly.forwarding.lock().expect("lock");
+		let mut forwarding = self.on_the_fly.forwarding.lock().expect("lock");
 		let mut round: Option<HashSet<PublicKey>> = only.map(|peer| HashSet::from([peer]));
 		loop {
 			let mut went_out = HashSet::new();
@@ -1036,7 +1067,7 @@ impl HeldPayments {
 			if !self.held.lock().expect("lock").iter().any(|h| in_round(&h.customer)) {
 				break;
 			}
-			add_queued_forwards(&self.channel_manager);
+			add_queued_forwards(&self.channel_manager, &mut forwarding);
 			let mut held = self.held.lock().expect("lock");
 			let mut keep = Vec::with_capacity(held.len());
 			for mut h in held.drain(..) {
@@ -1044,7 +1075,8 @@ impl HeldPayments {
 					keep.push(h);
 					continue;
 				}
-				if went_out.contains(&h.customer) {
+				// A gated part can't go out, so it needs no round of its own.
+				if went_out.contains(&h.customer) && !h.gated {
 					next_round.insert(h.customer);
 					keep.push(h);
 					continue;
@@ -1270,6 +1302,32 @@ mod tests {
 	use std::sync::atomic::AtomicBool;
 
 	use super::*;
+
+	/// The queue saved before a stop is left alone until it has been empty once, and never for longer than
+	/// three seconds, however busy the node: with a queue never seen empty, the passes start again by then.
+	#[test]
+	fn a_saved_queue_is_left_alone_for_three_seconds_at_most() {
+		let start = Instant::now();
+		let at = |ms| start + Duration::from_millis(ms);
+		let mut none = None;
+		assert!(adds_queued_now(true, &mut none, start), "nothing saved: at once");
+		assert!(!adds_queued_now(false, &mut none, start), "nothing to add");
+
+		let mut busy = Some(start + SAVED_QUEUE_LEFT);
+		assert!(
+			!adds_queued_now(true, &mut busy, at(0))
+				&& !adds_queued_now(true, &mut busy, at(2_999))
+		);
+		assert!(adds_queued_now(true, &mut busy, at(3_000)), "never seen empty");
+		assert_eq!(busy, None, "and it stays so");
+
+		let mut emptied = Some(start + SAVED_QUEUE_LEFT);
+		assert!(!adds_queued_now(false, &mut emptied, at(100)));
+		assert!(
+			adds_queued_now(true, &mut emptied, at(101)),
+			"what is queued now came after the start"
+		);
+	}
 
 	#[test]
 	fn a_blip36_customers_part_is_offered_only_when_larger_than_the_room() {

@@ -191,8 +191,8 @@ impl OnTheFly {
 		}
 		// The limits read below count what was forwarded to the customer before this purchase held the room.
 		{
-			let _forwarding = self.forwarding.lock().expect("lock");
-			add_queued_forwards(cm);
+			let mut forwarding = self.forwarding.lock().expect("lock");
+			add_queued_forwards(cm, &mut forwarding);
 		}
 		let channels = cm.list_channels_with_counterparty(customer);
 		let Some(channel) =

@@ -2058,14 +2058,7 @@ async fn ten_parts_arrive_in_time() {
 		let mut since = tokio::time::Instant::now();
 		split_payer.bolt11_payment().send(&invoice, None).unwrap();
 		if away {
-			let mut seen = 0;
-			until("every part held", || parts() > 1).await;
-			while seen != parts() {
-				seen = parts();
-				tokio::time::sleep(Duration::from_secs(2)).await;
-			}
-			println!("{} parts wait", parts());
-			assert_eq!(parts(), 10);
+			until("all ten parts held", || parts() == 10).await;
 			s.customer.start().unwrap();
 			reconnect(&s.provider, &[&s.customer]).await;
 			since = tokio::time::Instant::now();
@@ -2255,6 +2248,73 @@ async fn payments_let_out_together_do_not_fail_back_under_load() {
 	}
 	println!("{bounced} of {rounds} rounds failed one back (held: {held})");
 	assert_eq!(bounced, 0);
+	s.stop();
+}
+
+/// The provider rebuilt on its store, with the customer dialing it at once: rust-lightning makes no forwarding
+/// pass in the first two seconds after a start, so what is let out meanwhile stays queued.
+async fn rebuild_provider_quickly(s: &Setup) -> TestNode {
+	let provider = setup_node(&TestChainSource::Esplora(&s.electrsd), s.provider_config.clone());
+	let address = provider.listening_addresses().unwrap()[0].clone();
+	let customer = s.customer.node_id();
+	until("the customer back", || {
+		let usable = |c: &ldk_node::ChannelDetails| {
+			c.counterparty.node_id == customer && c.is_usable
+		};
+		if provider.list_channels().iter().any(usable) {
+			return true;
+		}
+		if !s.customer.list_peers().iter().any(|p| p.is_connected) {
+			let _ = s.customer.connect(provider.node_id(), address.clone(), true);
+		}
+		false
+	})
+	.await;
+	provider
+}
+
+/// A payment that was let out, and is still in rust-lightning's queue when the provider stops, goes out after
+/// the restart, as rust-lightning waits two seconds before its first pass. Looking at another payment
+/// meanwhile must not run that pass early: the customer isn't back yet, and the payment would fail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_was_queued_at_a_stop_goes_out_after_the_restart() {
+	let s = setup(true, true).await;
+	assert!((30_000_000..60_000_000).contains(&room_msat(&s)), "{}", room_msat(&s));
+	let invoices = [s.invoice(30_000_000), s.invoice(30_001_000)];
+	let [first, second] = [0, 1].map(|n: usize| invoices[n].payment_hash());
+	s.customer.stop().unwrap();
+	for invoice in &invoices {
+		s.payer.bolt11_payment().send(invoice, None).unwrap();
+		until("held", || s.provider.blip36_test_held(invoice.payment_hash()).len() == 1).await;
+	}
+	// Kept back until after the second start.
+	let kept = s.provider.blip36_test_held(second)[0];
+	s.provider.hold_held_payment_with_fee(kept, 0).unwrap();
+	s.customer.start().unwrap();
+	s.provider.stop().unwrap();
+
+	let sent = |provider: &TestNode| -> usize {
+		let channels = provider.list_channels();
+		let customers = channels.iter().filter(|c| c.counterparty.node_id == s.customer.node_id());
+		customers.map(|c| c.pending_outbound_htlcs.len()).sum()
+	};
+	let provider = rebuild_provider_quickly(&s).await;
+	while !provider.blip36_test_held(first).is_empty() {
+		tokio::time::sleep(Duration::from_millis(5)).await;
+	}
+	let queued = sent(&provider) == 0;
+	provider.stop().unwrap();
+	drop(provider);
+
+	let provider = rebuild_provider_quickly(&s).await;
+	println!("queued before the stop: {queued}, and after it: {}", sent(&provider) == 0);
+	assert!(queued && sent(&provider) == 0, "the first left the queue too soon for this test");
+	wait_for(&s.customer, "the queued one", is_received_amount(30_000_000)).await;
+	// The other is judged with it added.
+	provider.set_held_payment_fee(kept, 0).unwrap();
+	until("the other offered", || s.offers_received().len() == 1).await;
+	assert!(!gave_up(&s.payer, second), "the other failed");
+	let _ = provider.stop();
 	s.stop();
 }
 
