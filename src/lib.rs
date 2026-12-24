@@ -3025,10 +3025,16 @@ impl Node {
 
 	/// What receiving a payment of `amount_msat` would cost now if our channel had no room for it, so
 	/// that an application can say it before: at our provider's (`set_fee_provider`) rates and the
-	/// feerate it recommends now, computed as the purchase itself is. Whether the payment fits is
-	/// not looked at. `None` when no room could be asked for: no usable channel with the
-	/// provider, no rates or recommendation from it, or no rate for this amount. Read-only: nothing
-	/// is asked of the provider, and a purchase later is at the figures of that moment.
+	/// feerate it recommends now, computed as the purchase itself is. `None` when there is no price:
+	/// no usable channel with the provider, no rates or recommendation from it, or no rate for this
+	/// amount.
+	///
+	/// **`Some` is a price, not a promise that room can be bought.** Not looked at here, and each
+	/// refuses the purchase: a splice of the channel that is still pending, an invoice with less than
+	/// 10 minutes left, a fee over what the payment itself can carry when it is paid from it (type
+	/// 128), the application's own policy, and the provider's. Nor is whether the payment fits
+	/// without. Read-only: nothing is asked of the provider, and a purchase later is at the figures
+	/// of that moment.
 	///
 	/// Blocknil patch (bitcoin-wallet #724).
 	pub fn on_the_fly_cost(&self, amount_msat: u64) -> Option<OnTheFlyCost> {

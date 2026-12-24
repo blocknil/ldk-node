@@ -3524,6 +3524,20 @@ async fn the_cost_told_before_is_what_the_purchase_costs() {
 
 	let mut told_before = Vec::new();
 	for (n, amount_msat) in [150_000_000, 210_000_000].into_iter().enumerate() {
+		if n == 1 {
+			// All the provider can still send is sent: the reserve on what is added is bought too.
+			let to_customer = |c: &ldk_node::ChannelDetails| {
+				c.counterparty.node_id == s.customer.node_id()
+			};
+			let channel = s.provider.list_channels().into_iter().find(to_customer).unwrap();
+			let filled = s.pay(channel.next_outbound_htlc_limit_msat);
+			wait_for(
+				&s.payer,
+				"the channel to be filled",
+				|e| matches!(e, Event::PaymentSuccessful { payment_hash: h, .. } if *h == filled),
+			)
+			.await;
+		}
 		let told = s.customer.on_the_fly_cost(amount_msat).expect("a cost");
 		assert_eq!((asked.lock().unwrap().len(), sold.lock().unwrap().len()), (n, n), "only told");
 		assert!(told.fee_msat > 0 && told.onchain_share_sat > 0, "{told:?}");
@@ -3561,6 +3575,27 @@ async fn the_cost_told_before_is_what_the_purchase_costs() {
 		told_before.push(told);
 	}
 	assert!(told_before[0].fee_msat < told_before[1].fee_msat, "{told_before:?}");
+	s.stop();
+}
+
+/// bitcoin-wallet#724, the other side of [`the_cost_told_before_is_what_the_purchase_costs`]: a balance
+/// that can't pay our share of the splice's fee and keep the dust limit pays none of it, and that is
+/// what is told, the fee unchanged: the policy is then shown the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_balance_that_cannot_pay_the_share_is_told_none() {
+	let logs = Arc::new(CollectingLogWriter::new());
+	let (s, _, asked) = wallet_and_seller(true, logs).await;
+	// 100 sats it can send: under its share, 152, and the dust limit, 354.
+	// Only 500 more than fits, so that the invoice's route hint still takes it: the channel's value less
+	// both reserves, 294,000.
+	let amount_msat = drain_customer_leaving(&s, 100).await - 2_500_000;
+	let told = s.customer.on_the_fly_cost(amount_msat).expect("a cost");
+	assert_eq!(told.onchain_share_sat, 0, "{told:?}");
+	assert!(told.fee_msat > 0, "{told:?}");
+	s.pay(amount_msat);
+	until("the policy asked", || !asked.lock().unwrap().is_empty()).await;
+	let shown = asked.lock().unwrap()[0].clone();
+	assert_eq!((told.fee_msat, told.onchain_share_sat), (shown.fee_msat, shown.onchain_share_sat));
 	s.stop();
 }
 
