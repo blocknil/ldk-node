@@ -4130,6 +4130,7 @@ mod tests {
 	/// (`Policy`, H9's too-many-unpaid rule) leaves the round open, and the line of its end, when
 	/// the customer then gives up, names the provider's refusal, not `refused_wallet`. Without
 	/// the note in `reject` the line says `refused_wallet` and H8 undercounts our refusals.
+	#[cfg(not(feature = "uniffi"))]
 	#[test]
 	fn a_policy_refusal_names_the_round_the_customer_then_gives_up() {
 		use super::store::{tests, RoundStart};
@@ -4151,6 +4152,7 @@ mod tests {
 
 	/// Fix (#447, option E): our own refusals are counted by reason, one per request; the
 	/// policy's "no" is not (the application counts it). Red without the count: nothing is.
+	#[cfg(not(feature = "uniffi"))]
 	#[test]
 	fn our_refusals_are_counted_by_reason_but_the_policys_no_is_not() {
 		let (logger, _) = super::store::tests::outcome_logger();
@@ -4172,6 +4174,7 @@ mod tests {
 	/// cover it), doesn't note our refusal on the new round: the customer's giving up stays
 	/// `refused_wallet`. While the request still holds the record in C, `abandon` notes it, and
 	/// the round's end is `refused_provider` (review of #168, findings 1 and 2).
+	#[cfg(not(feature = "uniffi"))]
 	#[test]
 	fn a_stale_request_rejected_after_its_round_ended_leaves_a_new_round_unrefused() {
 		use super::store::{tests, Negotiation, RoundStart};
