@@ -54,6 +54,7 @@ use lightning::util::persist::KVStore;
 
 use crate::logger::{log_debug, log_error, log_info, LdkLogger, Logger};
 use crate::on_the_fly::OnTheFly;
+use crate::silent_peers::SilentPeers;
 use crate::types::{ChannelManager, DynStore};
 use crate::Error;
 
@@ -256,6 +257,8 @@ pub(crate) struct HeldPayments {
 	/// Blocknil patch (bLIP-36 4/8): takes the parts that don't fit for a customer that speaks
 	/// bLIP-36, to offer them with `will_add_htlc` (see `process_for`).
 	on_the_fly: Arc<OnTheFly>,
+	/// Blocknil patch: whether a client that counts as connected is there (see `silent_peers`).
+	silent_peers: Arc<SilentPeers>,
 	channel_manager: Arc<ChannelManager>,
 	logger: Arc<Logger>,
 }
@@ -614,7 +617,7 @@ fn adds_queued_now(queued: bool, saved_queue_until: &mut Option<Instant>, now: I
 impl HeldPayments {
 	pub(crate) fn new(
 		channel_manager: Arc<ChannelManager>, kv_store: Arc<DynStore>, on_the_fly: Arc<OnTheFly>,
-		logger: Arc<Logger>,
+		silent_peers: Arc<SilentPeers>, logger: Arc<Logger>,
 	) -> Self {
 		Self {
 			held: Mutex::new(Vec::new()),
@@ -629,6 +632,7 @@ impl HeldPayments {
 			fee_gates: Mutex::new(HashMap::new()),
 			fee_gates_saving: tokio::sync::Mutex::new(()),
 			on_the_fly,
+			silent_peers,
 			channel_manager,
 			logger,
 		}
@@ -1095,9 +1099,17 @@ impl HeldPayments {
 				// the one place a held part is forwarded, whatever triggered the pass: a new part,
 				// a reconnect, `set_fee`, `ChannelReady` or the timer.
 				let room_held = self.on_the_fly.holds_room(&h.customer);
+				// Blocknil patch: a client that counts as connected but hasn't been heard from lately
+				// is asked first; nothing is forwarded or offered to it meanwhile. Its answer brings
+				// us back here (`release_for`), and so does its disconnect if there is none: the part
+				// is then announced below like any other for an offline client. A gated part goes
+				// nowhere, so it asks nothing.
+				let unproven = !h.gated
+					&& channels.iter().any(|c| c.is_usable)
+					&& !self.silent_peers.is_there(&h.customer);
 				let channel = channels
 					.iter()
-					.filter(|_| !h.gated && !room_held)
+					.filter(|_| !h.gated && !room_held && !unproven)
 					.filter(|c| c.is_usable && c.next_outbound_htlc_limit_msat >= forward_msat)
 					.max_by_key(|c| c.next_outbound_htlc_limit_msat);
 				if let Some(channel) = channel {
@@ -1148,6 +1160,12 @@ impl HeldPayments {
 					// Blocknil patch (ldk3-held-fee-gate): its gate goes with it.
 					self.fee_gates.lock().expect("lock").remove(&h.intercept_id);
 					self.record_ended(&h, false, None);
+					continue;
+				}
+				// Not a held part yet (`was_held`): one that goes out on its client's answer, a moment
+				// from now, goes out like any other.
+				if unproven {
+					keep.push(h);
 					continue;
 				}
 				// Online, with a usable channel that is too small: the LSP decides about room, once

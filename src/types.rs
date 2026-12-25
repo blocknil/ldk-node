@@ -243,7 +243,8 @@ pub(crate) type PeerManager = lightning::ln::peer_handler::PeerManager<
 	SocketDescriptor,
 	Arc<ChannelManager>,
 	Arc<dyn RoutingMessageHandler + Send + Sync>,
-	Arc<OnionMessenger>,
+	// Blocknil patch: the messenger, except for a client that may be gone (see `silent_peers`).
+	Arc<crate::silent_peers::OnionMessages>,
 	Arc<Logger>,
 	Arc<NodeCustomMessageHandler<Arc<Logger>>>,
 	Arc<KeysManager>,

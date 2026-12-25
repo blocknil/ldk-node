@@ -28,6 +28,7 @@ use lightning_types::payment::PaymentHash;
 use super::jit_wait::{ChannelClosed, JitWaits};
 use crate::fee_estimator::{ConfirmationTarget, FeeEstimator, OnchainFeeEstimator};
 use crate::logger::{log_error, log_info, log_trace, log_warn, LdkLogger};
+use crate::silent_peers::SilentPeers;
 use crate::types::{ChannelManager, KeysManager, LiquidityManager, PeerManager, Wallet};
 use crate::{total_anchor_channels_reserve_sats, Config};
 
@@ -68,6 +69,8 @@ where
 	/// Blocknil patch (bitcoin-wallet #347): new sales paused by the operator, for an incident. See
 	/// [`crate::Node::set_lsps2_sales_paused`].
 	pub(crate) sales_paused: std::sync::atomic::AtomicBool,
+	/// Blocknil patch: whether a client that counts as connected is there (see `silent_peers`).
+	pub(crate) silent_peers: Arc<SilentPeers>,
 	/// Blocknil patch (bitcoin-wallet #721): the application's own terms and channel sizes. See
 	/// [`crate::Node::set_lsps2_opening_policy`].
 	pub(crate) opening_policy: std::sync::Mutex<Option<Arc<dyn LSPS2OpeningPolicy>>>,
@@ -562,7 +565,13 @@ where
 			self.peer_manager.read().expect("lock").as_ref().and_then(|weak| weak.upgrade());
 		let Some(peer_manager) = peer_manager else { return };
 		let is_connected = |client: &PublicKey| peer_manager.peer_by_node_id(client).is_some();
-		let (retry, expired) = self.jit_waits.take_due(Instant::now(), is_connected);
+		for client in self.jit_waits.take_to_wake(is_connected) {
+			self.jit_waits.wake(client);
+		}
+		// Blocknil patch: connected, and known to be there (see `silent_peers`).
+		let is_there =
+			|client: &PublicKey| is_connected(client) && self.silent_peers.is_there(client);
+		let (retry, expired) = self.jit_waits.take_due(Instant::now(), is_there);
 		for (client, user_channel_id) in expired {
 			log_info!(
 				self.logger,
@@ -1012,7 +1021,7 @@ where
 					intercept_scid,
 					max_client_to_self_delay,
 				};
-				let first_attempt = self.jit_waits.opening(open_channel, Instant::now());
+				self.jit_waits.opening(open_channel, Instant::now());
 
 				let service_config = if let Some(service_config) =
 					self.lsps2_service.as_ref().map(|s| s.service_config.clone())
@@ -1036,7 +1045,11 @@ where
 				};
 
 				// Fail if we're not connected to the prospective channel partner.
-				let Some(peer) = peer_manager.peer_by_node_id(&their_network_key) else {
+				// Blocknil patch: nor open to one that may be gone (see `silent_peers`).
+				let peer = peer_manager
+					.peer_by_node_id(&their_network_key)
+					.filter(|_| self.silent_peers.is_there(&their_network_key));
+				let Some(peer) = peer else {
 					// Blocknil patch: wait for the client (and wake it) instead, while the wait
 					// lasts; upstream's TODO below.
 					if self.jit_waits.wait_for_client(user_channel_id, Instant::now()) {
@@ -1045,9 +1058,8 @@ where
 							"LSPS2 channel to {} waits for the client to connect.",
 							their_network_key,
 						);
-						if first_attempt {
-							self.jit_waits.wake(their_network_key);
-						}
+						// Woken from there, unless it counts as connected and is being asked.
+						self.jit_waits_due.notify_one();
 						return;
 					}
 					log_error!(

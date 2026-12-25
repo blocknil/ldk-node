@@ -27,6 +27,7 @@ use crate::liquidity::LiquiditySource;
 use crate::logger::{log_debug, log_error, log_info};
 use crate::on_the_fly::msgs::OnTheFlyMessage;
 use crate::on_the_fly::OnTheFly;
+use crate::silent_peers::SilentPeers;
 
 // Blocknil patch (app messages): a second custom peer message type beside LSPS's 37913, so the
 // user of a node can send and receive its own messages over the Lightning connection. Blocknil's
@@ -351,6 +352,8 @@ where
 	app_messages: Arc<AppMessages>,
 	/// Blocknil patch (bLIP-36 2/8): bLIP-36's four messages and bit 561, beside both.
 	on_the_fly: Arc<OnTheFly>,
+	/// Blocknil patch: which of our clients are known to be there.
+	silent_peers: Arc<SilentPeers>,
 	/// Blocknil patch (bitcoin-wallet #527): closed while the node is stopped or stopping.
 	connection_gate: Arc<ConnectionGate>,
 	logger: Arc<crate::logger::Logger>,
@@ -362,10 +365,18 @@ where
 {
 	pub(crate) fn new(
 		liquidity_source: Arc<LiquiditySource<L>>, held_payments: Arc<HeldPayments>,
-		app_messages: Arc<AppMessages>, on_the_fly: Arc<OnTheFly>,
+		app_messages: Arc<AppMessages>, on_the_fly: Arc<OnTheFly>, silent_peers: Arc<SilentPeers>,
 		connection_gate: Arc<ConnectionGate>, logger: Arc<crate::logger::Logger>,
 	) -> Self {
-		Self { liquidity_source, held_payments, app_messages, on_the_fly, connection_gate, logger }
+		Self {
+			liquidity_source,
+			held_payments,
+			app_messages,
+			on_the_fly,
+			silent_peers,
+			connection_gate,
+			logger,
+		}
 	}
 }
 
@@ -446,6 +457,8 @@ where
 		if self.on_the_fly.test_refuses(&their_node_id) {
 			return Err(());
 		}
+		// Blocknil patch: it has just sent its `init`, so it is there (see `silent_peers`).
+		self.silent_peers.heard(their_node_id);
 		// Blocknil patch: a client is back; what is held for it goes out once its channel is
 		// reestablished. Every node runs this handler, whatever its async payments role.
 		self.held_payments.peer_connected(their_node_id);
@@ -460,6 +473,8 @@ where
 	}
 
 	fn peer_disconnected(&self, their_node_id: PublicKey) {
+		// Blocknil patch: see `silent_peers`.
+		self.silent_peers.peer_disconnected(&their_node_id);
 		// Blocknil patch (ldk3-lost-forward-match): ends the connection `held_payments` matches
 		// a lost forward against.
 		self.held_payments.peer_disconnected(&their_node_id);

@@ -67,6 +67,7 @@ use crate::liquidity::service::lsps5::LSPS5ServiceLiquiditySource;
 use crate::logger::{log_error, log_info, LdkLogger, Logger};
 use crate::lsps_extension::LspsExtension;
 use crate::runtime::Runtime;
+use crate::silent_peers::SilentPeers;
 use crate::types::{Broadcaster, ChannelManager, DynStore, KeysManager, LiquidityManager, Wallet};
 use crate::{Config, Error};
 
@@ -294,6 +295,7 @@ where
 	kv_store: Arc<DynStore>,
 	runtime: Weak<Runtime>,
 	config: Arc<Config>,
+	silent_peers: Arc<SilentPeers>,
 	logger: L,
 }
 
@@ -304,7 +306,8 @@ where
 	pub(crate) fn new(
 		wallet: Arc<Wallet>, channel_manager: Arc<ChannelManager>, keys_manager: Arc<KeysManager>,
 		tx_broadcaster: Arc<Broadcaster>, fee_estimator: Arc<OnchainFeeEstimator>,
-		kv_store: Arc<DynStore>, runtime: Weak<Runtime>, config: Arc<Config>, logger: L,
+		kv_store: Arc<DynStore>, runtime: Weak<Runtime>, config: Arc<Config>,
+		silent_peers: Arc<SilentPeers>, logger: L,
 	) -> Self {
 		let lsp_nodes = Vec::new();
 		let lsps2_service = None;
@@ -322,6 +325,7 @@ where
 			kv_store,
 			runtime,
 			config,
+			silent_peers,
 			logger,
 		}
 	}
@@ -510,6 +514,7 @@ where
 				jit_waits_due: tokio::sync::Notify::new(),
 				stuck_channel_opens_failed: Mutex::new(None),
 				sales_paused: std::sync::atomic::AtomicBool::new(false),
+				silent_peers: self.silent_peers,
 				opening_policy: Mutex::new(None),
 				intercepted_parts: Mutex::new(HashMap::new()),
 				#[cfg(feature = "lsps2-test-hooks")]

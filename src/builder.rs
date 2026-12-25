@@ -113,6 +113,7 @@ use crate::probing::{
 };
 use crate::provider_fee::ProviderFees;
 use crate::runtime::{MonitorPersistenceSpawner, Runtime};
+use crate::silent_peers::{OnionMessages, SilentPeers};
 use crate::tx_broadcaster::TransactionBroadcaster;
 use crate::types::{
 	AsyncPersister, ChainMonitor, ChannelManager, ChannelTxFactsStore, DynStore, DynStoreRef,
@@ -2748,11 +2749,21 @@ fn build_with_store_internal(
 	// record fails the build: skipping it would forget a sale and its limits.
 	runtime.block_on(on_the_fly.load_purchases()).map_err(|_| BuildError::ReadFailed)?;
 
+	// Blocknil patch: a client that counts as connected but may be gone is asked before anything is
+	// sent to it (see `silent_peers`). Only on a node that holds payments for its clients.
+	let silent_peers = Arc::new(SilentPeers::new(
+		config.hold_private_forwards,
+		Arc::clone(&channel_manager),
+		Arc::clone(&on_the_fly),
+		Arc::downgrade(&runtime),
+		Arc::clone(&logger),
+	));
 	// Blocknil patch: payments held for our clients (see `held_payments`).
 	let held_payments = Arc::new(HeldPayments::new(
 		Arc::clone(&channel_manager),
 		Arc::clone(&kv_store),
 		Arc::clone(&on_the_fly),
+		Arc::clone(&silent_peers),
 		Arc::clone(&logger),
 	));
 	// Blocknil patch: hold SCIDs of invoices handed out before (see `held_payments`).
@@ -2787,6 +2798,7 @@ fn build_with_store_internal(
 			Arc::clone(&kv_store),
 			Arc::downgrade(&runtime),
 			Arc::clone(&config),
+			Arc::clone(&silent_peers),
 			Arc::clone(&logger),
 		);
 
@@ -2847,6 +2859,7 @@ fn build_with_store_internal(
 			Arc::clone(&held_payments),
 			Arc::clone(&app_messages),
 			Arc::clone(&on_the_fly),
+			Arc::clone(&silent_peers),
 			Arc::clone(&connection_gate),
 			Arc::clone(&logger),
 		));
@@ -2859,12 +2872,24 @@ fn build_with_store_internal(
 		Arc::clone(&chain_monitor),
 		Arc::clone(&on_the_fly),
 	));
+	let om_mailbox = if let Some(AsyncPaymentsRole::Server) = async_payments_role {
+		Some(Arc::new(OnionMessageMailbox::new()))
+	} else {
+		None
+	};
+	// Blocknil patch: the messenger, except for a client that may be gone (see `silent_peers`).
+	let onion_messages = Arc::new(OnionMessages::new(
+		Arc::clone(&onion_messenger),
+		Arc::clone(&silent_peers),
+		om_mailbox.clone(),
+		Arc::clone(&logger),
+	));
 	let msg_handler = match gossip_source.as_gossip_sync() {
 		GossipSync::P2P(p2p_gossip_sync) if !config.claim_only => MessageHandler {
 			chan_handler: Arc::clone(&channel_manager),
 			route_handler: Arc::clone(&p2p_gossip_sync)
 				as Arc<dyn RoutingMessageHandler + Sync + Send>,
-			onion_message_handler: Arc::clone(&onion_messenger),
+			onion_message_handler: Arc::clone(&onion_messages),
 			custom_message_handler,
 			send_only_message_handler: Arc::clone(&send_only),
 		},
@@ -2875,7 +2900,7 @@ fn build_with_store_internal(
 			chan_handler: Arc::clone(&channel_manager),
 			route_handler: Arc::new(IgnoringMessageHandler {})
 				as Arc<dyn RoutingMessageHandler + Sync + Send>,
-			onion_message_handler: Arc::clone(&onion_messenger),
+			onion_message_handler: Arc::clone(&onion_messages),
 			custom_message_handler,
 			send_only_message_handler: Arc::clone(&send_only),
 		},
@@ -2913,6 +2938,35 @@ fn build_with_store_internal(
 	liquidity_source.lsps2_service().set_peer_manager(Arc::downgrade(&peer_manager));
 	// Blocknil patch (bLIP-36 4/8): to send what it queues at once.
 	on_the_fly.set_peer_manager(Arc::downgrade(&peer_manager));
+	// Blocknil patch: what waits for a client's answer goes on once the question is over (see
+	// `silent_peers`).
+	silent_peers.set_peer_manager(Arc::downgrade(&peer_manager));
+	{
+		let held_payments = Arc::downgrade(&held_payments);
+		silent_peers.add_on_answer(Arc::new(move |client| {
+			if let Some(held_payments) = held_payments.upgrade() {
+				held_payments.release_for(client);
+			}
+		}));
+		let lsps2_service = Arc::downgrade(&liquidity_source.lsps2_service());
+		silent_peers.add_on_answer(Arc::new(move |_| {
+			if let Some(lsps2_service) = lsps2_service.upgrade() {
+				lsps2_service.jit_waits_due.notify_one();
+			}
+		}));
+		let messages = Arc::downgrade(&onion_messages);
+		silent_peers.add_on_answer(Arc::new(move |client| {
+			if let Some(messages) = messages.upgrade() {
+				messages.answered(client);
+			}
+		}));
+		let liquidity_source = Arc::downgrade(&liquidity_source);
+		onion_messages.set_wake(Arc::new(move |client| {
+			if let Some(liquidity_source) = liquidity_source.upgrade() {
+				liquidity_source.lsps5_service().notify_onion_message_incoming(client);
+			}
+		}));
+	}
 
 	let connection_manager = Arc::new(ConnectionManager::new(
 		Arc::clone(&peer_manager),
@@ -2980,12 +3034,6 @@ fn build_with_store_internal(
 				return Err(BuildError::ReadFailed);
 			}
 		},
-	};
-
-	let om_mailbox = if let Some(AsyncPaymentsRole::Server) = async_payments_role {
-		Some(Arc::new(OnionMessageMailbox::new()))
-	} else {
-		None
 	};
 
 	let lnurl_auth = Arc::new(LnurlAuth::new(xprv, Arc::clone(&logger)));
@@ -3104,6 +3152,7 @@ fn build_with_store_internal(
 		cpfp_budgets: Arc::new(crate::coop_close::CpfpBudgets::default()),
 		node_metrics,
 		om_mailbox,
+		silent_peers,
 		async_payments_role,
 		pending_funding_fee_rates: Arc::new(Mutex::new(std::collections::HashMap::new())),
 		external_funding: Arc::new(Default::default()),

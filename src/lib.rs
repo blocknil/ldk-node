@@ -121,6 +121,7 @@ pub mod probing;
 mod provider_fee;
 mod runtime;
 mod scoring;
+mod silent_peers;
 mod tx_broadcaster;
 mod types;
 mod util;
@@ -338,6 +339,8 @@ pub struct Node {
 	cpfp_budgets: Arc<coop_close::CpfpBudgets>,
 	node_metrics: Arc<PersistedNodeMetrics>,
 	om_mailbox: Option<Arc<OnionMessageMailbox>>,
+	/// Blocknil patch: finds out that a client is gone before something is sent to it.
+	silent_peers: Arc<silent_peers::SilentPeers>,
 	async_payments_role: Option<AsyncPaymentsRole>,
 	pending_funding_fee_rates: Arc<Mutex<std::collections::HashMap<u128, bitcoin::FeeRate>>>,
 	/// Blocknil patch: funding from a wallet outside the node (see [`FundingInputSigner`]).
@@ -5076,12 +5079,14 @@ impl Node {
 	/// default). It applies to both kinds of wait: a payment held for a client that has a channel
 	/// with us (needs [`Config::hold_private_forwards`]), and, as an LSPS2 service, a first payment
 	/// whose just-in-time channel can't open until the client connects. Zero fails a first payment
-	/// back at once, as upstream does.
+	/// back at once, as upstream does, and a client that counts as connected is then not asked
+	/// whether it is there first (see `silent_peers`).
 	///
 	/// Blocknil patch: r8's API; one duration for both waits, as in r8.
 	pub fn set_hold_duration(&self, hold_for: Duration) {
 		self.held_payments.set_hold_for(hold_for);
 		self.liquidity_source.lsps2_service().jit_waits.set_wait(hold_for);
+		self.silent_peers.set_hold_for(hold_for);
 	}
 
 	/// Called with the client each time a payment starts waiting for it because it is offline, to

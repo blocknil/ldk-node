@@ -81,6 +81,8 @@ struct JitOpen {
 	/// abandoned even if the client is back by the time the provider looks (see
 	/// [`JitWaits::client_disconnected`]).
 	client_left: bool,
+	/// The wake handler was called for this payment: once is enough.
+	woken: bool,
 }
 
 /// What a closed channel means for the open of its `user_channel_id`.
@@ -154,6 +156,7 @@ impl JitWaits {
 					state,
 					channel_ids,
 					client_left: false,
+					woken: false,
 				};
 				opens.insert(user_channel_id, open);
 				true
@@ -176,6 +179,24 @@ impl JitWaits {
 			},
 			None => false,
 		}
+	}
+
+	/// The clients to wake: each has a payment waiting for it that it wasn't woken for yet, and isn't
+	/// connected. A client that counts as connected but hasn't shown it is there (see
+	/// `silent_peers`) isn't woken, until it turns out to be gone.
+	///
+	/// `is_connected` is called with the opens unlocked (see [`Self::looked_at`]).
+	pub(crate) fn take_to_wake(&self, is_connected: impl Fn(&PublicKey) -> bool) -> Vec<PublicKey> {
+		let looked_at = self.looked_at(State::Waiting, is_connected);
+		let mut to_wake = Vec::new();
+		for (id, open) in self.opens.lock().expect("lock").iter_mut() {
+			let gone = matches!(looked_at.get(id), Some((_, false)));
+			if open.state == State::Waiting && gone && !open.woken {
+				open.woken = true;
+				to_wake.push(open.client);
+			}
+		}
+		to_wake
 	}
 
 	/// Calls the wake handler for `client`, if one is set.
@@ -441,6 +462,27 @@ mod tests {
 		assert!(waits.wait_for_client(1, now + Duration::from_secs(49)));
 		assert!(!waits.wait_for_client(1, now + Duration::from_secs(50)));
 		assert!(waits.waiting().is_empty());
+	}
+
+	#[test]
+	fn a_waiting_client_is_woken_once_and_only_when_it_is_gone() {
+		let now = Instant::now();
+		let waits = waits(Duration::from_secs(50));
+		open(&waits, 1, now);
+		assert!(waits.take_to_wake(|_| false).is_empty(), "nothing waits yet");
+		assert!(waits.wait_for_client(1, now));
+		// It counts as connected, and is being asked whether it is there: not woken, not opened to.
+		assert!(waits.take_to_wake(|_| true).is_empty());
+		assert!(waits.take_due(now, |_| false).0.is_empty());
+		// It didn't answer, and was disconnected. The question didn't use up the wake.
+		assert_eq!(waits.take_to_wake(|_| false), vec![client()]);
+		assert!(waits.take_to_wake(|_| false).is_empty(), "once");
+
+		// Back, and gone again before the channel is open: still the same payment's wait.
+		assert_eq!(waits.take_due(now, |_| true).0.len(), 1);
+		open(&waits, 1, now);
+		assert!(waits.wait_for_client(1, now));
+		assert!(waits.take_to_wake(|_| false).is_empty());
 	}
 
 	#[test]
