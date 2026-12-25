@@ -14,8 +14,8 @@
 //! noticed (bLIP-36 "On disconnection", bLIP-52 §5), and an onion message is lost for good.
 //!
 //! So a node that holds payments for its clients ([`Config::hold_private_forwards`]) asks first. A
-//! client heard from in the last [`FRESH_FOR`] is taken to be there. Any other is pinged, and what
-//! came for it waits. BOLT 1 has the ping "to probe for the liveness of the connection": without an
+//! client heard from in the last [`FRESH_FOR`], with any message, is taken to be there. Any other is
+//! pinged, and what came for it waits. BOLT 1 has the ping "to probe for the liveness of the connection": without an
 //! answer a node MAY close the connection and MUST NOT fail the channels. Anything received counts as
 //! an answer. After [`ANSWER_WITHIN`] of silence the client is disconnected, and what waits takes the
 //! way of a client that is offline: held, and the client woken. Nothing has been offered or opened
@@ -28,6 +28,13 @@
 //!
 //! A client with a splice, an open or a purchase under way is asked too, but not disconnected: that
 //! would end the negotiation. rust-lightning's own ping does it, still inside a payment's hold.
+//!
+//! Not asked about: the relay of what a client has bought room for (`on_the_fly::relay`). bLIP-36 has
+//! it follow the client's own `splice_locked`, so the client has mostly just been heard from. There is
+//! nothing to win by waiting either: the purchase is signed, so the parts are to be relayed to this
+//! client in any case. One sent into a dead connection stays in the channel, and rust-lightning sends
+//! it again once the client is back; it is not failed back for the disconnect, as an unsigned offer
+//! would be.
 //!
 //! [`Config::hold_private_forwards`]: crate::config::Config::hold_private_forwards
 
@@ -55,8 +62,12 @@ pub(crate) const FRESH_FOR: Duration = Duration::from_secs(3);
 /// How long a client has to answer. Long enough for a slow mobile network: a phone that is there and
 /// is cut may take up to a minute to dial again, longer than a payment is held for it.
 pub(crate) const ANSWER_WITHIN: Duration = Duration::from_secs(5);
-/// How often an answer is looked for: what it adds to a payment, on top of one round trip.
+/// How often an answer is looked for at first: what it adds to a payment, on top of one round trip.
 const LOOK_EVERY: Duration = Duration::from_millis(10);
+/// How long it is looked for that often. Most answers are in by then.
+const LOOK_OFTEN_FOR: Duration = Duration::from_millis(500);
+/// How often it is looked for after that.
+const LOOK_EVERY_LATER: Duration = Duration::from_millis(50);
 /// How many onion messages wait for one client's answer, as in the mailbox.
 const MAX_ONION_MESSAGES: usize = 30;
 
@@ -176,7 +187,6 @@ impl SilentPeers {
 			let (this, client) = (Arc::clone(self), *client);
 			runtime.spawn_cancellable_background_task(async move {
 				let there = this.ask(&client).await;
-				let there = there.then(Instant::now);
 				this.states.lock().expect("lock").answered(&client, number, there);
 				this.tell(client);
 			});
@@ -216,20 +226,27 @@ impl SilentPeers {
 		}
 	}
 
-	/// Whether `client` answers. One that doesn't is disconnected, unless something is under way with
-	/// it, when we go on waiting for it, or for rust-lightning to disconnect it.
-	async fn ask(&self, client: &PublicKey) -> bool {
+	/// When `client` was last known to be there: just now if it answers, a moment ago if it has sent
+	/// anything lately (looked up here, as [`Self::is_there`] may not call the peer manager). `None` if
+	/// it doesn't answer. It is then disconnected, unless something is under way with it, when we go on
+	/// waiting for it, or for rust-lightning to disconnect it.
+	async fn ask(&self, client: &PublicKey) -> Option<Instant> {
 		// A node we have an announced channel with is a routing peer, not a phone.
 		let channels = self.channel_manager.list_channels_with_counterparty(client);
 		if channels.iter().any(|c| c.is_announced) {
-			return true;
+			return Some(Instant::now());
 		}
-		let ping: Option<PeerPing> = self.peers().and_then(|peers| peers.ping_peer(client));
-		let Some(ping) = ping else { return false };
+		let read = self.peers()?.time_since_last_read(client);
+		if let Some(read) = read.filter(|read| *read < FRESH_FOR) {
+			let now = Instant::now();
+			return Some(now.checked_sub(read).unwrap_or(now));
+		}
+		let ping: PeerPing = self.peers()?.ping_peer(client)?;
 		let asked = Instant::now();
 		loop {
-			tokio::time::sleep(LOOK_EVERY).await;
-			let Some(peers) = self.peers() else { return false };
+			let often = asked.elapsed() < LOOK_OFTEN_FOR;
+			tokio::time::sleep(if often { LOOK_EVERY } else { LOOK_EVERY_LATER }).await;
+			let peers = self.peers()?;
 			let give_up = asked.elapsed() >= ANSWER_WITHIN && !self.is_busy(client);
 			let since = if give_up {
 				peers.disconnect_if_silent_since(client, &ping)
@@ -237,9 +254,9 @@ impl SilentPeers {
 				peers.peer_since_ping(client, &ping)
 			};
 			match since {
-				PeerSincePing::Heard => return true,
+				PeerSincePing::Heard => return Some(Instant::now()),
 				// A connection made since then is known to be there (`heard`).
-				PeerSincePing::ConnectionEnded => return false,
+				PeerSincePing::ConnectionEnded => return None,
 				PeerSincePing::Silent if give_up => {
 					log_info!(
 						self.logger,
@@ -247,7 +264,7 @@ impl SilentPeers {
 						client,
 						ANSWER_WITHIN.as_secs()
 					);
-					return false;
+					return None;
 				},
 				PeerSincePing::Silent => {},
 			}
