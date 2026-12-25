@@ -376,8 +376,10 @@ impl OnionMessageHandler for OnionMessages {
 				.next_waiting(&peer_node_id)
 				.or_else(|| self.messenger.next_onion_message_for_peer(peer_node_id));
 		}
-		if self.keep(&peer_node_id) {
-			self.silent_peers.is_there(&peer_node_id);
+		// Asked about only once it is kept: an answer that comes in meanwhile is then seen here, or its
+		// `answered` finds the message.
+		if self.keep(&peer_node_id) && self.silent_peers.is_there(&peer_node_id) {
+			return self.next_waiting(&peer_node_id);
 		}
 		None
 	}
