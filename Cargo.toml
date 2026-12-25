@@ -293,19 +293,20 @@ harness = false
 # Then at e3fc609c: r10 27f75b3d9 (bitcoin-wallet #470: a release_held_htlc that lands during the HTLC decode
 # pass isn't dropped; the rest since is tests) plus BOLT 7's reasonable time for an old forwarding fee, a day
 # (bitcoin-wallet #729).
-# Now at 2c243bed: e3fc609c plus #753 (bLIP-52 §4: an HTLC that matches no LSPS2 flow is failed at once, and one of a
-# wrong amount doesn't end its flow), branch claude/753-unmatched-intercept, not merged yet: move to the merge commit
-# once it is.
+# Then at 2c243bed: e3fc609c plus #753 (bLIP-52 §4: an HTLC that matches no LSPS2 flow is failed at once, and one of a
+# wrong amount doesn't end its flow); blocknil-0.3-r10 stands there.
+# Now at 2c243bed plus a doc comment's link and bLIP-42 (a payer's name in an invoice request, three commits), branch
+# claude/blip42-small; blocknil-0.3-r10 is to be fast-forwarded to it, so that the revision stays the same.
 [patch."https://github.com/lightningdevkit/rust-lightning"]
-lightning = { git = "https://github.com/blocknil/rust-lightning", rev = "2c243bede8ebc244eaf93ed311055b7e526f39dd" }
-lightning-types = { git = "https://github.com/blocknil/rust-lightning", rev = "2c243bede8ebc244eaf93ed311055b7e526f39dd" }
-lightning-invoice = { git = "https://github.com/blocknil/rust-lightning", rev = "2c243bede8ebc244eaf93ed311055b7e526f39dd" }
-lightning-net-tokio = { git = "https://github.com/blocknil/rust-lightning", rev = "2c243bede8ebc244eaf93ed311055b7e526f39dd" }
-lightning-persister = { git = "https://github.com/blocknil/rust-lightning", rev = "2c243bede8ebc244eaf93ed311055b7e526f39dd" }
-lightning-background-processor = { git = "https://github.com/blocknil/rust-lightning", rev = "2c243bede8ebc244eaf93ed311055b7e526f39dd" }
-lightning-rapid-gossip-sync = { git = "https://github.com/blocknil/rust-lightning", rev = "2c243bede8ebc244eaf93ed311055b7e526f39dd" }
-lightning-block-sync = { git = "https://github.com/blocknil/rust-lightning", rev = "2c243bede8ebc244eaf93ed311055b7e526f39dd" }
-lightning-transaction-sync = { git = "https://github.com/blocknil/rust-lightning", rev = "2c243bede8ebc244eaf93ed311055b7e526f39dd" }
-lightning-liquidity = { git = "https://github.com/blocknil/rust-lightning", rev = "2c243bede8ebc244eaf93ed311055b7e526f39dd" }
-lightning-macros = { git = "https://github.com/blocknil/rust-lightning", rev = "2c243bede8ebc244eaf93ed311055b7e526f39dd" }
-lightning-dns-resolver = { git = "https://github.com/blocknil/rust-lightning", rev = "2c243bede8ebc244eaf93ed311055b7e526f39dd" }
+lightning = { git = "https://github.com/blocknil/rust-lightning", rev = "dab10babb50ef0e8cceccdd65b2b3dd118de3812" }
+lightning-types = { git = "https://github.com/blocknil/rust-lightning", rev = "dab10babb50ef0e8cceccdd65b2b3dd118de3812" }
+lightning-invoice = { git = "https://github.com/blocknil/rust-lightning", rev = "dab10babb50ef0e8cceccdd65b2b3dd118de3812" }
+lightning-net-tokio = { git = "https://github.com/blocknil/rust-lightning", rev = "dab10babb50ef0e8cceccdd65b2b3dd118de3812" }
+lightning-persister = { git = "https://github.com/blocknil/rust-lightning", rev = "dab10babb50ef0e8cceccdd65b2b3dd118de3812" }
+lightning-background-processor = { git = "https://github.com/blocknil/rust-lightning", rev = "dab10babb50ef0e8cceccdd65b2b3dd118de3812" }
+lightning-rapid-gossip-sync = { git = "https://github.com/blocknil/rust-lightning", rev = "dab10babb50ef0e8cceccdd65b2b3dd118de3812" }
+lightning-block-sync = { git = "https://github.com/blocknil/rust-lightning", rev = "dab10babb50ef0e8cceccdd65b2b3dd118de3812" }
+lightning-transaction-sync = { git = "https://github.com/blocknil/rust-lightning", rev = "dab10babb50ef0e8cceccdd65b2b3dd118de3812" }
+lightning-liquidity = { git = "https://github.com/blocknil/rust-lightning", rev = "dab10babb50ef0e8cceccdd65b2b3dd118de3812" }
+lightning-macros = { git = "https://github.com/blocknil/rust-lightning", rev = "dab10babb50ef0e8cceccdd65b2b3dd118de3812" }
+lightning-dns-resolver = { git = "https://github.com/blocknil/rust-lightning", rev = "dab10babb50ef0e8cceccdd65b2b3dd118de3812" }
