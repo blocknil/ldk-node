@@ -263,12 +263,8 @@ impl Bolt12Payment {
 		)?;
 		match sent {
 			Ok(()) => {
-				log_info!(
-					self.logger,
-					"Initiated sending {}msat to {:?}",
-					payment_amount_msat,
-					offer.issuer_signing_pubkey()
-				);
+				// Blocknil patch: not to which offer, whose key is the same for every payment to it.
+				log_info!(self.logger, "Initiated sending {}msat to an offer", payment_amount_msat);
 				Ok(payment_id)
 			},
 			Err(e) => {

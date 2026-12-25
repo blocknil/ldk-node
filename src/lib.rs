@@ -1728,11 +1728,12 @@ impl Node {
 				"The name resolved to LNURL-pay, not to a BIP 353 record".to_string(),
 			)),
 			Ok(Err(reason)) => {
-				log_error!(self.logger, "Failed to resolve {}: {}", name, reason);
+				// Blocknil patch: not whose name it was, which says whom we pay or who paid us.
+				log_error!(self.logger, "Failed to resolve a name: {}", reason);
 				Err(NameResolutionError::Failed(reason.to_string()))
 			},
 			Err(_) => {
-				log_error!(self.logger, "Resolving {} timed out", name);
+				log_error!(self.logger, "Resolving a name timed out");
 				Err(NameResolutionError::TimedOut)
 			},
 		}
