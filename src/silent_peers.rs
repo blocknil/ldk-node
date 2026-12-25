@@ -55,8 +55,8 @@ pub(crate) const FRESH_FOR: Duration = Duration::from_secs(3);
 /// How long a client has to answer. Long enough for a slow mobile network: a phone that is there and
 /// is cut may take up to a minute to dial again, longer than a payment is held for it.
 pub(crate) const ANSWER_WITHIN: Duration = Duration::from_secs(5);
-/// How often an answer is looked for.
-const LOOK_EVERY: Duration = Duration::from_millis(50);
+/// How often an answer is looked for: what it adds to a payment, on top of one round trip.
+const LOOK_EVERY: Duration = Duration::from_millis(10);
 /// How many onion messages wait for one client's answer, as in the mailbox.
 const MAX_ONION_MESSAGES: usize = 30;
 
