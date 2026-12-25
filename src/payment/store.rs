@@ -12,6 +12,7 @@ use bitcoin::{BlockHash, Txid};
 use lightning::ln::channelmanager::PaymentId;
 use lightning::ln::msgs::DecodeError;
 use lightning::ln::types::ChannelId;
+use lightning::offers::invoice_request::InvoiceRequestFields;
 use lightning::offers::offer::OfferId;
 use lightning::util::ser::{Readable, Writeable};
 use lightning::{
@@ -589,6 +590,14 @@ pub enum PaymentKind {
 		///
 		/// This will always be `None` for payments serialized with version `v0.3.0`.
 		quantity: Option<u64>,
+		/// Blocknil patch: what the payer said with their invoice request, about themselves too ([bLIP 42]).
+		/// `None` for outbound payments, and for those received by a version that didn't record it.
+		///
+		/// Payers use a new `payer_signing_pubkey` for each request, so two payments with the same one were
+		/// made for the same request, by whoever had seen it.
+		///
+		/// [bLIP 42]: https://github.com/lightning/blips/blob/master/blip-0042.md
+		payer: Option<InvoiceRequestFields>,
 	},
 	/// A [BOLT 12] 'refund' payment, i.e., a payment for a [`Refund`].
 	///
@@ -668,6 +677,7 @@ impl_writeable_tlv_based_enum!(PaymentKind,
 		(4, secret, option),
 		(5, counterparty_skimmed_fee_msat, option),
 		(6, offer_id, required),
+		(4201, payer, option),
 	},
 	(8, Spontaneous) => {
 		(0, hash, required),
@@ -1129,6 +1139,7 @@ mod tests {
 				offer_id: OfferId([43; 32]),
 				payer_note: None,
 				quantity: None,
+				payer: None,
 			},
 			Some(100_000),
 			None,
@@ -1173,6 +1184,60 @@ mod tests {
 		assert_eq!(payment.status, PaymentStatus::Failed);
 	}
 
+	/// A payment with what its payer said is read back, by a version that doesn't know it too, and one
+	/// stored by such a version is read here.
+	#[test]
+	fn bolt12_offer_records_who_paid() {
+		use lightning::offers::payer_name::PayerBip353Name;
+		use lightning::onion_message::dns_resolution::HumanReadableName;
+
+		struct Older {
+			offer_id: OfferId,
+		}
+		impl_writeable_tlv_based!(Older, {
+			(6, offer_id, required),
+		});
+		let offer_id = OfferId([43; 32]);
+		let kind = |payer| PaymentKind::Bolt12Offer {
+			hash: None,
+			preimage: None,
+			secret: None,
+			counterparty_skimmed_fee_msat: None,
+			offer_id,
+			payer_note: None,
+			quantity: None,
+			payer,
+		};
+		let key = |byte| {
+			let key = bitcoin::secp256k1::SecretKey::from_slice(&[byte; 32]).unwrap();
+			PublicKey::from_secret_key(&bitcoin::secp256k1::Secp256k1::new(), &key)
+		};
+		let newer = kind(Some(InvoiceRequestFields {
+			payer_signing_pubkey: key(1),
+			quantity: None,
+			payer_note_truncated: None,
+			human_readable_name: None,
+			contact_secret: Some([0x5c; 32]),
+			payer_bip_353_name: Some(PayerBip353Name {
+				name: HumanReadableName::new("alice", "example.com").unwrap(),
+				offer_signing_key: key(2),
+			}),
+		}));
+		assert_eq!(PaymentKind::read(&mut &newer.encode()[..]).unwrap(), newer);
+
+		// An enum is its variant's type and then the variant like a struct.
+		assert_eq!(Older::read(&mut &newer.encode()[1..]).unwrap().offer_id, offer_id);
+		let older = [&[6][..], &Older { offer_id }.encode()[..]].concat();
+		assert_eq!(PaymentKind::read(&mut &older[..]).unwrap(), kind(None));
+
+		// What is logged of a payment doesn't say who paid. A name prints as bytes.
+		let shown = format!("{:?}", newer);
+		let (key_1, key_2) = (key(1).to_string(), key(2).to_string());
+		for hidden in ["alice", "97, 108, 105", "92, 92", &key_1, &key_2] {
+			assert!(!shown.contains(hidden), "{} in {}", hidden, shown);
+		}
+	}
+
 	#[test]
 	fn bolt12_offer_records_counterparty_skimmed_fee() {
 		let payment_id = PaymentId([41; 32]);
@@ -1186,6 +1251,7 @@ mod tests {
 				offer_id: OfferId([43; 32]),
 				payer_note: None,
 				quantity: None,
+				payer: None,
 			},
 			Some(100_000),
 			None,

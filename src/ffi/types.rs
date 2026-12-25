@@ -33,6 +33,7 @@ use lightning::ln::channelmanager::PaymentId;
 use lightning::ln::msgs::DecodeError;
 pub use lightning::ln::types::ChannelId;
 use lightning::offers::invoice::Bolt12Invoice as LdkBolt12Invoice;
+use lightning::offers::invoice_request::InvoiceRequestFields;
 pub use lightning::offers::offer::OfferId;
 use lightning::offers::offer::{Amount as LdkAmount, Offer as LdkOffer};
 use lightning::offers::payer_proof::{
@@ -1046,6 +1047,17 @@ uniffi::custom_type!(OfferId, String, {
 	},
 	lower: |obj| {
 		hex_utils::to_string(&obj.0)
+	},
+});
+
+// Blocknil patch: as LDK writes them. The bindings have no use for them so far.
+uniffi::custom_type!(InvoiceRequestFields, Vec<u8>, {
+	remote,
+	try_lift: |val| {
+		Ok(InvoiceRequestFields::read(&mut &val[..]).map_err(|_| Error::InvalidOffer)?)
+	},
+	lower: |obj| {
+		obj.encode()
 	},
 });
 

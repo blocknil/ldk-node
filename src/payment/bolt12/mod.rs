@@ -22,6 +22,7 @@ use lightning::ln::channelmanager::{OptionalOfferPaymentParams, PaymentId};
 use lightning::ln::outbound_payment::Retry;
 use lightning::offers::offer::{Amount, Offer as LdkOffer, OfferFromHrn, Quantity};
 use lightning::offers::parse::Bolt12SemanticError;
+use lightning::offers::payer_name::PayerContact;
 use lightning::offers::payer_proof::PaidBolt12Invoice as LdkPaidBolt12Invoice;
 #[cfg(not(feature = "uniffi"))]
 use lightning::offers::payer_proof::PayerProof as LdkPayerProof;
@@ -152,13 +153,14 @@ impl Bolt12Payment {
 			payer_note,
 			route_parameters,
 			hrn,
+			None,
 		)
 	}
 
 	fn send_using_amount_with_id(
 		&self, payment_id: PaymentId, offer: &Offer, amount_msat: u64, quantity: Option<u64>,
 		payer_note: Option<String>, route_parameters: Option<RouteParametersConfig>,
-		hrn: Option<HumanReadableName>,
+		hrn: Option<HumanReadableName>, payer: Option<PayerContact>,
 	) -> Result<PaymentId, Error> {
 		let offer = maybe_deref(offer);
 
@@ -187,6 +189,7 @@ impl Bolt12Payment {
 			payer_note,
 			route_parameters,
 			hrn,
+			payer,
 			Error::PaymentSendingFailed,
 		)
 	}
@@ -198,7 +201,7 @@ impl Bolt12Payment {
 		&self, payment_id: PaymentId, offer: &LdkOffer, amount_msat: Option<u64>,
 		payment_amount_msat: u64, quantity: Option<u64>, payer_note: Option<String>,
 		route_parameters: Option<RouteParametersConfig>, hrn: Option<HumanReadableName>,
-		refused: Error,
+		payer: Option<PayerContact>, refused: Error,
 	) -> Result<PaymentId, Error> {
 		let params = OptionalOfferPaymentParams {
 			payer_note: payer_note.clone(),
@@ -206,6 +209,7 @@ impl Bolt12Payment {
 			route_params_config: route_parameters
 				.or(self.config.route_parameters)
 				.unwrap_or_default(),
+			payer_contact: payer,
 		};
 		let payment = PaymentDetails::new(
 			payment_id,
@@ -217,6 +221,7 @@ impl Bolt12Payment {
 				offer_id: offer.id(),
 				payer_note: payer_note.map(UntrustedString),
 				quantity,
+				payer: None,
 			},
 			Some(payment_amount_msat),
 			None,
@@ -236,7 +241,8 @@ impl Bolt12Payment {
 				Bolt12SemanticError::DuplicatePaymentId => Refused::Duplicate,
 				Bolt12SemanticError::InvalidQuantity
 				| Bolt12SemanticError::MissingQuantity
-				| Bolt12SemanticError::UnexpectedQuantity => Refused::Invalid,
+				| Bolt12SemanticError::UnexpectedQuantity
+				| Bolt12SemanticError::InvalidSigningPubkey => Refused::Invalid,
 				_ => Refused::Failed,
 			},
 			|| match (hrn, quantity) {
@@ -274,6 +280,7 @@ impl Bolt12Payment {
 					Bolt12SemanticError::InvalidQuantity
 					| Bolt12SemanticError::MissingQuantity
 					| Bolt12SemanticError::UnexpectedQuantity => Error::InvalidQuantity,
+					Bolt12SemanticError::InvalidSigningPubkey => Error::InvalidOffer,
 					_ => refused,
 				})
 			},
@@ -421,6 +428,7 @@ impl Bolt12Payment {
 			payer_note,
 			route_parameters,
 			None,
+			None,
 			Error::InvoiceRequestCreationFailed,
 		)
 	}
@@ -490,7 +498,10 @@ impl Bolt12Payment {
 			Some(hrn),
 		)
 	}
+}
 
+// Blocknil patch: not in the bindings, which have no type for LDK's `PayerContact`.
+impl Bolt12Payment {
 	/// Blocknil patch: sends a payment to an offer under an id the caller chose (ldk-node #1075).
 	///
 	/// A payment to an offer has no payment hash until its invoice arrives, and the other methods pick a
@@ -506,10 +517,18 @@ impl Bolt12Payment {
 	/// `hrn` is the [BIP 353] name the offer was found under, as for [`Self::send_from_hrn`].
 	/// `amount_msat` must be at least the offer's own amount, if it names one.
 	///
+	/// `payer` tells the recipient who we are ([bLIP 42]), which "MUST" only be done with the user's
+	/// authorization. A payment to a recipient who is offline has little room for it, and fails if no route
+	/// is short enough. Fails with [`Error::InvalidOffer`] if [`PayerContact::offer`] isn't one of our async
+	/// offers. The records are as before then, nothing was sent, and the same id can be used for the payment
+	/// without a name.
+	///
+	/// [bLIP 42]: https://github.com/lightning/blips/blob/master/blip-0042.md
 	/// [BIP 353]: https://github.com/bitcoin/bips/blob/master/bip-0353.mediawiki
 	pub fn send_with_payment_id(
 		&self, payment_id: PaymentId, offer: &Offer, amount_msat: u64,
 		hrn: Option<HumanReadableName>, route_parameters: Option<RouteParametersConfig>,
+		payer: Option<PayerContact>,
 	) -> Result<PaymentId, Error> {
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
@@ -523,9 +542,29 @@ impl Bolt12Payment {
 			None,
 			route_parameters,
 			hrn,
+			payer,
 		)
 	}
 
+	/// Blocknil patch: the secret to pay `their_offer` with, for a contact we add ourselves ([bLIP 42]). It
+	/// has to be stored, as it changes with either offer. For a contact who paid us first, use the secret
+	/// from their payment instead.
+	///
+	/// `our_offer` is the one our name resolves to. Fails with [`Error::InvalidOffer`] if it isn't one of our
+	/// async offers, or if `their_offer` has neither a signing key nor a path.
+	///
+	/// [bLIP 42]: https://github.com/lightning/blips/blob/master/blip-0042.md
+	pub fn contact_secret(
+		&self, our_offer: &Offer, their_offer: &Offer,
+	) -> Result<[u8; 32], Error> {
+		self.channel_manager
+			.contact_secret(maybe_deref(our_offer), maybe_deref(their_offer))
+			.map_err(|()| Error::InvalidOffer)
+	}
+}
+
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+impl Bolt12Payment {
 	/// Creates a [BOLT 12] payer proof for a payment this node made.
 	///
 	/// A payer proof lets the payer demonstrate to a third party that they paid a particular

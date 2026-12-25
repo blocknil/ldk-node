@@ -2061,6 +2061,7 @@ where
 						payment_context,
 						..
 					} => {
+						let payer = Some(payment_context.invoice_request.clone());
 						let payer_note = payment_context.invoice_request.payer_note_truncated;
 						let offer_id = payment_context.offer_id;
 						let quantity = payment_context.invoice_request.quantity;
@@ -2074,6 +2075,7 @@ where
 								offer_id,
 								payer_note,
 								quantity,
+								payer,
 							};
 
 							let payment = PaymentDetails::new(
@@ -2251,6 +2253,7 @@ where
 						payment_context,
 						..
 					} => {
+						let payer = Some(payment_context.invoice_request.clone());
 						let kind = PaymentKind::Bolt12Offer {
 							hash: Some(payment_hash),
 							preimage: payment_preimage,
@@ -2259,6 +2262,7 @@ where
 							offer_id: payment_context.offer_id,
 							payer_note: payment_context.invoice_request.payer_note_truncated,
 							quantity: payment_context.invoice_request.quantity,
+							payer,
 						};
 						let update = PaymentDetailsUpdate {
 							preimage: Some(payment_preimage),

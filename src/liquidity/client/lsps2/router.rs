@@ -474,6 +474,8 @@ mod tests {
 					quantity: None,
 					payer_note_truncated: None,
 					human_readable_name: None,
+					contact_secret: None,
+					payer_bip_353_name: None,
 				},
 				payment_metadata: Some(metadata),
 			}),

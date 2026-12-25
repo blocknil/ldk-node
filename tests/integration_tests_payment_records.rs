@@ -315,7 +315,7 @@ async fn payer_killed_at_every_write(pay_offer: bool) {
 			let (offer, invoice) = (offer.clone(), invoice.clone());
 			move |node: &TestNode| {
 				if pay_offer {
-					node.bolt12_payment().send_with_payment_id(id, &offer, amount_msat, None, None)
+					node.bolt12_payment().send_with_payment_id(id, &offer, amount_msat, None, None, None)
 				} else {
 					node.bolt11_payment().send(&invoice, None)
 				}
@@ -445,7 +445,7 @@ async fn a_payment_that_cannot_be_stored_is_not_sent() {
 	let fixed = node_b.bolt12_payment().receive(3_000_000, "a payment", None, None).unwrap();
 	let id = PaymentId([7; 32]);
 	let send_offer =
-		|| node_a.bolt12_payment().send_with_payment_id(id, &offer, 2_000_000, None, None);
+		|| node_a.bolt12_payment().send_with_payment_id(id, &offer, 2_000_000, None, None, None);
 
 	store.fail_payments_after(Some(0));
 	assert_eq!(node_a.bolt11_payment().send(&invoice, None), Err(NodeError::PersistenceFailed));

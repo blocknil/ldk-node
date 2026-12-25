@@ -65,6 +65,8 @@ use ldk_node::{
 use lightning::chain::channelmonitor::ANTI_REORG_DELAY;
 use lightning::ln::channelmanager::{PaymentId, BREAKDOWN_TIMEOUT};
 use lightning::ln::msgs::SocketAddress;
+use lightning::offers::payer_name::{offer_node_id, PayerContact};
+use lightning::onion_message::dns_resolution::HumanReadableName;
 use lightning::routing::gossip::{NodeAlias, NodeId};
 use lightning::routing::router::RouteParametersConfig;
 use lightning::util::persist::{KVStore, PageToken, PaginatedKVStore, PaginatedListResponse};
@@ -8316,6 +8318,7 @@ async fn simple_bolt12_send_receive() {
 			offer_id,
 			quantity: ref qty,
 			payer_note: ref note,
+			payer: None,
 		} => {
 			assert!(hash.is_some());
 			assert!(preimage.is_some());
@@ -8385,6 +8388,7 @@ async fn simple_bolt12_send_receive() {
 			offer_id,
 			quantity: ref qty,
 			payer_note: ref note,
+			payer: None,
 		} => {
 			assert!(hash.is_some());
 			assert!(preimage.is_some());
@@ -8891,6 +8895,69 @@ async fn async_payment() {
 	node_receiver.start().unwrap();
 
 	expect_payment_successful_event!(node_sender, payment_id, None);
+	expect_payment_received_event!(node_receiver, 5_000);
+
+	// Blocknil patch (bLIP-42): the sender says who it is, and the receiver, offline when the payment is made,
+	// learns it from the payment. The sender needs an async offer of its own to sign with.
+	let received = |amount_msat| {
+		let payments = node_receiver.list_payments_matching(|p| p.amount_msat == Some(amount_msat));
+		assert_eq!(payments.len(), 1);
+		match &payments[0].kind {
+			PaymentKind::Bolt12Offer { payer, .. } => payer.clone().unwrap(),
+			kind => panic!("unexpected kind {:?}", kind),
+		}
+	};
+	let nameless = received(5_000);
+	assert!(nameless.contact_secret.is_none() && nameless.payer_bip_353_name.is_none());
+
+	let blinded_paths = node_sender_lsp
+		.bolt12_payment()
+		.blinded_paths_for_async_recipient(vec![4, 5, 6])
+		.unwrap();
+	node_sender.bolt12_payment().set_paths_to_static_invoice_server(blinded_paths).unwrap();
+	let senders_offer =
+		tokio::time::timeout(Duration::from_secs(common::INTEROP_TIMEOUT_SECS), async {
+			loop {
+				if let Ok(offer) = node_sender.bolt12_payment().receive_async() {
+					break offer;
+				}
+				tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+			}
+		})
+		.await
+		.expect("the sender's async offer");
+	let name = HumanReadableName::new("alice", "example.com").unwrap();
+	let bolt12 = node_sender.bolt12_payment();
+	let contact_secret = bolt12.contact_secret(&senders_offer, &offer).unwrap();
+	let payer = |offer| Some(PayerContact { name, offer, contact_secret });
+
+	// With an offer that isn't the sender's nothing is stored, and the id is free.
+	let id = PaymentId([7; 32]);
+	assert_eq!(bolt12.contact_secret(&offer, &offer), Err(NodeError::InvalidOffer));
+	assert_eq!(
+		bolt12.send_with_payment_id(id, &offer, 6_000, None, None, payer(offer.clone())),
+		Err(NodeError::InvalidOffer)
+	);
+	assert!(node_sender.payment(&id).unwrap().is_none());
+
+	node_receiver.stop().unwrap();
+	let ours = payer(senders_offer.clone());
+	bolt12.send_with_payment_id(id, &offer, 6_000, None, None, ours).unwrap();
+	tokio::time::sleep(std::time::Duration::from_millis(3000)).await;
+	node_receiver.start().unwrap();
+	expect_payment_successful_event!(node_sender, id, None);
+	expect_payment_received_event!(node_receiver, 6_000);
+
+	match node_sender.payment(&id).unwrap().unwrap().kind {
+		PaymentKind::Bolt12Offer { payer, .. } => assert_eq!(payer, None),
+		kind => panic!("unexpected kind {:?}", kind),
+	}
+	let payer = received(6_000);
+	assert_eq!(payer.contact_secret, Some(contact_secret));
+	assert_ne!(payer.payer_signing_pubkey, nameless.payer_signing_pubkey);
+	let signed = payer.payer_bip_353_name.unwrap();
+	assert!(signed.name == name);
+	assert_eq!(offer_node_id(&senders_offer), Some(signed.offer_signing_key));
 }
 
 #[tokio::test(

@@ -221,6 +221,7 @@ mod tests {
 				offer_id: OfferId([byte; 32]),
 				payer_note: None,
 				quantity: None,
+				payer: None,
 			}
 		} else {
 			PaymentKind::Bolt11 {
