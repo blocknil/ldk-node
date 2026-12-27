@@ -89,6 +89,19 @@ pub trait LspsExtensionHandler: Send + Sync {
 	/// same rules as `received` apply.
 	fn knows_method(&self, method: &str) -> bool;
 
+	/// `peer` connected, whether or not it ever sends one of these messages. Called once per
+	/// connection, before [`Self::notifications_enabled`] and before anything is
+	/// [received](Self::received) on it; `Node::send_lsps_extension_message` already takes requests
+	/// to `peer`. Not called for a connection this node refuses. A client learns here that it can
+	/// ask again. The same rules as `received` apply. Does nothing by default.
+	fn connected(&self, _peer: PublicKey) {}
+
+	/// `peer`'s connection ended. No answer to a request sent on it can still come: a peer answers
+	/// on the connection the request came on. Called once for each [`Self::connected`], after
+	/// the connection's own records are gone. The same rules as `received` apply. Does nothing by
+	/// default.
+	fn disconnected(&self, _peer: PublicKey) {}
+
 	/// From now until it disconnects, `peer` may get this node's notifications: send it those
 	/// whose condition holds (bLIP-50's level-triggered notifications). Called when a remembered
 	/// peer connects, and on a peer's first call of one of our methods on a connection, before
@@ -222,9 +235,11 @@ impl LspsExtension {
 		Ok(())
 	}
 
-	/// `peer` connected: a remembered peer may get our notifications at once.
+	/// `peer` connected: the handler is told, and a remembered peer may get our notifications at
+	/// once.
 	pub(crate) fn peer_connected(&self, peer: &PublicKey) {
 		let Some(handler) = &self.handler else { return };
+		self.call(|| handler.connected(*peer));
 		let enabled = {
 			let mut state = self.state.lock().expect("lock");
 			state.is_remembered(peer) && state.enabled.insert(*peer)
@@ -234,11 +249,18 @@ impl LspsExtension {
 		}
 	}
 
-	/// `peer`'s connection ended: its unanswered requests and its notifications end with it.
+	/// `peer`'s connection ended: its unanswered requests and its notifications end with it, and
+	/// then the handler is told.
 	pub(crate) fn peer_disconnected(&self, peer: &PublicKey) {
-		let mut state = self.state.lock().expect("lock");
-		state.enabled.remove(peer);
-		state.waiting.remove(peer);
+		{
+			let mut state = self.state.lock().expect("lock");
+			state.enabled.remove(peer);
+			state.waiting.remove(peer);
+		}
+		// Outside the lock: the handler may send from here, to another peer.
+		if let Some(handler) = &self.handler {
+			self.call(|| handler.disconnected(*peer));
+		}
 	}
 
 	/// Runs a call into the user's handler. A panic must not poison LDK's peer locks this runs
@@ -537,6 +559,70 @@ mod tests {
 		assert_eq!(notify(&restarted, &peer), Ok(()));
 		assert_eq!(notify(&restarted, &other), Err(Error::LspsNotificationNotEnabled));
 		assert_eq!(*queued.lock().unwrap(), 3);
+	}
+
+	/// Told of each connection first and of its end last; a panic in either is contained.
+	#[test]
+	fn tells_the_handler_of_connects_and_disconnects() {
+		#[derive(Debug, PartialEq)]
+		enum Told {
+			Connected,
+			Enabled,
+			Received,
+			Disconnected,
+		}
+		struct Order {
+			told: Mutex<Vec<Told>>,
+			panics: bool,
+		}
+		impl LspsExtensionHandler for Order {
+			fn knows_method(&self, method: &str) -> bool {
+				method.starts_with("acme.")
+			}
+			fn connected(&self, _: PublicKey) {
+				self.told.lock().unwrap().push(Told::Connected);
+				assert!(!self.panics, "test");
+			}
+			fn disconnected(&self, _: PublicKey) {
+				self.told.lock().unwrap().push(Told::Disconnected);
+				assert!(!self.panics, "test");
+			}
+			fn notifications_enabled(&self, _: PublicKey) {
+				self.told.lock().unwrap().push(Told::Enabled);
+			}
+			fn received(&self, _: PublicKey, _: LspsExtensionMessageKind, _: String) {
+				self.told.lock().unwrap().push(Told::Received);
+			}
+		}
+
+		for panics in [false, true] {
+			let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+			let runtime = Arc::new(Runtime::new(logger()).unwrap());
+			let order = Arc::new(Order { told: Mutex::new(Vec::new()), panics });
+			let extension = runtime
+				.block_on(LspsExtension::load(
+					Some(Arc::clone(&order) as Arc<dyn LspsExtensionHandler>),
+					Box::new(|_| false),
+					Arc::clone(&store),
+					Arc::downgrade(&runtime),
+					logger(),
+				))
+				.unwrap();
+			let take = || std::mem::take(&mut *order.told.lock().unwrap());
+			let peer = key(7);
+			extension.peer_connected(&peer);
+			let call = request("1", "acme.get");
+			extension.handle_message(peer, LspsExtensionMessageKind::Request, call);
+			extension.peer_disconnected(&peer);
+			assert_eq!(
+				take(),
+				vec![Told::Connected, Told::Enabled, Told::Received, Told::Disconnected]
+			);
+			// The peer called before: enabled right after it connected.
+			extension.peer_connected(&peer);
+			assert_eq!(take(), vec![Told::Connected, Told::Enabled]);
+			assert_eq!(extension.notify(&peer, || Ok(())), Ok(()));
+		}
 	}
 
 	#[test]

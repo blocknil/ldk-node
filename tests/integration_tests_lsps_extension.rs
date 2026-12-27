@@ -15,7 +15,7 @@
 mod common;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use bitcoin::secp256k1::PublicKey;
@@ -416,6 +416,98 @@ async fn lsps_extension_request_response_and_notification() {
 	wallet.stop().unwrap();
 	plain_lsp.stop().unwrap();
 	visitor.stop().unwrap();
+}
+
+/// What a [`Connections`] handler was told.
+#[derive(Debug, PartialEq)]
+enum Told {
+	Connected(PublicKey),
+	Received(PublicKey, LspsExtensionMessageKind),
+	Disconnected(PublicKey),
+}
+
+/// A client's handler: records its connections, and calls `blocknil.get_config` as soon as it
+/// is told of one.
+struct Connections {
+	node: OnceLock<Weak<Node>>,
+	told: mpsc::UnboundedSender<Told>,
+}
+
+impl LspsExtensionHandler for Connections {
+	fn knows_method(&self, _: &str) -> bool {
+		false
+	}
+
+	fn connected(&self, peer: PublicKey) {
+		let _ = self.told.send(Told::Connected(peer));
+		if let Some(node) = self.node.get().and_then(Weak::upgrade) {
+			let call = request("on-connect", "blocknil.get_config");
+			node.send_lsps_extension_message(peer, call).unwrap();
+		}
+	}
+
+	fn disconnected(&self, peer: PublicKey) {
+		let _ = self.told.send(Told::Disconnected(peer));
+	}
+
+	fn notifications_enabled(&self, _: PublicKey) {}
+
+	fn received(&self, peer: PublicKey, kind: LspsExtensionMessageKind, _: String) {
+		let _ = self.told.send(Told::Received(peer, kind));
+	}
+}
+
+async fn next_told(rx: &mut mpsc::UnboundedReceiver<Told>) -> Told {
+	tokio::time::timeout(Duration::from_secs(30), rx.recv())
+		.await
+		.expect("timed out waiting to be told")
+		.expect("handler gone")
+}
+
+/// The handler is told of each connection and of its end, also of a peer that never sends one of
+/// these messages, and a request sent from inside `connected` goes out and is answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn lsps_extension_tells_the_handler_of_connects_and_disconnects() {
+	let (_bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let (lsp_handler, _lsp_seen) = handler();
+	let lsp = node(&electrsd, Some(&lsp_handler), true, true);
+	// No handler and no LSPS: it is only connected.
+	let silent = node(&electrsd, None, false, false);
+
+	let (told, mut rx) = mpsc::unbounded_channel();
+	let connections = Arc::new(Connections { node: OnceLock::new(), told });
+	let mut sync_config = EsploraSyncConfig::default();
+	sync_config.background_sync_config = None;
+	let config = random_config();
+	setup_builder!(builder, config.node_config);
+	let esplora_url = format!("http://{}", electrsd.esplora_url.as_ref().unwrap());
+	builder.set_chain_source_esplora(esplora_url, Some(sync_config));
+	builder.set_lsps_extension_handler(Arc::clone(&connections) as Arc<dyn LspsExtensionHandler>);
+	let client = Arc::new(builder.build(config.node_entropy.into()).unwrap());
+	client.start().unwrap();
+
+	connect(&client, &silent).await;
+	assert_eq!(next_told(&mut rx).await, Told::Connected(silent.node_id()));
+	disconnect(&client, &silent).await;
+	assert_eq!(next_told(&mut rx).await, Told::Disconnected(silent.node_id()));
+
+	assert!(connections.node.set(Arc::downgrade(&client)).is_ok());
+	for _ in 0..2 {
+		connect(&client, &lsp).await;
+		assert_eq!(next_told(&mut rx).await, Told::Connected(lsp.node_id()));
+		// The LSP's level-triggered notification, then its answer.
+		let kinds = [LspsExtensionMessageKind::Notification, LspsExtensionMessageKind::Response];
+		for kind in kinds {
+			assert_eq!(next_told(&mut rx).await, Told::Received(lsp.node_id(), kind));
+		}
+		disconnect(&client, &lsp).await;
+		assert_eq!(next_told(&mut rx).await, Told::Disconnected(lsp.node_id()));
+	}
+	assert!(rx.try_recv().is_err(), "told of nothing else");
+
+	client.stop().unwrap();
+	lsp.stop().unwrap();
+	silent.stop().unwrap();
 }
 
 /// The handler sends while LDK's `PeerManager` holds its peer-map read lock. If sending took that

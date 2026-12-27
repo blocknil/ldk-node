@@ -6317,9 +6317,27 @@ async fn a_bid_from_the_previous_recommendation_is_taken_after_a_fee_update() {
 	s.stop();
 }
 
-/// Records the peers its node told it connected.
+/// Records the peers its node told it connected: as an app message handler, and as an LSPS0
+/// extension handler.
 #[derive(Default)]
-struct ConnectedPeers(Mutex<Vec<bitcoin::secp256k1::PublicKey>>);
+struct ConnectedPeers(
+	Mutex<Vec<bitcoin::secp256k1::PublicKey>>,
+	Mutex<Vec<bitcoin::secp256k1::PublicKey>>,
+);
+
+impl ldk_node::LspsExtensionHandler for ConnectedPeers {
+	fn knows_method(&self, _: &str) -> bool {
+		false
+	}
+	fn connected(&self, peer: bitcoin::secp256k1::PublicKey) {
+		self.1.lock().unwrap().push(peer);
+	}
+	fn notifications_enabled(&self, _: bitcoin::secp256k1::PublicKey) {}
+	fn received(
+		&self, _: bitcoin::secp256k1::PublicKey, _: ldk_node::LspsExtensionMessageKind, _: String,
+	) {
+	}
+}
 
 impl ldk_node::AppMessageHandler for ConnectedPeers {
 	fn received(&self, _: bitcoin::secp256k1::PublicKey, _: String) {}
@@ -6375,6 +6393,7 @@ async fn a_connection_completing_after_stop_began_is_refused() {
 	// Refused before the handler's side effects: nothing on the customer counted it connected.
 	assert!(!customer.blip36_test_held_payments_count_connected(&provider_id));
 	assert!(connected.0.lock().unwrap().is_empty(), "the app was told the provider connected");
+	assert!(connected.1.lock().unwrap().is_empty(), "the extension was told it connected");
 
 	// The next start connects, once.
 	customer.start().unwrap();
@@ -6386,6 +6405,7 @@ async fn a_connection_completing_after_stop_began_is_refused() {
 	let entries = provider.list_peers().into_iter().filter(|p| p.node_id == customer_id).count();
 	assert_eq!(entries, 1);
 	assert_eq!(*connected.0.lock().unwrap(), vec![provider_id]);
+	assert_eq!(*connected.1.lock().unwrap(), vec![provider_id]);
 
 	customer.stop().unwrap();
 	provider.stop().unwrap();
@@ -6401,6 +6421,9 @@ fn customer_without_lsp(electrsd: &ElectrsD) -> (Arc<Node>, Arc<ConnectedPeers>)
 	setup_builder!(builder, config.node_config);
 	builder.set_chain_source_esplora(esplora_url, Some(sync_config));
 	builder.set_app_message_handler(Arc::clone(&connected) as Arc<dyn ldk_node::AppMessageHandler>);
+	builder.set_lsps_extension_handler(
+		Arc::clone(&connected) as Arc<dyn ldk_node::LspsExtensionHandler>
+	);
 	(Arc::new(builder.build(config.node_entropy.into()).unwrap()), connected)
 }
 
@@ -6452,6 +6475,7 @@ async fn a_connection_completing_during_starts_chain_sync_is_refused() {
 	.await;
 	assert!(!customer.blip36_test_held_payments_count_connected(&provider_id));
 	assert!(connected.0.lock().unwrap().is_empty(), "the app was told the provider connected");
+	assert!(connected.1.lock().unwrap().is_empty(), "the extension was told it connected");
 
 	drop(sync_hold);
 	starting.await.unwrap().unwrap();
@@ -6496,6 +6520,7 @@ async fn a_connection_completing_after_a_background_failure_is_refused() {
 	.await;
 	assert!(!customer.blip36_test_held_payments_count_connected(&provider_id));
 	assert!(connected.0.lock().unwrap().is_empty(), "the app was told the provider connected");
+	assert!(connected.1.lock().unwrap().is_empty(), "the extension was told it connected");
 
 	customer.stop().unwrap();
 	provider.stop().unwrap();
