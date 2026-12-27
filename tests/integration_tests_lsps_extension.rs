@@ -432,7 +432,8 @@ enum Told {
 	/// `None` with no node to ask.
 	Connected(PublicKey, Option<bool>),
 	Received(PublicKey, LspsExtensionMessageKind),
-	Disconnected(PublicKey),
+	/// What sending the peer a request from inside the callback gave; `None` with no node to ask.
+	Disconnected(PublicKey, Option<Result<(), NodeError>>),
 }
 
 /// A client's handler: records its connections, and calls `blocknil.get_config` as soon as it
@@ -458,7 +459,10 @@ impl LspsExtensionHandler for Connections {
 	}
 
 	fn disconnected(&self, peer: PublicKey) {
-		let _ = self.told.send(Told::Disconnected(peer));
+		let sent = self.node.get().and_then(Weak::upgrade).map(|node| {
+			node.send_lsps_extension_message(peer, request("too-late", "blocknil.get_config"))
+		});
+		let _ = self.told.send(Told::Disconnected(peer, sent));
 	}
 
 	fn notifications_enabled(&self, _: PublicKey) {}
@@ -505,7 +509,7 @@ async fn lsps_extension_tells_the_handler_of_connects_and_disconnects() {
 	connect(&client, &silent).await;
 	assert_eq!(next_told(&mut rx).await, Told::Connected(silent.node_id(), None));
 	disconnect(&client, &silent).await;
-	assert_eq!(next_told(&mut rx).await, Told::Disconnected(silent.node_id()));
+	assert_eq!(next_told(&mut rx).await, Told::Disconnected(silent.node_id(), None));
 
 	assert!(connections.node.set(Arc::downgrade(&client)).is_ok());
 	for _ in 0..2 {
@@ -529,7 +533,9 @@ async fn lsps_extension_tells_the_handler_of_connects_and_disconnects() {
 		let answer = Told::Received(lsp.node_id(), LspsExtensionMessageKind::Response);
 		assert_eq!(next_told(&mut rx).await, answer);
 		disconnect(&client, &lsp).await;
-		assert_eq!(next_told(&mut rx).await, Told::Disconnected(lsp.node_id()));
+		// Told last: a request is refused already, rather than accepted and never answered.
+		let refused = Some(Err(NodeError::ConnectionFailed));
+		assert_eq!(next_told(&mut rx).await, Told::Disconnected(lsp.node_id(), refused));
 	}
 	connect(&client, &plain_lsp).await;
 	assert_eq!(next_told(&mut rx).await, Told::Connected(plain_lsp.node_id(), Some(false)));

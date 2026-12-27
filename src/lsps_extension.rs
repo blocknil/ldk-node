@@ -113,9 +113,10 @@ pub trait LspsExtensionHandler: Send + Sync {
 	fn connected(&self, _peer: PublicKey) {}
 
 	/// `peer`'s connection ended. No answer to a request sent on it can still come: a peer answers
-	/// on the connection the request came on. Called once for each [`Self::connected`], after
-	/// the connection's own records are gone. The same rules as `received` apply. Does nothing by
-	/// default.
+	/// on the connection the request came on. Called once for each [`Self::connected`], last:
+	/// `Node::send_lsps_extension_message` already refuses `peer`, from any thread, and what was
+	/// still queued for it is dropped. So a client that ends its waiting requests here misses none
+	/// that was accepted. The same rules as `received` apply. Does nothing by default.
 	fn disconnected(&self, _peer: PublicKey) {}
 
 	/// From now until it disconnects, `peer` may get this node's notifications: send it those
@@ -265,15 +266,17 @@ impl LspsExtension {
 		}
 	}
 
-	/// `peer`'s connection ended: its unanswered requests and its notifications end with it, and
-	/// then the handler is told.
+	/// `peer`'s connection ended: its unanswered requests and its notifications end with it. Called
+	/// before what is queued for `peer` is dropped, so that no late answer is queued after that.
 	pub(crate) fn peer_disconnected(&self, peer: &PublicKey) {
-		{
-			let mut state = self.state.lock().expect("lock");
-			state.enabled.remove(peer);
-			state.waiting.remove(peer);
-		}
-		// Outside the lock: the handler may send from here, to another peer.
+		let mut state = self.state.lock().expect("lock");
+		state.enabled.remove(peer);
+		state.waiting.remove(peer);
+	}
+
+	/// Tells the handler that `peer`'s connection ended, once everything else about it is done
+	/// (see [`LspsExtensionHandler::disconnected`]). Without our lock: the handler may send.
+	pub(crate) fn tell_disconnected(&self, peer: &PublicKey) {
 		if let Some(handler) = &self.handler {
 			self.call(|| handler.disconnected(*peer));
 		}
@@ -639,6 +642,7 @@ mod tests {
 			let call = request("1", "acme.get");
 			extension.handle_message(peer, LspsExtensionMessageKind::Request, call);
 			extension.peer_disconnected(&peer);
+			extension.tell_disconnected(&peer);
 			assert_eq!(
 				take(),
 				vec![Told::Connected, Told::Enabled, Told::Received, Told::Disconnected]
@@ -648,6 +652,65 @@ mod tests {
 			assert_eq!(take(), vec![Told::Connected, Told::Enabled]);
 			assert_eq!(extension.notify(&peer, || Ok(())), Ok(()));
 		}
+	}
+
+	/// When the handler hears of a connection's end, its notifications and unanswered requests are
+	/// gone, and it may use the extension: no lock of ours is held. (A lock held here would block
+	/// for good, so the whole thing runs on a thread with a time limit.)
+	#[test]
+	fn a_disconnect_is_told_after_the_records_are_gone_and_without_our_lock() {
+		struct AfterTheEnd {
+			extension: std::sync::OnceLock<Weak<LspsExtension>>,
+			answers: Mutex<Vec<Result<(), Error>>>,
+		}
+		impl LspsExtensionHandler for AfterTheEnd {
+			fn knows_method(&self, _: &str) -> bool {
+				true
+			}
+			fn disconnected(&self, peer: PublicKey) {
+				let extension = self.extension.get().unwrap().upgrade().unwrap();
+				let mut answers = self.answers.lock().unwrap();
+				answers.push(extension.notify(&peer, || Ok(())));
+				answers.push(extension.respond(&peer, "1", || Ok(())));
+			}
+			fn notifications_enabled(&self, _: PublicKey) {}
+			fn received(&self, _: PublicKey, _: LspsExtensionMessageKind, _: String) {}
+		}
+
+		let (done, ended) = std::sync::mpsc::channel();
+		std::thread::spawn(move || {
+			let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+			let runtime = Arc::new(Runtime::new(logger()).unwrap());
+			let handler = Arc::new(AfterTheEnd {
+				extension: std::sync::OnceLock::new(),
+				answers: Mutex::new(Vec::new()),
+			});
+			let extension = runtime
+				.block_on(LspsExtension::load(
+					Some(Arc::clone(&handler) as Arc<dyn LspsExtensionHandler>),
+					Box::new(|_| false),
+					Arc::clone(&store),
+					Arc::downgrade(&runtime),
+					logger(),
+				))
+				.unwrap();
+			let extension = Arc::new(extension);
+			handler.extension.set(Arc::downgrade(&extension)).unwrap();
+			let peer = key(7);
+			extension.peer_connected(&peer);
+			// Its call enables notifications, and waits for an answer.
+			let call = request("1", "acme.get");
+			extension.handle_message(peer, LspsExtensionMessageKind::Request, call);
+			assert_eq!(extension.notify(&peer, || Ok(())), Ok(()));
+			extension.peer_disconnected(&peer);
+			extension.tell_disconnected(&peer);
+			let answers = std::mem::take(&mut *handler.answers.lock().unwrap());
+			done.send(answers).unwrap();
+		});
+		assert_eq!(
+			ended.recv_timeout(Duration::from_secs(10)).expect("told while a lock was held"),
+			vec![Err(Error::LspsNotificationNotEnabled), Err(Error::ConnectionFailed)]
+		);
 	}
 
 	/// A request over the handler's limit leaves nothing behind: the handler doesn't hear of it,

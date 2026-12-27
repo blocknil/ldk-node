@@ -469,10 +469,14 @@ where
 		// Blocknil patch (bLIP-36 2/8): forgets the connection, and drops its queue.
 		self.on_the_fly.peer_disconnected(&their_node_id);
 		// Blocknil patch (bLIP-50 vendor methods): its unanswered requests and its notifications
-		// end with the connection.
+		// end with the connection, before what is queued for it is dropped below.
 		self.liquidity_source.lsps_extension_peer_disconnected(&their_node_id);
 		let lsps = self.liquidity_source.liquidity_manager();
-		self.app_messages.disconnected_beside(&*lsps, their_node_id)
+		self.app_messages.disconnected_beside(&*lsps, their_node_id);
+		// Blocknil patch (bLIP-50 vendor methods): the node's own handler hears of it last. Told
+		// earlier, it would end its waiting requests while another thread could still queue one,
+		// which would be dropped and never answered.
+		self.liquidity_source.lsps_extension_tell_disconnected(&their_node_id);
 	}
 }
 

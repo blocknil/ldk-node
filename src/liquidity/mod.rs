@@ -609,6 +609,14 @@ where
 		}
 	}
 
+	/// Blocknil patch (bLIP-50 vendor methods): tells the node's own handler that `peer`'s
+	/// connection ended. Last, once nothing more can be sent to `peer`.
+	pub(crate) fn lsps_extension_tell_disconnected(&self, peer: &PublicKey) {
+		if let Some(lsps_extension) = &self.lsps_extension {
+			lsps_extension.tell_disconnected(peer);
+		}
+	}
+
 	pub(crate) fn lsps1_client(&self) -> Arc<LSPS1Client<L>> {
 		Arc::clone(&self.lsps1_client)
 	}
