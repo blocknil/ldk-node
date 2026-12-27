@@ -43,12 +43,19 @@ struct TestHandler {
 	delay: Duration,
 }
 
+/// The longest request a [`TestHandler`] reads.
+const MAX_REQUEST_LEN: usize = 1_000;
+
 const CONFIG_NOTIFICATION: &str =
 	r#"{"jsonrpc":"2.0","method":"blocknil.config","params":{"n":1}}"#;
 
 impl LspsExtensionHandler for TestHandler {
 	fn knows_method(&self, method: &str) -> bool {
 		method.starts_with("blocknil.")
+	}
+
+	fn max_request_len(&self) -> usize {
+		MAX_REQUEST_LEN
 	}
 
 	fn notifications_enabled(&self, peer: PublicKey) {
@@ -475,7 +482,7 @@ async fn next_told(rx: &mut mpsc::UnboundedReceiver<Told>) -> Told {
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn lsps_extension_tells_the_handler_of_connects_and_disconnects() {
 	let (_bitcoind, electrsd) = setup_bitcoind_and_electrsd();
-	let (lsp_handler, _lsp_seen) = handler();
+	let (lsp_handler, mut lsp_seen) = handler();
 	let mut lsp_config = random_config();
 	lsp_config.node_config.on_the_fly_funding = true;
 	let lsp = node_with(&electrsd, lsp_config, Some(&lsp_handler), true, true);
@@ -513,6 +520,14 @@ async fn lsps_extension_tells_the_handler_of_connects_and_disconnects() {
 		for kind in kinds {
 			assert_eq!(next_told(&mut rx).await, Told::Received(lsp.node_id(), kind));
 		}
+		// A request over the LSP's limit gets no answer, and costs nothing else: the next one, on
+		// the same connection, is answered.
+		let long = request(&"i".repeat(200), &format!("blocknil.{}", "x".repeat(MAX_REQUEST_LEN)));
+		client.send_lsps_extension_message(lsp.node_id(), long).unwrap();
+		let next = request("next", "blocknil.get_config");
+		client.send_lsps_extension_message(lsp.node_id(), next).unwrap();
+		let answer = Told::Received(lsp.node_id(), LspsExtensionMessageKind::Response);
+		assert_eq!(next_told(&mut rx).await, answer);
 		disconnect(&client, &lsp).await;
 		assert_eq!(next_told(&mut rx).await, Told::Disconnected(lsp.node_id()));
 	}
@@ -522,6 +537,13 @@ async fn lsps_extension_tells_the_handler_of_connects_and_disconnects() {
 	let refused = Told::Received(plain_lsp.node_id(), LspsExtensionMessageKind::Response);
 	assert_eq!(next_told(&mut rx).await, refused);
 	assert!(rx.try_recv().is_err(), "told of nothing else");
+	// Nor did the LSP's handler hear of the long ones: two short requests on each connection.
+	let mut heard = 0;
+	while let Ok((_, _, payload)) = lsp_seen.try_recv() {
+		assert!(payload.len() <= MAX_REQUEST_LEN);
+		heard += 1;
+	}
+	assert_eq!(heard, 4);
 
 	client.stop().unwrap();
 	plain_lsp.stop().unwrap();

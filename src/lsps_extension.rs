@@ -51,6 +51,13 @@
 //! didn't send (which an `lightning-liquidity` client ignores the peer for). At most
 //! [`MAX_WAITING_REQUESTS`] of a peer's requests wait for an answer at a time; a request beyond
 //! them still reaches the handler, but can't be answered.
+//!
+//! **A request over the handler's own size limit is dropped unread**
+//! ([`LspsExtensionHandler::max_request_len`]; none by default). `lightning-liquidity` has parsed
+//! the message once by then, as it does every LSPS0 message; what is saved is our own parsing of up
+//! to 65533 bytes under LDK's peer lock, and the handler's. The request gets no answer, not even
+//! an error: its `id` isn't read. bLIP-50 has no such limit and has an LSP answer every request, so
+//! set it well above the longest request a client of yours sends.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -67,7 +74,7 @@ use lightning_liquidity::lsps0::extension::{LSPSExtensionHandler, LSPSExtensionM
 use crate::io::{
 	LSPS_EXTENSION_CALLED_PEERS_PRIMARY_NAMESPACE, LSPS_EXTENSION_CALLED_PEERS_SECONDARY_NAMESPACE,
 };
-use crate::logger::{log_error, LdkLogger, Logger};
+use crate::logger::{log_debug, log_error, LdkLogger, Logger};
 use crate::runtime::Runtime;
 use crate::types::DynStore;
 use crate::Error;
@@ -88,6 +95,15 @@ pub trait LspsExtensionHandler: Send + Sync {
 	/// connection and every later one. Asked before [`Self::received`] gets the request. The
 	/// same rules as `received` apply.
 	fn knows_method(&self, method: &str) -> bool;
+
+	/// The longest request this node reads, in bytes of its payload: a longer one is dropped
+	/// before it is parsed, unanswered, and nothing about it is kept. bLIP-50 has an LSP answer
+	/// every request, so set it well above the longest one a client of yours sends. Responses and
+	/// notifications aren't limited. Asked for each request; the same rules as
+	/// [`Self::received`] apply. No limit by default.
+	fn max_request_len(&self) -> usize {
+		usize::MAX
+	}
 
 	/// `peer` connected, whether or not it ever sends one of these messages. Called once per
 	/// connection, before [`Self::notifications_enabled`] and before anything is
@@ -357,6 +373,15 @@ impl LSPSExtensionHandler for LspsExtension {
 		let Some(handler) = &self.handler else { return };
 		self.call(|| {
 			if kind == LSPSExtensionMessageKind::Request {
+				if payload.len() > handler.max_request_len() {
+					log_debug!(
+						self.logger,
+						"Dropped a request of {} bytes from {}: over the LSPS extension handler's limit",
+						payload.len(),
+						peer
+					);
+					return;
+				}
 				let request: Option<serde_json::Value> = serde_json::from_str(&payload).ok();
 				let id = request.as_ref().and_then(|r| r.get("id")?.as_str());
 				let method = request.as_ref().and_then(|r| r.get("method")?.as_str());
@@ -622,6 +647,61 @@ mod tests {
 			extension.peer_connected(&peer);
 			assert_eq!(take(), vec![Told::Connected, Told::Enabled]);
 			assert_eq!(extension.notify(&peer, || Ok(())), Ok(()));
+		}
+	}
+
+	/// A request over the handler's limit leaves nothing behind: the handler doesn't hear of it,
+	/// it enables nothing, and its id doesn't wait. One of exactly the limit does all three, and
+	/// so do the messages the limit isn't for.
+	#[test]
+	fn a_request_over_the_handlers_limit_is_dropped_unread() {
+		struct Limited(Recorder, usize);
+		impl LspsExtensionHandler for Limited {
+			fn knows_method(&self, method: &str) -> bool {
+				self.0.knows_method(method)
+			}
+			fn max_request_len(&self) -> usize {
+				self.1
+			}
+			fn notifications_enabled(&self, peer: PublicKey) {
+				self.0.notifications_enabled(peer)
+			}
+			fn received(&self, peer: PublicKey, kind: LspsExtensionMessageKind, payload: String) {
+				self.0.received(peer, kind, payload)
+			}
+		}
+		// The same id in both; the longer one by a single byte.
+		let fits = request("1", "blocknil.get_config");
+		let over = request("1", "blocknil.get_config2");
+		assert_eq!(over.len(), fits.len() + 1);
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let runtime = Arc::new(Runtime::new(logger()).unwrap());
+		let limited = Arc::new(Limited(Recorder(Mutex::new(Vec::new())), fits.len()));
+		let extension = runtime
+			.block_on(LspsExtension::load(
+				Some(Arc::clone(&limited) as Arc<dyn LspsExtensionHandler>),
+				Box::new(|_| false),
+				Arc::clone(&store),
+				Arc::downgrade(&runtime),
+				logger(),
+			))
+			.unwrap();
+		let peer = key(7);
+		extension.peer_connected(&peer);
+
+		extension.handle_message(peer, LspsExtensionMessageKind::Request, over.clone());
+		assert_eq!(limited.0.take(), vec![]);
+		assert!(!extension.is_remembered(&peer));
+		assert_eq!(extension.respond(&peer, "1", || Ok(())), Err(Error::ConnectionFailed));
+
+		extension.handle_message(peer, LspsExtensionMessageKind::Request, fits.clone());
+		let received = Seen::Received(peer, LspsExtensionMessageKind::Request, fits);
+		assert_eq!(limited.0.take(), vec![Seen::Enabled(peer), received]);
+		assert_eq!(extension.respond(&peer, "1", || Ok(())), Ok(()));
+
+		for kind in [LspsExtensionMessageKind::Response, LspsExtensionMessageKind::Notification] {
+			extension.handle_message(peer, kind, over.clone());
+			assert_eq!(limited.0.take(), vec![Seen::Received(peer, kind, over.clone())]);
 		}
 	}
 
