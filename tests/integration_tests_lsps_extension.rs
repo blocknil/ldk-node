@@ -421,7 +421,9 @@ async fn lsps_extension_request_response_and_notification() {
 /// What a [`Connections`] handler was told.
 #[derive(Debug, PartialEq)]
 enum Told {
-	Connected(PublicKey),
+	/// Whether the peer's `init` set `on_the_fly_funding`, as the node says inside the callback;
+	/// `None` with no node to ask.
+	Connected(PublicKey, Option<bool>),
 	Received(PublicKey, LspsExtensionMessageKind),
 	Disconnected(PublicKey),
 }
@@ -439,8 +441,10 @@ impl LspsExtensionHandler for Connections {
 	}
 
 	fn connected(&self, peer: PublicKey) {
-		let _ = self.told.send(Told::Connected(peer));
-		if let Some(node) = self.node.get().and_then(Weak::upgrade) {
+		let node = self.node.get().and_then(Weak::upgrade);
+		let supports = node.as_ref().map(|node| node.peer_supports_on_the_fly_funding(&peer));
+		let _ = self.told.send(Told::Connected(peer, supports));
+		if let Some(node) = node {
 			let call = request("on-connect", "blocknil.get_config");
 			node.send_lsps_extension_message(peer, call).unwrap();
 		}
@@ -465,12 +469,17 @@ async fn next_told(rx: &mut mpsc::UnboundedReceiver<Told>) -> Told {
 }
 
 /// The handler is told of each connection and of its end, also of a peer that never sends one of
-/// these messages, and a request sent from inside `connected` goes out and is answered.
+/// these messages, and a request sent from inside `connected` goes out and is answered. What the
+/// peer's `init` said of `on_the_fly_funding` is known inside `connected` already, whatever our own
+/// setting is, and only while the peer is connected.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn lsps_extension_tells_the_handler_of_connects_and_disconnects() {
 	let (_bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let (lsp_handler, _lsp_seen) = handler();
-	let lsp = node(&electrsd, Some(&lsp_handler), true, true);
+	let mut lsp_config = random_config();
+	lsp_config.node_config.on_the_fly_funding = true;
+	let lsp = node_with(&electrsd, lsp_config, Some(&lsp_handler), true, true);
+	let plain_lsp = node(&electrsd, None, false, true);
 	// No handler and no LSPS: it is only connected.
 	let silent = node(&electrsd, None, false, false);
 
@@ -487,14 +496,18 @@ async fn lsps_extension_tells_the_handler_of_connects_and_disconnects() {
 	client.start().unwrap();
 
 	connect(&client, &silent).await;
-	assert_eq!(next_told(&mut rx).await, Told::Connected(silent.node_id()));
+	assert_eq!(next_told(&mut rx).await, Told::Connected(silent.node_id(), None));
 	disconnect(&client, &silent).await;
 	assert_eq!(next_told(&mut rx).await, Told::Disconnected(silent.node_id()));
 
 	assert!(connections.node.set(Arc::downgrade(&client)).is_ok());
 	for _ in 0..2 {
+		assert!(!client.peer_supports_on_the_fly_funding(&lsp.node_id()));
 		connect(&client, &lsp).await;
-		assert_eq!(next_told(&mut rx).await, Told::Connected(lsp.node_id()));
+		assert_eq!(next_told(&mut rx).await, Told::Connected(lsp.node_id(), Some(true)));
+		assert!(client.peer_supports_on_the_fly_funding(&lsp.node_id()));
+		// Our side has the setting off.
+		assert!(!lsp.peer_supports_on_the_fly_funding(&client.node_id()));
 		// The LSP's level-triggered notification, then its answer.
 		let kinds = [LspsExtensionMessageKind::Notification, LspsExtensionMessageKind::Response];
 		for kind in kinds {
@@ -503,9 +516,15 @@ async fn lsps_extension_tells_the_handler_of_connects_and_disconnects() {
 		disconnect(&client, &lsp).await;
 		assert_eq!(next_told(&mut rx).await, Told::Disconnected(lsp.node_id()));
 	}
+	connect(&client, &plain_lsp).await;
+	assert_eq!(next_told(&mut rx).await, Told::Connected(plain_lsp.node_id(), Some(false)));
+	// Its -32601, bLIP-50's answer from an LSP without a handler.
+	let refused = Told::Received(plain_lsp.node_id(), LspsExtensionMessageKind::Response);
+	assert_eq!(next_told(&mut rx).await, refused);
 	assert!(rx.try_recv().is_err(), "told of nothing else");
 
 	client.stop().unwrap();
+	plain_lsp.stop().unwrap();
 	lsp.stop().unwrap();
 	silent.stop().unwrap();
 }

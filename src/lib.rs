@@ -4515,7 +4515,7 @@ impl Node {
 
 	/// Whether `peer` is connected and its `init` set bLIP-36's bit (560 or 561).
 	pub fn blip36_test_peer_supports_on_the_fly(&self, peer: &PublicKey) -> bool {
-		self.on_the_fly.connection(peer).is_some()
+		self.peer_supports_on_the_fly_funding(peer)
 	}
 
 	/// The liquidity ads rates `peer` sent in its `init`, while it is connected.
@@ -4988,6 +4988,23 @@ impl Node {
 			.into_iter()
 			.map(|o| (o.payment_hash, o.funding_txid, format!("{:?}", o.state), o.fee_msat))
 			.collect()
+	}
+}
+
+/// Blocknil patch (bLIP-36): what a peer said in its `init`.
+impl Node {
+	/// Whether `peer` is connected and its `init` set `on_the_fly_funding`, optional (561) or
+	/// required (560). bLIP-36 names no feature bit; this pair is eclair's, as
+	/// [`Config::on_the_fly_funding`] says, which sets ours. The answer doesn't depend on our own
+	/// setting.
+	///
+	/// Known from the moment a connection is up, before anything else is received on it, so an
+	/// application may ask from [`Self::set_inbound_channel_policy`]'s callback, and from
+	/// [`LspsExtensionHandler`]'s: it takes no `PeerManager` lock.
+	///
+	/// It says what the peer supports, not who it is: any node can set the bit.
+	pub fn peer_supports_on_the_fly_funding(&self, peer: &PublicKey) -> bool {
+		self.on_the_fly.connection(peer).is_some()
 	}
 }
 
