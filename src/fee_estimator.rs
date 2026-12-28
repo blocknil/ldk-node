@@ -14,6 +14,8 @@ use lightning::chain::chaininterface::{
 	FEERATE_FLOOR_SATS_PER_KW,
 };
 
+use crate::mempool_fee::may_use_mempool_rate;
+
 /// The highest fee rate we use for any confirmation target (2,000 sats/vB), in sats per 1000
 /// weight units.
 ///
@@ -189,6 +191,65 @@ pub(crate) fn get_fallback_fee_rate_for_network(
 			FeeRate::from_sat_per_kwu(ONE_SAT_PER_VB_SATS_PER_KWU),
 		),
 		_ => FeeRate::from_sat_per_kwu(get_fallback_rate_for_target(target) as u64),
+	}
+}
+
+/// Blocknil patch (bitcoin-wallet#331, shared with Esplora since #543): a target without an
+/// estimate, from its `previous` one and its `default`, on the side where being wrong costs least:
+/// - `UrgentOnChainSweep` and `MaximumFeeEstimate`, what must confirm in time: the higher. A low
+///   one would stall LDK's claims; anchor bumps go at most to five times the estimate or the
+///   previous rate.
+/// - `MinAllowedAnchorChannelRemoteFee` and `MinAllowedNonAnchorChannelRemoteFee`, the lowest
+///   `update_fee` we take from a peer: the lower. A stale high floor force-closes a channel whose
+///   peer follows a falling market (rust-lightning `check_remote_fee`, and
+///   `check_for_stale_feerate` over 144 blocks).
+/// - What can wait (`OnchainPayment`, `ChannelFunding`, `OutputSpendingFee`): the lower, then the
+///   mempool cap. It can wait and be bumped; a stale spike would price every payment while the
+///   server has no estimate.
+/// - `ChannelCloseMinimum`, the lowest closing fee we take in a cooperative close we don't fund:
+///   the lower. A stale high minimum stalls the close (rust-lightning answers the peer's
+///   `closing_signed` with a warning, `ChannelError::Warn`).
+/// - Our own commitment targets (`AnchorChannelFee`, `NonAnchorChannelFee`): the previous one,
+///   the last the market said.
+pub(crate) fn fallback_from_previous(
+	target: ConfirmationTarget, previous: FeeRate, default: FeeRate,
+) -> FeeRate {
+	match target {
+		ConfirmationTarget::Lightning(
+			LdkConfirmationTarget::UrgentOnChainSweep | LdkConfirmationTarget::MaximumFeeEstimate,
+		) => previous.max(default),
+		ConfirmationTarget::Lightning(
+			LdkConfirmationTarget::MinAllowedAnchorChannelRemoteFee
+			| LdkConfirmationTarget::MinAllowedNonAnchorChannelRemoteFee,
+		) => previous.min(default),
+		ConfirmationTarget::Lightning(LdkConfirmationTarget::ChannelCloseMinimum) => {
+			previous.min(default)
+		},
+		_ if may_use_mempool_rate(target) => previous.min(default),
+		_ => previous,
+	}
+}
+
+/// Blocknil patch (bitcoin-wallet#331): what to log when the targets without an estimate change.
+#[derive(Debug, PartialEq)]
+pub(crate) enum FellBackNotice {
+	/// Some targets have no estimate, and they aren't the ones the last update found.
+	Missing,
+	/// Every target has an estimate again.
+	Back,
+}
+
+/// `None` when the set is the update before's (a server without estimates would otherwise warn
+/// at every update), and on regtest/signet, where every target falls back and a notice is noise.
+pub(crate) fn fell_back_notice(
+	before: &[ConfirmationTarget], now: &[ConfirmationTarget], network: Network,
+) -> Option<FellBackNotice> {
+	if before == now || matches!(network, Network::Regtest | Network::Signet) {
+		None
+	} else if now.is_empty() {
+		Some(FellBackNotice::Back)
+	} else {
+		Some(FellBackNotice::Missing)
 	}
 }
 
