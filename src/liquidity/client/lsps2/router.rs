@@ -155,10 +155,28 @@ impl<R: Router, ES: EntropySource> Router for LSPS2Router<R, ES> {
 
 	fn create_blinded_payment_paths<T: secp256k1::Signing + secp256k1::Verification>(
 		&self, recipient: PublicKey, local_node_receive_key: ReceiveAuthKey,
-		first_hops: Vec<ChannelDetails>, tlvs: ReceiveTlvs, amount_msats: Option<u64>,
+		mut first_hops: Vec<ChannelDetails>, tlvs: ReceiveTlvs, amount_msats: Option<u64>,
 		secp_ctx: &Secp256k1<T>,
 	) -> Result<Vec<BlindedPaymentPath>, ()> {
 		let parameters = self.payment_parameters(&tlvs.payment_context);
+		// Fork patch: a static invoice is made before anyone names an amount, so an ordinary
+		// path always fits it and `provider_path` is never reached. That path says the channel's
+		// own HTLC maximum, and a payer finds no route for more, though our provider would take the
+		// payment and add room. So the path through our provider says no maximum. We change what the
+		// inner router reads rather than use `provider_path`, to keep its dummy hops, and put no
+		// second path beside it: both would lead to the same channel, and a payer could split a
+		// payment over them for nothing.
+		if parameters.is_none()
+			&& amount_msats.is_none()
+			&& matches!(tlvs.payment_context, PaymentContext::AsyncBolt12Offer(_))
+		{
+			let provider = self.provider.as_ref().and_then(|p| *p.read().expect("lock"));
+			for channel in first_hops.iter_mut() {
+				if Some(channel.counterparty.node_id) == provider {
+					channel.inbound_htlc_maximum_msat = None;
+				}
+			}
+		}
 		let allow_mpp = parameters.map_or(true, |params| params.payment_size_msat.is_some());
 		let is_eligible_first_hop = |channel: &&ChannelDetails| {
 			channel.is_announced
@@ -291,17 +309,23 @@ mod tests {
 	use bitcoin::secp256k1::SecretKey;
 	use bitcoin::Network;
 	use core::sync::atomic::{AtomicUsize, Ordering};
-	use lightning::blinded_path::payment::{Bolt12OfferContext, PaymentConstraints};
+	use lightning::blinded_path::payment::{
+		AsyncBolt12OfferContext, Bolt12OfferContext, PaymentConstraints,
+	};
 	use lightning::ln::channel_state::{
 		ChannelCounterparty, ChannelShutdownState, CounterpartyForwardingInfo,
 	};
 	use lightning::ln::channelmanager::MIN_FINAL_CLTV_EXPIRY_DELTA;
 	use lightning::ln::types::ChannelId;
 	use lightning::offers::invoice_request::InvoiceRequestFields;
+	use lightning::offers::nonce::Nonce;
 	use lightning::offers::offer::OfferId;
+	use lightning::routing::router::{DefaultRouter, DEFAULT_PAYMENT_DUMMY_HOPS};
+	use lightning::routing::scoring::FixedPenaltyScorer;
 	use lightning::types::features::{ChannelFeatures, InitFeatures};
 	use lightning::types::payment::PaymentSecret;
 	use std::collections::BTreeMap;
+	use std::sync::Mutex;
 
 	use crate::logger::Logger;
 
@@ -851,5 +875,128 @@ mod tests {
 			&lightning::blinded_path::IntroductionNode::NodeId(lsp_node_id),
 			"insufficient direct fallback hid the JIT path"
 		);
+	}
+
+	/// The paths LDK's own router makes, through this one, for a private node with a channel with
+	/// its provider (`pubkey(13)`) and one with another peer (`pubkey(14)`), both with an HTLC
+	/// maximum of [`CHANNEL_MAXIMUM_MSAT`]: each path's introduction node, maximum and hops.
+	fn paths_of_a_private_node(
+		provider: Option<PublicKey>, payment_context: PaymentContext, amount_msats: Option<u64>,
+	) -> Vec<(IntroductionNode, u64, usize)> {
+		// Both peers are in the graph and the recipient isn't.
+		let graph = announced_graph(pubkey(14), true);
+		let inner_router = DefaultRouter::new(
+			Arc::clone(&graph),
+			Arc::new(Logger::new_log_facade()),
+			TestEntropy,
+			Arc::new(Mutex::new(FixedPenaltyScorer::with_penalty(0))),
+			(),
+		);
+		let router = LSPS2Router::new(inner_router, graph, TestEntropy)
+			.with_provider_path(Arc::new(RwLock::new(provider)));
+		let channel = |peer: u8| {
+			let mut channel = first_hop(CHANNEL_MAXIMUM_MSAT, Some(1), Some(CHANNEL_MAXIMUM_MSAT));
+			channel.is_announced = false;
+			channel.inbound_scid_alias = Some(peer as u64);
+			channel.counterparty.node_id = pubkey(peer);
+			channel.counterparty.features.set_route_blinding_optional();
+			channel
+		};
+		let tlvs = ReceiveTlvs { payment_context, ..payment_tlvs(BTreeMap::new()) };
+		router
+			.create_blinded_payment_paths(
+				pubkey(10),
+				ReceiveAuthKey([3; 32]),
+				vec![channel(13), channel(14)],
+				tlvs,
+				amount_msats,
+				&Secp256k1::new(),
+			)
+			.unwrap()
+			.iter()
+			.map(|path| {
+				(
+					path.introduction_node().clone(),
+					path.payinfo.htlc_maximum_msat,
+					path.blinded_hops().len(),
+				)
+			})
+			.collect()
+	}
+
+	const CHANNEL_MAXIMUM_MSAT: u64 = 40_000_000;
+
+	fn static_invoice_context(metadata: Option<BTreeMap<u64, Vec<u8>>>) -> PaymentContext {
+		PaymentContext::AsyncBolt12Offer(AsyncBolt12OfferContext {
+			offer_nonce: Nonce::from_entropy_source(TestEntropy),
+			payment_metadata: metadata,
+		})
+	}
+
+	#[test]
+	fn a_static_invoices_path_through_the_provider_has_no_maximum() {
+		let paths = paths_of_a_private_node(Some(pubkey(13)), static_invoice_context(None), None);
+
+		// One path for each channel, as without a provider, and each with LDK's dummy hops.
+		let hops = 1 + DEFAULT_PAYMENT_DUMMY_HOPS + 1;
+		assert_eq!(paths.len(), 2, "{paths:?}");
+		assert_eq!(paths[0].0, IntroductionNode::NodeId(pubkey(13)));
+		assert!(paths[0].1 > 1_000_000 * CHANNEL_MAXIMUM_MSAT, "still bounded: {paths:?}");
+		assert_eq!(paths[0].2, hops);
+		// Another peer adds no room: its path keeps the channel's maximum.
+		assert_eq!(
+			paths[1],
+			(IntroductionNode::NodeId(pubkey(14)), CHANNEL_MAXIMUM_MSAT, hops),
+			"{paths:?}"
+		);
+	}
+
+	#[test]
+	fn other_paths_through_the_provider_keep_the_channels_maximum() {
+		let provider = Some(pubkey(13));
+		let lease = LSPS2LeaseParameters {
+			lsp_node_id: pubkey(11),
+			intercept_scid: 42,
+			cltv_expiry_delta: 48,
+			payment_size_msat: None,
+		};
+		let ordinary = || payment_tlvs(BTreeMap::new()).payment_context;
+		for (case, provider, context, amount_msats) in [
+			("no provider set", None, static_invoice_context(None), None),
+			(
+				"an LSPS2 lease",
+				provider,
+				static_invoice_context(Some(payment_metadata(lease))),
+				None,
+			),
+			("an amount that fits", provider, static_invoice_context(None), Some(3_000)),
+			("an ordinary invoice", provider, ordinary(), Some(3_000)),
+			("an ordinary invoice without an amount", provider, ordinary(), None),
+		] {
+			let paths = paths_of_a_private_node(provider, context, amount_msats);
+			assert_eq!(paths.len(), 2, "{case}: {paths:?}");
+			assert!(paths.iter().all(|path| path.1 == CHANNEL_MAXIMUM_MSAT), "{case}: {paths:?}");
+		}
+	}
+
+	#[test]
+	fn a_static_invoice_without_a_channel_still_gets_no_path() {
+		let inner_router = MockRouter { calls: AtomicUsize::new(0), path_kind: MockPathKind::None };
+		let router = LSPS2Router::new(inner_router, empty_graph(), TestEntropy)
+			.with_provider_path(Arc::new(RwLock::new(Some(pubkey(13)))));
+		let tlvs = ReceiveTlvs {
+			payment_context: static_invoice_context(None),
+			..payment_tlvs(BTreeMap::new())
+		};
+		assert!(router
+			.create_blinded_payment_paths(
+				pubkey(10),
+				ReceiveAuthKey([3; 32]),
+				Vec::new(),
+				tlvs,
+				None,
+				&Secp256k1::new(),
+			)
+			.is_err());
 	}
 }
